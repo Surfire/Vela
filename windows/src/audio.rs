@@ -1,39 +1,67 @@
 //! WASAPI Loopback audio capture (`AUDCLNT_STREAMFLAGS_LOOPBACK`) streaming 48kHz stereo
-//! low-latency frames over Vela QUIC with zero external C build dependencies:
-//! - **All paths by default (LAN/USB/WAN)**: Pure-Rust RFC 6716 Opus (`AudioCodec::Opus`,
-//!   `Application::RestrictedLowDelay` 2.5ms lookahead, `96 kbps`, 10ms/5ms low-latency frames with
-//!   DTX silence suppression — freeing 1.55 Mbps of LAN/USB ABR budget and cutting packet pressure).
+//! WASAPI Loopback audio capture (`AUDCLNT_STREAMFLAGS_LOOPBACK`) streaming 48kHz stereo
+//! pure-Rust RFC 6716 Opus (`RestrictedLowDelay` 2.5ms lookahead, `128 kbps`, DTX silence
+//! suppression) across ALL transport paths (LAN, USB, and WAN) with zero external C build
+//! dependencies:
+//! - **`ext_v3+` + datagram-capable peers (`peer_ext_version >= 3 && can_send_audio_datagram()`)**:
+//!   `10ms` (`480` frames @ 48 kHz) straight out of the WASAPI engine quantum (`IAudioClient3`
+//!   minimal shared period -> `IAudioClient` 20ms event -> 20ms polled fallback) over redundant
+//!   `0x19` audio datagrams (zero extra accumulation delay).
+//! - **Legacy `v0.8.6` (`ext < 3`) or non-datagram peers**: `20ms` (`960` frames @ 48 kHz) Opus
+//!   over reliable `0x03` unidirectional QUIC streams.
 //! - **Explicit lossless override (`VELA_AUDIO_PCM16_LOSSLESS=1`) or Opus init fallback**:
 //!   Lossless 16-bit PCM (`AudioCodec::Pcm16`, `3840 B/20ms packet`) on LAN/USB.
 
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use rusty_opus::{Application, Bandwidth, OpusEncoder};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use vela_protocol::{AudioCodec, AudioFrameHeader};
+use tokio::sync::Notify;
+use vela_protocol::{AudioCodec, AudioFrameHeader, PROTOCOL_EXTENSION_VERSION_V3};
 use vela_transport::TransportPathKind;
 
 /// Standard Vela audio streaming parameters (48 kHz, stereo).
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const TARGET_CHANNELS: u8 = 2;
-/// 20ms frame count at 48 kHz (legacy PCM16 & 20ms Opus compatibility).
+/// Legacy 20ms frame size (`960` samples/channel @ 48 kHz).
 pub const PACKET_FRAMES: usize = 960;
 pub const PACKET_BYTES: usize = PACKET_FRAMES * (TARGET_CHANNELS as usize) * 2;
-/// 10ms low-latency Opus frame count at 48 kHz (480 samples/channel, WAN default).
-pub const OPUS_FRAME_SAMPLES_10MS: usize = 480;
-/// 5ms ultra-low-latency Opus frame count at 48 kHz (240 samples/channel, LAN/USB default).
+/// Ultra-low-latency 10ms frame size (`480` samples/channel @ 48 kHz), matching the native 10ms
+/// Windows WASAPI audio engine quantum with zero extra accumulation buffering.
+pub const PACKET_FRAMES_10MS: usize = 480;
+pub const PACKET_BYTES_10MS: usize = PACKET_FRAMES_10MS * (TARGET_CHANNELS as usize) * 2;
+/// 10ms low-latency Opus frame count at 48 kHz (`480` samples/channel).
+pub const OPUS_FRAME_SAMPLES_10MS: usize = PACKET_FRAMES_10MS;
+/// 5ms ultra-low-latency Opus frame count at 48 kHz (`240` samples/channel).
 pub const OPUS_FRAME_SAMPLES_5MS: usize = 240;
 /// Environment variable opting back into uncompressed PCM16 on LAN/USB (`=1`/`true`/`yes`).
 pub const PCM16_LOSSLESS_ENV_VAR: &str = "VELA_AUDIO_PCM16_LOSSLESS";
-/// Default Opus target bitrate (`96 kbps` fullband stereo).
-pub const OPUS_TARGET_BITRATE_BPS: u32 = 96_000;
-/// Active wire audio bitrate estimate in kbps when streaming Opus (`96 kbps`).
-pub const OPUS_ACTIVE_BITRATE_KBPS: u32 = 96;
+/// Unified Opus target bitrate across ALL paths (`128 kbps` fullband stereo).
+pub const OPUS_TARGET_BITRATE_BPS: u32 = 128_000;
+/// Opus application profile: `RestrictedLowDelay` forces pure-CELT coding (minimum algorithmic
+/// lookahead ~2.5ms at 48 kHz, zero SILK/Hybrid mode-switch delay).
+pub const OPUS_APPLICATION_MODE: Application = Application::RestrictedLowDelay;
+/// Active wire audio bitrate estimate in kbps when streaming Opus (`128 kbps`).
+pub const OPUS_ACTIVE_BITRATE_KBPS: u32 = 128;
 /// Active wire audio bitrate estimate in kbps when streaming uncompressed 48kHz stereo PCM16
-/// (`1,536 kbps` raw payload + QUIC uni-stream framing overhead ≈ `1,650 kbps`).
+/// (`1,536 kbps` raw payload + QUIC uni-stream framing overhead ≈ `1,650 kbps`; fallback only).
 pub const PCM16_ACTIVE_BITRATE_KBPS: u32 = 1_650;
+/// Bounded outgoing audio queue depth (`3` packets = `30ms` @ 10ms or `60ms` @ 20ms) using
+/// drop-oldest semantics so stale audio never builds up behind transient network stalls.
+pub const AUDIO_RING_CAPACITY: usize = 3;
+/// Requested WASAPI loopback ring buffer duration in 100ns REFTIME units (`200_000` = 20ms,
+/// matching Vela's 20ms audio packet cadence instead of a 100ms ring).
+pub const WASAPI_LOOPBACK_BUFFER_DURATION_100NS: i64 = 200_000;
+/// Bounded `WaitForSingleObject` timeout (ms) in event-driven WASAPI loopback mode so silent
+/// streams (where WASAPI does not signal the event) still check stop flags & endpoint switches
+/// promptly.
+pub const WASAPI_EVENT_WAIT_TIMEOUT_MS: u32 = 20;
+/// Fallback polling sleep interval (ms) when a virtual/legacy WASAPI driver rejects
+/// `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` on loopback streams.
+pub const WASAPI_POLL_FALLBACK_SLEEP_MS: u64 = 2;
 
 /// Parses an environment flag string (`"1"`, `"true"`, `"yes"`, `"on"`, case-insensitive).
 pub fn parse_pcm16_lossless_env(val: Option<&str>) -> bool {
@@ -64,12 +92,6 @@ pub fn should_prefer_opus_with_override(
     }
 }
 
-/// Returns `true` when the active transport path should prefer Opus compression.
-/// Defaults to `true` across LAN/USB/WAN unless `VELA_AUDIO_PCM16_LOSSLESS=1` is set.
-pub fn should_prefer_opus(is_lan: bool, is_usb: bool) -> bool {
-    should_prefer_opus_with_override(is_lan, is_usb, is_pcm16_lossless_env_enabled())
-}
-
 /// Selects the low-latency Opus frame size in samples/channel at 48 kHz:
 /// `240` (5ms) on LAN/USB and `480` (10ms) on WAN/relay.
 pub const fn opus_frame_samples_for_path(is_lan_or_usb: bool) -> usize {
@@ -80,6 +102,206 @@ pub const fn opus_frame_samples_for_path(is_lan_or_usb: bool) -> usize {
     }
 }
 
+/// Active WASAPI loopback wakeup strategy selected during `IAudioClient` initialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasapiLoopbackWaitStrategy {
+    /// Low-latency event-driven path (`IAudioClient3` minimal shared period or `IAudioClient`
+    /// `AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK`), waking immediately on
+    /// every audio engine quantum with a bounded `timeout_ms` wait for silent-stream shutdown and
+    /// endpoint switches.
+    EventDriven { timeout_ms: u32 },
+    /// Automatic compatibility fallback (`AUDCLNT_STREAMFLAGS_LOOPBACK` with 20ms buffer and short
+    /// bounded sleep) for virtual/legacy audio drivers that reject `EVENTCALLBACK` on loopback.
+    PolledFallback { sleep_ms: u64 },
+}
+
+/// Selects the WASAPI loopback wakeup strategy from whether event-driven `Initialize` +
+/// `SetEventHandle` succeeded.
+pub fn select_wasapi_loopback_wait_strategy(
+    event_driven_ready: bool,
+) -> WasapiLoopbackWaitStrategy {
+    if event_driven_ready {
+        WasapiLoopbackWaitStrategy::EventDriven {
+            timeout_ms: WASAPI_EVENT_WAIT_TIMEOUT_MS,
+        }
+    } else {
+        WasapiLoopbackWaitStrategy::PolledFallback {
+            sleep_ms: WASAPI_POLL_FALLBACK_SLEEP_MS,
+        }
+    }
+}
+
+/// Audio framing cadence negotiated from peer extension version and QUIC datagram readiness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioFrameCadence {
+    /// `10ms` (`480` frames @ 48 kHz) over redundant `0x19` audio datagrams (`ext_v3` peers).
+    Ms10,
+    /// `20ms` (`960` frames @ 48 kHz) over reliable `0x03` uni-streams (legacy `ext < 3` peers).
+    Ms20,
+}
+
+impl AudioFrameCadence {
+    pub const fn is_10ms(self) -> bool {
+        matches!(self, Self::Ms10)
+    }
+
+    pub const fn frames_48khz(self) -> usize {
+        match self {
+            Self::Ms10 => PACKET_FRAMES_10MS,
+            Self::Ms20 => PACKET_FRAMES,
+        }
+    }
+}
+
+/// Selects `10ms` Opus framing (`480` frames @ 48 kHz) when the peer negotiated `ext_v3`
+/// (`peer_ext_version >= 3`) AND the QUIC connection supports `0x19` redundant audio datagrams;
+/// falls back cleanly to `20ms` (`960` frames) over `0x03` for legacy `v0.8.6` (`ext < 3`) peers.
+pub const fn select_audio_opus_cadence(
+    peer_ext_version: u16,
+    can_send_audio_datagram: bool,
+) -> AudioFrameCadence {
+    if peer_ext_version >= PROTOCOL_EXTENSION_VERSION_V3 && can_send_audio_datagram {
+        AudioFrameCadence::Ms10
+    } else {
+        AudioFrameCadence::Ms20
+    }
+}
+
+/// One queued outgoing audio packet in the bounded drop-oldest audio ring.
+#[derive(Clone, Debug)]
+pub struct AudioQueuedPacket {
+    pub header: AudioFrameHeader,
+    pub payload: Bytes,
+    pub frame_10ms: bool,
+}
+
+struct AudioRingState {
+    queue: VecDeque<AudioQueuedPacket>,
+    closed: bool,
+    dropped_oldest: u64,
+}
+
+struct AudioRingInner {
+    capacity: usize,
+    state: Mutex<AudioRingState>,
+    notify: Notify,
+}
+
+/// Non-blocking producer half of the depth-3 drop-oldest audio ring (safe for the WASAPI OS thread).
+#[derive(Clone)]
+pub struct AudioRingSender {
+    inner: Arc<AudioRingInner>,
+}
+
+/// Async consumer half of the depth-3 drop-oldest audio ring.
+pub struct AudioRingReceiver {
+    inner: Arc<AudioRingInner>,
+}
+
+/// Creates a bounded drop-oldest audio ring channel with capacity `capacity.max(1)` (default `3`).
+pub fn audio_ring_channel(capacity: usize) -> (AudioRingSender, AudioRingReceiver) {
+    let inner = Arc::new(AudioRingInner {
+        capacity: capacity.max(1),
+        state: Mutex::new(AudioRingState {
+            queue: VecDeque::with_capacity(capacity.max(1)),
+            closed: false,
+            dropped_oldest: 0,
+        }),
+        notify: Notify::new(),
+    });
+    (
+        AudioRingSender {
+            inner: Arc::clone(&inner),
+        },
+        AudioRingReceiver { inner },
+    )
+}
+
+impl AudioRingSender {
+    /// Pushes one audio packet into the ring without blocking; if full, drops the oldest stale
+    /// packet first so live audio stays fresh. Returns `false` if the receiver has closed.
+    pub fn push(&self, header: AudioFrameHeader, payload: Bytes, frame_10ms: bool) -> bool {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return false;
+        }
+        while st.queue.len() >= self.inner.capacity {
+            st.queue.pop_front();
+            st.dropped_oldest = st.dropped_oldest.saturating_add(1);
+        }
+        st.queue.push_back(AudioQueuedPacket {
+            header,
+            payload,
+            frame_10ms,
+        });
+        drop(st);
+        self.inner.notify.notify_one();
+        true
+    }
+
+    /// Marks the ring closed and wakes any waiting receiver.
+    pub fn close(&self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        drop(st);
+        self.inner.notify.notify_waiters();
+    }
+
+    /// Returns the total number of stale packets evicted due to ring overflow.
+    pub fn dropped_oldest(&self) -> u64 {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_oldest
+    }
+}
+
+impl AudioRingReceiver {
+    /// Receives the next queued audio packet, or `None` once closed and drained.
+    pub async fn recv(&mut self) -> Option<AudioQueuedPacket> {
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pkt) = st.queue.pop_front() {
+                    return Some(pkt);
+                }
+                if st.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Returns the total number of stale packets evicted due to ring overflow.
+    pub fn dropped_oldest(&self) -> u64 {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_oldest
+    }
+}
+
+impl Drop for AudioRingReceiver {
+    fn drop(&mut self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        drop(st);
+        self.inner.notify.notify_waiters();
+    }
+}
+
+/// Returns `true` for all transport paths by default (unified `128 kbps` `RestrictedLowDelay`
+/// Opus), unless `VELA_AUDIO_PCM16_LOSSLESS=1` explicitly opts back into LAN/USB PCM16.
+pub fn should_prefer_opus(is_lan: bool, is_usb: bool) -> bool {
+    should_prefer_opus_with_override(is_lan, is_usb, is_pcm16_lossless_env_enabled())
+}
+
 /// Returns `true` when `path_kind` is a confirmed local high-bandwidth link (LAN or USB bridge).
 pub fn is_lan_or_usb_path(path_kind: TransportPathKind) -> bool {
     matches!(
@@ -88,7 +310,8 @@ pub fn is_lan_or_usb_path(path_kind: TransportPathKind) -> bool {
     )
 }
 
-/// Returns `true` when `path_kind` should encode audio with Opus.
+/// Returns `true` when `path_kind` should encode audio with Opus (`true` across all paths
+/// unless `VELA_AUDIO_PCM16_LOSSLESS=1` opts back into LAN/USB PCM16).
 pub fn prefer_opus_for_path(path_kind: TransportPathKind) -> bool {
     let is_lan = matches!(path_kind, TransportPathKind::LanDirect);
     let is_usb = matches!(path_kind, TransportPathKind::UsbBridge);
@@ -236,7 +459,7 @@ impl OpusFrameEncoder {
         let mut encoder = OpusEncoder::new(
             TARGET_SAMPLE_RATE as i32,
             usize::from(TARGET_CHANNELS),
-            Application::RestrictedLowDelay,
+            OPUS_APPLICATION_MODE,
         )
         .map_err(|e| anyhow!("rusty-opus encoder init failed: {e}"))?;
         encoder.bitrate_bps = clamped_bps as i32;
@@ -245,9 +468,10 @@ impl OpusFrameEncoder {
         encoder.use_dtx = true;
         encoder.lsb_depth = 16;
         encoder.max_bandwidth = Bandwidth::Fullband;
-        // Constrained-VBR per-packet byte ceiling (~1.25x target bitrate for 20ms; 300 B at 96 kbps)
-        // while keeping headroom for 5ms/10ms/20ms frames and 1-byte RFC 6716 DTX silence frames.
-        let max_packet_bytes = ((clamped_bps as usize / 400) * 5 / 4).clamp(160, 360);
+        // Constrained-VBR per-packet byte ceiling (~1.25x target bitrate; 400 B at 128 kbps 20ms)
+        // so transient onsets never burst above a single QUIC packet while preserving full VBR
+        // quality, 5ms/10ms/20ms frames, and 1-byte RFC 6716 DTX silence frames.
+        let max_packet_bytes = ((clamped_bps as usize / 400) * 5 / 4).clamp(160, 480);
         Ok(Self {
             encoder,
             bitrate_bps: clamped_bps,
@@ -297,6 +521,12 @@ impl OpusFrameEncoder {
         Ok(Bytes::copy_from_slice(&self.out_scratch[..written]))
     }
 
+    /// Encodes exactly one 10ms interleaved 48 kHz stereo `i16` frame (`960` samples = `480`
+    /// stereo frames) into an RFC 6716 pure-CELT Opus packet.
+    pub fn encode_i16_10ms(&mut self, samples: &[i16]) -> Result<Bytes> {
+        self.encode_i16_frame(samples, PACKET_FRAMES_10MS)
+    }
+
     /// Encodes exactly one 20ms interleaved 48 kHz stereo `i16` frame (`1920` samples) into an
     /// RFC 6716 Opus packet.
     pub fn encode_i16_20ms(&mut self, samples: &[i16]) -> Result<Bytes> {
@@ -307,7 +537,7 @@ impl OpusFrameEncoder {
     /// matching `target_frame_samples` (`240` = 5ms, `480` = 10ms, `960` = 20ms at 48 kHz) into
     /// an RFC 6716 48 kHz stereo Opus packet using stateful phase-continuous resampling when
     /// `sample_rate != 48_000`.
-    pub fn encode_pcm16_le_frame(
+    pub fn encode_pcm16_le_frame_samples(
         &mut self,
         pcm16_le: &[u8],
         sample_rate: u32,
@@ -342,17 +572,34 @@ impl OpusFrameEncoder {
         Ok(Bytes::copy_from_slice(&self.out_scratch[..written]))
     }
 
+    /// Encodes a 10ms (`480` frames) or 20ms (`960` frames) little-endian stereo PCM16 packet
+    /// (`sample_rate` Hz, 2 channels) into an RFC 6716 48 kHz stereo Opus packet using stateful
+    /// phase-continuous resampling when `sample_rate != 48_000`.
+    pub fn encode_pcm16_le_frame(
+        &mut self,
+        pcm16_le: &[u8],
+        sample_rate: u32,
+        frame_10ms: bool,
+    ) -> Result<Bytes> {
+        let target_frame_samples = if frame_10ms {
+            PACKET_FRAMES_10MS
+        } else {
+            PACKET_FRAMES
+        };
+        self.encode_pcm16_le_frame_samples(pcm16_le, sample_rate, target_frame_samples)
+    }
+
     /// Encodes a 20ms little-endian stereo PCM16 packet (`sample_rate` Hz, 2 channels) into an
     /// RFC 6716 48 kHz stereo Opus packet.
     pub fn encode_pcm16_le_20ms(&mut self, pcm16_le: &[u8], sample_rate: u32) -> Result<Bytes> {
-        self.encode_pcm16_le_frame(pcm16_le, sample_rate, PACKET_FRAMES)
+        self.encode_pcm16_le_frame(pcm16_le, sample_rate, false)
     }
 
     fn max_packet_bytes_for_frame(&self, frame_samples: usize) -> usize {
         let cap = self.out_scratch.len();
         let scaled = match frame_samples {
             OPUS_FRAME_SAMPLES_5MS => (cap / 4).max(96),
-            OPUS_FRAME_SAMPLES_10MS => (cap / 2).max(128),
+            OPUS_FRAME_SAMPLES_10MS => (cap / 2).max(160),
             _ => cap,
         };
         scaled.min(cap)
@@ -372,9 +619,9 @@ pub fn infer_opus_frame_samples(pcm16_byte_len: usize, sample_rate: u32) -> usiz
     }
 }
 
-/// Stateful per-session audio transcoder that converts incoming 20ms `AudioCodec::Pcm16` frames
-/// into RFC 6716 `AudioCodec::Opus` whenever `prefer_opus` is enabled (WAN) and cleanly passes
-/// through `AudioCodec::Pcm16` on LAN/USB or if Opus encoder initialization/encoding fails.
+/// Stateful per-session audio transcoder that converts incoming 10ms or 20ms `AudioCodec::Pcm16`
+/// frames into RFC 6716 `AudioCodec::Opus` (`RestrictedLowDelay`, `128 kbps`) across all paths,
+/// falling back cleanly to `AudioCodec::Pcm16` only if Opus encoder init/encode fails.
 pub struct WanAudioTranscoder {
     encoder: Option<OpusFrameEncoder>,
     init_failed: bool,
@@ -396,13 +643,24 @@ impl WanAudioTranscoder {
         }
     }
 
-    /// Processes one outgoing `(AudioFrameHeader, Bytes)` packet according to `prefer_opus`.
-    /// Returns the wire-ready `(header, payload)` and the resulting [`AudioCodec`].
+    /// Processes one outgoing 20ms `(AudioFrameHeader, Bytes)` packet according to `prefer_opus`.
     pub fn process_packet(
+        &mut self,
+        header: AudioFrameHeader,
+        payload: Bytes,
+        prefer_opus: bool,
+    ) -> (AudioFrameHeader, Bytes) {
+        self.process_packet_with_cadence(header, payload, prefer_opus, false)
+    }
+
+    /// Processes one outgoing 10ms or 20ms `(AudioFrameHeader, Bytes)` packet according to
+    /// `prefer_opus` and `frame_10ms`.
+    pub fn process_packet_with_cadence(
         &mut self,
         mut header: AudioFrameHeader,
         payload: Bytes,
         prefer_opus: bool,
+        frame_10ms: bool,
     ) -> (AudioFrameHeader, Bytes) {
         if !prefer_opus || header.codec != AudioCodec::Pcm16 || header.channels != TARGET_CHANNELS {
             return (header, payload);
@@ -411,12 +669,11 @@ impl WanAudioTranscoder {
             return (header, payload);
         }
         if self.encoder.is_none() {
-            match OpusFrameEncoder::new(self.bitrate_bps)
-                .context("initialize Windows WAN Opus encoder")
+            match OpusFrameEncoder::new(self.bitrate_bps).context("initialize Windows Opus encoder")
             {
                 Ok(enc) => {
                     tracing::info!(
-                        "[vela-win-audio] Initialized pure-Rust RFC 6716 Opus encoder (48kHz stereo, {}kbps, DTX=on)",
+                        "[vela-win-audio] Initialized pure-Rust RFC 6716 Opus encoder (48kHz stereo, {}kbps, RestrictedLowDelay, DTX=on)",
                         enc.bitrate_bps() / 1000
                     );
                     self.encoder = Some(enc);
@@ -431,8 +688,7 @@ impl WanAudioTranscoder {
             }
         }
         if let Some(enc) = self.encoder.as_mut() {
-            let target_samples = infer_opus_frame_samples(payload.len(), header.sample_rate);
-            match enc.encode_pcm16_le_frame(&payload, header.sample_rate, target_samples) {
+            match enc.encode_pcm16_le_frame(&payload, header.sample_rate, frame_10ms) {
                 Ok(opus_bytes) => {
                     header.codec = AudioCodec::Opus;
                     header.sample_rate = TARGET_SAMPLE_RATE;
@@ -548,15 +804,14 @@ pub fn classify_wasapi_sample_format(
     }
 }
 
-/// Accumulates PCM16 bytes and slices exact fixed-duration (`5ms`, `10ms`, or `20ms`)
-/// `AudioFrameHeader` + `Bytes` packets with monotonic sample-clock PTS so bursts never emit
-/// duplicate timestamps. Optionally encodes emitted packets into RFC 6716 Opus when `prefer_opus`
-/// is enabled.
+/// Accumulates PCM16 bytes and slices exact 10ms or 20ms `AudioFrameHeader` + `Bytes` packets
+/// with monotonic sample-clock PTS so bursts never emit duplicate timestamps.
+/// Optionally encodes emitted packets into RFC 6716 Opus when `prefer_opus` is enabled.
 pub struct AudioPacketizer {
     buf: Vec<u8>,
     seq: u32,
     sample_rate: u32,
-    frame_duration_ms: u32,
+    frame_10ms: bool,
     packet_bytes: usize,
     packet_duration_us: u64,
     next_pts_us: Option<u64>,
@@ -576,27 +831,21 @@ impl AudioPacketizer {
     }
 
     pub fn with_codec(sample_rate: u32, prefer_opus: bool) -> Self {
-        Self::with_frame_duration_ms(sample_rate, prefer_opus, 20)
+        Self::with_codec_and_cadence(sample_rate, prefer_opus, false)
     }
 
-    /// Creates a packetizer with explicit frame duration in milliseconds (`5`, `10`, or `20`).
-    pub fn with_frame_duration_ms(
-        sample_rate: u32,
-        prefer_opus: bool,
-        frame_duration_ms: u32,
-    ) -> Self {
-        let clamped_ms = match frame_duration_ms {
-            0..=7 => 5,
-            8..=15 => 10,
-            _ => 20,
-        };
+    pub fn with_codec_and_cadence(sample_rate: u32, prefer_opus: bool, frame_10ms: bool) -> Self {
         let mut p = Self {
             buf: Vec::new(),
             seq: 0,
             sample_rate: TARGET_SAMPLE_RATE,
-            frame_duration_ms: clamped_ms,
-            packet_bytes: PACKET_BYTES,
-            packet_duration_us: u64::from(clamped_ms) * 1_000,
+            frame_10ms,
+            packet_bytes: if frame_10ms {
+                PACKET_BYTES_10MS
+            } else {
+                PACKET_BYTES
+            },
+            packet_duration_us: if frame_10ms { 10_000 } else { 20_000 },
             next_pts_us: None,
             prefer_opus,
             transcoder: WanAudioTranscoder::default(),
@@ -609,17 +858,43 @@ impl AudioPacketizer {
         self.prefer_opus = prefer_opus;
     }
 
+    pub fn is_frame_10ms(&self) -> bool {
+        self.frame_10ms
+    }
+
+    /// Switches packet cadence between `10ms` and `20ms` cleanly without resetting `seq`.
+    pub fn set_frame_10ms(&mut self, frame_10ms: bool) {
+        if self.frame_10ms == frame_10ms {
+            return;
+        }
+        self.frame_10ms = frame_10ms;
+        let sr = self.sample_rate;
+        let frames = if frame_10ms {
+            (sr as usize / 100).max(80)
+        } else {
+            (sr as usize / 50).max(160)
+        };
+        let packet_duration_us = ((frames as u64) * 1_000_000) / (sr as u64);
+        self.packet_bytes = frames * (TARGET_CHANNELS as usize) * 2;
+        self.packet_duration_us = packet_duration_us.max(1_000);
+    }
+
     /// Reconfigures the packetizer for a newly opened/reopened WASAPI endpoint while preserving
     /// strictly monotonic `seq` across default-output switches (preventing receiver jitter-buffer
     /// stale-packet drops), discarding leftover partial PCM from the old endpoint, and resyncing
     /// sample-clock PTS cleanly to the new stream.
     pub fn reconfigure_sample_rate(&mut self, sample_rate: u32) {
         let sr = sample_rate.clamp(8_000, 192_000);
-        let frames_per_pkt = (((sr as usize) * (self.frame_duration_ms as usize)) / 1_000).max(40);
-        let packet_duration_us = ((frames_per_pkt as u64) * 1_000_000) / (sr as u64);
+        // 10ms = (sr / 100) frames, 20ms = (sr / 50) frames * 2 channels * 2 bytes.
+        let frames = if self.frame_10ms {
+            (sr as usize / 100).max(80)
+        } else {
+            (sr as usize / 50).max(160)
+        };
+        let packet_duration_us = ((frames as u64) * 1_000_000) / (sr as u64);
         self.buf.clear();
         self.sample_rate = sr;
-        self.packet_bytes = frames_per_pkt * (TARGET_CHANNELS as usize) * 2;
+        self.packet_bytes = frames * (TARGET_CHANNELS as usize) * 2;
         self.packet_duration_us = packet_duration_us.max(1_000);
         self.next_pts_us = None;
     }
@@ -647,9 +922,12 @@ impl AudioPacketizer {
                 channels: TARGET_CHANNELS,
                 codec: AudioCodec::Pcm16,
             };
-            let (out_hdr, out_bytes) =
-                self.transcoder
-                    .process_packet(header, Bytes::from(chunk), self.prefer_opus);
+            let (out_hdr, out_bytes) = self.transcoder.process_packet_with_cadence(
+                header,
+                Bytes::from(chunk),
+                self.prefer_opus,
+                self.frame_10ms,
+            );
             packets.push((out_hdr, out_bytes));
         }
         packets
@@ -690,11 +968,16 @@ impl WasapiLoopbackController {
         self.start_with_opus_preference(should_prefer_opus(true, false), on_packet);
     }
 
-    /// Starts WASAPI loopback capture on a background OS thread, encoding 20ms packets as RFC 6716
-    /// Opus when `prefer_opus` is `true` (falling back cleanly to PCM16 if encoder init fails).
-    pub fn start_with_opus_preference<F>(&self, prefer_opus: bool, on_packet: F)
-    where
-        F: Fn(AudioFrameHeader, Bytes) + Send + 'static,
+    /// Starts WASAPI loopback capture on a background OS thread, encoding packets as RFC 6716
+    /// Opus when `prefer_opus` is `true` and dynamically switching between `10ms` (`480` frames)
+    /// and `20ms` (`960` frames) framing according to `frame_10ms`.
+    pub fn start_with_cadence<F>(
+        &self,
+        prefer_opus: bool,
+        frame_10ms: Arc<AtomicBool>,
+        on_packet: F,
+    ) where
+        F: Fn(AudioFrameHeader, Bytes, bool) + Send + 'static,
     {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
@@ -712,7 +995,7 @@ impl WasapiLoopbackController {
                 .name("vela-win-wasapi".to_string())
                 .spawn(move || {
                     if let Err(err) =
-                        windows_impl::run_wasapi_loopback(&flag, prefer_opus, on_packet)
+                        windows_impl::run_wasapi_loopback(&flag, prefer_opus, frame_10ms, on_packet)
                     {
                         tracing::warn!("WASAPI loopback capture stopped: {err}");
                     }
@@ -725,8 +1008,21 @@ impl WasapiLoopbackController {
         }
         #[cfg(not(windows))]
         {
-            let _ = (flag, prefer_opus, on_packet);
+            let _ = (flag, prefer_opus, frame_10ms, on_packet);
         }
+    }
+
+    /// Starts WASAPI loopback capture on a background OS thread, encoding 20ms packets as RFC 6716
+    /// Opus when `prefer_opus` is `true` (falling back cleanly to PCM16 if encoder init fails).
+    pub fn start_with_opus_preference<F>(&self, prefer_opus: bool, on_packet: F)
+    where
+        F: Fn(AudioFrameHeader, Bytes) + Send + 'static,
+    {
+        self.start_with_cadence(
+            prefer_opus,
+            Arc::new(AtomicBool::new(false)),
+            move |hdr, payload, _is_10ms| on_packet(hdr, payload),
+        );
     }
 
     /// Signals the background WASAPI loopback worker to stop and joins its OS thread cleanly.
@@ -749,8 +1045,9 @@ impl Drop for WasapiLoopbackController {
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        AudioPacketizer, WasapiSampleFormat, classify_wasapi_sample_format, f32_to_stereo_pcm16_le,
-        i16_to_stereo_pcm16_le, i32_to_stereo_pcm16_le,
+        AudioPacketizer, WASAPI_LOOPBACK_BUFFER_DURATION_100NS, WasapiLoopbackWaitStrategy,
+        WasapiSampleFormat, classify_wasapi_sample_format, f32_to_stereo_pcm16_le,
+        i16_to_stereo_pcm16_le, i32_to_stereo_pcm16_le, select_wasapi_loopback_wait_strategy,
     };
     use anyhow::{Context, Result};
     use bytes::Bytes;
@@ -770,6 +1067,20 @@ mod windows_impl {
     };
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::core::{GUID, Interface, PCWSTR};
+
+    const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+    const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+        GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+    struct CoGuard(bool);
+    impl Drop for CoGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
 
     struct EventHandleGuard(HANDLE);
     impl Drop for EventHandleGuard {
@@ -791,10 +1102,10 @@ mod windows_impl {
         }
     }
 
-    /// Initializes WASAPI loopback in lowest-latency order:
+    /// Three-tier low-latency WASAPI loopback initializer:
     /// 1. `IAudioClient3::InitializeSharedAudioStream` at minimal engine period + event callback.
-    /// 2. `IAudioClient::Initialize` 10ms shared mode + `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`.
-    /// 3. `IAudioClient::Initialize` 100ms shared mode polling fallback.
+    /// 2. `IAudioClient::Initialize` 20ms shared mode + `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`.
+    /// 3. Fresh `IAudioClient::Initialize` 20ms shared mode polled fallback for virtual/legacy drivers.
     fn open_low_latency_loopback(
         device: &IMMDevice,
     ) -> Result<(
@@ -805,7 +1116,7 @@ mod windows_impl {
         Option<EventHandleGuard>,
         &'static str,
     )> {
-        // Attempt 1: IAudioClient3 minimal shared engine period + event-driven loopback.
+        // Tier 1: IAudioClient3 minimal shared engine period + event-driven loopback.
         if let Ok(client3) = unsafe { device.Activate::<IAudioClient3>(CLSCTX_ALL, None) }
             && let Ok(mix_ptr) = unsafe { client3.GetMixFormat() }
         {
@@ -856,80 +1167,88 @@ mod windows_impl {
             }
         }
 
-        // Attempt 2: IAudioClient 10ms shared mode + event callback.
-        if let Ok(client) = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
-            && let Ok(mix_ptr) = unsafe { client.GetMixFormat() }
-        {
-            let _mix_guard = MixFormatGuard(mix_ptr);
-            let mix = unsafe { *mix_ptr };
-            let sample_rate = mix.nSamplesPerSec;
-            let channels = (mix.nChannels as usize).max(1);
-            let sample_format = detect_mix_sample_format(mix_ptr);
-            if let Ok(ev) = unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
-                let ev_guard = EventHandleGuard(ev);
-                if unsafe {
-                    client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        100_000, // 10ms in 100ns REFTIME
-                        0,
-                        mix_ptr,
-                        None,
-                    )
-                }
-                .is_ok()
-                    && unsafe { client.SetEventHandle(ev_guard.0) }.is_ok()
-                {
-                    return Ok((
-                        client,
-                        sample_rate,
-                        channels,
-                        sample_format,
-                        Some(ev_guard),
-                        "iaudioclient_event_10ms",
-                    ));
-                }
-            }
-        }
-
-        // Attempt 3: Universal polling shared-mode loopback fallback.
-        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }?;
-        let mix_ptr: *mut WAVEFORMATEX = unsafe { client.GetMixFormat() }?;
+        // Tier 2 & 3: IAudioClient 20ms event-driven primary + fresh 20ms polled fallback.
+        let initial_client: IAudioClient =
+            unsafe { device.Activate(CLSCTX_ALL, None) }.context("IMMDevice::Activate")?;
+        let mix_ptr: *mut WAVEFORMATEX =
+            unsafe { initial_client.GetMixFormat() }.context("IAudioClient::GetMixFormat")?;
         let _mix_guard = MixFormatGuard(mix_ptr);
         let mix = unsafe { *mix_ptr };
         let sample_rate = mix.nSamplesPerSec;
         let channels = (mix.nChannels as usize).max(1);
         let sample_format = detect_mix_sample_format(mix_ptr);
-        unsafe {
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                1_000_000,
-                0,
-                mix_ptr,
-                None,
-            )?;
-        }
+
+        let (client, event_guard) =
+            initialize_wasapi_loopback_client(device, mix_ptr, initial_client)?;
+        let mode_label = if event_guard.is_some() {
+            "iaudioclient_event_20ms"
+        } else {
+            "iaudioclient_poll_20ms"
+        };
         Ok((
             client,
             sample_rate,
             channels,
             sample_format,
-            None,
-            "iaudioclient_poll",
+            event_guard,
+            mode_label,
         ))
     }
 
-    const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
-    const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
-    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
-        GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+    /// Two-tier low-latency WASAPI loopback initializer (20ms buffer):
+    /// 1. Try `AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK` + `CreateEventW` +
+    ///    `SetEventHandle` so capture wakes immediately on every ~10ms audio engine quantum.
+    /// 2. If a virtual/legacy audio driver rejects `EVENTCALLBACK` on loopback, drop the tainted
+    ///    `IAudioClient`, activate a fresh `IAudioClient` from `device`, and fall back to 20ms
+    ///    polled `AUDCLNT_STREAMFLAGS_LOOPBACK`.
+    fn initialize_wasapi_loopback_client(
+        device: &IMMDevice,
+        mix_ptr: *const WAVEFORMATEX,
+        initial_client: IAudioClient,
+    ) -> Result<(IAudioClient, Option<EventHandleGuard>)> {
+        let event_attempt: Result<EventHandleGuard> = (|| {
+            let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+                .context("CreateEventW for WASAPI loopback")?;
+            let guard = EventHandleGuard(handle);
+            unsafe {
+                initial_client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    WASAPI_LOOPBACK_BUFFER_DURATION_100NS,
+                    0,
+                    mix_ptr,
+                    None,
+                )
+            }
+            .context("IAudioClient::Initialize(LOOPBACK | EVENTCALLBACK, 20ms)")?;
+            unsafe { initial_client.SetEventHandle(guard.0) }
+                .context("IAudioClient::SetEventHandle")?;
+            Ok(guard)
+        })();
 
-    struct CoGuard(bool);
-    impl Drop for CoGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
+        match event_attempt {
+            Ok(event_guard) => Ok((initial_client, Some(event_guard))),
+            Err(err) => {
+                tracing::info!(
+                    "[vela-win-audio] Event-driven WASAPI loopback unavailable ({err:#}); falling back to 20ms polled loopback"
+                );
+                // Re-activate a fresh IAudioClient because some WASAPI drivers reject a second
+                // Initialize() call on an instance whose first Initialize() returned an error.
+                drop(initial_client);
+                let fallback_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                    .context("IMMDevice::Activate fallback IAudioClient")?;
+                unsafe {
+                    fallback_client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        WASAPI_LOOPBACK_BUFFER_DURATION_100NS,
+                        0,
+                        mix_ptr,
+                        None,
+                    )
+                }
+                .context("IAudioClient::Initialize(LOOPBACK, 20ms fallback)")?;
+                Ok((fallback_client, None))
             }
         }
     }
@@ -973,10 +1292,11 @@ mod windows_impl {
     pub fn run_wasapi_loopback<F>(
         running: &AtomicBool,
         prefer_opus: bool,
+        frame_10ms: std::sync::Arc<AtomicBool>,
         on_packet: F,
     ) -> Result<()>
     where
-        F: Fn(AudioFrameHeader, Bytes) + Send + 'static,
+        F: Fn(AudioFrameHeader, Bytes, bool) + Send + 'static,
     {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let _co = if hr == S_OK || hr == S_FALSE {
@@ -993,13 +1313,13 @@ mod windows_impl {
 
         let started = Instant::now();
         let mut scratch = Vec::with_capacity(8192);
-        // Use 10ms low-latency Opus framing (480 samples/ch, universally RFC 6716 & WAN/LAN safe)
-        // when Opus is preferred, or 20ms when explicitly pinned to lossless PCM16.
-        let frame_ms = if prefer_opus { 10 } else { 20 };
         // Persist a single AudioPacketizer across WASAPI endpoint switches/reopens so `seq` stays
         // strictly monotonic (never resetting to 0 and tripping receiver jitter-buffer stale drops).
-        let mut packetizer =
-            AudioPacketizer::with_frame_duration_ms(super::TARGET_SAMPLE_RATE, prefer_opus, frame_ms);
+        let mut packetizer = AudioPacketizer::with_codec_and_cadence(
+            super::TARGET_SAMPLE_RATE,
+            prefer_opus,
+            frame_10ms.load(Ordering::Acquire),
+        );
 
         while running.load(Ordering::SeqCst) {
             let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
@@ -1018,18 +1338,25 @@ mod windows_impl {
                         continue;
                     }
                 };
+            let wait_strategy = select_wasapi_loopback_wait_strategy(event_guard.is_some());
             tracing::info!(
-                "[vela-win-audio] WASAPI loopback opened mode={mode_label} sr={sample_rate}Hz ch={channels} prefer_opus={prefer_opus} frame_ms={frame_ms}"
+                "[vela-win-audio] WASAPI loopback opened mode={mode_label} sr={sample_rate}Hz ch={channels} prefer_opus={prefer_opus} frame_10ms={}",
+                frame_10ms.load(Ordering::Acquire)
             );
 
             let capture: IAudioCaptureClient = match unsafe { client.GetService() } {
                 Ok(cap) => cap,
                 Err(_) => {
+                    drop(client);
+                    drop(event_guard);
                     sleep_interruptible(running, Duration::from_millis(250));
                     continue;
                 }
             };
             if unsafe { client.Start() }.is_err() {
+                drop(capture);
+                drop(client);
+                drop(event_guard);
                 sleep_interruptible(running, Duration::from_millis(250));
                 continue;
             }
@@ -1065,12 +1392,18 @@ mod windows_impl {
                             }
                         }
                     }
-                    if let Some(ref ev) = event_guard {
-                        unsafe {
-                            let _ = WaitForSingleObject(ev.0, 20);
+                    match (wait_strategy, event_guard.as_ref()) {
+                        (WasapiLoopbackWaitStrategy::EventDriven { timeout_ms }, Some(ev)) => {
+                            let _ = unsafe { WaitForSingleObject(ev.0, timeout_ms) };
                         }
-                    } else {
-                        std::thread::sleep(Duration::from_millis(5));
+                        (WasapiLoopbackWaitStrategy::PolledFallback { sleep_ms }, _) => {
+                            std::thread::sleep(Duration::from_millis(sleep_ms));
+                        }
+                        (WasapiLoopbackWaitStrategy::EventDriven { .. }, None) => {
+                            std::thread::sleep(Duration::from_millis(
+                                super::WASAPI_POLL_FALLBACK_SLEEP_MS,
+                            ));
+                        }
                     }
                     continue;
                 }
@@ -1121,9 +1454,11 @@ mod windows_impl {
                         let _ = capture.ReleaseBuffer(frames_avail);
                     }
 
+                    let use_10ms = frame_10ms.load(Ordering::Acquire);
+                    packetizer.set_frame_10ms(use_10ms);
                     let pts_us = started.elapsed().as_micros() as u64;
                     for (hdr, payload) in packetizer.push_and_drain(&scratch, pts_us) {
-                        on_packet(hdr, payload);
+                        on_packet(hdr, payload, use_10ms);
                     }
                     next_frames = match unsafe { capture.GetNextPacketSize() } {
                         Ok(n) => n,
@@ -1138,6 +1473,11 @@ mod windows_impl {
             unsafe {
                 let _ = client.Stop();
             }
+            // Drop capture & client before closing the Win32 event handle so WASAPI never signals
+            // a closed handle during teardown or device hot-switch.
+            drop(capture);
+            drop(client);
+            drop(event_guard);
             if needs_reopen && running.load(Ordering::SeqCst) {
                 sleep_interruptible(running, Duration::from_millis(120));
             }
@@ -1279,8 +1619,8 @@ mod tests {
             }
             let packet = enc.encode_i16_20ms(&pcm_i16).expect("encode active frame");
             assert!(
-                !packet.is_empty() && packet.len() < 400,
-                "active 96kbps 20ms Opus packet must be < 400 B (vs 3840 B PCM16), got {} B",
+                !packet.is_empty() && packet.len() <= 480,
+                "active 128kbps 20ms Opus packet must be <= 480 B (vs 3840 B PCM16), got {} B",
                 packet.len()
             );
 
@@ -1299,11 +1639,11 @@ mod tests {
             active_sizes.push(packet.len());
         }
 
-        // Steady-state packets (skip warmup) should be ~200-260 B (< 400 B, >90% savings vs 3840 B).
+        // Steady-state packets (skip warmup) should be ~260-360 B (<= 480 B, >87% savings vs 3840 B).
         let steady_avg = active_sizes[5..].iter().sum::<usize>() / (active_sizes.len() - 5);
         assert!(
-            (80..400).contains(&steady_avg),
-            "expected steady 96kbps Opus packet avg ~200-240 B, got {steady_avg} B"
+            (80..=480).contains(&steady_avg),
+            "expected steady 128kbps Opus packet avg ~260-360 B, got {steady_avg} B"
         );
 
         // Verify decoded signal energy is strong (not silence/corrupt).
@@ -1337,8 +1677,12 @@ mod tests {
     }
 
     #[test]
-    fn wan_selects_opus_and_lan_usb_selects_pcm16_including_44k_resample() {
-        // Default policy: Opus is preferred on ALL paths (LAN/USB/WAN) unless explicitly overridden.
+    fn all_paths_select_restricted_low_delay_opus_128kbps_including_44k_resample() {
+        assert_eq!(OPUS_APPLICATION_MODE, Application::RestrictedLowDelay);
+        assert_eq!(OPUS_TARGET_BITRATE_BPS, 128_000);
+        assert_eq!(OPUS_ACTIVE_BITRATE_KBPS, 128);
+
+        // Unified RestrictedLowDelay Opus across ALL transport paths (WAN, LAN, USB) by default.
         assert!(should_prefer_opus_with_override(false, false, false));
         assert!(should_prefer_opus_with_override(true, false, false));
         assert!(should_prefer_opus_with_override(false, true, false));
@@ -1347,6 +1691,10 @@ mod tests {
         assert!(prefer_opus_for_path(TransportPathKind::Relay));
         assert!(prefer_opus_for_path(TransportPathKind::Unknown));
         if !is_pcm16_lossless_env_enabled() {
+            assert!(should_prefer_opus(false, false));
+            assert!(should_prefer_opus(true, false));
+            assert!(should_prefer_opus(false, true));
+            assert!(should_prefer_opus(true, true));
             assert!(prefer_opus_for_path(TransportPathKind::LanDirect));
             assert!(prefer_opus_for_path(TransportPathKind::UsbBridge));
         }
@@ -1369,7 +1717,7 @@ mod tests {
             pcm48.extend_from_slice(&v.to_le_bytes());
         }
 
-        // Opus transcoder converts PCM16 -> RestrictedLowDelay Opus (< 400 B).
+        // Unified transcoder converts PCM16 -> 128kbps RestrictedLowDelay Opus on LAN/USB & WAN.
         let mut transcoder = WanAudioTranscoder::default();
         let hdr_in = AudioFrameHeader {
             seq: 1,
@@ -1378,17 +1726,21 @@ mod tests {
             channels: TARGET_CHANNELS,
             codec: AudioCodec::Pcm16,
         };
-        let (wan_hdr, wan_bytes) =
-            transcoder.process_packet(hdr_in, Bytes::from(pcm48.clone()), true);
-        assert_eq!(wan_hdr.codec, AudioCodec::Opus);
-        assert_eq!(wan_hdr.sample_rate, TARGET_SAMPLE_RATE);
-        assert!(wan_bytes.len() < 400);
+        let (lan_hdr, lan_bytes) = transcoder.process_packet(hdr_in, Bytes::from(pcm48.clone()), true);
+        assert_eq!(lan_hdr.codec, AudioCodec::Opus);
+        assert_eq!(lan_hdr.sample_rate, TARGET_SAMPLE_RATE);
+        assert!(!lan_bytes.is_empty() && lan_bytes.len() <= 480);
+        assert_eq!(
+            lan_bytes[0] >> 3,
+            31,
+            "RestrictedLowDelay 20ms must emit CELT-only FB config=31"
+        );
 
         // Explicit prefer_opus=false preserves lossless PCM16 (3840 B).
-        let (lan_hdr, lan_bytes) =
+        let (pcm_hdr, pcm_bytes) =
             transcoder.process_packet(hdr_in, Bytes::from(pcm48.clone()), false);
-        assert_eq!(lan_hdr.codec, AudioCodec::Pcm16);
-        assert_eq!(lan_bytes.len(), PACKET_BYTES);
+        assert_eq!(pcm_hdr.codec, AudioCodec::Pcm16);
+        assert_eq!(pcm_bytes.len(), PACKET_BYTES);
 
         // Non-48kHz WASAPI endpoint (44.1kHz -> 882 stereo frames = 3528 B) resamples cleanly to 48kHz Opus.
         let frames_44k = 44_100usize / 50;
@@ -1409,7 +1761,183 @@ mod tests {
             transcoder.process_packet(hdr_44, Bytes::from(pcm44), true);
         assert_eq!(resamp_hdr.codec, AudioCodec::Opus);
         assert_eq!(resamp_hdr.sample_rate, TARGET_SAMPLE_RATE);
-        assert!(resamp_bytes.len() < 400);
+        assert!(!resamp_bytes.is_empty() && resamp_bytes.len() <= 480);
+    }
+
+    #[test]
+    fn opus_10ms_vs_20ms_mode_selection_and_zero_accumulation_packetizer() {
+        use rusty_opus::OpusDecoder;
+
+        // Legacy ext < 3 or non-datagram peers stay on 20ms (960 frames) over 0x03.
+        assert_eq!(select_audio_opus_cadence(0, true), AudioFrameCadence::Ms20);
+        assert_eq!(select_audio_opus_cadence(2, true), AudioFrameCadence::Ms20);
+        assert_eq!(select_audio_opus_cadence(3, false), AudioFrameCadence::Ms20);
+        // ext_v3 + datagram-capable peers upgrade to 10ms (480 frames) over 0x19.
+        assert_eq!(select_audio_opus_cadence(3, true), AudioFrameCadence::Ms10);
+        assert_eq!(select_audio_opus_cadence(4, true), AudioFrameCadence::Ms10);
+        assert_eq!(AudioFrameCadence::Ms10.frames_48khz(), 480);
+        assert_eq!(AudioFrameCadence::Ms20.frames_48khz(), 960);
+
+        // Verify 10ms AudioPacketizer emits immediately on a single 10ms WASAPI quantum (480 frames)
+        // with CELT-only FB 10ms TOC config=30 and decodes cleanly.
+        let mut pkt_10ms = AudioPacketizer::with_codec_and_cadence(TARGET_SAMPLE_RATE, true, true);
+        let mut pcm_10ms = Vec::with_capacity(PACKET_BYTES_10MS);
+        for s in 0..PACKET_FRAMES_10MS {
+            let t = (s as f64) / (TARGET_SAMPLE_RATE as f64);
+            let v = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 14_000.0) as i16;
+            pcm_10ms.extend_from_slice(&v.to_le_bytes());
+            pcm_10ms.extend_from_slice(&v.to_le_bytes());
+        }
+        let emitted = pkt_10ms.push_and_drain(&pcm_10ms, 10_000);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].0.codec, AudioCodec::Opus);
+        assert_eq!(emitted[0].0.seq, 1);
+        assert_eq!(emitted[0].0.pts_us, 10_000);
+        let toc = emitted[0].1[0];
+        assert_eq!(
+            toc >> 3,
+            30,
+            "RestrictedLowDelay 48kHz 10ms must use RFC 6716 CELT-only FB 10ms config=30"
+        );
+        let mut dec = OpusDecoder::new(TARGET_SAMPLE_RATE as i32, usize::from(TARGET_CHANNELS))
+            .expect("init decoder");
+        let mut out = vec![0.0f32; PACKET_FRAMES_10MS * 2];
+        let decoded = dec
+            .decode(&emitted[0].1, PACKET_FRAMES_10MS, &mut out)
+            .expect("decode 10ms Opus");
+        assert_eq!(decoded, PACKET_FRAMES_10MS);
+    }
+
+    #[tokio::test]
+    async fn audio_ring_depth_3_drops_oldest_stale_packets() {
+        let (tx, mut rx) = audio_ring_channel(AUDIO_RING_CAPACITY);
+        assert_eq!(AUDIO_RING_CAPACITY, 3);
+
+        for seq in 1..=5u32 {
+            let hdr = AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 10_000,
+                sample_rate: TARGET_SAMPLE_RATE,
+                channels: TARGET_CHANNELS,
+                codec: AudioCodec::Opus,
+            };
+            assert!(tx.push(hdr, Bytes::from(vec![seq as u8; 16]), true));
+        }
+        assert_eq!(tx.dropped_oldest(), 2);
+        assert_eq!(rx.dropped_oldest(), 2);
+
+        // Must receive only the newest 3 packets (seq 3, 4, 5), never stale seq 1 or 2.
+        let p3 = rx.recv().await.expect("seq 3");
+        let p4 = rx.recv().await.expect("seq 4");
+        let p5 = rx.recv().await.expect("seq 5");
+        assert_eq!((p3.header.seq, p4.header.seq, p5.header.seq), (3, 4, 5));
+        assert!(p3.frame_10ms && p4.frame_10ms && p5.frame_10ms);
+
+        tx.close();
+        assert!(rx.recv().await.is_none());
+        assert!(!tx.push(p5.header, Bytes::new(), true));
+    }
+
+    #[test]
+    fn wasapi_loopback_uses_20ms_buffer_and_selects_event_driven_or_fallback_strategy() {
+        // 20ms in 100ns REFTIME units matches Vela's 20ms (960-frame @ 48 kHz) packet cadence.
+        assert_eq!(WASAPI_LOOPBACK_BUFFER_DURATION_100NS, 200_000);
+        assert_eq!(WASAPI_EVENT_WAIT_TIMEOUT_MS, 20);
+        assert_eq!(WASAPI_POLL_FALLBACK_SLEEP_MS, 2);
+
+        assert_eq!(
+            select_wasapi_loopback_wait_strategy(true),
+            WasapiLoopbackWaitStrategy::EventDriven { timeout_ms: 20 }
+        );
+        assert_eq!(
+            select_wasapi_loopback_wait_strategy(false),
+            WasapiLoopbackWaitStrategy::PolledFallback { sleep_ms: 2 }
+        );
+    }
+
+    #[test]
+    fn audio_packetizer_emits_immediately_on_960_frames_with_zero_extra_buffering() {
+        let mut pkt = AudioPacketizer::with_codec(TARGET_SAMPLE_RATE, false);
+        // Simulate WASAPI 10ms engine quanta (480 stereo frames = 1920 bytes each).
+        let quantum_10ms_bytes = PACKET_BYTES / 2;
+        assert_eq!(quantum_10ms_bytes, 1_920);
+        let quantum = vec![0x33u8; quantum_10ms_bytes];
+
+        // First 10ms quantum (480 frames): not yet 20ms -> 0 packets emitted.
+        assert!(pkt.push_and_drain(&quantum, 10_000).is_empty());
+
+        // Second 10ms quantum reaches 960 frames -> emits immediately with zero extra queue delay.
+        let p1 = pkt.push_and_drain(&quantum, 20_000);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].0.seq, 1);
+        assert_eq!(p1[0].0.pts_us, 20_000);
+        assert_eq!(p1[0].1.len(), PACKET_BYTES);
+
+        // Next pair of 10ms quanta immediately emits seq=2 with zero leftover drift.
+        assert!(pkt.push_and_drain(&quantum, 30_000).is_empty());
+        let p2 = pkt.push_and_drain(&quantum, 40_000);
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].0.seq, 2);
+        assert_eq!(p2[0].0.pts_us, 40_000);
+        assert_eq!(p2[0].1.len(), PACKET_BYTES);
+    }
+
+    #[test]
+    fn rusty_opus_uses_restricted_low_delay_celt_only_mode() {
+        use rusty_opus::OpusDecoder;
+
+        assert_eq!(OPUS_APPLICATION_MODE, Application::RestrictedLowDelay);
+
+        let mut enc = OpusFrameEncoder::new(OPUS_TARGET_BITRATE_BPS).expect("init Opus encoder");
+        let mut dec = OpusDecoder::new(TARGET_SAMPLE_RATE as i32, usize::from(TARGET_CHANNELS))
+            .expect("init Opus decoder");
+
+        // Encode an active 440Hz stereo 20ms frame and verify the RFC 6716 TOC selects pure-CELT
+        // fullband 20ms (config == 31, bits 7..3 == 31, stereo == 1, single-frame c == 0).
+        let mut pcm_i16 = Vec::with_capacity(PACKET_FRAMES * 2);
+        for s in 0..PACKET_FRAMES {
+            let t = (s as f64) / (TARGET_SAMPLE_RATE as f64);
+            let v = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 16_000.0) as i16;
+            pcm_i16.push(v);
+            pcm_i16.push(v);
+        }
+        let packet = enc
+            .encode_i16_20ms(&pcm_i16)
+            .expect("encode RestrictedLowDelay frame");
+        let toc = packet[0];
+        let config = toc >> 3;
+        assert_eq!(
+            config, 31,
+            "RestrictedLowDelay 48kHz 20ms must use RFC 6716 CELT-only FB 20ms config=31, got {config}"
+        );
+        assert_ne!(toc & 0x04, 0, "expected stereo TOC bit");
+        assert_eq!(toc & 0x03, 0, "expected single-frame TOC");
+
+        // Verify low algorithmic delay by feeding a unit impulse at sample 240 and checking the
+        // decoded peak occurs within CELT's ~2.5ms (120-sample) overlap window (well under 5ms).
+        let mut impulse = vec![0i16; PACKET_FRAMES * 2];
+        let impulse_frame = 240usize;
+        impulse[impulse_frame * 2] = 24_000;
+        impulse[impulse_frame * 2 + 1] = 24_000;
+        let imp_pkt = enc.encode_i16_20ms(&impulse).expect("encode impulse");
+        let mut decoded = vec![0.0f32; PACKET_FRAMES * 2];
+        let n = dec
+            .decode(&imp_pkt, PACKET_FRAMES, &mut decoded)
+            .expect("decode impulse");
+        assert_eq!(n, PACKET_FRAMES);
+        let (peak_frame, peak_amp) = (0..PACKET_FRAMES)
+            .map(|f| (f, decoded[f * 2].abs()))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("non-empty decoded frame");
+        assert!(
+            peak_amp > 0.1,
+            "decoded impulse peak should be clearly audible (>0.1), got {peak_amp:.4}"
+        );
+        let delay_samples = peak_frame.saturating_sub(impulse_frame);
+        assert!(
+            delay_samples <= 240,
+            "RestrictedLowDelay CELT algorithmic delay must be <= 5ms (240 samples @ 48kHz), measured {delay_samples} samples"
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use bytes::Bytes;
 
 use crate::congestion::create_client_udp_socket;
 use crate::p2p;
-use crate::rate_control::{PathIdentity, TransportPathKind};
+use crate::rate_control::{DIRECT_MEASURED_LAN_MAX_RTT, PathIdentity, TransportPathKind};
 use crate::tls::{self, format_fingerprint_hex};
 use crate::TransportError;
 
@@ -553,12 +553,19 @@ pub(crate) fn normalize_mapped_v4(addr: SocketAddr) -> SocketAddr {
 
 /// Builds a [`PathIdentity`] for a Direct QUIC UDP peer, hashing ONLY the normalized IP address
 /// (ignoring ephemeral UDP port-only rebinds from cellular CGNAT churn so GCC/pacer/IDR do not reset).
+///
+/// Direct sockets (including Tailscale CGNAT `100.64.0.0/10` or local IPv6 direct) whose live
+/// measured RTT is `< 10ms` (`DIRECT_MEASURED_LAN_MAX_RTT`) are classified as `LanDirect` so local
+/// Tailscale LAN sessions receive full LAN-grade startup and ABR policy without false WAN
+/// throttling, while RFC 1918 sockets with `rtt >= 15ms` remain `WanDirect`.
 pub(crate) fn path_identity_for_direct_socket(
     raw_addr: SocketAddr,
     observed_rtt: Option<Duration>,
 ) -> PathIdentity {
     let lan_rtt_confirmed =
         observed_rtt.is_some_and(|d| !d.is_zero() && d < Duration::from_millis(15));
+    let measured_lan_rtt =
+        observed_rtt.is_some_and(|d| !d.is_zero() && d < DIRECT_MEASURED_LAN_MAX_RTT);
     let addr = normalize_mapped_v4(raw_addr);
     let ip = addr.ip();
     let kind = if ip.is_loopback() {
@@ -575,6 +582,8 @@ pub(crate) fn path_identity_for_direct_socket(
         } else {
             TransportPathKind::Unknown
         }
+    } else if measured_lan_rtt {
+        TransportPathKind::LanDirect
     } else {
         TransportPathKind::WanDirect
     };
@@ -673,6 +682,108 @@ mod tests {
         let p_other = path_identity_for_p2p_ip("198.51.100.7:40111".parse().unwrap(), false);
         assert!(!p2.is_path_switch_from(p1));
         assert!(p_other.is_path_switch_from(p1));
+    }
+
+    #[test]
+    fn measured_rtt_direct_path_classification_promotes_local_tailscale_and_demotes_wan_rfc1918() {
+        use crate::rate_control::{
+            InitialVideoCapabilities, STARTUP_LAN_KBPS, initial_video_policy,
+        };
+        let ts_lan = path_identity_for_direct_socket(
+            "100.97.36.39:47890".parse().unwrap(),
+            Some(Duration::from_millis(3)),
+        );
+        assert_eq!(ts_lan.kind, TransportPathKind::LanDirect);
+        let ts_policy = initial_video_policy(
+            ts_lan.kind,
+            Some(Duration::from_millis(3)),
+            InitialVideoCapabilities::default(),
+        );
+        assert_eq!(ts_policy.path_kind, TransportPathKind::LanDirect);
+        assert_eq!(ts_policy.initial_bitrate_kbps, STARTUP_LAN_KBPS);
+
+        let ts_wan = path_identity_for_direct_socket(
+            "100.97.36.39:47890".parse().unwrap(),
+            Some(Duration::from_millis(30)),
+        );
+        assert_eq!(ts_wan.kind, TransportPathKind::WanDirect);
+        let ts_none = path_identity_for_direct_socket("100.97.36.39:47890".parse().unwrap(), None);
+        assert_eq!(ts_none.kind, TransportPathKind::WanDirect);
+
+        let rfc1918_lan = path_identity_for_direct_socket(
+            "192.168.1.42:47890".parse().unwrap(),
+            Some(Duration::from_millis(4)),
+        );
+        assert_eq!(rfc1918_lan.kind, TransportPathKind::LanDirect);
+        let rfc1918_wan = path_identity_for_direct_socket(
+            "192.168.1.42:47890".parse().unwrap(),
+            Some(Duration::from_millis(15)),
+        );
+        assert_eq!(rfc1918_wan.kind, TransportPathKind::WanDirect);
+    }
+
+    #[test]
+    fn path_switch_hysteresis_absorbs_same_ip_wifi_jitter_and_triggers_sustained_roam_or_ip_change()
+    {
+        use crate::rate_control::{PathSwitchHysteresis, SAME_ENDPOINT_WAN_DEMOTE_POLLS};
+
+        let mut hyst = PathSwitchHysteresis::default();
+        let lan_addr: SocketAddr = "192.168.1.42:47890".parse().unwrap();
+        let ts_addr: SocketAddr = "100.97.36.39:47890".parse().unwrap();
+        let other_addr: SocketAddr = "198.51.100.7:47890".parse().unwrap();
+
+        let prev_lan = path_identity_for_direct_socket(lan_addr, Some(Duration::from_millis(1)));
+        assert_eq!(prev_lan.kind, TransportPathKind::LanDirect);
+        for ms in [14u64, 15, 16, 18, 22, 25, 29, 16, 15, 20] {
+            let rtt = Some(Duration::from_millis(ms));
+            let cur = path_identity_for_direct_socket(lan_addr, rtt);
+            assert!(cur.is_same_endpoint_as(prev_lan));
+            assert!(!hyst.evaluate(prev_lan, cur, rtt));
+        }
+
+        let prev_ts_lan = path_identity_for_direct_socket(ts_addr, Some(Duration::from_millis(3)));
+        assert_eq!(prev_ts_lan.kind, TransportPathKind::LanDirect);
+        for ms in [10u64, 14, 16, 20, 28, 12] {
+            let rtt = Some(Duration::from_millis(ms));
+            let cur = path_identity_for_direct_socket(ts_addr, rtt);
+            assert!(!hyst.evaluate(prev_ts_lan, cur, rtt));
+        }
+
+        for _ in 0..(SAME_ENDPOINT_WAN_DEMOTE_POLLS - 1) {
+            let rtt = Some(Duration::from_millis(55));
+            let cur = path_identity_for_direct_socket(ts_addr, rtt);
+            assert!(!hyst.evaluate(prev_ts_lan, cur, rtt));
+        }
+        let brief_drop_rtt = Some(Duration::from_millis(24));
+        let brief_drop_cur = path_identity_for_direct_socket(ts_addr, brief_drop_rtt);
+        assert!(!hyst.evaluate(prev_ts_lan, brief_drop_cur, brief_drop_rtt));
+
+        let mut fired_on_poll = None;
+        for poll in 1..=SAME_ENDPOINT_WAN_DEMOTE_POLLS {
+            let rtt = Some(Duration::from_millis(55));
+            let cur = path_identity_for_direct_socket(ts_addr, rtt);
+            if hyst.evaluate(prev_ts_lan, cur, rtt) {
+                fired_on_poll = Some(poll);
+            }
+        }
+        assert_eq!(fired_on_poll, Some(SAME_ENDPOINT_WAN_DEMOTE_POLLS));
+
+        let prev_ts_wan = path_identity_for_direct_socket(ts_addr, Some(Duration::from_millis(55)));
+        let cur_low = path_identity_for_direct_socket(ts_addr, Some(Duration::from_millis(4)));
+        assert!(!hyst.evaluate(prev_ts_wan, cur_low, Some(Duration::from_millis(4))));
+        assert!(!hyst.evaluate(prev_ts_wan, prev_ts_wan, Some(Duration::from_millis(40))));
+        assert!(!hyst.evaluate(prev_ts_wan, cur_low, Some(Duration::from_millis(4))));
+        assert!(hyst.evaluate(prev_ts_wan, cur_low, Some(Duration::from_millis(4))));
+
+        let other_ip_wan =
+            path_identity_for_direct_socket(other_addr, Some(Duration::from_millis(20)));
+        assert!(!other_ip_wan.is_same_endpoint_as(prev_lan));
+        assert!(hyst.evaluate(prev_lan, other_ip_wan, Some(Duration::from_millis(20))));
+        let unknown_same_ip = PathIdentity {
+            kind: TransportPathKind::Unknown,
+            ..prev_lan
+        };
+        assert!(hyst.evaluate(unknown_same_ip, prev_lan, Some(Duration::from_millis(2))));
     }
 
     #[test]

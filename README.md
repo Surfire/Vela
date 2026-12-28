@@ -10,10 +10,10 @@
 
 *No accounts, no subscriptions, no black screens. Turn any phone, tablet, or laptop into a crisp native display over USB-C, Wi-Fi, or the open internet — with built-in open-source AI remote control that runs in a virtual screen without stealing your mouse.*
 
-**[Website](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[Benchmarks](#verified-benchmarks)** &nbsp;·&nbsp; **[Quick Start](#quick-start)** &nbsp;·&nbsp; **[Under the Hood](#under-the-hood)** &nbsp;·&nbsp; **[SKILL.md](SKILL.md)** &nbsp;·&nbsp; **[v0.8.2](https://github.com/Surfire/Vela/releases/tag/v0.8.2)**
+**[Website](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[Benchmarks](#verified-benchmarks)** &nbsp;·&nbsp; **[Quick Start](#quick-start)** &nbsp;·&nbsp; **[Under the Hood](#under-the-hood)** &nbsp;·&nbsp; **[SKILL.md](SKILL.md)** &nbsp;·&nbsp; **[v0.8.4](https://github.com/Surfire/Vela/releases/tag/v0.8.4)**
 
 <p>
-  <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.2"><img src="https://img.shields.io/github/v/release/Surfire/Vela?style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
+  <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.4"><img src="https://img.shields.io/github/v/release/Surfire/Vela?style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
   <a href="https://github.com/Surfire/Vela/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Vela/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/Host-macOS_15%2B_(Apple_Silicon)_%7C_Windows_10%2F11_x64-1e293b?style=flat-square" alt="Host Platforms" />
   <img src="https://img.shields.io/badge/Viewer-Android_10%2B_%7C_macOS_%7C_Windows-0f172a?style=flat-square" alt="Viewer Platforms" />
@@ -83,7 +83,7 @@ Reproducible with [`scripts/run-vela-rtc-rdbench.py`](scripts/run-vela-rtc-rdben
 
 > **Methodology Transparency:**  
 > **\*** Vela `56.27 fps` (`240ms / 2%`) & `119.77 fps` (LAN) are measured with real encrypted QUIC + H.264 through our open-source Chaos Proxy ([`scripts/run-vela-rtc-rdbench.py`](scripts/run-vela-rtc-rdbench.py)); `47.81 fps` is measured over a real ~300ms China↔Los Angeles Telecom IPv6 link.  
-> **†** Competitor figures are cited from TailRemote's published `rd-bench` live screen-capture results for transparent reference. The open-source same-machine shootout harness lives in [`benchmarks/vela-bench/`](benchmarks/vela-bench/), and anyone can reproduce our transport benchmarks today with `v0.8.2`.
+> **†** Competitor figures are cited from TailRemote's published `rd-bench` live screen-capture results for transparent reference. The open-source same-machine shootout harness lives in [`benchmarks/vela-bench/`](benchmarks/vela-bench/), and anyone can reproduce our transport benchmarks today with `v0.8.4`.
 
 ---
 
@@ -103,7 +103,7 @@ Reproducible with [`scripts/run-vela-rtc-rdbench.py`](scripts/run-vela-rtc-rdben
 - **No iOS / iPadOS viewer yet** — pick TailRemote (browser), Moonlight, RustDesk, or AnyDesk if you need iPad or iPhone today.
 - **No Linux host yet** — hosts currently cover macOS 15+ (Apple Silicon) and Windows 10 (2004+) / 11 (x64).
 - **Windows virtual display & rumble use free third-party drivers** — open-source [MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) or SudoVDA for virtual screens, and `ViGEmBus` for gamepad rumble.
-- **Ad-hoc community macOS builds** — clear Gatekeeper quarantine once on manual DMG install, and run `./scripts/setup-local-signing.sh` to keep permissions across updates.
+- **Ad-hoc community macOS builds** — manual upgrades may require granting Accessibility and screen recording access again.
 
 ---
 
@@ -117,20 +117,23 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 ### Download & Verification Guide
 
-All release artifacts ship with `SHA256SUMS.txt`, license notices, corresponding source archive (`Vela-v0.8.2-src.tar.gz`), and Ed25519-signed update manifests (`*.json.sig`).
+All release artifacts ship with `SHA256SUMS.txt`, license notices, corresponding source archive (`Vela-v0.8.4-src.tar.gz`), and Ed25519-signed update manifests (`*.json.sig`).
 
-| Platform | Requirements | **`v0.8.2` GA** *(Direct Download)* | **Rolling Latest Channel** |
+| Platform | Requirements | **`v0.8.4` GA** *(Direct Download)* | **Rolling Latest Channel** |
 | :--- | :--- | :--- | :--- |
-| **macOS** (Host + Desktop Viewer + `vela` CLI) | macOS 15.0+ (Apple Silicon) | [`Vela-macos-arm64.dmg`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-macos-arm64.dmg) · [`.zip`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-macos-arm64.zip) | `brew install --cask --no-quarantine surfire/tap/vela`<br />[`Latest Stable (.dmg)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg) |
-| **Windows** (Host + Desktop Viewer) | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.2-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2-win64-setup.exe) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-windows-x64-portable.zip) | [`Latest Stable Release Page`](https://github.com/Surfire/Vela/releases/latest) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
-| **Android** (Phone / Tablet / Fold) | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-android-arm64.apk) | [`Latest Stable (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
+| **macOS** (Host + Desktop Viewer + `vela` CLI) | macOS 15.0+ (Apple Silicon) | [`Vela-macos-arm64.dmg`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-macos-arm64.dmg) · [`.zip`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-macos-arm64.zip) | `brew install --cask --no-quarantine surfire/tap/vela`<br />[`Latest Stable (.dmg)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg) |
+| **Windows** (Host + Desktop Viewer) | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.4-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-0.8.4-win64-setup.exe) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-windows-x64-portable.zip) | [`Latest Stable Release Page`](https://github.com/Surfire/Vela/releases/latest) · [`Portable .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
+| **Android** (Phone / Tablet / Fold) | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-android-arm64.apk) | [`Latest Stable (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
 
-> **macOS Gatekeeper & Persistent Permissions:**  
+> **macOS installation and upgrade permissions**
 > After dragging `VelaHost.app` into `/Applications` from `.dmg` (when not using Homebrew `--no-quarantine`), clear quarantine once:
 > ```sh
 > xattr -dr com.apple.quarantine /Applications/VelaHost.app
 > ```
-> To keep **Screen Recording** and **Accessibility** intact across in-app updates, run `./scripts/setup-local-signing.sh` once on your Mac.
+>
+> Community builds are ad-hoc signed. Upgrade when you have local access to the Mac. If Vela shows permissions as pending, open **System Settings → Privacy & Security** and grant the updated VelaHost **Accessibility** and **Screen & System Audio Recording**. If an enabled entry still does not work, remove the old entry in the affected list and add `/Applications/VelaHost.app` again. Quit and reopen Vela after granting access.
+>
+> For optional in-app updates with a persistent local signing identity, run `./scripts/setup-local-signing.sh` from a repository checkout on the Mac. The first switch to local signing may require granting access again.
 
 **3 steps to connect:**
 1. Launch **Vela** on macOS or Windows and grant Screen Recording / Accessibility (on Windows, optionally check `VelaHostService` for Lock Screen / UAC control, and install [MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) or SudoVDA for an adaptive virtual display).

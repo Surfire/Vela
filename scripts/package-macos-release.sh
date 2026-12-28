@@ -26,7 +26,7 @@ trap 'rm -rf "$work"' EXIT
 app="$work/VelaHost.app"
 
 if [ "$ALLOW_UNSIGNED" = "1" ]; then
-    VELA_CODESIGN_IDENTITY="-" VELA_BUILD_APP_DIR="$app" scripts/build-macos-app.sh
+    VELA_SKIP_SIGN=0 VELA_CODESIGN_IDENTITY="-" VELA_BUILD_APP_DIR="$app" scripts/build-macos-app.sh
 else
     VELA_SKIP_SIGN=1 VELA_BUILD_APP_DIR="$app" scripts/build-macos-app.sh
     set -- --force --sign "$VELA_SIGN_IDENTITY" --options runtime --timestamp
@@ -38,8 +38,10 @@ else
         /usr/bin/codesign "$@" --identifier "app.vela.cli" "$app/Contents/MacOS/vela"
     fi
     /usr/bin/codesign "$@" --deep "$app"
-    /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 fi
+# Check the updater's expected code identifier as well as the bundle seal on both paths.
+/usr/bin/codesign --verify --deep --strict --all-architectures --verbose=2 \
+    '-R=identifier "app.vela.host"' "$app"
 
 # Notarize public Developer ID releases before computing published digests.
 if [ "$ALLOW_UNSIGNED" != "1" ] && [ -n "${VELA_NOTARY_PROFILE:-}" ]; then

@@ -110,6 +110,7 @@ final class VelaViewerCanvasNSView: NSView {
                 isPointerInside = false
                 restoreSystemCursorVisibility()
                 NSCursor.arrow.set()
+                onDragHoverChanged?(false)
             } else if let win = window {
                 let loc = convert(win.mouseLocationOutsideOfEventStream, from: nil)
                 isPointerInside = bounds.contains(loc)
@@ -183,6 +184,8 @@ final class VelaViewerCanvasNSView: NSView {
     var onToggleFullScreenRequested: (() -> Void)?
     var onSwitchHostTabShortcut: ((Int) -> Bool)?
     var onCycleHostTabShortcut: ((Bool) -> Bool)?
+    var onFileUrlsDropped: (([URL]) -> Void)?
+    var onDragHoverChanged: ((Bool) -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -208,6 +211,8 @@ final class VelaViewerCanvasNSView: NSView {
         stillOverlayLayer.backgroundColor = NSColor.clear.cgColor
         stillOverlayLayer.isOpaque = false
         layer?.addSublayer(stillOverlayLayer)
+
+        registerForDraggedTypes([.fileURL])
     }
 
     @available(*, unavailable)
@@ -329,6 +334,12 @@ final class VelaViewerCanvasNSView: NSView {
 
     /// Presents a hardware-decoded `IOSurface`-backed `CVPixelBuffer` directly onto WindowServer.
     func presentSdrPixelBuffer(_ pixelBuffer: CVPixelBuffer?) {
+        presentSdrPixelBuffer(pixelBuffer, clearingStillOverlay: false)
+    }
+
+    /// Atomically presents a hardware-decoded `IOSurface`-backed `CVPixelBuffer` and optionally
+    /// clears the idle still overlay inside ONE `CATransaction` (zero 1-frame stale flash).
+    func presentSdrPixelBuffer(_ pixelBuffer: CVPixelBuffer?, clearingStillOverlay: Bool) {
         activePixelBuffer = pixelBuffer
         let fitted = Self.aspectFittedVideoRect(videoSize: remoteVideoSize, in: bounds)
         CATransaction.begin()
@@ -338,6 +349,9 @@ final class VelaViewerCanvasNSView: NSView {
             sdrVideoLayer.contents = ioSurface
         } else {
             sdrVideoLayer.contents = nil
+        }
+        if clearingStillOverlay && stillOverlayLayer.contents != nil {
+            stillOverlayLayer.contents = nil
         }
         CATransaction.commit()
     }
@@ -759,5 +773,52 @@ final class VelaViewerCanvasNSView: NSView {
         if decision.shouldEmitModifier {
             onKeyEvent?(event.keyCode, mask, isDown)
         }
+    }
+
+    // MARK: - NSDraggingDestination (Drag-and-Drop File Transfer)
+
+    private func extractDroppedFileURLs(from sender: NSDraggingInfo) -> [URL] {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        guard let objects = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) else {
+            return []
+        }
+        return objects.compactMap { $0 as? URL }.filter(\.isFileURL)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard isRemoteConnected, !extractDroppedFileURLs(from: sender).isEmpty else {
+            return []
+        }
+        onDragHoverChanged?(true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard isRemoteConnected, !extractDroppedFileURLs(from: sender).isEmpty else {
+            onDragHoverChanged?(false)
+            return []
+        }
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        onDragHoverChanged?(false)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        isRemoteConnected && !extractDroppedFileURLs(from: sender).isEmpty
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        onDragHoverChanged?(false)
+        guard isRemoteConnected else { return false }
+        let urls = extractDroppedFileURLs(from: sender)
+        guard !urls.isEmpty else { return false }
+        onFileUrlsDropped?(urls)
+        return true
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        onDragHoverChanged?(false)
     }
 }

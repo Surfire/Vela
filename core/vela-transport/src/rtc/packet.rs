@@ -32,12 +32,14 @@ pub struct PreparedShard {
 
 impl PreparedShard {
     /// Stamps live wire `transport_seq`, `send_ts_us`, and retransmit flag right before socket send,
-    /// enforcing the strict `<= 1080 B` datagram wire ceiling.
-    pub fn encode_for_tx(
+    /// encoding into a caller-provided reusable `BytesMut` slab and yielding `buf.split().freeze()`.
+    /// Enforces the strict `<= 1080 B` datagram wire ceiling.
+    pub fn encode_for_tx_into(
         &self,
         transport_seq: u32,
         send_ts_us: u32,
         is_retransmit: bool,
+        buf: &mut BytesMut,
     ) -> Result<Bytes, ProtocolError> {
         let mut hdr = self.header;
         hdr.transport_seq = transport_seq;
@@ -53,29 +55,58 @@ impl PreparedShard {
                 "video shard datagram exceeds 1080B wire cap",
             ));
         }
-        let mut buf = BytesMut::with_capacity(total);
-        hdr.encode_datagram(&self.payload, &mut buf)?;
+        buf.clear();
+        hdr.encode_datagram(&self.payload, buf)?;
         debug_assert!(buf.len() <= RTC_MAX_DATAGRAM_BYTES);
-        Ok(buf.freeze())
+        Ok(buf.split().freeze())
+    }
+
+    /// Stamps live wire `transport_seq`, `send_ts_us`, and retransmit flag right before socket send,
+    /// enforcing the strict `<= 1080 B` datagram wire ceiling.
+    pub fn encode_for_tx(
+        &self,
+        transport_seq: u32,
+        send_ts_us: u32,
+        is_retransmit: bool,
+    ) -> Result<Bytes, ProtocolError> {
+        let total = VideoShardHeader::WIRE_LEN + self.payload.len();
+        if total > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "video shard datagram exceeds 1080B wire cap",
+            ));
+        }
+        let mut buf = BytesMut::with_capacity(total);
+        self.encode_for_tx_into(transport_seq, send_ts_us, is_retransmit, &mut buf)
     }
 }
 
 pub fn serialize_frame_envelope(
     header: &VideoFrameHeader,
     payload: &[u8],
-) -> Result<Vec<u8>, ProtocolError> {
+) -> Result<Bytes, ProtocolError> {
     let total = VideoFrameHeader::WIRE_LEN
         .checked_add(payload.len())
         .ok_or(ProtocolError::MessageTooLarge(usize::MAX))?;
     if total > RTC_MAX_FRAME_BYTES {
         return Err(ProtocolError::MessageTooLarge(total));
     }
-    let mut hdr_buf = BytesMut::with_capacity(VideoFrameHeader::WIRE_LEN);
-    header.encode_body(&mut hdr_buf);
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&hdr_buf);
+    let mut out = BytesMut::with_capacity(total);
+    header.encode_body(&mut out);
     out.extend_from_slice(payload);
-    Ok(out)
+    Ok(out.freeze())
+}
+
+/// Zero-copy deserialization of `[VideoFrameHeader (22 B) || payload]` from an owned `Bytes`
+/// buffer, slicing past the 22-byte header without copying the video payload.
+pub fn deserialize_frame_envelope_bytes(
+    envelope: Bytes,
+) -> Result<(VideoFrameHeader, Bytes), ProtocolError> {
+    if envelope.len() > RTC_MAX_FRAME_BYTES {
+        return Err(ProtocolError::MessageTooLarge(envelope.len()));
+    }
+    let header = VideoFrameHeader::decode_body(&envelope)?;
+    let payload = envelope.slice(VideoFrameHeader::WIRE_LEN..);
+    Ok((header, payload))
 }
 
 pub fn deserialize_frame_envelope(
@@ -99,18 +130,6 @@ pub fn deserialize_frame_envelope_owned(
     }
     let header = VideoFrameHeader::decode_body(&envelope)?;
     let payload = Bytes::from(envelope).slice(VideoFrameHeader::WIRE_LEN..);
-    Ok((header, payload))
-}
-
-/// Zero-copy variant taking ownership of a single-shard `Bytes` envelope.
-pub fn deserialize_frame_envelope_bytes(
-    envelope: Bytes,
-) -> Result<(VideoFrameHeader, Bytes), ProtocolError> {
-    if envelope.len() > RTC_MAX_FRAME_BYTES {
-        return Err(ProtocolError::MessageTooLarge(envelope.len()));
-    }
-    let header = VideoFrameHeader::decode_body(&envelope)?;
-    let payload = envelope.slice(VideoFrameHeader::WIRE_LEN..);
     Ok((header, payload))
 }
 
@@ -451,7 +470,7 @@ pub fn shard_frame_with_fec_options(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rtc::fec::decode_block;
+    use crate::rtc::fec::{compute_parity_shards, decode_block_bytes, encode_block};
     use vela_protocol::{
         VIDEO_FLAG_CHROMA_444, VIDEO_FLAG_DISPOSABLE, VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_TEN_BIT,
         VideoCodec,
@@ -495,7 +514,7 @@ mod tests {
         struct BlockCollector {
             geom: BlockGeometry,
             parity_r: u8,
-            slots: Vec<Option<Vec<u8>>>,
+            slots: Vec<Option<Bytes>>,
         }
 
         let frame_len = VideoFrameHeader::WIRE_LEN + payload.len();
@@ -537,10 +556,11 @@ mod tests {
                         + usize::from(decoded_hdr.parity_shards_r)
                 ];
             }
-            entry.slots[usize::from(decoded_hdr.shard_idx)] = Some(decoded_payload.to_vec());
+            let offset = wire.len() - decoded_payload.len();
+            entry.slots[usize::from(decoded_hdr.shard_idx)] = Some(wire.slice(offset..));
         }
 
-        let mut envelope = vec![0u8; frame_len];
+        let mut envelope = BytesMut::with_capacity(frame_len);
         let mut any_fec = false;
         for BlockCollector {
             geom,
@@ -549,7 +569,7 @@ mod tests {
         } in blocks
         {
             let k = usize::from(geom.data_shards_k);
-            let used_fec = decode_block(&mut slots, k, usize::from(r), geom.shard_size)
+            let used_fec = decode_block_bytes(&mut slots, k, usize::from(r), geom.shard_size)
                 .expect("FEC decode succeeds");
             any_fec |= used_fec;
             let mut copied = 0usize;
@@ -560,14 +580,13 @@ mod tests {
                     break;
                 }
                 let take = remaining.min(data.len());
-                envelope[geom.byte_offset + copied..geom.byte_offset + copied + take]
-                    .copy_from_slice(&data[..take]);
+                envelope.extend_from_slice(&data[..take]);
                 copied += take;
             }
         }
 
         let (rec_hdr, rec_payload) =
-            deserialize_frame_envelope(&envelope).expect("envelope deserializes");
+            deserialize_frame_envelope_bytes(envelope.freeze()).expect("envelope deserializes");
         assert_eq!(rec_hdr, *header);
         assert_eq!(rec_payload.as_ref(), payload);
         (shards, any_fec)
@@ -758,8 +777,151 @@ mod tests {
 
         // Zero-copy owned envelope roundtrip matches byte-for-byte.
         let env = serialize_frame_envelope(&hdr, &payload).unwrap();
-        let (rec_hdr, rec_pay) = deserialize_frame_envelope_owned(env).unwrap();
+        let (rec_hdr, rec_pay) = deserialize_frame_envelope_owned(env.to_vec()).unwrap();
         assert_eq!(rec_hdr, hdr);
         assert_eq!(rec_pay.as_ref(), payload.as_slice());
+    }
+
+    #[test]
+    fn aligned_and_unaligned_fec_parity_byte_identical_and_recoverable() {
+        // Test both aligned (`byte_len % shard_size == 0`) and unaligned (`byte_len % shard_size != 0`)
+        // frame envelope lengths across single-block and multi-block frames.
+        // Header is 22 B, so payload 8*1000 - 22 = 7978 gives frame_len = 8000 (k=8, shard_size=1000, aligned),
+        // and payload 7979 gives frame_len = 8001 (k=8, shard_size=1001, unaligned trailing shard).
+        let cases: &[(&str, usize, bool)] = &[
+            (
+                "single_block_aligned",
+                8 * 1000 - VideoFrameHeader::WIRE_LEN,
+                true,
+            ),
+            (
+                "single_block_unaligned",
+                8 * 1000 - VideoFrameHeader::WIRE_LEN + 1,
+                false,
+            ),
+            (
+                "single_block_unaligned_tiny_tail",
+                1051 - VideoFrameHeader::WIRE_LEN,
+                false,
+            ),
+            ("multi_block_64kb", 64 * 1024, false),
+            ("multi_block_250kb", 250 * 1024, false),
+        ];
+
+        for &(label, payload_len, expect_aligned) in cases {
+            let hdr = sample_frame_header(payload_len as u32, VIDEO_FLAG_KEYFRAME);
+            let payload = deterministic_payload(payload_len, payload_len as u64 ^ 0x5151);
+            let envelope = serialize_frame_envelope(&hdr, &payload).unwrap();
+            let frame_len = envelope.len();
+            let block_count = compute_block_count(frame_len).unwrap();
+
+            if expect_aligned {
+                let geom = compute_block_geometry(frame_len, block_count, 0).unwrap();
+                assert_eq!(
+                    geom.byte_len % geom.shard_size,
+                    0,
+                    "{label} expected aligned geometry"
+                );
+            } else if block_count == 1 {
+                let geom = compute_block_geometry(frame_len, block_count, 0).unwrap();
+                assert_ne!(
+                    geom.byte_len % geom.shard_size,
+                    0,
+                    "{label} expected unaligned geometry"
+                );
+            }
+
+            let shards = shard_frame_with_fec(&hdr, &payload, 0.05).unwrap();
+
+            // Verify every block's parity shards match reference zero-padded `encode_block` byte-for-byte.
+            for block_idx in 0..block_count {
+                let geom = compute_block_geometry(frame_len, block_count, block_idx).unwrap();
+                let k = usize::from(geom.data_shards_k);
+                let r = compute_parity_shards(
+                    geom.data_shards_k,
+                    0.05,
+                    hdr.is_keyframe(),
+                    hdr.is_disposable(),
+                );
+                assert!(r >= 2, "{label} expected parity shards at 5% loss");
+
+                let block_slice = &envelope[geom.byte_offset..geom.byte_offset + geom.byte_len];
+                let mut ref_data = Vec::with_capacity(k);
+                for s in 0..k {
+                    let start = s * geom.shard_size;
+                    let end = (start + geom.shard_size).min(block_slice.len());
+                    let mut v = vec![0u8; geom.shard_size];
+                    if start < block_slice.len() {
+                        v[..end - start].copy_from_slice(&block_slice[start..end]);
+                    }
+                    ref_data.push(v);
+                }
+                let ref_refs: Vec<&[u8]> = ref_data.iter().map(Vec::as_slice).collect();
+                let ref_parities = encode_block(&ref_refs, r).unwrap();
+
+                let mut actual_data: Vec<&PreparedShard> = shards
+                    .iter()
+                    .filter(|s| s.header.block_idx == block_idx && !s.header.is_parity())
+                    .collect();
+                actual_data.sort_by_key(|s| s.header.shard_idx);
+                assert_eq!(actual_data.len(), k);
+                for (idx, shard) in actual_data.iter().enumerate() {
+                    assert_eq!(
+                        shard.payload.as_ref(),
+                        ref_data[idx].as_slice(),
+                        "{label} block {block_idx} data shard {idx} mismatch"
+                    );
+                }
+
+                let mut actual_parity: Vec<&PreparedShard> = shards
+                    .iter()
+                    .filter(|s| s.header.block_idx == block_idx && s.header.is_parity())
+                    .collect();
+                actual_parity.sort_by_key(|s| s.header.shard_idx);
+                assert_eq!(actual_parity.len(), usize::from(r));
+                for (p_idx, shard) in actual_parity.iter().enumerate() {
+                    assert_eq!(
+                        shard.payload.as_ref(),
+                        ref_parities[p_idx].as_slice(),
+                        "{label} block {block_idx} parity shard {p_idx} mismatch"
+                    );
+                }
+            }
+
+            // Round-trip drop of first + last data shard in every block must recover identically.
+            let (_, used_fec) = wire_roundtrip_with_drops(&hdr, &payload, 0.05, |_, h| {
+                h.shard_idx == 0 || h.shard_idx == h.data_shards_k - 1
+            });
+            assert!(used_fec, "{label} should recover via FEC");
+        }
+    }
+
+    #[test]
+    fn deserialize_frame_envelope_bytes_is_zero_copy_and_encode_for_tx_into_matches() {
+        let hdr = sample_frame_header(77, VIDEO_FLAG_KEYFRAME);
+        let payload = deterministic_payload(4096, 0x1234);
+        let envelope = serialize_frame_envelope(&hdr, &payload).unwrap();
+        let expected_payload_ptr = unsafe { envelope.as_ptr().add(VideoFrameHeader::WIRE_LEN) };
+
+        let (dec_hdr, dec_payload) = deserialize_frame_envelope_bytes(envelope).unwrap();
+        assert_eq!(dec_hdr, hdr);
+        assert_eq!(dec_payload.as_ref(), payload.as_slice());
+        assert_eq!(
+            dec_payload.as_ptr(),
+            expected_payload_ptr,
+            "deserialize_frame_envelope_bytes must slice payload zero-copy"
+        );
+
+        let shards = shard_frame_with_fec(&hdr, &payload, 0.0).unwrap();
+        let mut slab = BytesMut::with_capacity(64 * 1024);
+        for (i, shard) in shards.iter().enumerate() {
+            let via_slab = shard
+                .encode_for_tx_into(i as u32 + 1, 1000 + i as u32, i % 2 == 1, &mut slab)
+                .unwrap();
+            let via_alloc = shard
+                .encode_for_tx(i as u32 + 1, 1000 + i as u32, i % 2 == 1)
+                .unwrap();
+            assert_eq!(via_slab, via_alloc);
+        }
     }
 }

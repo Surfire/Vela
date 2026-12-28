@@ -7,17 +7,17 @@
 //! 6. `InputBundle` K=6 decorrelated retransmit loop
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use tokio::sync::{Notify, mpsc};
 use vela_protocol::{
-    AssetFrameHeader, AudioDatagram, AudioFrameHeader, ControlMessage, CursorPositionDatagram,
-    CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp, FastInputPacket,
-    GAMEPAD_FLAG_SLOT_MASK, GAMEPAD_MAX_SLOTS, InputAckDatagram, InputBundleDatagram,
-    RTC_MAX_DATAGRAM_BYTES, RtcCapabilitiesHeader, StillFrameHeader, UniStreamKind,
-    VideoFeedbackDatagram, VideoFrameHeader, decode_gamepad_gen, is_gamepad_gen_stale,
+    AssetFrameHeader, AudioDatagram, AudioFrameDatagram, AudioFrameHeader, ControlMessage,
+    CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputPacket,
+    InputAckDatagram, InputBundleDatagram, MEDIA_CAP_AUDIO_DATAGRAM_V1, RTC_MAX_DATAGRAM_BYTES,
+    RtcCapabilitiesHeader, StillFrameHeader, UniStreamKind, VideoFeedbackDatagram,
+    VideoFrameHeader,
 };
 
 use crate::congestion::{
@@ -25,8 +25,8 @@ use crate::congestion::{
     compute_video_datagram_queue_cap_bytes,
 };
 use crate::datagram_media::{
-    AudioFreshSender, AudioRedReceiverState, GAMEPAD_GEN_UNSET, InputBundleRxState,
-    InputBundleTxState, is_newer_dgram_seq, is_newer_u16_seq,
+    AudioFreshSender, AudioRedReceiverState, InputBundleRxState, InputBundleTxState,
+    is_newer_dgram_seq, reconcile_reliable_cursor_with_datagram,
 };
 use crate::framing::{
     BINARY_ASSET_HEAVY_THRESHOLD_BYTES, MAX_AUDIO_FRAME_BYTES, MAX_BINARY_ASSET_BYTES,
@@ -45,7 +45,7 @@ pub(crate) struct SessionTaskInputs {
     pub(crate) disposable_skip_tx: mpsc::Sender<(u32, u32)>,
     pub(crate) fast_input_tx: mpsc::Sender<(FastInputPacket, bool)>,
     pub(crate) injected_control_tx: mpsc::Sender<ControlMessage>,
-    pub(crate) rx_gamepad_reliable_gen: Arc<[AtomicU8; GAMEPAD_MAX_SLOTS as usize]>,
+    pub(crate) peer_media_flags: Arc<AtomicU32>,
     pub(crate) cursor_tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>,
     pub(crate) asset_tx: mpsc::Sender<(AssetFrameHeader, Bytes)>,
     pub(crate) client_audio_tx: AudioFreshSender,
@@ -55,7 +55,10 @@ pub(crate) struct SessionTaskInputs {
     pub(crate) input_bundle_rtx_notify: Arc<Notify>,
     pub(crate) latest_video_gop: Arc<AtomicU32>,
     pub(crate) rtc_peer_capable: Arc<AtomicBool>,
+    pub(crate) pending_stream_roam_idr: Arc<AtomicBool>,
     pub(crate) rtc_sender: Arc<std::sync::Mutex<rtc::RtcSenderEngine>>,
+    pub(crate) rtc_active_mode: Arc<AtomicBool>,
+    pub(crate) rtc_pacer_rate_bps: Arc<AtomicU64>,
     pub(crate) rtc_receiver: Arc<std::sync::Mutex<rtc::RtcReceiverEngine>>,
     pub(crate) rtc_pacer_notify: Arc<Notify>,
     pub(crate) rtc_pacer_queue_delay_ms: Arc<AtomicU32>,
@@ -83,7 +86,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
         disposable_skip_tx,
         fast_input_tx,
         injected_control_tx,
-        rx_gamepad_reliable_gen,
+        peer_media_flags,
         cursor_tx,
         asset_tx,
         client_audio_tx,
@@ -93,7 +96,10 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
         input_bundle_rtx_notify,
         latest_video_gop,
         rtc_peer_capable,
+        pending_stream_roam_idr,
         rtc_sender,
+        rtc_active_mode,
+        rtc_pacer_rate_bps,
         rtc_receiver,
         rtc_pacer_notify,
         rtc_pacer_queue_delay_ms,
@@ -117,8 +123,8 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
         let demux_latest_gop = latest_video_gop.clone();
         let demux_rtc_sender = rtc_sender.clone();
         let demux_rtc_peer_capable = rtc_peer_capable.clone();
+        let demux_pending_stream_roam_idr = pending_stream_roam_idr.clone();
         let uni_fast_input_tx = fast_input_tx.clone();
-        let uni_gamepad_reliable_gen = rx_gamepad_reliable_gen.clone();
         let uni_cursor_tx = cursor_tx.clone();
         let uni_dgram_cursor_pos = last_dgram_cursor_pos.clone();
         let binary_asset_sem = Arc::new(tokio::sync::Semaphore::new(
@@ -144,7 +150,6 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                 let still_tx = still_tx.clone();
                 let disposable_skip_tx = disposable_skip_tx.clone();
                 let fast_input_tx = uni_fast_input_tx.clone();
-                let gamepad_reliable_gen = uni_gamepad_reliable_gen.clone();
                 let cursor_tx = uni_cursor_tx.clone();
                 let dgram_cursor_pos = uni_dgram_cursor_pos.clone();
                 let asset_tx = asset_tx.clone();
@@ -152,6 +157,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                 let rtc_caps_tx = rtc_caps_tx.clone();
                 let demux_rtc_sender = demux_rtc_sender.clone();
                 let demux_rtc_peer_capable = demux_rtc_peer_capable.clone();
+                let demux_pending_stream_roam_idr = demux_pending_stream_roam_idr.clone();
                 let latest_gop = demux_latest_gop.clone();
                 let binary_asset_sem = binary_asset_sem.clone();
                 let heavy_asset_sem = heavy_asset_sem.clone();
@@ -237,13 +243,6 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             let mut buf = [0u8; FastInputPacket::WIRE_LEN];
                             while uni.read_exact(&mut buf).await.is_ok() {
                                 if let Ok(pkt) = FastInputPacket::decode(&buf) {
-                                    if matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState))
-                                        && let Some(gen_val) = decode_gamepad_gen(pkt.flags)
-                                    {
-                                        let slot = (pkt.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
-                                        gamepad_reliable_gen[slot]
-                                            .store(gen_val, Ordering::Release);
-                                    }
                                     // Reliable `0x05` carries cumulative `PointerDelta`, scroll,
                                     // button/contact transitions, and stick/trigger zero releases;
                                     // apply natural backpressure rather than silently dropping.
@@ -293,72 +292,16 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                                 } else {
                                     Bytes::new()
                                 };
-                                // Prevent a retransmitted `0x06` PNG shape packet (or a causally
-                                // older `0x06` settle anchor delayed by 5G QUIC loss/PTO) from
-                                // pulling the cursor backward over a fresher `0x16` datagram:
-                                // - `!png.is_empty() && hdr.visible`: if the sprite carries a
-                                //   strictly newer `input_echo_seq` trailer than live `0x16`,
-                                //   trust the sprite directly; otherwise preserve live `0x16`
-                                //   coords (`<= 1,500ms`) without zeroing `hdr.input_echo_seq`.
-                                // - `png.is_empty() && hdr.visible && meta.is_settle`: explicit
-                                //   `META_FLAG_SETTLE` anchors (e.g. 25ms settle) are accepted
-                                //   cleanly unless live `0x16` carries a strictly newer
-                                //   `input_echo_seq` (causal check instead of blind `<45ms` wall
-                                //   clock drop).
-                                // - `png.is_empty() && hdr.visible && !meta.is_settle` (legacy
-                                //   v0.8.x peers): keep the existing `<45ms` guard.
-                                // - `!hdr.visible`: strictly authoritative and clears `pos_guard`.
                                 {
                                     let mut pos_guard =
                                         dgram_cursor_pos.lock().unwrap_or_else(|e| e.into_inner());
-                                    if !png.is_empty() && hdr.visible {
-                                        if let Some((ts, dx, dy, decho)) = *pos_guard {
-                                            let sprite_is_newer = hdr.input_echo_seq != 0
-                                                && decho != 0
-                                                && is_newer_u16_seq(hdr.input_echo_seq, decho);
-                                            if sprite_is_newer {
-                                                *pos_guard = None;
-                                            } else if ts.elapsed() <= Duration::from_millis(1_500) {
-                                                hdr.x_norm = dx;
-                                                hdr.y_norm = dy;
-                                                if decho != 0
-                                                    && (hdr.input_echo_seq == 0
-                                                        || is_newer_u16_seq(
-                                                            decho,
-                                                            hdr.input_echo_seq,
-                                                        ))
-                                                {
-                                                    hdr.input_echo_seq = decho;
-                                                }
-                                            }
-                                        }
-                                    } else if hdr.visible && meta.is_settle {
-                                        if let Some((_, dx, dy, decho)) = *pos_guard
-                                            && decho != 0
-                                            && hdr.input_echo_seq != 0
-                                            && is_newer_u16_seq(decho, hdr.input_echo_seq)
-                                        {
-                                            hdr.x_norm = dx;
-                                            hdr.y_norm = dy;
-                                            hdr.input_echo_seq = decho;
-                                        } else {
-                                            *pos_guard = None;
-                                        }
-                                    } else if hdr.visible {
-                                        if let Some((ts, dx, dy, decho)) = *pos_guard
-                                            && ts.elapsed() < Duration::from_millis(45)
-                                        {
-                                            hdr.x_norm = dx;
-                                            hdr.y_norm = dy;
-                                            if is_newer_u16_seq(decho, hdr.input_echo_seq) {
-                                                hdr.input_echo_seq = decho;
-                                            }
-                                        } else {
-                                            *pos_guard = None;
-                                        }
-                                    } else {
-                                        *pos_guard = None;
-                                    }
+                                    reconcile_reliable_cursor_with_datagram(
+                                        &mut hdr,
+                                        !png.is_empty(),
+                                        meta.is_settle,
+                                        &mut pos_guard,
+                                        Instant::now(),
+                                    );
                                 }
                                 match cursor_tx.try_send((hdr, png)) {
                                     Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -450,7 +393,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                                 uni.stop(0);
                                 return;
                             };
-                            let capable = {
+                            let (capable, exited_needs_idr) = {
                                 let mut sender =
                                     demux_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                                 sender.set_peer_capabilities(
@@ -459,8 +402,14 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                                     caps.fec_schemes,
                                     caps.adaptive_enabled,
                                 );
-                                sender.router().is_peer_rtc_capable()
+                                (
+                                    sender.router().is_peer_rtc_capable(),
+                                    sender.take_pending_stream_exit_idr(),
+                                )
                             };
+                            if exited_needs_idr {
+                                demux_pending_stream_roam_idr.store(true, Ordering::Release);
+                            }
                             demux_rtc_peer_capable.store(capable, Ordering::Release);
                             let _ = rtc_caps_tx.try_send(caps);
                         }
@@ -479,18 +428,21 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
         // `0x1B` InputBundle, `0x1C` InputAck/Rumble, plus non-blocking handoff of `0x17` shards.
         let dgram_conn = conn.clone();
         let dgram_rtc_sender = rtc_sender.clone();
+        let dgram_rtc_active_mode = rtc_active_mode.clone();
+        let dgram_rtc_pacer_rate_bps = rtc_pacer_rate_bps.clone();
         let dgram_pacer_notify = rtc_pacer_notify.clone();
         let dgram_cwnd_floor = rtc_cwnd_floor.clone();
         let dgram_srtt_tracker = rtc_cwnd_srtt_tracker.clone();
         let dgram_cursor_pos = last_dgram_cursor_pos.clone();
         let dgram_path_epoch = path_epoch.clone();
-        let dgram_gamepad_reliable_gen = rx_gamepad_reliable_gen.clone();
+        let dgram_peer_media_flags = peer_media_flags.clone();
         let dgram_input_bundle_tx = input_bundle_tx.clone();
         let dgram_input_bundle_rx = input_bundle_rx.clone();
         let dgram_injected_control_tx = injected_control_tx.clone();
         let dgram_handle = tokio::spawn(async move {
             let mut last_fast_seq: Option<u32> = None;
             let mut last_cursor_seq: Option<u32> = None;
+            let mut last_audio_seq: Option<u32> = None;
             let mut audio_red_rx = AudioRedReceiverState::default();
             let mut client_audio_red_rx = AudioRedReceiverState::default();
             while let Ok(dgram) = dgram_conn.read_datagram().await {
@@ -503,18 +455,6 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             && is_newer_dgram_seq(dg.seq, last_fast_seq)
                         {
                             last_fast_seq = Some(dg.seq);
-                            if matches!(dg.packet.op_kind(), Ok(FastInputOp::GamepadState))
-                                && let Some(pkt_gen) = decode_gamepad_gen(dg.packet.flags)
-                            {
-                                let slot = (dg.packet.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
-                                let latest =
-                                    dgram_gamepad_reliable_gen[slot].load(Ordering::Acquire);
-                                if latest != GAMEPAD_GEN_UNSET
-                                    && is_gamepad_gen_stale(pkt_gen, latest)
-                                {
-                                    continue;
-                                }
-                            }
                             let _ = fast_input_tx.try_send((dg.packet, false));
                         }
                     }
@@ -554,21 +494,25 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .observe(now, srtt);
-                            let (has_pending, cwnd_floor) = {
+                            let (has_pending, active_rtc, pacing_bps, cwnd_floor) = {
                                 let mut sender =
                                     dgram_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                                 let _ = sender.on_feedback_for_epoch(fb_epoch, &fb, now, srtt);
                                 let tel = sender.telemetry();
+                                let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
+                                let bps = sender.pacer_rate_bps();
                                 let floor = compute_gated_rtc_cwnd_floor_bytes(
-                                    tel.mode == rtc::VideoTransportMode::VelaRtc,
-                                    sender.pacer_rate_bps(),
+                                    active,
+                                    bps,
                                     srtt,
                                     tel.bandwidth_usage,
                                     tel.observed_loss_rate,
                                     srtt_jumped_2x,
                                 );
-                                (sender.next_send_deadline().is_some(), floor)
+                                (sender.next_send_deadline().is_some(), active, bps, floor)
                             };
+                            dgram_rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+                            dgram_rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
                             dgram_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
                             if has_pending {
                                 dgram_pacer_notify.notify_one();
@@ -576,10 +520,46 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                         }
                     }
                     Ok(DatagramKind::AudioFrame) => {
-                        if let Ok(dg) = AudioDatagram::decode_bytes(&dgram) {
+                        let prefer_v5_red = (dgram_peer_media_flags.load(Ordering::Acquire)
+                            & MEDIA_CAP_AUDIO_DATAGRAM_V1)
+                            != 0;
+                        let mut delivered = false;
+                        if prefer_v5_red
+                            && let Ok(dg) = AudioDatagram::decode_bytes(&dgram)
+                        {
                             let frames = audio_red_rx.on_datagram(dg, Instant::now());
                             for item in frames {
                                 let _ = dgram_audio_tx.send_fresh(item);
+                            }
+                            delivered = true;
+                        }
+                        if !delivered {
+                            if let Ok(dg) = AudioFrameDatagram::decode_bytes(dgram.clone())
+                                && is_newer_dgram_seq(dg.seq, last_audio_seq)
+                            {
+                                // Zero-RTT redundancy recovery for v0.8.7 GA `0x19` audio:
+                                // whenever >=1 packet was dropped (`gap in 2..=64`) and `prev_opus`
+                                // is present, emit the recovered `seq - 1` frame ahead of
+                                // `curr_opus` in exact seq order.
+                                if let Some(prev_seq) = last_audio_seq {
+                                    let gap = dg.seq.wrapping_sub(prev_seq);
+                                    if (2..=64).contains(&gap) && dg.has_prev() {
+                                        let _ = dgram_audio_tx.send_fresh((
+                                            dg.prev_audio_frame_header(),
+                                            dg.prev_opus.clone(),
+                                        ));
+                                    }
+                                }
+                                last_audio_seq = Some(dg.seq);
+                                let _ = dgram_audio_tx
+                                    .send_fresh((dg.to_audio_frame_header(), dg.curr_opus));
+                            } else if !prefer_v5_red
+                                && let Ok(dg) = AudioDatagram::decode_bytes(&dgram)
+                            {
+                                let frames = audio_red_rx.on_datagram(dg, Instant::now());
+                                for item in frames {
+                                    let _ = dgram_audio_tx.send_fresh(item);
+                                }
                             }
                         }
                     }
@@ -681,6 +661,8 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
         // `StreamPerFrame` sessions, waking only when `VelaRtc` enqueues video shards or urgent NACKs.
         let pacer_conn = conn.clone();
         let pacer_sender = rtc_sender.clone();
+        let pacer_active_mode = rtc_active_mode;
+        let pacer_rate_bps_atomic = rtc_pacer_rate_bps;
         let pacer_notify = rtc_pacer_notify.clone();
         let pacer_delay_ms = rtc_pacer_queue_delay_ms.clone();
         let pacer_cwnd_floor = rtc_cwnd_floor.clone();
@@ -699,25 +681,30 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .observe(now, srtt);
-                let cwnd_floor = {
-                    let sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
-                    let tel = sender.telemetry();
-                    compute_gated_rtc_cwnd_floor_bytes(
-                        tel.mode == rtc::VideoTransportMode::VelaRtc,
-                        sender.pacer_rate_bps(),
-                        srtt,
-                        tel.bandwidth_usage,
-                        tel.observed_loss_rate,
-                        srtt_jumped_2x,
-                    )
-                };
-                pacer_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
                 // Protect `FastInput (0x15)` / `CursorPosition (0x16)` / `VideoFeedback (0x18)`
                 // AND prevent `noq-proto` 12 KB bursts inside QUIC's raw FIFO datagram buffer.
                 let queue_cap = compute_video_datagram_queue_cap_bytes(pacer_conn.cwnd_bytes());
                 let min_free = QUIC_DATAGRAM_BUFFER_BYTES.saturating_sub(queue_cap);
                 let free_space = pacer_conn.datagram_send_buffer_space();
                 if free_space < min_free {
+                    let cwnd_floor = {
+                        let active_rtc = pacer_active_mode.load(Ordering::Relaxed);
+                        if active_rtc {
+                            let sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
+                            let tel = sender.telemetry();
+                            compute_gated_rtc_cwnd_floor_bytes(
+                                true,
+                                pacer_rate_bps_atomic.load(Ordering::Relaxed),
+                                srtt,
+                                tel.bandwidth_usage,
+                                tel.observed_loss_rate,
+                                srtt_jumped_2x,
+                            )
+                        } else {
+                            0
+                        }
+                    };
+                    pacer_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
                     // Event-driven wakeup with bounded adaptive backoff (250us -> 2ms cap)
                     // instead of blind 1ms sleep spinning.
                     let wait = Duration::from_micros(backpressure_backoff_us);
@@ -730,8 +717,15 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                 }
                 backpressure_backoff_us = 250;
                 let max_batch =
-                    ((free_space - min_free) / vela_protocol::RTC_MAX_DATAGRAM_BYTES).clamp(1, 8);
-                let (ready_dgrams, next_deadline, queued_delay_ms) = {
+                    ((free_space - min_free) / vela_protocol::RTC_MAX_DATAGRAM_BYTES).clamp(1, 16);
+                let (
+                    active_rtc,
+                    pacing_bps,
+                    cwnd_floor,
+                    ready_dgrams,
+                    next_deadline,
+                    queued_delay_ms,
+                ) = {
                     let mut sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
                     let now = Instant::now();
                     let mut batch = Vec::new();
@@ -741,10 +735,24 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             Ok(None) | Err(_) => break,
                         }
                     }
+                    let tel = sender.telemetry();
+                    let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
+                    let bps = sender.pacer_rate_bps();
+                    let floor = compute_gated_rtc_cwnd_floor_bytes(
+                        active,
+                        bps,
+                        srtt,
+                        tel.bandwidth_usage,
+                        tel.observed_loss_rate,
+                        srtt_jumped_2x,
+                    );
                     let deadline = sender.next_send_deadline();
                     let delay_ms = sender.pacer_queue_delay_ms();
-                    (batch, deadline, delay_ms)
+                    (active, bps, floor, batch, deadline, delay_ms)
                 };
+                pacer_active_mode.store(active_rtc, Ordering::Relaxed);
+                pacer_rate_bps_atomic.store(pacing_bps, Ordering::Relaxed);
+                pacer_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
                 pacer_delay_ms.store(queued_delay_ms, Ordering::Relaxed);
 
                 for dg in ready_dgrams {
@@ -893,7 +901,7 @@ mod tests {
     use crate::tls::{self, HostIdentity};
     use crate::{ReceivedMedia, VelaServer, VelaSession, connect_race};
     use vela_protocol::{
-        VIDEO_FLAG_KEYFRAME, VideoCodec, decode_control, encode_control,
+        FastInputOp, VIDEO_FLAG_KEYFRAME, VideoCodec, decode_control, encode_control,
     };
 
     #[tokio::test]
@@ -1530,6 +1538,100 @@ mod tests {
             .unwrap();
         assert_eq!(s2.video_transport_mode(), rtc::VideoTransportMode::VelaRtc);
         assert_eq!(c2.video_transport_mode(), rtc::VideoTransportMode::VelaRtc);
+
+        // Exiting an active VelaRtc stint back to StreamPerFrame MUST fence on a clean IDR so
+        // pacer/NACK teardown never emits an orphaned mid-GOP P-frame that stalls the viewer,
+        // and caller `ref_stalled = true` ABR notifications during that fence MUST NOT collapse bitrate.
+        s2.set_abr_caps(50_000, 60);
+        s2.seed_abr_rate(50_000, 60);
+        s2.set_rtc_routing_policy(rtc::RtcRoutingPolicy::ForceStream);
+        let p_after_exit = VideoFrameHeader {
+            gop_id: 1,
+            frame_id: 2,
+            pts_us: 33_334,
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::Hevc,
+            flags: 0,
+        };
+        let exit_needs_idr = s2
+            .send_video_frame(p_after_exit, Bytes::from_static(&[0, 0, 0, 1, 0x02]))
+            .await
+            .unwrap();
+        assert!(
+            exit_needs_idr,
+            "exiting active VelaRtc back to StreamPerFrame must request a clean IDR instead of emitting an orphaned P-frame"
+        );
+        let abr_during_fence = s2.on_stream_abr_sample(
+            crate::TransportStatsSample {
+                rtt: Duration::from_millis(2),
+                ..crate::TransportStatsSample::default()
+            },
+            true,
+        );
+        assert_eq!(
+            abr_during_fence.target_bitrate_kbps, 50_000,
+            "handoff IDR fence must not trigger false 0.70x ref_stalled ABR collapse on clean LAN"
+        );
+        let idr_after_exit = VideoFrameHeader {
+            gop_id: 2,
+            frame_id: 3,
+            pts_us: 50_000,
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::Hevc,
+            flags: VIDEO_FLAG_KEYFRAME,
+        };
+        let idr_cleared = s2
+            .send_video_frame(idr_after_exit, Bytes::from_static(&[0, 0, 0, 1, 0x26]))
+            .await
+            .unwrap();
+        assert!(
+            !idr_cleared,
+            "clean IDR must clear StreamPerFrame exit fence"
+        );
+
+        // Re-entering VelaRtc on a non-keyframe P-frame MUST also fence on a clean IDR instead of
+        // emitting an orphaned P-frame after abort_all_for_rtc_handoff(), and bouncing back to
+        // StreamPerFrame before any RTC frame commits must preserve the StreamPerFrame IDR fence.
+        s2.set_rtc_routing_policy(rtc::RtcRoutingPolicy::ForceRtcIfNegotiated);
+        let p_on_enter = VideoFrameHeader {
+            gop_id: 2,
+            frame_id: 4,
+            pts_us: 66_667,
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::Hevc,
+            flags: 0,
+        };
+        let enter_needs_idr = s2
+            .send_video_frame(p_on_enter, Bytes::from_static(&[0, 0, 0, 1, 0x02]))
+            .await
+            .unwrap();
+        assert!(
+            enter_needs_idr,
+            "entering VelaRtc on a mid-GOP P-frame must request a clean IDR instead of emitting an orphaned P-frame"
+        );
+        s2.set_rtc_routing_policy(rtc::RtcRoutingPolicy::ForceStream);
+        let bounce_needs_idr = s2
+            .send_video_frame(
+                VideoFrameHeader {
+                    gop_id: 2,
+                    frame_id: 5,
+                    pts_us: 83_334,
+                    width: 1280,
+                    height: 720,
+                    codec: VideoCodec::Hevc,
+                    flags: 0,
+                },
+                Bytes::from_static(&[0, 0, 0, 1, 0x02]),
+            )
+            .await
+            .unwrap();
+        assert!(
+            bounce_needs_idr,
+            "bouncing VelaRtc -> StreamPerFrame before first RTC commit must preserve StreamPerFrame IDR fence"
+        );
         c2.close();
         s2.close();
     }

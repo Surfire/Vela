@@ -5,6 +5,7 @@ import CoreVideo
 import Foundation
 import ImageIO
 import os
+import QuartzCore
 
 /// Thread-safe mutable slot-routing handle shared between a live `VelaClientBridge` callback
 /// closure and `VelaDesktopViewerViewModel`. Atomically updated when `reconcilePersistedHost`
@@ -132,6 +133,8 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
     public var remoteResolvedScale: UInt8
     public var didAutoCorrectDpiForSession: Bool
     public var isLikelyWanRoute: Bool
+    public var wanRouteCandidate: Bool?
+    public var wanRouteCandidateStreak: Int
     public var lastAppliedRefreshHz: UInt16
     public var autoRefreshCandidateHz: UInt16
     public var autoRefreshCandidateStreak: Int
@@ -140,6 +143,60 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
     public var focusNoticeText: String?
     public var pendingFocusNoticePoint: VelaNormalizedPoint
     public var remoteScreenLocked: Bool
+    public var remoteDesktopState: VelaDesktopStateKind
+    public var remoteCanCaptureSecureDesktop: Bool
+    public var remoteCanSendSas: Bool
+    public var remoteInputFrozen: Bool
+    public var remoteDesktopName: String
+    public var remoteSuggestedUsername: String
+
+    /// Scope the fallback to this slot and connection. Neither the secret nor a replayable
+    /// command is retained. Only connection setup, never unlock, is retried.
+    private struct PendingUnlock: Sendable, Equatable {
+        let requestId: UInt32
+        let epoch: UInt64
+        let submittedAt: TimeInterval
+    }
+    private var pendingUnlock: PendingUnlock?
+
+    public mutating func recordUnlockSubmission(
+        requestId: UInt32, now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        guard isConnected, hostOs.lowercased() == "windows",
+              remoteDesktopState == .locked || remoteDesktopState == .preLogon else {
+            pendingUnlock = nil
+            return
+        }
+        pendingUnlock = PendingUnlock(requestId: requestId, epoch: connectionEpoch, submittedAt: now)
+    }
+
+    public mutating func rejectUnlock(requestId: UInt32) {
+        if pendingUnlock?.requestId == requestId { pendingUnlock = nil }
+    }
+
+    public func shouldReconnectAfterDisconnect(
+        _ reason: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        reconnectFirstDelay(afterDisconnect: reason, now: now) != nil
+    }
+
+    /// The first dial delay, or nil when this disconnect must end the session.
+    public func reconnectFirstDelay(
+        afterDisconnect reason: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> TimeInterval? {
+        if VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(reason: reason, wasConnected: isConnected) {
+            return VelaViewerSessionPool.autoReconnectDelaysSec.first
+        }
+        guard isConnected, let pendingUnlock, pendingUnlock.epoch == connectionEpoch,
+              (0...30).contains(now - pendingUnlock.submittedAt),
+              !VelaViewerSessionPool.isTerminalDisconnect(reason) else { return nil }
+        let lower = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "control closed: unlock probe timeout" { return 0 }
+        guard ["timed out", "timeout", "connection lost", "connection reset", "unexpected eof",
+               "closed by peer", "connection aborted", "control closed"].contains(where: lower.contains)
+        else { return nil }
+        return VelaViewerSessionPool.autoReconnectDelaysSec.first
+    }
 
     public init(savedHost: VelaSavedHost, connectionEpoch: UInt64 = 0) {
         self.id = savedHost.id
@@ -172,6 +229,8 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
         self.remoteResolvedScale = 1
         self.didAutoCorrectDpiForSession = false
         self.isLikelyWanRoute = false
+        self.wanRouteCandidate = nil
+        self.wanRouteCandidateStreak = 0
         self.lastAppliedRefreshHz = 0
         self.autoRefreshCandidateHz = 0
         self.autoRefreshCandidateStreak = 0
@@ -180,6 +239,225 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
         self.focusNoticeText = nil
         self.pendingFocusNoticePoint = VelaNormalizedPoint()
         self.remoteScreenLocked = false
+        self.remoteDesktopState = .interactive
+        self.remoteCanCaptureSecureDesktop = false
+        self.remoteCanSendSas = false
+        self.remoteInputFrozen = false
+        self.remoteDesktopName = ""
+        self.remoteSuggestedUsername = ""
+    }
+}
+
+/// Unlock form for the active, connected Viewer slot.
+public struct VelaViewerUnlockFormState: Equatable, Sendable {
+    private struct Connection: Equatable, Sendable {
+        let slotId: String
+        let epoch: UInt64
+    }
+
+    private var connection: Connection?
+    private var pendingRequestId: UInt32?
+    public var username = ""
+    public var password = ""
+    public private(set) var statusMessage: String?
+    public private(set) var statusIsError = false
+    public var isSubmitting: Bool { pendingRequestId != nil }
+
+    public init() {}
+
+    public mutating func synchronize(activeSlot: VelaViewerHostSlotState?, suggestedUsername: String = "") {
+        guard let slot = activeSlot, slot.isConnected, slot.connectionEpoch != 0 else {
+            self = Self()
+            return
+        }
+        let current = Connection(slotId: slot.id, epoch: slot.connectionEpoch)
+        if connection != current {
+            self = Self()
+            connection = current
+        }
+        if username.isEmpty { username = suggestedUsername }
+        if slot.remoteDesktopState == .interactive && !slot.remoteScreenLocked {
+            password = ""
+            pendingRequestId = nil
+            statusMessage = nil
+            statusIsError = false
+        }
+    }
+
+    public func canSubmit(to slot: VelaViewerHostSlotState) -> Bool {
+        slot.isConnected && !isSubmitting && connection == Connection(slotId: slot.id, epoch: slot.connectionEpoch)
+    }
+
+    public mutating func setStatus(_ message: String, isError: Bool = false) {
+        statusMessage = message
+        statusIsError = isError
+    }
+
+    public mutating func recordQueuedSubmission(_ requestId: UInt32) {
+        pendingRequestId = requestId
+        password = ""
+        setStatus("正在发送解锁请求…")
+    }
+
+    public mutating func receiveResponse(
+        slotId: String,
+        epoch: UInt64,
+        requestId: UInt32,
+        accepted: Bool,
+        errorCode: String?,
+        message: String
+    ) {
+        guard connection == Connection(slotId: slotId, epoch: epoch),
+              pendingRequestId == requestId else { return }
+        pendingRequestId = nil
+        if accepted {
+            setStatus(message.isEmpty ? "已提交解锁请求，正在恢复桌面…" : message)
+        } else if errorCode == "SCREEN_SHARING_DISABLED" {
+            setStatus(message.isEmpty ? "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」" : message, isError: true)
+        } else if errorCode == "AUTH_FAILED" {
+            setStatus("用户名或密码不正确，请重试", isError: true)
+        } else {
+            setStatus(message.isEmpty ? "远程解锁失败（\(errorCode ?? "UNKNOWN")）" : message, isError: true)
+        }
+    }
+}
+
+/// Pure, unit-testable presentation state for the unified Windows + macOS Desktop Viewer lock/unlock bar.
+public struct VelaViewerUnlockBarState: Sendable, Equatable {
+    public enum Mode: Sendable, Equatable {
+        case hidden
+        case unlockForm
+        case accessDeniedHint
+        case transitioningBanner
+        case securePromptBadge
+    }
+
+    public let mode: Mode
+    public let titleText: String
+    public let actionHintText: String?
+    public let showUsernameField: Bool
+    public let showCtrlAltDelButton: Bool
+    public let suggestedUsername: String
+
+    public init(
+        mode: Mode,
+        titleText: String,
+        actionHintText: String? = nil,
+        showUsernameField: Bool = false,
+        showCtrlAltDelButton: Bool = false,
+        suggestedUsername: String = ""
+    ) {
+        self.mode = mode
+        self.titleText = titleText
+        self.actionHintText = actionHintText
+        self.showUsernameField = showUsernameField
+        self.showCtrlAltDelButton = showCtrlAltDelButton
+        self.suggestedUsername = suggestedUsername
+    }
+
+    public static func resolve(
+        hostOs: String,
+        desktopState: VelaDesktopStateKind,
+        legacyScreenLocked: Bool,
+        screenSharingAvailable: Bool,
+        canCaptureSecureDesktop: Bool,
+        canSendSas: Bool,
+        suggestedUsername: String,
+        desktopName: String = ""
+    ) -> VelaViewerUnlockBarState {
+        let lowerOs = hostOs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isWindows = (lowerOs == "windows")
+        let isMacOS = (lowerOs == "macos")
+
+        // Normalize legacy v1 ScreenLockState hosts that never emitted DesktopStateV2.
+        let effectiveState: VelaDesktopStateKind
+        if desktopState == .interactive && legacyScreenLocked {
+            if isMacOS && !screenSharingAvailable {
+                effectiveState = .accessDenied
+            } else {
+                effectiveState = .locked
+            }
+        } else {
+            effectiveState = desktopState
+        }
+
+        switch effectiveState {
+        case .interactive:
+            return VelaViewerUnlockBarState(mode: .hidden, titleText: "")
+
+        case .securePrompt:
+            let onPrimaryHint = desktopName.contains("Primary")
+                ? "安全输入 / 授权弹窗（位于 Mac 主屏）"
+                : "安全输入 / 授权弹窗"
+            return VelaViewerUnlockBarState(
+                mode: .securePromptBadge,
+                titleText: onPrimaryHint,
+                showCtrlAltDelButton: false,
+                suggestedUsername: suggestedUsername
+            )
+
+        case .transitioning:
+            return VelaViewerUnlockBarState(
+                mode: .transitioningBanner,
+                titleText: "正在恢复远程桌面会话…",
+                suggestedUsername: suggestedUsername
+            )
+
+        case .accessDenied:
+            let hint: String
+            if isMacOS {
+                hint = "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」后即可远程解锁"
+            } else if isWindows {
+                hint = "远程 Windows 当前无法捕获锁屏桌面，请确认 VelaHostService 服务运行正常"
+            } else {
+                hint = "远程主机当前拒绝访问锁屏界面，请在本机解锁"
+            }
+            return VelaViewerUnlockBarState(
+                mode: .accessDeniedHint,
+                titleText: isMacOS ? "远程 Mac 已锁屏 · 屏幕共享未开启" : "远程电脑已锁屏 · 无法远程解锁",
+                actionHintText: hint,
+                showCtrlAltDelButton: isWindows || canSendSas,
+                suggestedUsername: suggestedUsername
+            )
+
+        case .preLogon, .locked:
+            let canRemoteUnlock: Bool
+            if isMacOS {
+                canRemoteUnlock = screenSharingAvailable || canCaptureSecureDesktop
+            } else if isWindows {
+                canRemoteUnlock = true
+            } else {
+                canRemoteUnlock = screenSharingAvailable || canCaptureSecureDesktop
+            }
+            if !canRemoteUnlock {
+                return VelaViewerUnlockBarState(
+                    mode: .accessDeniedHint,
+                    titleText: isMacOS ? "远程 Mac 已锁屏 · 屏幕共享未开启" : "远程电脑已锁屏 · 当前无法远程解锁",
+                    actionHintText: isMacOS
+                        ? "请先在 Mac 系统设置 → 通用 → 共享中开启「屏幕共享」"
+                        : "请先在远程主机本机解锁",
+                    showCtrlAltDelButton: isWindows || canSendSas,
+                    suggestedUsername: suggestedUsername
+                )
+            }
+            let title: String
+            if effectiveState == .preLogon {
+                title = isMacOS ? "远程 Mac 处于登录界面" : "远程电脑处于登录前界面"
+            } else if isWindows {
+                title = "远程 Windows 已锁屏"
+            } else if isMacOS {
+                title = "远程 Mac 已锁屏"
+            } else {
+                title = "远程电脑已锁屏"
+            }
+            return VelaViewerUnlockBarState(
+                mode: .unlockForm,
+                titleText: title,
+                showUsernameField: isMacOS || effectiveState == .preLogon,
+                showCtrlAltDelButton: isWindows || canSendSas,
+                suggestedUsername: suggestedUsername
+            )
+        }
     }
 }
 
@@ -294,19 +572,25 @@ public struct VelaViewerPongOutcome: Sendable, Equatable {
     public let measuredRttMs: Int?
     public let bitrateKbps: UInt32
     public let desiredRefreshHzUpdate: UInt16?
+    public let isLikelyWanRoute: Bool
+    public let didChangeWanRoute: Bool
 
     public init(
         slotId: String,
         isActive: Bool,
         measuredRttMs: Int?,
         bitrateKbps: UInt32,
-        desiredRefreshHzUpdate: UInt16?
+        desiredRefreshHzUpdate: UInt16?,
+        isLikelyWanRoute: Bool = false,
+        didChangeWanRoute: Bool = false
     ) {
         self.slotId = slotId
         self.isActive = isActive
         self.measuredRttMs = measuredRttMs
         self.bitrateKbps = bitrateKbps
         self.desiredRefreshHzUpdate = desiredRefreshHzUpdate
+        self.isLikelyWanRoute = isLikelyWanRoute
+        self.didChangeWanRoute = didChangeWanRoute
     }
 }
 
@@ -434,6 +718,11 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
         )
     }
 
+    private static func isAuthRejection(_ lower: String) -> Bool {
+        lower.range(of: #"(?:^|[\s(])401(?:$|[\s),:;])"#, options: .regularExpression) != nil ||
+            ["unauthorized", "rejected", "pairing", "auth_"].contains(where: lower.contains)
+    }
+
     /// Formats a clear user-facing disconnect or pre-HelloAck rejection message.
     public static func formatDisconnectMessage(
         reason: String,
@@ -449,12 +738,10 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             if lower.contains("client_upgrade_required") {
                 return "连接\(hostPrefix)被拒绝：主机要求升级 Vela 客户端版本"
             }
-            if lower.contains("401")
-                || lower.contains("unauthorized")
-                || lower.contains("pairing")
-                || lower.contains("auth_")
-                || lower.contains("rejected")
-            {
+            if lower.contains("fingerprint mismatch") {
+                return "连接\(hostPrefix)被拒绝：主机指纹与已保存的记录不符，请核对主机身份"
+            }
+            if isAuthRejection(lower) {
                 return "连接\(hostPrefix)被主机拒绝：配对码无效、已过期或尚未授权，请重新复制最新配对码"
             }
             if trimmed.isEmpty {
@@ -469,13 +756,42 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
         return trimmed.isEmpty ? "已断开连接" : "已断开 · \(trimmed)"
     }
 
-    /// Returns `true` ONLY when an already-connected session was cleanly closed by the peer host
-    /// with `server shutdown (code 0)` (such as Windows `VelaHostService` handing off between
-    /// lock-screen WTS Session 2 and logged-in desktop Session 1, or an in-place host restart).
-    public static func shouldAutoReconnectOnDisconnect(reason: String, wasConnected: Bool) -> Bool {
-        guard wasConnected else { return false }
+    /// Expanded bounded silent auto-reconnect schedule (`9.4s` total budget, `200ms` initial retry)
+    /// for seamless Windows Winlogon <-> User session handoff and in-place host restarts.
+    public static let autoReconnectDelaysSec: [Double] = [0.20, 0.40, 0.80, 1.50, 2.50, 4.00]
+
+    private static let handoffMessages = ["session handoff", "session handoff to winlogon", "session_handoff", "server shutdown"]
+
+    private static func isCleanHandoff(_ lower: String) -> Bool {
+        // Match the full peer reason after removing known FFI and QUIC wrappers.
+        var detail = lower[...]
+        let control = "control closed: "
+        let readError = "quic read error: connection lost ("
+        let peer = "closed by peer: "
+        let success = " (code 0)"
+        if detail.hasPrefix(control) { detail.removeFirst(control.count) }
+        if detail.hasPrefix(readError), detail.hasSuffix(")") {
+            detail.removeFirst(readError.count)
+            detail.removeLast()
+        }
+        if detail.hasPrefix(peer) { detail.removeFirst(peer.count) }
+        if detail.hasSuffix(success) { detail.removeLast(success.count) }
+        return handoffMessages.contains(String(detail))
+    }
+
+    public static func isTerminalDisconnect(_ reason: String) -> Bool {
         let lower = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower.contains("server shutdown (code 0)")
+        if isCleanHandoff(lower) { return false }
+        return isAuthRejection(lower) ||
+            (lower.contains("(code ") && !lower.contains("(code 0)")) ||
+            ["fingerprint", "certificate", "cancel", "locally closed", "closed locally", "client shutdown",
+             "upgrade_required", "peer disconnected", "peer closed connection ("].contains(where: lower.contains) ||
+            handoffMessages.contains(where: lower.contains)
+    }
+
+    /// Only a connected slot and an explicit clean handoff qualify for a fast reconnect.
+    public static func shouldAutoReconnectOnDisconnect(reason: String, wasConnected: Bool) -> Bool {
+        wasConnected && isCleanHandoff(reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
     /// Bounded retry delays (seconds, ~55s total) for silently re-announcing attached gamepads
@@ -599,6 +915,8 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
                 entry.savedHost.p2pEndpointId = recoveredP2p
             }
             entry.isLikelyWanRoute = isLikelyWanRoute
+            entry.wanRouteCandidate = nil
+            entry.wanRouteCandidateStreak = 0
             entry.isStandby = !isActive
             if !entry.isConnected {
                 entry.isConnecting = true
@@ -684,6 +1002,17 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
     public static let autoRefreshRequiredConsecutivePongs: Int = 5
     public static let autoRefreshSwitchCooldownSec: TimeInterval = 30.0
 
+    /// Schmitt-trigger RTT thresholds for classifying `isLikelyWanRoute` from live measured `Pong`
+    /// RTT instead of static IP prefix alone (`< 10ms` sustained -> LAN, `>= 15ms` sustained -> WAN,
+    /// `10..<15ms` deadband preserves current classification). For verified private RFC 1918 / ULA
+    /// LAN sockets, require stronger sustained high-RTT (`>= 30ms` for 6 consecutive pongs) before
+    /// demoting to WAN so home Wi-Fi 15–28ms jitter never triggers windowed resolution resets.
+    public static let wanRouteLanRttThresholdMs: Int = 10
+    public static let wanRouteWanRttThresholdMs: Int = 15
+    public static let wanRouteRequiredConsecutivePongs: Int = 3
+    public static let privateLanWanDemoteRttThresholdMs: Int = 30
+    public static let privateLanWanDemoteConsecutivePongs: Int = 6
+
     /// Atomically records heartbeat `Pong` telemetry and computes any auto refresh-rate adjustment
     /// under a single lock acquisition (eliminating `updateSlot` -> `activeSlot` lock re-entrancy),
     /// applying Schmitt-trigger RTT hysteresis, consecutive-Pong debouncing, and a cooldown window.
@@ -700,8 +1029,43 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
                 return nil
             }
             let isActive = (activeSlotIdStorage == slotId)
+            var didChangeWanRoute = false
             if let measuredRttMs {
                 entry.liveRttMs = measuredRttMs
+                let isPrivateLanSocket = !entry.remoteAddress.isEmpty
+                    && !VelaSavedHost.isWanRemoteAddress(entry.remoteAddress)
+                let wanThresholdMs = isPrivateLanSocket
+                    ? Self.privateLanWanDemoteRttThresholdMs
+                    : Self.wanRouteWanRttThresholdMs
+                let candidateIsWan: Bool?
+                if measuredRttMs < Self.wanRouteLanRttThresholdMs {
+                    candidateIsWan = false
+                } else if measuredRttMs >= wanThresholdMs {
+                    candidateIsWan = true
+                } else {
+                    candidateIsWan = nil
+                }
+
+                if let candidateIsWan, candidateIsWan != entry.isLikelyWanRoute {
+                    let requiredStreak = (candidateIsWan && isPrivateLanSocket)
+                        ? Self.privateLanWanDemoteConsecutivePongs
+                        : Self.wanRouteRequiredConsecutivePongs
+                    if entry.wanRouteCandidate == candidateIsWan {
+                        entry.wanRouteCandidateStreak += 1
+                    } else {
+                        entry.wanRouteCandidate = candidateIsWan
+                        entry.wanRouteCandidateStreak = 1
+                    }
+                    if entry.wanRouteCandidateStreak >= requiredStreak {
+                        entry.isLikelyWanRoute = candidateIsWan
+                        entry.wanRouteCandidate = nil
+                        entry.wanRouteCandidateStreak = 0
+                        didChangeWanRoute = true
+                    }
+                } else {
+                    entry.wanRouteCandidate = nil
+                    entry.wanRouteCandidateStreak = 0
+                }
             }
             entry.remoteBitrateKbps = bitrateKbps
             var desiredHzUpdate: UInt16?
@@ -748,7 +1112,9 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
                 isActive: isActive,
                 measuredRttMs: measuredRttMs,
                 bitrateKbps: bitrateKbps,
-                desiredRefreshHzUpdate: desiredHzUpdate
+                desiredRefreshHzUpdate: desiredHzUpdate,
+                isLikelyWanRoute: entry.isLikelyWanRoute,
+                didChangeWanRoute: didChangeWanRoute
             )
         }
     }
@@ -1019,11 +1385,15 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
                 }
             } else if !entry.didApplyInitialDisplayTarget {
                 entry.didApplyInitialDisplayTarget = true
-                let desiredTarget = entry.savedHost.resolvedDisplayTarget
-                let targetAvailable = displays.contains { $0.id == desiredTarget }
-                if desiredTarget != activeDisplayId && targetAvailable {
-                    entry.activeDisplayId = desiredTarget
-                    cmds.append(VelaViewerSlotCommand(slotId: slotId, kind: .displayTarget(desiredTarget)))
+                // Only override the Host's active display when the user explicitly saved a display
+                // preference (`"primary"`, `"virtual"`, or `"physical:<id>"`). When `preferredDisplayTarget`
+                // is `nil`, honor the Host's `activeDisplayId` (e.g. `"virtual"` on Windows VDD).
+                if let desiredTarget = entry.savedHost.explicitDisplayTarget {
+                    let targetAvailable = displays.contains { $0.id == desiredTarget }
+                    if desiredTarget != activeDisplayId && targetAvailable {
+                        entry.activeDisplayId = desiredTarget
+                        cmds.append(VelaViewerSlotCommand(slotId: slotId, kind: .displayTarget(desiredTarget)))
+                    }
                 }
             }
 
@@ -1049,6 +1419,41 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             dial.port = discovered.port
         }
         return dial
+    }
+
+    /// Matches a saved host against live Bonjour-discovered LAN hosts and ephemerally merges the
+    /// live LAN `ip:port` candidate first while preserving saved Tailscale / P2P fallbacks.
+    ///
+    /// Security: when `saved.fingerprint` is pinned, ONLY an exact canonical 64-hex TLS fingerprint
+    /// match is accepted (never name-only matching, preventing unauthenticated mDNS hijacking).
+    /// Persisted `VelaSavedHostsStore` entries are never mutated.
+    public static func ephemeralDialHost(
+        for saved: VelaSavedHost,
+        mergingDiscovered discoveredHosts: [VelaDiscoveredHost]
+    ) -> VelaSavedHost {
+        guard !discoveredHosts.isEmpty else { return saved }
+        let savedFp = saved.fingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let match: VelaDiscoveredHost?
+        if !savedFp.isEmpty {
+            match = discoveredHosts.first { disc in
+                !disc.fingerprint.isEmpty && disc.fingerprint.lowercased() == savedFp
+            }
+        } else {
+            let savedName = saved.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let savedOs = saved.hostOs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !savedName.isEmpty else { return saved }
+            let nameMatches = discoveredHosts.filter { disc in
+                let discName = disc.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard discName == savedName else { return false }
+                if savedOs != "unknown" && !savedOs.isEmpty && disc.hostOs != "unknown" && !disc.hostOs.isEmpty {
+                    return disc.hostOs == savedOs
+                }
+                return true
+            }
+            match = nameMatches.count == 1 ? nameMatches.first : nil
+        }
+        guard let match else { return saved }
+        return ephemeralDialHost(from: saved, discovered: match)
     }
 
     /// Rekeys a temporary slot ID when `VelaSavedHostsStore.upsert` resolves an existing persisted host ID.
@@ -1389,6 +1794,8 @@ private extension VelaViewerHostSlotState {
         self.remoteResolvedScale = source.remoteResolvedScale
         self.didAutoCorrectDpiForSession = source.didAutoCorrectDpiForSession
         self.isLikelyWanRoute = source.isLikelyWanRoute
+        self.wanRouteCandidate = source.wanRouteCandidate
+        self.wanRouteCandidateStreak = source.wanRouteCandidateStreak
         self.lastAppliedRefreshHz = source.lastAppliedRefreshHz
         self.autoRefreshCandidateHz = source.autoRefreshCandidateHz
         self.autoRefreshCandidateStreak = source.autoRefreshCandidateStreak
@@ -1397,6 +1804,12 @@ private extension VelaViewerHostSlotState {
         self.focusNoticeText = source.focusNoticeText
         self.pendingFocusNoticePoint = source.pendingFocusNoticePoint
         self.remoteScreenLocked = source.remoteScreenLocked
+        self.remoteDesktopState = source.remoteDesktopState
+        self.remoteCanCaptureSecureDesktop = source.remoteCanCaptureSecureDesktop
+        self.remoteCanSendSas = source.remoteCanSendSas
+        self.remoteInputFrozen = source.remoteInputFrozen
+        self.remoteDesktopName = source.remoteDesktopName
+        self.remoteSuggestedUsername = source.remoteSuggestedUsername
     }
 }
 
@@ -2058,6 +2471,8 @@ public final class VelaRawMouseCaptureController: @unchecked Sendable {
 /// - Clean LAN/USB (`renderTargetNs == nil`): presents immediately with 0.0ms added latency.
 /// - Jittery 5G bursts (`renderTargetNs != nil`): buffers up to 3 decoded `CVPixelBuffer`s and
 ///   paces them smoothly across display refresh deadlines instead of overwriting 3/4 burst frames.
+/// - Tracks `clearStill` per entry (preserving it across evictions) so live SDR presentation and
+///   idle still-overlay dismissal commit atomically inside ONE MainActor `CATransaction`.
 private final class PacedDecodedFrameQueue: @unchecked Sendable {
     static let maxCapacity: Int = 3
 
@@ -2066,6 +2481,7 @@ private final class PacedDecodedFrameQueue: @unchecked Sendable {
         let renderTargetNs: Int64?
         let enqueuedAtNs: Int64
         let generation: UInt64
+        var clearStill: Bool
     }
 
     private let lock = NSLock()
@@ -2083,6 +2499,7 @@ private final class PacedDecodedFrameQueue: @unchecked Sendable {
         renderTargetNs: Int64?,
         nowNs: Int64,
         generation: UInt64,
+        clearStill: Bool,
         pacer: VelaAdaptivePlayoutPacer
     ) -> Int64? {
         lock.withLock {
@@ -2090,23 +2507,45 @@ private final class PacedDecodedFrameQueue: @unchecked Sendable {
             entries.removeAll { $0.generation != generation }
 
             if renderTargetNs == nil {
-                // Clean LAN zero-tax path: keep newest immediate frame and present with 0ms delay.
+                // Clean LAN zero-tax path: keep newest immediate frame and present with 0ms delay,
+                // carrying forward any pending `clearStill` flag so the still overlay never sticks.
+                let effectiveClearStill = clearStill || entries.contains(where: { $0.clearStill })
                 entries.removeAll(keepingCapacity: true)
-                entries.append(Entry(buffer: buffer, renderTargetNs: nil, enqueuedAtNs: nowNs, generation: generation))
+                entries.append(Entry(
+                    buffer: buffer,
+                    renderTargetNs: nil,
+                    enqueuedAtNs: nowNs,
+                    generation: generation,
+                    clearStill: effectiveClearStill
+                ))
             } else {
                 // Paced 5G burst path: preserve up to 3 decoded frames, evicting oldest only when full
                 // or when `shouldDropStaleDecodedFrame` confirms backlog catch-up is required.
+                var carriedClearStill = false
                 while entries.count >= Self.maxCapacity {
-                    entries.removeFirst()
+                    if entries.removeFirst().clearStill {
+                        carriedClearStill = true
+                    }
                 }
-                entries.append(Entry(buffer: buffer, renderTargetNs: renderTargetNs, enqueuedAtNs: nowNs, generation: generation))
+                entries.append(Entry(
+                    buffer: buffer,
+                    renderTargetNs: renderTargetNs,
+                    enqueuedAtNs: nowNs,
+                    generation: generation,
+                    clearStill: clearStill
+                ))
                 while entries.count > 2, let oldest = entries.first {
                     let ageMs = Int(max(0, nowNs &- oldest.enqueuedAtNs) / 1_000_000)
                     if pacer.shouldDropStaleDecodedFrame(backlogFrames: entries.count, frameAgeMs: ageMs) {
-                        entries.removeFirst()
+                        if entries.removeFirst().clearStill {
+                            carriedClearStill = true
+                        }
                     } else {
                         break
                     }
+                }
+                if carriedClearStill, !entries.isEmpty {
+                    entries[0].clearStill = true
                 }
             }
 
@@ -2130,17 +2569,17 @@ private final class PacedDecodedFrameQueue: @unchecked Sendable {
     func popDueAndNextDelay(
         expectedGeneration: UInt64,
         nowNs: Int64
-    ) -> (buffer: CVPixelBuffer?, nextDelayNs: Int64?) {
+    ) -> (buffer: CVPixelBuffer?, clearStill: Bool, nextDelayNs: Int64?) {
         lock.withLock {
             entries.removeAll { $0.generation != expectedGeneration }
             guard !entries.isEmpty else {
                 drainScheduled = false
-                return (nil, nil)
+                return (nil, false, nil)
             }
             let first = entries.first!
             if let targetNs = first.renderTargetNs, targetNs > nowNs + 1_000_000 {
                 // Reschedule for exact target deadline if woken early.
-                return (nil, targetNs &- nowNs)
+                return (nil, false, targetNs &- nowNs)
             }
             let popped = entries.removeFirst()
             if let next = entries.first {
@@ -2149,10 +2588,10 @@ private final class PacedDecodedFrameQueue: @unchecked Sendable {
                 } else {
                     Int64(0)
                 }
-                return (popped.buffer, delay)
+                return (popped.buffer, popped.clearStill, delay)
             } else {
                 drainScheduled = false
-                return (popped.buffer, nil)
+                return (popped.buffer, popped.clearStill, nil)
             }
         }
     }
@@ -2165,6 +2604,73 @@ private final class PacedDecodedFrameQueue: @unchecked Sendable {
     }
 }
 
+/// Anti-strobe stability gate for idle `StillFrame` overlays inside `VelaViewerVideoPipeline`.
+///
+/// Protects macOS viewers immediately (including against already-deployed `v0.8.7` Windows hosts)
+/// when blinking carets or 1–3 Hz UI animations repeatedly interrupt idle stills: once `>= 2`
+/// idle stills are dismissed by live motion within `< 1.0s`, suppresses further idle stills for a
+/// rolling `3.0s` cooldown refreshed by incoming motion frames while NEVER gating lock-screen /
+/// Winlogon / RFB preview stills (`gopId == 0` or `lockScreenStillGopId`).
+internal struct StillOverlayStabilityGate: Sendable {
+    static let rapidDismissWindowSec: CFAbsoluteTime = 1.0
+    static let survivalResetWindowSec: CFAbsoluteTime = 2.0
+    static let suppressionCooldownSec: CFAbsoluteTime = 3.0
+    static let rapidDismissTriggerCount: Int = 2
+
+    private(set) var lastIdleStillPresentedAt: CFAbsoluteTime?
+    private(set) var rapidDismissCount: Int = 0
+    private(set) var suppressIdleStillsUntil: CFAbsoluteTime = 0
+
+    static func isLockScreenOrPreviewStill(gopId: UInt32) -> Bool {
+        gopId == 0 || gopId == HostSessionController.lockScreenStillGopId
+    }
+
+    func shouldAllowStill(gopId: UInt32, now: CFAbsoluteTime) -> Bool {
+        if Self.isLockScreenOrPreviewStill(gopId: gopId) {
+            return true
+        }
+        return now >= suppressIdleStillsUntil
+    }
+
+    mutating func recordStillPresented(gopId: UInt32, now: CFAbsoluteTime) {
+        guard !Self.isLockScreenOrPreviewStill(gopId: gopId) else {
+            lastIdleStillPresentedAt = nil
+            return
+        }
+        if suppressIdleStillsUntil > 0 && now >= suppressIdleStillsUntil {
+            suppressIdleStillsUntil = 0
+            rapidDismissCount = 0
+        }
+        lastIdleStillPresentedAt = now
+    }
+
+    mutating func recordLiveVideoFrame(dismissedActiveIdleStill: Bool, now: CFAbsoluteTime) {
+        if dismissedActiveIdleStill, let presentedAt = lastIdleStillPresentedAt {
+            lastIdleStillPresentedAt = nil
+            let lifetime = now - presentedAt
+            if lifetime < Self.rapidDismissWindowSec {
+                rapidDismissCount += 1
+                if rapidDismissCount >= Self.rapidDismissTriggerCount {
+                    suppressIdleStillsUntil = max(
+                        suppressIdleStillsUntil,
+                        now + Self.suppressionCooldownSec
+                    )
+                }
+            } else if lifetime >= Self.survivalResetWindowSec {
+                rapidDismissCount = 0
+            }
+        } else if now < suppressIdleStillsUntil {
+            suppressIdleStillsUntil = now + Self.suppressionCooldownSec
+        }
+    }
+
+    mutating func reset() {
+        lastIdleStillPresentedAt = nil
+        rapidDismissCount = 0
+        suppressIdleStillsUntil = 0
+    }
+}
+
 /// Zero-copy, strict-FIFO off-MainActor hardware video pipeline powered directly by
 /// `VelaHardwareVideoDecoder` (`VTDecompressionSession`) with monotonic `pipelineGeneration`
 /// fencing across `videoQueue`, `stillQueue`, and MainActor presentation/stats callbacks.
@@ -2172,6 +2678,7 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
     private static let maxInFlightBeforeDisposableDrop: Int = 4
     private static let keyframeRequestCooldownSec: CFAbsoluteTime = 0.28
     private static let statsEmitIntervalSec: CFAbsoluteTime = 0.50
+    private static let srgbColorSpace: CGColorSpace? = CGColorSpace(name: CGColorSpace.sRGB)
 
     private let videoQueue = DispatchQueue(label: "app.vela.viewer.video", qos: .userInteractive)
     private let stillQueue = DispatchQueue(label: "app.vela.viewer.still", qos: .utility)
@@ -2180,6 +2687,8 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         var latestGopId: UInt32 = 0
         var latestFrameId: UInt32 = 0
         var stillOverlayActive: Bool = false
+        var activeStillIsLockOrPreview: Bool = false
+        var stabilityGate = StillOverlayStabilityGate()
     }
 
     private let decoder = VelaHardwareVideoDecoder()
@@ -2205,6 +2714,9 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
     public var onStats: (@MainActor @Sendable (VelaViewerVideoStats) -> Void)?
     public var onRequestKeyframe: (@MainActor @Sendable () -> Void)?
     public var onPresentSdrPixelBuffer: (@MainActor @Sendable (CVPixelBuffer?) -> Void)?
+    /// Atomic combined callback invoked when a live SDR frame supersedes an active still overlay
+    /// (or on full clear) so both layers commit inside one MainActor `CATransaction` with zero flash.
+    public var onPresentSdrPixelBufferAndClearStill: (@MainActor @Sendable (CVPixelBuffer?) -> Void)?
     public var onHdrModeChanged: (@MainActor @Sendable (Bool) -> Void)?
     public var onStillImageReady: (@MainActor @Sendable (CGImage?) -> Void)?
 
@@ -2248,22 +2760,34 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
             }
             return nextGen
         }
-        let hadStillOverlay: Bool = stillSyncLock.withLock { state in
-            let wasActive = state.stillOverlayActive
-            state = StillSyncState()
-            return wasActive
+        stillSyncLock.withLock { state in
+            if removingDisplayedImage {
+                state = StillSyncState()
+            } else {
+                // Preserve last rendered frame (including lock-screen still overlay) across
+                // session-handoff / server-shutdown reconnects while resetting GOP anchor so the
+                // incoming session's stills & keyframes paint cleanly.
+                state.latestGopId = 0
+                state.latestFrameId = 0
+                state.stabilityGate.reset()
+            }
         }
         pacedSdrFrames.clear()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isGenerationCurrent(resetGen) else { return }
             MainActor.assumeIsolated {
                 if removingDisplayedImage {
-                    self.onPresentSdrPixelBuffer?(nil)
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    if let combined = self.onPresentSdrPixelBufferAndClearStill {
+                        combined(nil)
+                    } else {
+                        self.onPresentSdrPixelBuffer?(nil)
+                        self.onStillImageReady?(nil)
+                    }
+                    self.onHdrModeChanged?(false)
+                    CATransaction.commit()
                 }
-                if hadStillOverlay || removingDisplayedImage {
-                    self.onStillImageReady?(nil)
-                }
-                self.onHdrModeChanged?(false)
             }
         }
     }
@@ -2325,40 +2849,89 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         }
     }
 
+    private static func isWideOrHdrColorSpace(_ colorSpace: CGColorSpace) -> Bool {
+        if CGColorSpaceUsesITUR_2100TF(colorSpace) || colorSpace.isWideGamutRGB {
+            return true
+        }
+        guard let name = colorSpace.name else { return false }
+        return name == CGColorSpace.displayP3
+            || name == CGColorSpace.extendedSRGB
+            || name == CGColorSpace.extendedLinearSRGB
+            || name == CGColorSpace.extendedDisplayP3
+            || name == CGColorSpace.displayP3_PQ
+            || name == CGColorSpace.displayP3_HLG
+            || name == CGColorSpace.itur_2100_PQ
+            || name == CGColorSpace.itur_2100_HLG
+            || name == CGColorSpace.itur_2020
+    }
+
+    /// Normalizes untagged / `DeviceRGB` / non-sRGB SDR still images (including PNGs from
+    /// pre-sRGB `v0.8.7` Windows hosts) onto explicit `CGColorSpace.sRGB` while preserving
+    /// wide-gamut (`Display P3`) and HDR (`PQ`/`HLG`/`Rec.2020`) stills untouched.
+    internal static func normalizeSdrStillImageColorSpace(_ image: CGImage) -> CGImage {
+        guard let srgb = srgbColorSpace else { return image }
+        guard let cs = image.colorSpace else {
+            return image.copy(colorSpace: srgb) ?? image
+        }
+        guard cs.model == .rgb else {
+            return image
+        }
+        if cs.name == CGColorSpace.sRGB || isWideOrHdrColorSpace(cs) {
+            return image
+        }
+        return image.copy(colorSpace: srgb) ?? image
+    }
+
     private static func isStillSuperseded(gopId: UInt32, frameId: UInt32, by state: StillSyncState) -> Bool {
-        state.latestGopId > gopId || (state.latestGopId == gopId && state.latestFrameId > frameId)
+        // Lock-screen / pre-logon RFB & Winlogon preview stills (`gopId == 0` or `lockScreenStillGopId`)
+        // are emitted while live video is stopped and must NEVER be suppressed by a prior video GOP.
+        if StillOverlayStabilityGate.isLockScreenOrPreviewStill(gopId: gopId) {
+            return false
+        }
+        return state.latestGopId > gopId || (state.latestGopId == gopId && state.latestFrameId > frameId)
     }
 
     /// Decodes a crisp 4:4:4 idle `StillFrame` off-MainActor and delivers it only if the
-    /// `pipelineGeneration` is still current and no newer live motion frame superseded `(gopId, frameId)`
+    /// `pipelineGeneration` is still current, no newer live motion frame superseded `(gopId, frameId)`,
+    /// and the anti-strobe `StillOverlayStabilityGate` allows idle presentation
     /// (re-verified atomically inside MainActor so `stillQueue` vs `videoQueue` can never race).
     public func enqueueStillFrame(_ still: VelaDecodedStillFrame) {
         guard !still.payload.isEmpty else { return }
         let capturedGen = currentPipelineGeneration
         stillQueue.async { [weak self] in
             guard let self, self.isGenerationCurrent(capturedGen) else { return }
-            let preState = self.stillSyncLock.withLock { $0 }
-            if Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: preState) {
-                return
+            let preNow = CFAbsoluteTimeGetCurrent()
+            let preAllowed = self.stillSyncLock.withLock { state -> Bool in
+                !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state)
+                    && state.stabilityGate.shouldAllowStill(gopId: still.gopId, now: preNow)
             }
+            guard preAllowed else { return }
             guard let source = CGImageSourceCreateWithData(still.payload as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+                  let rawImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
             else { return }
+            let image = Self.normalizeSdrStillImageColorSpace(rawImage)
             guard self.isGenerationCurrent(capturedGen) else { return }
-            let postState = self.stillSyncLock.withLock { $0 }
-            if Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: postState) {
-                return
+            let postNow = CFAbsoluteTimeGetCurrent()
+            let postAllowed = self.stillSyncLock.withLock { state -> Bool in
+                !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state)
+                    && state.stabilityGate.shouldAllowStill(gopId: still.gopId, now: postNow)
             }
+            guard postAllowed else { return }
             if let hook = self.testHookLock.withLock({ $0 }) {
                 hook()
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isGenerationCurrent(capturedGen) else { return }
+                let presentNow = CFAbsoluteTimeGetCurrent()
                 let shouldPresent: Bool = self.stillSyncLock.withLock { state in
-                    guard !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state) else {
+                    guard !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state),
+                          state.stabilityGate.shouldAllowStill(gopId: still.gopId, now: presentNow) else {
                         return false
                     }
                     state.stillOverlayActive = true
+                    state.activeStillIsLockOrPreview =
+                        StillOverlayStabilityGate.isLockScreenOrPreviewStill(gopId: still.gopId)
+                    state.stabilityGate.recordStillPresented(gopId: still.gopId, now: presentNow)
                     return true
                 }
                 guard shouldPresent else { return }
@@ -2391,13 +2964,27 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         let runDrain: @Sendable () -> Void = { [weak self] in
             guard let self, self.isGenerationCurrent(generation) else { return }
             let nowNs = Int64(DispatchTime.now().uptimeNanoseconds)
-            let (buffer, nextDelay) = self.pacedSdrFrames.popDueAndNextDelay(
+            let (buffer, clearStillFlag, nextDelay) = self.pacedSdrFrames.popDueAndNextDelay(
                 expectedGeneration: generation,
                 nowNs: nowNs
             )
             if let buffer {
                 MainActor.assumeIsolated {
-                    self.onPresentSdrPixelBuffer?(buffer)
+                    let clearStill = clearStillFlag
+                        && self.stillSyncLock.withLock { !$0.stillOverlayActive }
+                    if clearStill, let combined = self.onPresentSdrPixelBufferAndClearStill {
+                        combined(buffer)
+                    } else if clearStill {
+                        // Commit SDR buffer presentation and still-overlay dismissal inside
+                        // ONE MainActor CATransaction (zero 1-frame stale flash).
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        self.onPresentSdrPixelBuffer?(buffer)
+                        self.onStillImageReady?(nil)
+                        CATransaction.commit()
+                    } else {
+                        self.onPresentSdrPixelBuffer?(buffer)
+                    }
                 }
             }
             if let nextDelay, self.isGenerationCurrent(generation) {
@@ -2445,8 +3032,37 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
             return
 
         case let .decoded(pixelBuffer, isTenBit):
+            // Update GOP/frame anchor and determine whether an active still overlay must be
+            // cleared atomically with this live frame (zero 120Hz churn when no still is active).
+            guard isGenerationCurrent(generation) else { return }
+            let dismissNow = CFAbsoluteTimeGetCurrent()
+            let shouldClearStill: Bool = stillSyncLock.withLock { state in
+                state.latestGopId = header.gopId
+                state.latestFrameId = header.frameId
+                let wasActive = state.stillOverlayActive
+                let dismissedIdleStill = wasActive && !state.activeStillIsLockOrPreview
+                if wasActive {
+                    state.stillOverlayActive = false
+                    state.activeStillIsLockOrPreview = false
+                }
+                state.stabilityGate.recordLiveVideoFrame(
+                    dismissedActiveIdleStill: dismissedIdleStill,
+                    now: dismissNow
+                )
+                return wasActive
+            }
+
             if isTenBit {
                 presentUncompressedHdrLocked(pixelBuffer, generation: generation)
+                if shouldClearStill {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.isGenerationCurrent(generation) else { return }
+                        guard self.stillSyncLock.withLock({ !$0.stillOverlayActive }) else { return }
+                        MainActor.assumeIsolated {
+                            self.onStillImageReady?(nil)
+                        }
+                    }
+                }
             } else {
                 if lastEmittedTenBit {
                     DispatchQueue.main.async { [weak self] in
@@ -2467,32 +3083,12 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
                     renderTargetNs: renderTargetNs,
                     nowNs: nowNs,
                     generation: generation,
+                    clearStill: shouldClearStill,
                     pacer: playoutPacer
                 ) {
                     schedulePacedSdrDrain(afterDelayNs: delayNs, generation: generation)
                 }
             }
-
-            // Clear any idle lossless still overlay as soon as live motion resumes, skipping
-            // MainActor dispatches completely when no still overlay is active (zero 120Hz churn).
-            guard isGenerationCurrent(generation) else { return }
-            let shouldClearStill: Bool = stillSyncLock.withLock { state in
-                state.latestGopId = header.gopId
-                state.latestFrameId = header.frameId
-                guard state.stillOverlayActive else { return false }
-                state.stillOverlayActive = false
-                return true
-            }
-            if shouldClearStill {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.isGenerationCurrent(generation) else { return }
-                    guard self.stillSyncLock.withLock({ !$0.stillOverlayActive }) else { return }
-                    MainActor.assumeIsolated {
-                        self.onStillImageReady?(nil)
-                    }
-                }
-            }
-
             // Publish real decoded FPS + geometry at <= 2 Hz.
             windowFrameCount += 1
             let now = CFAbsoluteTimeGetCurrent()

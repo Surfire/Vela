@@ -5,6 +5,257 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.7] - 2026-12-27
+
+> **Vela v0.8.7 正式版（build 58）：第一性原理全链路超低延迟音视频与游戏串流大版本（`ext_v3`/`ext_v4` 协议升级：双端 10ms `RestrictedLowDelay` Opus + `0x19` 冗余音频与 5G AAudio 自适应抗抖动/受控 Opus PLC、华为/荣耀与老版 Android AAudio 静默坑与直连卡静音根治、虚拟手柄 `0x15 + 0x05` 双通道零 HOL 边沿 + Android 零重组绘制与非缓冲触控 + Windows ViGEmBus 独立非阻塞工作线程、公网突发丢包保护 + Global IPv6 直连 + 蜂窝高帧率稳态 + 全屏游戏切出防错位、手机 `NATIVE` 原生 1:1 点对点显示与 12 项免 ADB 端侧媒体遥测）**
+
+### 核心更新（简体中文）
+
+- **端到端超低延迟音频与 5G 抗抖动闭环（#126 / #130 / #131）**
+  - **10ms 纯 Rust Opus + `0x19` 冗余音频与受控 PLC**：Windows 与 macOS 统一切换纯 Rust `rusty-opus`（`RestrictedLowDelay`、`10ms` 帧长、深度 3 丢旧发送环），对 `ext_v3+` 对端启用 `0x19` 冗余音频数据报（覆盖单包与 `2..=64` 突发丢包的前帧恢复），剩余 `1–3` 帧缺口由已 `primed` 连续流的原生 Opus PLC 平滑补帧。
+  - **Android AAudio 原子自适应水位与全机型兼容**：将 `preroll / trim / max` 水位打包进单一 `AtomicU64` 供实时回调无锁读取，局域网保持 `8 / 14 / 26 ms` 零税基线，5G 蜂窝抖动时平滑扩充至最高 `36 / 48 / 72 ms` 并免疫 WASAPI 静音停顿与 20ms 自裁剪；新增 `shouldAllowExclusiveAaudio` + `nativeOpenEx` 为华为/荣耀及 `Android < 12` 跳过 MMAP `EXCLUSIVE` 静默坑改走低延迟 `SHARED`（`USAGE_MEDIA`）；新增 `prepareDirectAaudioHandle()` 与 Rust `nativeBindDirectAaudioSink` 解静音兜底，彻底根治重连/切后台/开关静音后直连 AAudio 永久静音。
+- **虚拟手柄全链路低延迟重构（`ext_v4` · #130）**
+  - **双通道零 HOL 按键/扳机边沿**：`ProtocolExtensionCapabilities` 升至 `v4`，按键按下/抬起、扳机与摇杆归零先以 `0x15` 不可靠数据报零队头阻塞即时投递并辅以 `0x05` 可靠流兜底，接收端采用无回绕 `u64` 代际状态机去重（防吞极速轻点且防旧流覆盖新摇杆），稳态摇杆不再溢出污染 `0x05`。
+  - **全栈消除输入滞后**：Rust `FastInputSender` 就地合并同槽位稳态摇杆；Android 虚拟手柄激活时启用 `requestUnbufferedDispatch` 非缓冲触控分发、先发帧再触发状态更新与触感、高频摇杆下沉至 `Canvas` Draw 阶段实现零根布局重组；Windows `VigemGamepadBackend` 增加 Xbox 360 / DS4 量化报告去重并将阻塞型 `GetOverlappedResult` 驱动调用卸载至独立 OS 工作线程。
+- **公网 / 5G 蜂窝高帧率稳态与游戏画质重构（#126 / #128 / #129）**
+  - **网络层全面加固**：`AdaptiveVideoRouter` 引入 `lan_proven` 锁态终结局域网 `stream <-> rtc` 横跳；`DelayBoundState` 补齐浅队列灾难突发丢包保护同时保留 `<=3%` 随机丢包免疫；`GccController` 与 `FramePacer` 消除零丢包蜂窝抖动单拍腰斩锯齿与 `800 kbps` 死锁；Windows/macOS 采集反压按帧率自适应并保底 `>=15 fps`；WAN / `<15 Mbps` 自动抑制未限速 4K 空闲静帧爆灌；全端打通 Windows/macOS 公网 Global IPv6 `HostDirectEndpoints` 直连。
+  - **高帧超清与体验细节**：Windows 启用会话级 `timeBeginPeriod(1)`、MFT `QualityVsSpeed=58` 及 4K 低带宽自动 GPU 下采样；Android 修复 NDK 硬解 `0ms` 低延迟直出 Split-Brain、新增 1:1 点对点 `NATIVE` 显示档位、限制 `SetOrientation` 仅在前台且持有焦点时同步以杜绝切出竖屏应用导致全屏游戏错位；新增 12 项 `ClientMediaTelemetry` 端侧遥测与 Windows `config.json` UTF-8 BOM 兼容及 Session-0 静默升级闭环。
+
+### Highlights (English)
+
+- **End-to-End Ultra-Low-Latency Audio & 5G Anti-Jitter (#126, #130, #131)**: Unified 10ms `RestrictedLowDelay` pure-Rust Opus + `0x19` redundant audio datagrams (with burst `prev_opus` recovery and guarded Opus PLC), tear-free `AtomicU64` adaptive AAudio watermarks (`8/14/26ms` zero-tax LAN expanding up to `36/48/72ms` on 5G jitter while immune to WASAPI silence pauses and 20ms self-trimming), Huawei/Honor & pre-Android 12 `SHARED`/`USAGE_MEDIA` quirk bypass via `nativeOpenEx`, and permanent fix for direct-bound AAudio staying muted after `pauseAndFlush()` / `resetStream()` / mute toggles.
+- **Full-Stack Virtual Gamepad Latency Optimization (`ext_v4`, #130)**: Dual-path speculative `0x15` + reliable `0x05` gamepad edge delivery with unwrapped `u64` generation deduplication, eager FFI analog coalescing, Android `requestUnbufferedDispatch` + send-before-haptics + draw-phase-only zero-recompose stick rendering, and Windows `ViGEmBus` quantized report deduplication on a dedicated non-Tokio OS worker thread.
+- **WAN / Cellular High-FPS Stability, Global IPv6 & Visual Quality (#126, #128, #129)**: `lan_proven` router latch, `DelayBoundState` burst-loss hardening, app-limited cellular GCC & live-loss `FramePacer` stability, FPS-adaptive capture backpressure (`>=15 fps` floor), WAN unpaced 4K `StillFrame` suppression, cross-platform Global IPv6 `HostDirectEndpoints` direct bypass, Android Rust NDK `0ms` interactive playout, `NATIVE` 1:1 display preset, foreground/focus-gated `SetOrientation` preventing fullscreen game displacement, and 12-field `ClientMediaTelemetry`.
+
+---
+
+## [0.8.7-rc.5] - 2026-12-26
+
+> **Vela v0.8.7-rc.5 候选版（build 57）：修复华为平板 / 安卓端直连 AAudio 无声问题（华为/荣耀及 Android <12 跳过 MMAP `EXCLUSIVE` 静默硬件坑改走低延迟 `SHARED` `USAGE_MEDIA`，修复断线重连/切后台/开关静音后直连 Rust AAudio 永久卡静音的缺陷与异步 flush 竞态）**
+
+### 核心更新（简体中文）
+
+- **华为 / 荣耀与老版 Android AAudio 静默输出修复**
+  - 新增设备策略 `shouldAllowExclusiveAaudio` + JNI `nativeOpenEx`：对 `HUAWEI` / `HONOR`（鸿蒙/EMUI Histen 多扬声器链路在 MMAP `EXCLUSIVE` 模式下可静默无声）以及 `Android < 12 (API < 31)` 设备跳过 `AAUDIO_SHARING_MODE_EXCLUSIVE`，直接以 `AAUDIO_SHARING_MODE_SHARED` + `LOW_LATENCY`（`AAUDIO_USAGE_MEDIA`）打开 AudioFlinger FAST 低延迟通路；现代非华为 Android 12+ 机型继续保留 `EXCLUSIVE`。
+- **直连 Rust AAudio 重连/静音后永久卡静音修复**
+  - 修复 `pauseAndFlush()` 将 Rust `AaudioSharedState.muted` 置为 `true` 后，重连/切后台恢复/取消静音时 `syncDirectAaudioSinkBinding()` 直接绑定句柄绕过 Kotlin `ensurePlaying()` 导致整段会话静音的问题；新增 `VelaAudioPlayer.prepareDirectAaudioHandle()` 同步消费待处理 flush 并显式解静音，同时在 `setMuted(false)`、`handlePendingPauseAndFlushLocked()` 与 Rust `nativeBindDirectAaudioSink()` 三层兜底，彻底消除静音锁死与异步 worker 竞态。
+
+### Highlights (English)
+
+- **Fix Android / Huawei Tablet Silent AAudio Playback**: Added `shouldAllowExclusiveAaudio` + `nativeOpenEx` to skip `AAUDIO_SHARING_MODE_EXCLUSIVE` (known silent MMAP quirk on Huawei/Honor Histen DSP and Android < 12 / API < 31) and open low-latency `SHARED` (`USAGE_MEDIA`) directly while keeping `EXCLUSIVE` on modern Android 12+ non-Huawei devices; fixed direct Rust AAudio bind staying permanently muted after `pauseAndFlush()` / `resetStream()` / mute toggles via `VelaAudioPlayer.prepareDirectAaudioHandle()`, `setMuted(false)` unmute sync, worker flush guard, and Rust `nativeBindDirectAaudioSink` defense-in-depth `set_muted(false)`.
+
+---
+
+## [0.8.7-rc.4] - 2026-12-26
+
+> **Vela v0.8.7-rc.4 候选版（build 56）：5G 蜂窝音频抗抖动与虚拟手柄端到端低延迟优化（Android AAudio 自适应抗抖动水位 + 受控 Opus PLC + `0x19` 突发丢包前帧恢复消除 5G 音频卡顿/断续；协议 `ext_v4` 虚拟手柄边沿 `0x15 + 0x05` 双通道零队头阻塞、FFI 摇杆实时合并、Android 零根重组绘制与非缓冲触控分发、Windows ViGEmBus 独立非阻塞工作线程与量化去重）**
+
+### 核心更新（简体中文）
+
+- **5G 蜂窝音频抗抖动与连贯性优化**
+  - **AAudio 原子打包自适应水位（LAN 零延迟开销）**：将 `preroll / trim / max` 水位打包进单一 `AtomicU64` 由回调无锁一次性读取；局域网继续保持 `8 / 14 / 26 ms` 极速基线，仅在连续音频流实测出现 RFC 3550 传输抖动或连续欠载时自动平滑扩充至最高 `36 / 48 / 72 ms` 并于稳定后缓慢回落，同时彻底免疫 WASAPI 静音停顿误判，并修复 `20 ms` 音频流的自裁剪陷阱。
+  - **突发丢包恢复与受控 Opus PLC**：`0x19` 冗余音频数据报在 `gap ∈ [2, 64]` 连续丢包时仍恢复 `prev_opus`（`seq - 1`），剩余未恢复的 `1–3` 帧在已 primed 且缓冲未超限时自动由原生 Opus PLC 补帧，彻底消除 5G 蜂窝每秒十余次欠载导致的卡顿与杂音。
+- **虚拟手柄全链路端到端延迟压缩**
+  - **协议 `ext_v4` 双通道零 HOL 按键/扳机边沿**：按键按下/抬起、扳机与摇杆归零在协商 `ext_v4` 后先以 `0x15` 不可靠数据报零队头阻塞投递、同时保留 `0x05` 可靠流兜底，接收端采用无回绕 `u64` 代际状态机去重并严格要求 `0x15` 连续步进，既杜绝 5G `0x05` 丢包卡死按键，又保证极速轻点（`Down` 丢包后 `Up` 先到）绝不被吞键，且稳态摇杆在数据报缓冲瞬满时不再溢出污染 `0x05`。
+  - **Android 零延迟触控与零重组渲染**：`SessionActivity.dispatchTouchEvent` 在虚拟手柄激活且非编辑态时对 `ACTION_DOWN` 请求 `requestUnbufferedDispatch`（消除 60Hz VSYNC 触控批处理延迟）；`VirtualGamepadOverlay` 改为先发送原生帧再更新状态/触发触感，并将摇杆高频绘制下沉至 `Canvas` Draw 阶段与叶节点 `derivedStateOf`，拖动摇杆时根布局重组降为 `0`。
+  - **FFI 实时合并与 Windows ViGEmBus 异步化**：`FastInputSender` 对同槽位同按键稳态摇杆帧就地合并（零 FIFO 积压）；Windows `VigemGamepadBackend` 对 Xbox 360 / DualShock 4 量化报告去重，并将阻塞型 `GetOverlappedResult` 驱动调用卸载到独立 OS 工作线程（保留全部按键/归零边沿顺序、合并同槽位稳态摇杆），不再阻塞 Tokio 输入循环。
+
+### Highlights (English)
+
+- **5G Cellular Audio Anti-Jitter & PLC Continuity**: Packed AAudio watermarks into a single tear-free `AtomicU64` with RFC 3550 transit-jitter and continuous-stream-only underrun adaptation (zero-tax `8/14/26ms` LAN baseline expanding up to `36/48/72ms` on 5G jitter while immune to WASAPI silence pauses and 20ms self-trimming), extended `0x19` `prev_opus` recovery to multi-packet burst gaps (`2..=64`), and added guarded Opus PLC (`1..=3` frames) on primed continuous streams.
+- **End-to-End Virtual Gamepad Latency Optimization (`ext_v4`)**: Added dual-path speculative `0x15` + reliable `0x05` gamepad edge delivery gated on `ProtocolExtensionCapabilities.version >= 4` with unwrapped `u64` generation deduplication (zero 4-bit wraparound aliasing, quick-tap preservation, and no steady-analog spillover onto `0x05`), eager in-place FFI analog coalescing, Android `requestUnbufferedDispatch` + send-before-haptics + draw-phase-only stick rendering (zero root recomposition), and Windows `ViGEmBus` quantized report deduplication offloaded to a dedicated non-Tokio OS worker thread.
+
+---
+
+## [0.8.7-rc.3] - 2026-12-26
+
+> **Vela v0.8.7-rc.3 候选版（build 55）：移动蜂窝高帧率稳态与全屏游戏切出防错位修复（消除零丢包蜂窝 RTT 抖动下 GCC `4.7–7.8 Mbps -> 2 Mbps` 单拍腰斩锯齿、解除突发丢包恢复后旧 EWMA 对 `FramePacer` 的 `800 kbps` 死锁并加速 FEC 回落、Windows/macOS 采集反压阈值按帧率自适应并保底 `>=15 fps`、修复 Android 切出至竖屏应用在后台触发 `SetOrientation(Portrait)` 导致 Windows 虚拟屏全屏游戏窗口错位的问题）**
+
+### 核心更新（简体中文）
+
+- **移动网络 / 蜂窝热点高帧率稳态修复（#129）**
+  - **消除零丢包 `60 ↔ 30fps` 码率锯齿**：`GccController` 在 `loss <= 0.5%`、延迟平稳且无持续排队时对低发包率（`< 45%` 目标码率）应用受限流免疫单拍 `1.5×acked` 斩杀，并在 `<= 8 Mbps` 低码率段允许单帧排空（`<= 25ms`）下正常爬坡恢复。
+  - **解除突发丢包后 Pacer `800 kbps` 锁死**：`RtcSenderEngine::sync_pacer_rate_with_acked` 改由实时反馈丢包率（`recent_feedback_loss_rate`）控制 `pacer_drain_cap`，`0%` 丢包立即解除限速；`observed_loss_rate > 2.2%` 时衰减系数提升至 `0.35`，避免短暂切站丢包后持续粘着 `19% FEC`。
+  - **Win / Mac 采集反压按帧率自适应**：`30fps` 低码率段将 Pacer 反压跳过阈值从固定 `38ms` 自适应放宽至 `75ms`（不误杀 2 Mbps 单帧正常排空），并将最长跳过间隔由 `120ms`（`8.3 fps`）收紧至 `67ms`（保底 `>= 15 fps`）。
+- **Android 虚拟屏全屏游戏切出防错位（#129）**
+  - `SessionActivity` 仅在前台且持有窗口焦点（`OrientationLayoutReconciler.canSyncHostGeometry`）时同步 `SetOrientation`，切后台/失焦立刻取消待发重算，恢复焦点后采用 `250ms` 稳定防抖，彻底杜绝切去竖屏应用时后台翻转 Windows 虚拟屏（`2600×1200 -> 1200×2600 -> 2600×1200`）导致的 GTA 等全屏游戏画面错位。
+
+### Highlights (English)
+
+- **Cellular High-FPS Stability & Fullscreen Virtual-Display App-Switch Guard (#129)**: Prevented zero-loss cellular RTT jitter from guillotining app-limited GCC targets (`4.7–7.8 Mbps -> 2 Mbps`), switched `FramePacer`'s `pacer_drain_cap` to live receiver feedback loss so 0%-loss recovery immediately lifts the 800 kbps cap while decaying burst-spiked FEC EWMA faster, made Windows & macOS capture ingress backpressure thresholds FPS-adaptive (`38ms @ 60fps`, `75ms @ 30fps`, `67ms` max skip / `>= 15 fps` floor), and gated Android `SetOrientation` strictly on foreground + window focus with a 250ms resume-settle window so switching to portrait apps never flips Windows virtual displays underneath fullscreen games.
+
+---
+
+## [0.8.7-rc.2] - 2026-12-26
+
+> **Vela v0.8.7-rc.2 候选版（build 54）：网络层与公网直连彻底加固（修复 `DelayBoundedBbr` 在 Tailscale/DERP 浅队列突发丢包下被 `1 MiB` 窗口锁死的问题、在 WAN/`<15 Mbps` 路径关闭未限速 4K 静帧爆灌、全端打通 Windows/macOS 公网 Global IPv6 直连 `HostDirectEndpoints` 绕过 VPN 双重封装与裸 IPv6 括号解析、修复 Windows `config.json` UTF-8 BOM 兼容、GUI 测试版通道直通 Session-0 服务静默升级及旧版用户态托盘自动切换）**
+
+### 核心更新（简体中文）
+
+- **公网 QUIC 突发丢包防护与 WAN 静帧防爆灌（#128）**
+  - **拥塞窗口突发丢包保护**：`DelayBoundState` 对连续突发丢包（如浅队列 `lost=283/328, cong=28`）新增累计统计与灾难级 `rtc_cwnd_floor` 退避覆盖（按 `0.70×` 收紧并采用温和拥塞避免恢复），同时保持 `<=3%` 蜂窝随机丢包零降速。
+  - **WAN / 低码率禁用自动 4K 静帧爆灌**：Windows 采集端在 `wan=true` 或 `<15 Mbps` 路径自动抑制 250ms 空闲 4K `0x04` 静帧叠加（保留锁屏/UAC 静帧与 LAN 高带宽清晰静帧），彻底消除公网 300–400KB 无节拍 UDP 突发导致的 `0.1–0.4 fps` 卡死。
+- **跨端公网 Global IPv6 直连闭环（#128）**
+  - **Windows Host 广播公网 IPv6**：新增 Win32 `GetAdaptersAddresses(AF_INET6)` 探测（自动过滤隧道/代理/虚拟网卡与回环/链路本地/ULA），向对端推送 `ControlMessage::HostDirectEndpoints`。
+  - **macOS / Windows Viewer 与域解析统一修复**：支持解码持久化 `HostDirectEndpoints` 与 QR `"ipv6"` 字段并纳入并行拨号竞速；统一按 `[ipv6]:port` 格式化并修正裸 IPv6 冒号拆分及 Tailscale IPv6 (`fd7a:115c:a1e0::`) 分类。
+- **Windows 配置与无感升级体验闭环（#128）**
+  - `config.json` 读取自动剥离 UTF-8 BOM（兼容 PowerShell 5.1 写入）；新增零数据 ACL 事件 `Global\VelaServiceTriggerPrereleaseUpdate` 使 GUI 测试版通道一键直通 Session-0 静默升级；旧版 `%LOCALAPPDATA%\Programs\Vela` 用户态托盘检测到更新版 `Program Files` 服务时自动拉起新版并退出。
+
+### Highlights (English)
+
+- **WAN Burst-Loss Hardening, Global IPv6 Direct Bypass & Windows Updater Hygiene (#128)**: Added incremental catastrophic burst-loss protection with congestion-avoidance recovery to `DelayBoundState` (preserving 3% cellular random-loss immunity), suppressed unpaced automatic 4K idle `StillFrame` bursts on WAN/`<15 Mbps` links, wired Global IPv6 discovery & `HostDirectEndpoints` across Windows Host and macOS/Windows Viewers with proper `[ipv6]:port` formatting and Tailscale IPv6 classification, stripped UTF-8 BOMs in Windows config parsing, added `Global\VelaServiceTriggerPrereleaseUpdate` for GUI prerelease silent updates, and added automatic stale per-user tray handoff to the upgraded `Program Files` companion binary.
+
+---
+
+## [0.8.7-rc.1] - 2026-12-26
+
+> **Vela v0.8.7-rc.1 候选版（build 53）：第一性原理全链路低延迟音频/控制与游戏画质重构（`ext_v3` 10ms `RestrictedLowDelay` Opus + `0x19` 冗余音频 Datagram、Android Rust 直喂 `AAUDIO_USAGE_GAME` 单层环、修复 Rust NDK 硬解 `0ms` 低延迟直出 Split-Brain 与天玑/三星/麒麟扩展键、根治 LAN `stream <-> rtc` 横跳与 Windows `15.625ms` 定时器截断、新增手机 `NATIVE` 原生 1:1 点对点超清档位与 Windows 4K 低带宽自动 GPU 下采样、新增免 ADB 12 项端侧媒体遥测回传）**
+
+### 核心更新（简体中文）
+
+- **游戏画质与高码率稳态重构（#126）**
+  - **终结局域网无故横跳与零丢包断崖掉码率**：`AdaptiveVideoRouter` 引入 `lan_proven` 锁态消除 `6–9ms` Wi-Fi 单包抖动误切 `VelaRtc`；`GccController` 新增 `max(600ms, 2×RTT)` 突发预热窗口保护零丢包起播与 `Overusing` 平滑退避，退出 `VelaRtc` 彻底清空滑窗且禁止静止低流量污染 `StreamPerFrame` 120s 上限与空闲 `ewma_rtt_ms` 膨胀。
+  - **解除 Windows Tailscale 令牌截断并升级编码画质**：Windows 新增会话级 RAII `timeBeginPeriod(1)` 消除 `15.625ms` 唤醒丢令牌；`FramePacer` 保留 `2×1080 B` 弱网下限并将上限放宽至 `16×1080 B`（`max_batch=16`）；Windows MFT 硬编提升 `QualityVsSpeed` 至 `58`、放宽 `>=10 Mbps` VBV 裕度至 `1.35×`、修正升/降码率更新顺序，并新增与 `EncodeResolutionLadder` 协同冷却的 4K 低带宽自动 GPU 下采样保护。
+  - **手机 `NATIVE` 原生 1:1 点对点显示档位**：Android 新增 2px 偶数对齐的 `DisplayZoomPreset.NATIVE`（如 `2800×1260` 精确对齐 Windows `MttVdd` 与 macOS `CGVirtualDisplay` 1:1 像素，横屏/游戏模式自动启用，竖屏保留清晰默认字号）。
+- **控制跟手度与输入零阻塞（#126）**
+  - **修复 Android NDK 硬解 `0ms` 直出 Split-Brain**：将超低延迟开关、交互活跃期感知（`FeederQueue=2` + `0ms` 立即送显）及联发科天玑/三星/麒麟低延迟扩展键直接下沉至 Rust `NdkVideoDecoder`。
+  - **零 HOL 相对鼠标与 `ext_v3` 点击/按键快车道**：在 Rust `FastInputSender` 单点维护累计 `0x02`（走 `0x15` Datagram）与 `>32768` 可靠 `0x05` 归零，修复 `diff==1` 长时 `f32` 准星漂移；`ext_v3` 下点击与按键走持久 `0x05` 专用流并与 `SessionInputState` 保持 IME 焦点、自动跟随、权限分级与锁屏回车防重 1:1 一致；macOS `.key` 迁入 `inputFastQueue`。
+- **端到端极速音频与免 ADB 遥测闭环（#126）**
+  - **双端统一 `rusty-opus` `RestrictedLowDelay` + `10ms` `0x19` 冗余 Datagram**：macOS 经 `vela-ffi` 直接以纯 Rust `rusty-opus` 替代滞留 20–26.5ms 首块的 `AudioToolbox`；Windows 全路径统一 Opus + `10ms` WASAPI 直出；双端改深度 `3` 丢旧发送环，对 `ext_v3` 对端启用 `0x19` 单包冗余音频 Datagram（旧版 `v0.8.6` 自动回退 `20ms` `0x03`）。
+  - **Android 前台槽位 Rust 直喂 `AAudio`**：切换 `AAUDIO_USAGE_GAME (14)` + 水位 `8/14/26ms` + 真正 `nativeFlush`，前台活跃非 TTS 槽位零 JNI 折返直通单层环，遇蓝牙/USB 断连（`-1`/`-2`）自动解绑回退重建。
+  - **`ext_v3` 端侧媒体遥测与日志降噪**：`ProtocolExtensionCapabilities` 升至 `v3`，每 5s 回传 12 项 `ClientMediaTelemetry`（NDK/AAudio/Datagram 实时指标）落盘主机日志；`iroh` 非 QUIC 杂散 UDP Initial AEAD 失败按 IP 聚合降为 `debug!`。
+
+### Highlights (English)
+
+- **First-Principles Low-Latency Audio, Control & Game Visual Quality (#126)**: Added `ext_v3` (`ProtocolExtensionCapabilities.version = 3`, 100% backward-compatible with `v0.8.6` `v2` peers) with 12-field `ClientMediaTelemetry`, `10ms` `RestrictedLowDelay` Opus + `0x19` redundant audio datagrams, `FastInputOp` `PointerButton`/`Key` on persistent `0x05`, `lan_proven` router latch & GCC burst warmup, Windows session-scoped `timeBeginPeriod(1)` + `16x1080` max pacer burst + `QualityVsSpeed=58` + 4K low-bitrate auto-downscale, Android Rust NDK `0ms` interactive playout + direct foreground `AAUDIO_USAGE_GAME` sink + even-aligned `NATIVE` 1:1 phone display profile, macOS pure-Rust Opus PCM capture & fast-queue keyboard routing, and per-IP `iroh` stray-UDP noise downgrade.
+
+---
+
+## [0.8.6] - 2026-12-25
+
+> **Vela v0.8.6（build 52）：端到端超低延迟音频与 GTA 游戏模式（纯 Rust Opus 同步解码直通 AAudio、`12–35ms` 单点抖动缓冲与主动追帧、Windows 20ms 事件驱动 WASAPI 环回、手柄活动自动触发 0ms 播放节拍直通与 GCC 零丢包快速恢复 60fps）· macOS 远程锁屏解锁与黑屏幕帘彻底根治（修复 `SCStream 1003` 自动唤醒与虚拟屏回退、本地硬件键盘/触控板即刻解除 `screensharingd` 幕帘、移除 `universalAccessAuthWarn` 误判“UAC 安全输入模式”常驻、尊重 `-3817` 手动停止共享并完善唤醒切屏热刷新）**
+
+### 核心更新（简体中文）
+
+- **超低延迟音频管线与游戏模式（#121）**
+  - **音频端到端延迟大幅压缩**：`core/vela-ffi` 在 `AaudioPcmSink` 内置纯 Rust `rusty-opus` 同步解码（含原生 Opus PLC）并通过 `nativeAaudioWriteOpus` JNI 直通，消除 Android `MediaCodec` 异步 IPC 与双层环形缓冲叠加；AAudio 水位收紧至 `12ms / 45ms / 20ms`（HAL `burst × 2`）；桌面音频 `AudioJitterBuffer` 收紧至 `12–35ms` 单点控制并增加头部主动追帧（24kHz Live TTS 免受影响）。
+  - **Windows 20ms 事件驱动 WASAPI 音频**：`windows/src/audio.rs` 启用 `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` + `20ms` 缓冲与 `RestrictedLowDelay` Opus 编码（不支持事件驱动的设备平滑回退 20ms 轮询）。
+  - **游戏模式与传输层去堆积**：`core/vela-transport` 引入 `BoundedAudioRxQueue`（稳态 8 包 / 突发 12 包，满时丢旧保新）并加快零丢包 RTT 抖动后 `30 -> 60fps` 恢复；Android 检测到手柄输入自动开启 `ultraLowLatencyMode`（`AdaptivePlayoutPacer` 0ms 直通 + `BoundedVideoFrameQueue(maxFrames=2)`），常态播放节拍上限同步收紧至 `32/45ms`。
+- **Windows 横竖屏切换鼠标指针几何同步修复**
+  - 修复 Windows `SetOrientation` 与 `DisplayTargetControl` 切换虚拟屏方向（如竖屏 `1200×2600` 切横屏 `2600×1200`）时未同步刷新并推送 `DisplayGeometryV2` 与 `HostDisplaysUpdate` 的问题，并在 Android `DisplayChanged` 方向翻转时主动失效旧方向逻辑尺寸缓存，彻底消除横屏左右 2.1× 过快、上下 0.46× 迟钝及指针回弹乱跳。
+- **macOS 远程锁屏解锁、`SCStream 1003` 与本地黑屏幕帘根治（#122, #123）**
+  - **修复休眠/代理屏解锁 `CoreGraphicsErrorDomain 1003`**：`wakeDisplayNatively()` 保持 `2.0s` 活跃断言并在解锁入口主动唤醒屏幕；`startCapture()` 与运行期自愈统一覆盖 `.transitioning` 过渡态，第 1 次（`0.25s`）唤醒重解析重试，第 2 次（`+0.50s`，总计 `0.75s < 1.5s` 看门狗）自动回退创建 `CGVirtualDisplay`。
+  - **根治回到 Mac 旁黑屏与切屏列表缺失**：检测到本地物理硬件 HID（`CGEventSource.secondsSinceLastEventType(.hidSystemState, ...) < 1.0s`）或再次锁屏/合盖时，自动释放暂停的 `screensharingd` Loopback RFB 幕帘、唤醒实体屏并刷新 `HostDisplaysUpdate`；`screensDidWake` / `didWake` 同步刷新屏幕列表。
+  - **消除「UAC 安全输入模式」常驻误报与尊重手动停止共享**：从 `securityPromptOwnerNames` 移除普通层（`layer=0`）`universalAccessAuthWarn` 弹窗，并排除 `SCStreamError.userStopped (-3817)` 不再自动重拉采集流。
+
+### Highlights (English)
+
+- **Ultra-Low-Latency Audio & Game Mode (#121)**: Added pure-Rust `rusty-opus` synchronous decode with native PLC directly inside `AaudioPcmSink` (`nativeAaudioWriteOpus` JNI fast-path), tightened AAudio watermarks (`12/45/20ms`, HAL `burst * 2`), tightened desktop `AudioJitterBuffer` to `12–35ms` with active head-trim catch-up, switched Windows WASAPI loopback to 20ms `EVENTCALLBACK` + `RestrictedLowDelay` Opus, added bounded drop-oldest `BoundedAudioRxQueue` + faster zero-loss RTT-spike `30 -> 60fps` GCC recovery, and wired automatic gamepad `ultraLowLatencyMode` (`0ms` playout bypass + `BoundedVideoFrameQueue(maxFrames=2)`).
+- **macOS Post-Unlock `SCStream 1003` Recovery & Local-HID Curtain Release (#122, #123)**: Held `IOPMAssertionDeclareUserActivity` for `2.0s` in `wakeDisplayNatively()`, unified `SCStream` start/runtime self-heal across `.transitioning` with automatic `0.75s` `CGVirtualDisplay` fallback on `CoreGraphicsErrorDomain 1003` / `-3815`, automatically released paused `screensharingd` keep-alive on local physical Mac HID or re-lock so physical displays never stay trapped black, excluded `universalAccessAuthWarn` from `.securePrompt` and `SCStreamError.userStopped (-3817)` from auto-restart, and refreshed `HostDisplaysUpdate` on display/system wake.
+
+---
+
+## [0.8.5] - 2026-12-25
+
+> **Vela v0.8.5 正式版（build 51）：Vela Retina Engine 全面落地（局域网 Happy Eyeballs 150ms 宽限与 Bonjour 实时合并、实测 RTT 路径分级、MacBook 16:10 虚拟屏 200% Retina DPI 离散档位、WAN 首帧直入 Paced VelaRtc 消除 45Mbps 炸包与 GCC 静止 2Mbps 码率死锁、Windows 桌面端 SDR 250ms 4:4:4/高画质 JPEG 零停顿静止锐化与 macOS 单事务防闪清图）· Windows 20× 极速快照（GDI Halftone + WIC JPEG Q82）与 LocalSystem 零 UAC 静默自更新通道修复（RC 自动跟测 + `--trigger-update`）· 完整包含 v0.8.5-rc.1 锁屏/Win+L/UAC/物理屏拉取窗口修复**
+
+### 核心更新（简体中文）
+
+- **Vela Retina Engine：清晰度、DPI 自适应与跨网链路统一重构（#118）**
+  - **实测 RTT 路径仲裁与 LAN 优先**：`core/vela-transport` 新增 150ms `LAN_WINNER_GRACE`（LAN 全败 `<1ms` 早醒）与 `<10ms` 实测 RTT 直连局域网分级（坚守 RFC 9000 `1200B` MTU 下限）；macOS `connectToSavedHost` 按 64 位十六进制指纹安全合并实时 Bonjour 局域网 IP 并由实测 `Pong` RTT 滞回驱动 `isLikelyWanRoute`。
+  - **16:10 Retina 虚拟屏与 200% DPI 1:1 收敛**：修复 macOS 未设置 `preferredDisplayTarget` 时覆盖 Windows 默认 `"virtual"` 虚拟屏的问题；为 MacBook 16:10 屏幕新增离散 HiDPI 虚拟屏档位（`2560×1600@2x`、`2880×1800@2x`、`3200×2000@2x`、`3840×2400@2x`）并按档位量化窗口缩放，消除 `DISP_CHANGE_BADMODE` 黑屏闪烁。
+  - **双态编码与 250ms 零停顿静止锐化**：WAN（`rtt >= 15ms`）首帧直接进入 Paced `VelaRtc` 彻底消除 45Mbps 冷启动炸包；修复 GCC 静止桌面 `idle_cap` 将码率永久锁死在 `2000–2526 kbps / 30fps` 的死锁；重开仅面向桌面端 SDR 的 250ms 静止锐化（LAN 1:1 3840px 无损 PNG、WAN `q=0.92` WIC JPEG，D3D11 `CopyResource + Flush` 与 `D3D11_MAP_FLAG_DO_NOT_WAIT` 两步零停顿回读），macOS 端将首帧视频与清图合并至同一 `CATransaction` 消除闪烁。
+- **Windows 极速快照与零 UAC 静默自更新修复（#117, #119）**
+  - **20× 快照提速**：Windows 按需快照改用 GDI `StretchBlt(HALFTONE)` GPU/内核预缩放 + WIC JPEG Q82 编码，`vela` CLI 默认 JPEG 并支持本地 `zune-jpeg` `--grid` 叠加。
+  - **Windows 服务静默自更新通道根治**：`VelaHostService`（`LocalSystem`）在无 `%ProgramData%\Vela\config.json` 显式锁定时自动为 RC 预发布二进制匹配 `prerelease` 签名源，并新增 `vela-win.exe --trigger-update` 安全唤醒 `Global\VelaServiceTriggerUpdate` 立即静默升级。
+- **完整集成 `v0.8.5-rc.1` 全部锁屏/解锁/UAC/物理屏修复（#84–#115）**
+  - 包含 Windows 锁屏 10 秒重连根治、Win11 `Win+L` `LockApp.exe` 揭幕与亚秒级解锁、Windows UAC 安全桌面直控、以及全端物理屏拉取/归还窗口体验统一。
+
+### Highlights (English)
+
+- **Vela Retina Engine (#118)**: Added 150ms `LAN_WINNER_GRACE` + measured-RTT `<10ms` direct LAN classification (preserving the RFC 9000 `1200B` MTU floor), fingerprint-pinned Bonjour LAN merge on macOS Saved Host reconnects, `preferredDisplayTarget == nil` honoring Windows's default `"virtual"` display, `16:10` MacBook Retina discrete VDD rungs (`2560x1600@2x`..`3840x2400@2x`) with quantized resize, frame-#1 paced `VelaRtc` startup on WAN (`rtt >= 15ms`), GCC idle recovery fix escaping the `2000kbps/30fps` deadlock, and desktop-only SDR 250ms still sharpening (3840px 1:1 LAN PNG / WAN `q=0.92` WIC JPEG, 2-phase non-blocking `CopyResource + Flush` / `D3D11_MAP_FLAG_DO_NOT_WAIT` readback, and atomic macOS `CATransaction` clear).
+- **20x Faster Windows Snapshots & Silent Service Auto-Update Fix (#117, #119)**: Downscaled on-demand Windows snapshots with GDI `StretchBlt(HALFTONE)` + WIC JPEG Q82, defaulted `VelaHostService` RC binaries to the signed `prerelease` feed when no `%ProgramData%\Vela\config.json` pins `stable`, and added `vela-win.exe --trigger-update` to signal `Global\VelaServiceTriggerUpdate`.
+- **Includes All `v0.8.5-rc.1` Lock-Screen, UAC & Physical Display Fixes (#84–#115)**.
+
+---
+
+## [0.8.5-rc.1] - 2026-12-25
+
+> **Vela v0.8.5-rc.1 候选版（build 50）：彻底根治 Windows 锁屏 10 秒重连死循环与 6 FPS 静态 PNG 洪峰（1080p JPEG Q80 + 像素哈希去重 + WAN 背压限速 + `force_refresh`、Android 按连接隔离登录静帧与全通道探活）、Windows 11 `Win+L` `LockApp.exe` 自动唤醒与 Session-0 `SendSAS` 中继、大幅压缩解锁及解锁后首帧恢复耗时、新增 Windows UAC 安全桌面（`SecurePrompt`）实时画面与免中断直接点击控制，并全面打通 Windows / macOS / Android 物理屏「拉取窗口 / 归还窗口」体验**
+
+### 核心更新（简体中文）
+
+- **Windows 锁屏稳定性、Windows 11 `Win+L` 与解锁提速（#108–#112, #115）**
+  - **彻底消除锁屏静态 PNG 洪峰与 10 秒重连循环**：Windows `LockGdiPump` 改为 1080p 封顶 WIC JPEG (Q80，自动回退 PNG) 并引入 FNV-1a 内容哈希去重（静止锁屏仅发 1 帧、闲置退避至 350ms、WAN 单帧 `in_flight` 背压与 `<1ms` Condvar 停止），彻底保护 QUIC Stream 0（`Ping`/`Pong` 与 `UnlockSessionRequest`）；`RequestKeyframe` 与后台恢复自动触发 `force_refresh()` 防止黑屏。
+  - **Windows 11 `Win+L` `LockApp.exe` 锁屏幕布自动唤醒与 Session-0 `SendSAS` 中继**：Session-0 `VelaHostService` 通过 `LocalSystem`+`Admins` 专属事件（`Global\VelaHostSasRequest`）在 Session 0 可靠执行 `SendSAS(FALSE)`；在严格三重核验（`WTS_SESSIONSTATE_LOCK == true` + 输入桌面为 `Default` + 前台进程为 `LockApp.exe`）下发送非凭据唤醒键揭开锁屏幕布切入 `WinSta0\Winlogon`，绝不向 `Default` 注入任何凭据。
+  - **解锁序列与解锁后首帧恢复提速**：`run_winlogon_unlock_sequence_with_readiness` 接入 Win32 `GetGUIThreadInfo` 凭据就绪探测并压缩固定等待（最坏 `955ms + 22ms/字` 降至 `450ms + 8ms/字`，就绪态仅 `100ms`），保留逐操作 `Winlogon` 桌面校验与即时取消；`WM_WTSSESSION_CHANGE` 直接唤醒 `LockStateMonitor`（`40ms` 爆发轮询）消除 0–350ms 盲等。
+  - **Android 登录静帧隔离与探活修复**：按连接隔离 `StillFrameGuard` 并增加 `PendingLockedStillBuffer` 消除 NDK 模式下首帧登录静帧与 `DesktopStateV2` 到达顺序竞态；在 `onSlotStillFrame` / `onSlotCursorUpdate` / `onSlotAudioFrame` 统一刷新 `lastInboundTrafficAtMs`，并打通静默断路与会话交接重拨链路。
+- **Windows UAC 安全桌面（`SecurePrompt`）无缝查看与直接点击控制（#114）**
+  - **服务模式直控 UAC**：Windows `LocalSystem` 服务模式下进入 `DesktopState::SecurePrompt` 时绕过 `FocusArbitrator` 误拦截、以 `100ms` 响应周期与输入即时唤醒推送去重 UAC 画面（保留 `250ms` 精确安全防误触窗与 `WinlogonOnly` 围栏），点击「是(Y)」/「否(N)」或键入快捷键后秒级恢复 4K HEVC 桌面流；普通用户模式如实提示需系统服务运行。
+  - **Android NDK 模式 UAC 渲染与状态保护**：扩展 `shouldAcceptStillOverlay` 与 `StillFrameGuard.onSecureDesktopStillModeEntered()` 支持 4K 桌面切入 1080p UAC 静帧，防止遗留 `ScreenLockState(locked=false)` 覆盖权威 `DesktopStateV2(SECURE_PROMPT)`，顶部展示非遮挡安全桌面提示胶囊且保持解锁栏隐藏。
+- **物理屏「拉取窗口 / 归还窗口」全端一致性修复（#113）**
+  - **Windows Host**：新增 `bring_window_to_front_win32`（`AttachThreadInput` + `SW_RESTORE` + `HWND_TOP` + `SetForegroundWindow`）突破 `ForegroundLockTimeout` 限制，支持单屏还原置顶与多屏跨物理屏拉取/归位原屏。
+  - **macOS Host & Android 客户端**：解除 macOS `HostSessionController` `.pullWindow`/`.focusWindow` 对 `"virtual"` 的硬限制并同步目标屏列表；Android 窗口全览按物理/虚拟屏自适应文案（「当前屏幕」「当前屏」「点击拉入当前屏」「归位原屏」）并隐藏物理屏下的误导性「副屏为空」横幅。
+- **跨端连接、采集与传输可靠性加固（#84–#107）**
+  - 加固 Windows RDP 标记 ACL、会话交接、服务身份与原位升级，优化 ABR 冷启动与关键帧恢复、Android 生命周期/文件接收校验与 macOS 权限/更新提示。
+
+### Highlights (English)
+
+- **Windows Lock-Screen Stability, Win11 `Win+L` & Fast Unlock (#108–#112, #115)**: Eliminated the 6 FPS static lock-screen PNG flood and 10s reconnect loop by encoding 1080p-capped WIC JPEG (Q80, PNG fallback) with FNV-1a content-hash deduplication, idle backoff, WAN single-frame `in_flight` backpressure, and `force_refresh()` on `RequestKeyframe`/resume; added Session-0 `Global\VelaHostSasRequest` relay for `SendSAS(FALSE)` and a strict triple-verified (`WTS locked` + `Default` + `LockApp.exe`) non-credential curtain dismiss so manual `Win+L` immediately reveals `WinSta0\Winlogon`; compressed Winlogon unlock fixed waits (`955ms + 22ms/char` -> `450ms + 8ms/char`, `100ms` when caret ready) with `WM_WTSSESSION_CHANGE` Condvar wakeups while preserving all Winlogon security boundaries; and scoped Android `StillFrameGuard` per connection with `PendingLockedStillBuffer` and multi-channel `recordInboundTraffic` liveness updates.
+- **Seamless Windows UAC Secure Desktop (`SecurePrompt`) Viewing & Control (#114)**: Enabled live `SecurePrompt` still rendering and direct mouse/keyboard control in `LocalSystem` service mode (`100ms` active cadence + input wakeup, `FocusArbitrator` bypass during `SecurePrompt`, exact `250ms` guard unfreeze, honest non-service fallback) and fixed Android NDK mode to render 1080p UAC stills after 4K video without legacy `ScreenLockState` clobbering `DesktopStateV2`.
+- **Consistent Physical-Display Window Pull / Focus / Return (#113)**: Fixed `PullWindow`/`FocusWindow`/`ReturnWindow`/`ReturnAllWindows` on physical monitors across Windows (`AttachThreadInput` foreground raise + true physical display tracking), macOS (`activeWindowTargetBoundsAndId()` removing the `"virtual"`-only guard), and Android (display-adaptive Window Overview labels and virtual-only empty banner gating).
+
+---
+
+## [0.8.4] - 2026-12-21
+
+> **Vela v0.8.4 正式版（build 45）：跨版本鼠标不跟手/回跳与四角死区彻底根治（协议能力门控向后兼容 `<=0.8.2`、单调 `input_echo_seq` 防旧回声拉回、向上取整虚拟桌面量化、PerMonitorV2 2D `SetCursorPos` 与真实 `WM_DISPLAYCHANGE` 订阅）· Windows 与 macOS 统一锁屏/登出/登录全生命周期架构（6 态无死锁 `DesktopState`、`PreLogon` 与 `UnlockSessionRequest/Response`、Windows 服务 `SendSAS` 修复与 `tscon` 合并、macOS Host 本机回环 RFB 解锁桥与锁屏 `CGVirtualDisplay` 自动回收、四端跨平台解锁栏与无闪烁 `SoftReconnect`）**
+
+### 核心更新（简体中文）
+
+- **跨版本鼠标回跳、边缘截断与多屏漂移彻底根治（#66）**
+  - **协议能力门控与跨版本兼容**：Windows 端按 `peer_supports_display_geometry_v2` 动态切换 `PointerDelta` 逻辑/物理坐标缩放（`dpi_percent / 100.0` vs 旧客户端 `capture_rect_px / encoded_size`），Android 端对旧版 Windows `<=0.8.2` 自动保持物理像素基准，彻底消除跨版本混用时的 `1.7x` 比例错配与漂移；新增 `android/app/build.gradle.kts` `checkNativeLibFreshness` 构建守卫防止打包陈旧 JNI `.so`。
+  - **单调 `input_echo_seq` 光标回声围栏**：Rust `vela-transport` 新增 `reconcile_reliable_cursor_with_datagram` 在 `0x06`/`0x16` 双通道上强制 `is_newer_u16_seq` 单调校验（`<45ms` 窗口与 `1500ms` 封顶）；Android `RemoteCursorOverlayView` 与 `InputCoalescer` 在滑动/点击全链路强制单调序列号围栏，旧回声仅缓存图标、绝不将光标拉回旧坐标。
+  - **Windows 指针坐标与显示事件根治**：将 `[0..=65535]` 虚拟桌面坐标量化修正为向上取整映射（消除 `3840 -> 3839` 右下角死区），2D 非拖拽移动采用 `PerMonitorV2` 精确 `SetCursorPos`、拖拽保留 `SendInput(ABSOLUTE|VIRTUALDESK)`，点击前执行 `>1px` 坐标锚定并统一出界重入策略；为 `--session-agent` 补齐隐藏顶层 `WS_POPUP` 窗口以可靠接收真实 `WM_DISPLAYCHANGE`。
+- **Windows 与 macOS 统一锁屏 / 登出 / 登录全生命周期架构（#66）**
+  - **协议 v2 契约与跨平台 `vela-rfb` C FFI**：向后兼容新增 `DesktopStateKind::PreLogon (5)`、`UnlockSessionRequest (64)` 与 `UnlockSessionResponse (65)`（所有密码缓冲均以 `Zeroizing` 擦除且严禁日志落盘）；将 `vela-rfb` 提升为跨平台 FFI 能力，供 macOS Host 直接复用于本机回环解锁。
+  - **Windows 6 态无死锁 Winlogon / RDP 切换**：引入 `PreLogon` 态、移除 `CredentialUIBroker.exe` 误判 UAC 与新增 `1.5s` `Transitioning` 看门狗；非交互态坚持 Primary-Only 采集并在解锁后自动恢复 VDD；修复 `GetDIBits` `HBITMAP` 解绑与鼠标合成、修复 `main.rs` 丢弃 `SendSAS (Ctrl+Alt+Del)` 请求、隔离 `WinlogonOnly` / `DefaultOnly` 输入围栏、在 `PreLogon` 下为唯一断开用户保留 `service-state.json` 读 ACE、新增 `280ms` `tscon` 抖动合并器并在退场前先释放 UDP `:47890`。
+  - **macOS Host 本机回环 RFB 解锁与睡眠/合盖自愈**：新增 `MacLoopbackRfbBridge`（Host 本机连 `127.0.0.1:5900` 经既有 QUIC 通道推送 `StillFrame (0x02)` 与 `UnlockSessionRequest/Response`，且解锁后保持暂停态回环保活避免漫游误重锁）与 `MacDesktopStateMachine`（6 态 + `IsSecureEventInputEnabled()` + `SecurityAgent`/`CoreAuthUI`）；锁屏瞬间硬冻结远程输入/剪贴板并销毁 `CGVirtualDisplay`（根治 L 型黑边死区），解锁后保持 `.transitioning` 直至首帧真实 IDR，补齐 `Hello` 主动唤醒、会话级锁屏防休眠、`NSWorkspace` 休眠/唤醒监听与 `SCStream` 有界自愈。
+  - **全端统一解锁栏与无闪烁 `SoftReconnect`**：Windows Viewer、macOS Viewer 与 Android 客户端全部升级至协议 v2，提供跨 Windows/macOS 统一内嵌解锁栏（支持 Windows `Ctrl+Alt+Del`、macOS 屏幕共享引导与 `SecurePrompt` 徽章），并在收到 `"session handoff"` / `"server shutdown (code 0)"` 时执行保留末帧与全屏态的快速指数退避重连（`200ms–6000ms`）。
+
+### Highlights (English)
+
+- **Root-Cause Cure for Cross-Version Mouse Jumping, Corner Dead-Zones & Display Drift (#66)**: Added capability-gated `PointerDelta` scaling on Windows (`peer_supports_display_geometry_v2`: `dpi_percent / 100.0` vs legacy `capture_rect_px / encoded_size`) and legacy `<=0.8.2` compatibility on Android (`checkNativeLibFreshness` Gradle guard prevents stale JNI `.so` packaging); enforced monotonic `input_echo_seq` fencing in both `vela-transport` (`0x06`/`0x16` cursor reconciliation) and Android `RemoteCursorOverlayView`/`InputCoalescer` so stale echoes never pull the cursor backward; fixed `[0..=65535]` virtual-desktop ceiling quantization (eliminating the `3840 -> 3839` corner undercut), switched 2D non-drag moves to `PerMonitorV2` `SetCursorPos` with `>1px` pre-click anchoring and unified off-display re-entry, and added a hidden top-level `WS_POPUP` window in `--session-agent` for real `WM_DISPLAYCHANGE` delivery.
+- **Unified Windows & macOS Lock / Pre-Logon / Unlock Lifecycle (#66)**: Added backward-compatible v2 protocol messages (`DesktopStateKind::PreLogon`, `UnlockSessionRequest`/`Response` with `Zeroizing` buffers and redacted logging) and promoted `vela-rfb` to cross-platform C FFI; hardened Windows into a 6-state deadlock-free Winlogon/RDP lifecycle (removing `CredentialUIBroker.exe` UAC false positives, `1.5s` `Transitioning` watchdog, Primary-Only non-interactive capture with VDD auto-restore, fixed `GetDIBits` `HBITMAP` deselection + cursor compositing, restored `SendSAS` `Ctrl+Alt+Del` handling, `WinlogonOnly`/`DefaultOnly` policy fencing, `PreLogon` sole-user `service-state.json` ACE, `280ms` WTS `tscon` coalescer, and early UDP `:47890` release); added macOS host-side `MacLoopbackRfbBridge` (`127.0.0.1:5900` -> QUIC `StillFrame` + unlock over single QUIC port with post-unlock paused keepalive), `MacDesktopStateMachine`, locked input/clipboard freeze, mid-session `CGVirtualDisplay` teardown, post-unlock IDR fencing, `wakeDisplayNatively()` on `Hello`, and `NSWorkspace`/`SCStream` recovery; and unified the Windows, macOS, and Android viewers with cross-OS inline unlock bars (`Ctrl+Alt+Del`, `SecurePrompt`) and frame-preserving fast `SoftReconnect` (`200ms–6000ms`) on session handoff.
+
+---
+
+## [0.8.3] - 2026-12-21
+
+> **Vela v0.8.3 正式版（build 44）：根治 Windows P0 鼠标跳动与失灵并全面优化公网游戏串流（双模式相对/桌面指针、零队头阻塞 `0x15` 累计 `PointerDelta`、Android 逻辑坐标几何协商 `DisplayGeometryV2`、纯 Rust 公网 Opus 音频省 94% 带宽、抖动免疫 GCC/Pacer/IDR 保护与 NDK `AdaptivePlayoutPacer`）· Windows 免 UAC 自治系统服务与便携版无感自升级 · macOS 空闲自动原位更新策略与设置开关**
+
+### 核心更新（简体中文）
+
+- **Windows P0 鼠标跳动根治与公网游戏串流优化（#63）**
+  - **Windows 双模式 `PointerDelta` 与光标/焦点修复**：通过实时 `!CURSOR_SHOWING` 或 `GetClipCursor` 窗口内限位自动识别 3D/游戏相对鼠标模式（并支持客户端显式 `POINTER_DELTA_FLAG_RAW_RELATIVE = 0x01` 覆写），发射纯相对 `SendInput(MOUSEEVENTF_MOVE)` 并做 `f64` 亚像素累计，消除 Raw Input / 回中视角失控与边缘锁死；2D 桌面继续走 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`（按 `dpi_percent / 100.0` 缩放，规避 Windows 指针精度二次加速）；解耦 `cursor.rs` 8ms `GetCursorInfo()` 轮询与 `pending_notify`，修复 `Win32InputWorker` `FocusArbitrator` 异步打标竞态与 `desktop_epoch` 输入桌面缓存，并抑制相对/隐藏状态下的幽灵光标回显。
+  - **Android 逻辑几何协商与外接鼠标零丢增量**：协商 `DisplayGeometryV2`（兼容回退 `HostDisplaysUpdate`）让 `RemotePointerDeltaSpace` 在独立于 ABR 编码尺寸的逻辑显示坐标下运行，根治 1.16×–1.63× 过冲与回跳；`handleCapturedPointerEvent` 完整累加 `getHistoricalX/Y` 历史事件；新增渐进式手动「相对鼠标 (FPS)」开关并移除连续指针移动的 Stream-0 乱序 JSON 回退。
+  - **零队头阻塞 `0x15` 累计 `PointerDelta` 数据报**：保持 24 字节线协议兼容，以 `flags` bit 1（`POINTER_DELTA_FLAG_CUMULATIVE`）在 `f2, f3` 携带单调累计 `(cum_dx, cum_dy)`，在不可靠 QUIC Datagram `0x15` 上实现丢包无损恢复且零 HOL 阻塞。
+  - **公网游戏低延迟与抗卡顿（Opus / GCC / Pacer / 捕获背压 / NDK）**：Windows 引入零 C 依赖纯 Rust `rusty-opus 1.2.1`（BSD-3-Clause），公网启用 48 kHz 立体声 `96 kbps` Opus（DTX 静音 `<=3 B`），较 PCM16 节省约 **94%**（~1.5 Mbps）音频带宽并向码控实时上报真实音频码率（LAN/USB 保持无损 PCM16）；抬升 0% 丢包下蜂窝队列退避阈值与 `30 <-> 60fps` 迟滞、下调 `PACER_MIN_BITRATE_KBPS` 至 `800 kbps`、对 NACK 配额限流（`<=35%`）并保护 draining IDR 与同 IP 端口漫游；Windows 采集接入 `rtc_pacer_queue_delay_ms() > 38ms` 入口跳帧、`v_tx` 通道缩至 `3`、公网 MFT GOP 设为 `30s` 并修复竖屏 `EncodeResolutionLadder` 基底重置；Android 主 NDK `AMediaCodec` 路径接入零 GC `AdaptivePlayoutPacer`。
+- **Windows 免 UAC 自治系统服务与便携版无感自升级（#62）**
+  - **签名便携清单与权限隔离自升级流水线**：在 `vela-update-windows.json` 中向后兼容新增 `portable_url`、`portable_sha256`、`portable_size` 与 `exe_sha256`（由独立 Ed25519 `.sig` 签名覆盖）；Session 0 `LocalSystem` 服务通过 ACL 加固的 1-bit 唤醒事件 `Global\VelaServiceTriggerUpdate` 触发，在 SYSTEM 专属 `%ProgramData%\Vela\update-staging\` 内以纯 Rust 安全 ZIP 解压（CRC-32、SHA-256、Authenticode、防炸弹与路径穿越），支持空闲门控自动升级（`active_clients == 0 && idle_secs >= 60`）与用户主动免 UAC 立即应用；采用 NTFS 运行中 exe 原子重命名替换、`--complete-service-update` 15s 健康探针与失败自动 `.old` 回滚；交互托盘与便携单机版同步支持免 UAC 自同步并更新 `HKCU` `DisplayVersion`。
+  - **UI 与安装器联动**：新增 `auto_update` 开关、实时 `update_status` 阶段展示、免 UAC 升级按钮文案以及 `vela.iss` 中的 `IsAdmin()` 守卫。
+- **macOS 空闲自动原位更新策略与设置开关（#64）**
+  - **纯函数空闲门控状态机**：新增 `VelaUpdater.decideAutoUpdateAction` 与 `VelaAutoUpdateDecision`，仅在 `autoInstallEnabled && installableInPlace && isParentDirectoryWritable && !hasActiveSession && userIdleSeconds >= 60` 时静默原位更新；对 ad-hoc 构建或不可写父目录 fail-closed（零密码/提权弹窗），绝不打断活跃远程桌面或 Agent 会话，并内置失败版本防重试死循环守卫。
+  - **周期检查与 UI 接线**：`VelaUpdateStore.scheduleBackgroundCheck` 升级为可取消周期检查循环（启动延迟 25s、6h 轮询并遵守 24h 节流、待装状态 30s 复评），复用 Ed25519 + SHA-256 + 本地签名 TCC 保留重签 + `renamex_np` 原子替换与自动回滚；在 `VelaSettingsWindow` 新增「空闲时自动更新」开关（默认开启）。
+
+### Highlights (English)
+
+- **Windows P0 Mouse Jumping Fix & WAN Game Streaming Optimization (#63)**: Added dual-mode `PointerDelta` on Windows (auto-detecting 3D/game relative mode via `!CURSOR_SHOWING` or window-confined `GetClipCursor` plus explicit `POINTER_DELTA_FLAG_RAW_RELATIVE = 0x01`, pure relative `SendInput` with `f64` remainder, DPI-scaled desktop `ABSOLUTE | VIRTUALDESK`, decoupled 8ms `cursor.rs` poll, post-`SendInput` `FocusArbitrator` stamping, and `desktop_epoch`-cached input desktop attachment); negotiated `DisplayGeometryV2` on Android with full `getHistoricalX/Y` delta summing, manual FPS relative mouse toggle, and removal of out-of-order Stream-0 pointer fallback; extended the 24-byte `0x15` `FastInputPacket` wire format with cumulative `POINTER_DELTA_FLAG_CUMULATIVE` deltas for lossless zero-HOL recovery; added pure-Rust `rusty-opus 1.2.1` (`96 kbps` WAN Opus, ~94% bandwidth savings vs PCM16 while keeping LAN/USB lossless PCM16) with live bitrate accounting; hardened cellular GCC/pacer/NACK/IDR/CGNAT governance (`PACER_MIN_BITRATE_KBPS` `2000 -> 800`, `<=35%` NACK share, port-only rebind immunity); added `38ms` Windows capture ingress backpressure, `v_tx` depth `3`, `30s` WAN MFT GOP, and portrait resolution-ladder reset; and ported zero-GC `AdaptivePlayoutPacer` into the primary Android NDK `AMediaCodec` loop.
+- **Windows Zero-UAC Autonomous Service & Portable Silent Self-Upgrade (#62)**: Added backwards-compatible Ed25519-signed `portable_url`/`portable_sha256`/`portable_size`/`exe_sha256` manifest fields; implemented ACL-hardened `Global\VelaServiceTriggerUpdate` Session 0 `LocalSystem` staging with pure-Rust safe ZIP extraction (CRC-32, SHA-256, Authenticode, traversal/zip-bomb checks), idle-gated auto-apply (`active_clients == 0 && idle_secs >= 60`) and immediate no-UAC apply, atomic NTFS exe rename swap with 15s health probe and automatic `.old` rollback, zero-UAC user-companion/standalone self-sync with `HKCU` `DisplayVersion` updates, UI `auto_update` toggle and `update_status` phases, and `IsAdmin()` guard in `vela.iss`.
+- **macOS Autonomous Idle Auto-Upgrade Policy & Toggle (#64)**: Added pure `VelaUpdater.decideAutoUpdateAction` / `VelaAutoUpdateDecision` triggering silent in-place updates only when enabled, installable in-place with writable parent dir, no active session, and `userIdleSeconds >= 60` (fail-closed on ad-hoc/read-only installs with zero prompts and anti-loop guard); upgraded `VelaUpdateStore.scheduleBackgroundCheck` to a cancellable periodic loop reusing Ed25519 + SHA-256 + TCC-preserving re-sign + `renamex_np` atomic swap with rollback; and added the default-ON **空闲时自动更新** toggle in `VelaSettingsWindow`.
+
+---
+
 ## [0.8.2] - 2026-12-20
 
 > **Vela v0.8.2 正式版（build 43）：根治蜂窝公网下虚拟/实体手柄摇杆与扳机松手卡死问题（自动升级 `0x05` 可靠回中交付、向后兼容 4-bit 槽位代际围栏、Android `VirtualGamepadOverlay` 指针生命周期兜底清理、FFI `fast_input_tx` 可靠边沿预留槽位与双端回中免限流）**

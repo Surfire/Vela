@@ -103,7 +103,6 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         clientCursorEnabled: Boolean,
         videoColorMode: String,
         swapCtrlAndCmd: Boolean,
-        sessionAutoAcceptFiles: Boolean,
         telemetryHudEnabled: Boolean,
         isPortrait: Boolean,
         touchpadConfig: TouchpadTuningConfig = TouchpadTuningConfig(),
@@ -135,7 +134,6 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 clientCursorEnabled = clientCursorEnabled,
                 videoColorMode = videoColorMode,
                 swapCtrlAndCmd = swapCtrlAndCmd,
-                sessionAutoAcceptFiles = sessionAutoAcceptFiles,
                 telemetryHudEnabled = telemetryHudEnabled,
                 isPortrait = isPortrait,
                 touchpadConfig = touchpadConfig.sanitized(),
@@ -160,6 +158,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isHandshaking = false,
                 hasFirstFrame = false,
                 waitingForFrameRecovery = false,
+                isSessionHandoffReconnecting = false,
                 lastError = "",
                 reconnectExhausted = false,
                 authRejected = false
@@ -175,6 +174,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 hasFirstFrame = false,
                 waitingForFrameRecovery = false,
                 isReconnecting = false,
+                isSessionHandoffReconnecting = false,
                 reconnectExhausted = true,
                 statusText = when {
                     !overrideStatusText.isNullOrBlank() -> overrideStatusText
@@ -190,19 +190,33 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
      * confirms authentication and session readiness. Keeps `isConnected = false` and
      * `isHandshaking = true` so pre-HelloAck connections never show "已连接" or unlock input.
      */
-    fun onTransportConnected(remoteAddr: String, statusText: String = "正在握手认证…") {
+    fun onTransportConnected(
+        remoteAddr: String,
+        statusText: String = "正在握手认证…",
+        preserveFrameForHandoff: Boolean = false
+    ) {
         _state.update {
+            val keepHandoff = preserveFrameForHandoff || it.isSessionHandoffReconnecting
             it.copy(
                 isConnected = false,
                 isHandshaking = true,
-                hasFirstFrame = false,
+                hasFirstFrame = if (keepHandoff) it.hasFirstFrame else false,
                 waitingForFrameRecovery = false,
                 isReconnecting = false,
+                isSessionHandoffReconnecting = keepHandoff,
                 reconnectExhausted = false,
                 authRejected = false,
                 lastError = "",
                 connectedAddr = remoteAddr,
-                statusText = statusText
+                statusText = if (keepHandoff) {
+                    if (WindowsLockUnlockPolicy.isWindowsHost(it.hostOs)) {
+                        "正在切换 Windows 桌面会话…"
+                    } else {
+                        "正在切换桌面会话…"
+                    }
+                } else {
+                    statusText
+                }
             )
         }
     }
@@ -266,12 +280,13 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 it
             } else {
                 applied = true
-                if (it.hasFirstFrame && !it.waitingForFrameRecovery) {
+                if (it.hasFirstFrame && !it.waitingForFrameRecovery && !it.isSessionHandoffReconnecting) {
                     it
                 } else {
                     it.copy(
                         hasFirstFrame = true,
-                        waitingForFrameRecovery = false
+                        waitingForFrameRecovery = false,
+                        isSessionHandoffReconnecting = false
                     )
                 }
             }
@@ -301,7 +316,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
-    fun onDisconnected() {
+    fun onDisconnected(preserveFrameForHandoff: Boolean = false) {
         _telemetryState.update {
             it.copy(
                 liveFps = 0,
@@ -315,8 +330,18 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
             it.copy(
                 isConnected = false,
                 isHandshaking = false,
-                hasFirstFrame = false,
+                hasFirstFrame = if (preserveFrameForHandoff) it.hasFirstFrame else false,
                 waitingForFrameRecovery = false,
+                isSessionHandoffReconnecting = preserveFrameForHandoff,
+                statusText = if (preserveFrameForHandoff) {
+                    if (WindowsLockUnlockPolicy.isWindowsHost(it.hostOs)) {
+                        "正在切换 Windows 桌面会话…"
+                    } else {
+                        "正在切换桌面会话…"
+                    }
+                } else {
+                    it.statusText
+                },
                 liveFps = 0,
                 liveStillActive = false,
                 hasReceivedFpsSample = false,
@@ -351,12 +376,12 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
             it.copy(
                 isConnected = false,
                 isHandshaking = false,
-                hasFirstFrame = false,
+                hasFirstFrame = if (it.isSessionHandoffReconnecting) it.hasFirstFrame else false,
                 waitingForFrameRecovery = false,
                 micStreamingEnabled = false,
                 negotiatedColorPrimaries = null,
                 negotiatedColorTransfer = null,
-                lastError = error,
+                lastError = if (it.isSessionHandoffReconnecting) "" else error,
                 fileTransferBanner = null,
                 pendingIncomingFileOffer = null,
                 voiceCapsuleText = null,
@@ -367,7 +392,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 gamepadStatusMessage = null,
                 lastPongAtMs = 0L,
                 lastRemoteInputAtMs = 0L,
-                statusText = if (!it.isReconnecting) "连接错误: $error" else it.statusText
+                statusText = if (!it.isReconnecting && !it.isSessionHandoffReconnecting) "连接错误: $error" else it.statusText
             )
         }
     }
@@ -389,6 +414,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 hasFirstFrame = false,
                 waitingForFrameRecovery = false,
                 isReconnecting = false,
+                isSessionHandoffReconnecting = false,
                 reconnectExhausted = true,
                 authRejected = true,
                 micStreamingEnabled = false,
@@ -410,15 +436,29 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
-    fun onAutoReconnectScheduled(attempt: Int, maxAttempts: Int) {
+    fun onAutoReconnectScheduled(
+        attempt: Int,
+        maxAttempts: Int,
+        isSessionHandoff: Boolean = false
+    ) {
         _state.update {
+            val handoff = isSessionHandoff || it.isSessionHandoffReconnecting
             it.copy(
                 isConnected = false,
                 isHandshaking = false,
                 waitingForFrameRecovery = false,
                 isReconnecting = true,
+                isSessionHandoffReconnecting = handoff,
                 reconnectExhausted = false,
-                statusText = "连接中断，正在自动重连 ($attempt/$maxAttempts)…"
+                statusText = if (handoff) {
+                    if (WindowsLockUnlockPolicy.isWindowsHost(it.hostOs)) {
+                        "正在切换 Windows 桌面会话…"
+                    } else {
+                        "正在切换桌面会话…"
+                    }
+                } else {
+                    "连接中断，正在自动重连 ($attempt/$maxAttempts)…"
+                }
             )
         }
     }
@@ -430,6 +470,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isHandshaking = false,
                 waitingForFrameRecovery = false,
                 isReconnecting = false,
+                isSessionHandoffReconnecting = false,
                 reconnectExhausted = true,
                 statusText = "连接中断，自动重连失败"
             )
@@ -443,6 +484,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isHandshaking = false,
                 waitingForFrameRecovery = false,
                 isReconnecting = true,
+                isSessionHandoffReconnecting = false,
                 reconnectExhausted = false,
                 authRejected = false,
                 lastError = "",
@@ -791,10 +833,6 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         _state.update { it.copy(swapCtrlAndCmd = enabled) }
     }
 
-    fun setSessionAutoAcceptFiles(enabled: Boolean) {
-        _state.update { it.copy(sessionAutoAcceptFiles = enabled) }
-    }
-
     fun setRemoteAudioEnabled(enabled: Boolean) {
         _state.update { it.copy(remoteAudioEnabled = enabled) }
     }
@@ -1117,6 +1155,14 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     }
 }
 
+/** A sticky first-frame flag and changes to input metadata are not output events.
+ * Old native libraries can report cold-start progress but cannot date the decoded GOP.
+ */
+internal fun ndkRenderedGopStartNs(stats: LongArray, lastDecoded: Long): Long? {
+    if (stats[0] <= lastDecoded) return null
+    return stats.getOrNull(7) ?: 0L
+}
+
 enum class SwitchTransitionKind {
     HOST_SWITCH,
     DISPLAY_SWITCH
@@ -1128,8 +1174,8 @@ data class SwitchTransitionSnapshot(
     val targetConnectGeneration: Int,
     val kind: SwitchTransitionKind,
     val armedAtMs: Long,
-    val baselineGopId: Int,
-    val baselineFrameId: Int,
+    val outputAfterNs: Long,
+    val awaitingDisplayId: String?,
     val baselineWidth: Int,
     val baselineHeight: Int,
     val active: Boolean,
@@ -1147,7 +1193,8 @@ data class SwitchTransitionSnapshot(
  * - Every switch transition receives a strictly monotonic `token`.
  * - A rendered-frame callback clears the transition ONLY when `helloAcked == true`,
  *   `hostId == targetHostId`, `connectGeneration == targetConnectGeneration`, AND
- *   `(callbackToken == null || callbackToken == activeToken)`.
+ *   `callbackToken == activeToken`. The rendered GOP must have entered the decoder after the switch
+ *   (and, for an explicit display request, after HostDisplaysUpdate confirms its target).
  * - On timeout, transitions into an explicit `timedOut = true` recovery state while keeping
  *   remote input blocked (never auto-clearing to operable or faking first-frame rendered).
  */
@@ -1178,8 +1225,8 @@ class SwitchTransitionCoordinator {
         targetConnectGeneration: Int,
         kind: SwitchTransitionKind,
         nowMs: Long,
-        baselineGopId: Int = -1,
-        baselineFrameId: Int = -1,
+        outputAfterNs: Long = System.nanoTime(),
+        awaitingDisplayId: String? = null,
         baselineWidth: Int = 0,
         baselineHeight: Int = 0
     ): SwitchTransitionSnapshot {
@@ -1190,8 +1237,8 @@ class SwitchTransitionCoordinator {
             targetConnectGeneration = targetConnectGeneration,
             kind = kind,
             armedAtMs = nowMs,
-            baselineGopId = baselineGopId,
-            baselineFrameId = baselineFrameId,
+            outputAfterNs = outputAfterNs,
+            awaitingDisplayId = awaitingDisplayId,
             baselineWidth = baselineWidth,
             baselineHeight = baselineHeight,
             active = true,
@@ -1213,44 +1260,38 @@ class SwitchTransitionCoordinator {
         return true
     }
 
-    /**
-     * Evaluates whether a real rendered output frame clears the active switch transition.
-     * Returns `true` ONLY when the frame matches the active `(hostId, connectGeneration, token)`
-     * AND `helloAcked == true` AND (for same-host display switches) represents post-switch output.
+    fun isWaitingForDisplayOutput(token: Long): Boolean {
+        val snap = current ?: return false
+        return snap.token == token && snap.kind == SwitchTransitionKind.DISPLAY_SWITCH &&
+            snap.awaitingDisplayId == null && !snap.timedOut
+    }
+
+    @Synchronized
+    fun confirmDisplay(hostId: String, generation: Int, displayId: String, nowNs: Long = System.nanoTime()): Boolean {
+        val snap = current ?: return false
+        if (hostId != snap.targetHostId || generation != snap.targetConnectGeneration ||
+            snap.awaitingDisplayId != displayId
+        ) return false
+        current = snap.copy(awaitingDisplayId = null, outputAfterNs = nowNs)
+        return true
+    }
+
+    /** CLOCK_MONOTONIC at keyframe ingress fences the feeder backlog, delayed codec output and
+     * outgoing P-frames arriving after HostDisplaysUpdate but before the host switches capture.
+     * A display switch can reuse resolution, GOP, frame ID and even the host's presentation time.
      */
     @Synchronized
     fun onRenderedFrame(
         hostId: String,
         connectGeneration: Int,
         helloAcked: Boolean,
-        nowMs: Long,
-        gopId: Int = -1,
-        frameId: Int = -1,
-        width: Int = 0,
-        height: Int = 0,
-        isFirstFrameEvent: Boolean = false,
-        isKeyframe: Boolean = false,
-        callbackToken: Long? = null
+        gopStartNs: Long,
+        callbackToken: Long
     ): Boolean {
         val snap = current ?: return false
-        if (!snap.active && !snap.timedOut) return false
-        if (!helloAcked) return false
-        if (hostId != snap.targetHostId) return false
-        if (connectGeneration != snap.targetConnectGeneration) return false
-        if (callbackToken != null && callbackToken != snap.token) return false
-
-        val qualifies = when (snap.kind) {
-            SwitchTransitionKind.HOST_SWITCH -> true
-            SwitchTransitionKind.DISPLAY_SWITCH -> {
-                val elapsedMs = nowMs - snap.armedAtMs
-                val gopOrSizeChanged =
-                    (gopId > 0 && gopId != snap.baselineGopId) ||
-                        (width > 0 && height > 0 && (width != snap.baselineWidth || height != snap.baselineHeight))
-                val progressedFrame = frameId >= 0 && frameId != snap.baselineFrameId && elapsedMs >= 80L
-                isFirstFrameEvent || isKeyframe || gopOrSizeChanged || progressedFrame
-            }
-        }
-        if (!qualifies) return false
+        if (!helloAcked || hostId != snap.targetHostId || connectGeneration != snap.targetConnectGeneration ||
+            callbackToken != snap.token || snap.awaitingDisplayId != null || gopStartNs <= snap.outputAfterNs
+        ) return false
         current = null
         return true
     }
@@ -1272,11 +1313,12 @@ class SwitchTransitionCoordinator {
      * Mints a fresh monotonic token for a user-initiated retry while keeping input frozen.
      */
     @Synchronized
-    fun onRetry(nowMs: Long): SwitchTransitionSnapshot? {
+    fun onRetry(nowMs: Long, nowNs: Long = System.nanoTime()): SwitchTransitionSnapshot? {
         val snap = current ?: return null
         val retried = snap.copy(
             token = ++nextToken,
             armedAtMs = nowMs,
+            outputAfterNs = nowNs,
             active = true,
             timedOut = false
         )

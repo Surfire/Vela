@@ -1,10 +1,10 @@
 //! Happy Eyeballs multi-tier QUIC dialing across USB-C wired bridge, LAN, Tailscale/IPv6,
 //! and pure-Rust `iroh` P2P endpoints.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quinn::{Endpoint, EndpointConfig};
 use tokio::sync::{mpsc, watch};
@@ -228,22 +228,77 @@ pub(crate) fn direct_candidate_launch_delay(
 
 /// Grace window allowing an in-flight Direct (LAN / Tailscale / Global IPv6) or USB handshake to
 /// finish before yielding to an already-connected `p2p:relay:*` fallback (wakes in <1ms if all
-/// direct/USB attempts fail early; `p2p:direct:*` hole-punched paths still win immediately).
+/// direct/USB attempts fail early; `p2p:direct:*` hole-punched paths still win immediately when
+/// no LAN candidate is still pending).
 pub(crate) const RELAY_WINNER_DIRECT_GRACE: Duration = Duration::from_millis(600);
+
+/// Bounded grace window allowing an in-flight `DirectCandidateTier::Lan` handshake (e.g. Wi-Fi
+/// ARP + 2-RTT mTLS) to finish before yielding to an already-connected non-LAN candidate
+/// (`Tailscale`, `GlobalWan`, or `p2p:direct:*`). Wakes in `<1ms` if all LAN candidates fail early.
+pub(crate) const LAN_WINNER_GRACE: Duration = Duration::from_millis(150);
+
+fn is_lan_or_usb_winner_label(label: &str) -> bool {
+    if label.starts_with("usb:") {
+        return true;
+    }
+    label
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| classify_direct_candidate_tier(addr) == DirectCandidateTier::Lan)
+}
 
 pub(crate) async fn collect_happy_eyeballs_winner<S>(
     rx: &mut mpsc::Receiver<Result<(S, String, String), String>>,
     usb_failed_rx: &watch::Receiver<bool>,
     direct_failed_rx: &watch::Receiver<bool>,
+    lan_failed_rx: &watch::Receiver<bool>,
     relay_grace: Duration,
+    lan_grace: Duration,
     mut close_superseded: impl FnMut(S),
 ) -> Result<(S, String, String), Vec<String>> {
     let mut errors = Vec::new();
     let mut pending_relay: Option<(S, String, String)> = None;
     let mut relay_deadline: Option<tokio::time::Instant> = None;
+    let mut pending_non_lan: Option<(S, String, String)> = None;
+    let mut lan_deadline: Option<tokio::time::Instant> = None;
+    let mut lan_watch = lan_failed_rx.clone();
 
     loop {
-        if let Some(deadline) = relay_deadline {
+        if let Some(deadline) = lan_deadline {
+            if *lan_failed_rx.borrow() {
+                return Ok(pending_non_lan.take().expect("pending non-LAN present"));
+            }
+            tokio::select! {
+                biased;
+                maybe_res = rx.recv() => {
+                    match maybe_res {
+                        Some(Ok(winner)) => {
+                            if is_lan_or_usb_winner_label(&winner.1) {
+                                if let Some((old_sess, _, _)) = pending_non_lan.take() {
+                                    close_superseded(old_sess);
+                                }
+                                return Ok(winner);
+                            }
+                            close_superseded(winner.0);
+                        }
+                        Some(Err(err)) => {
+                            errors.push(err);
+                            if *lan_failed_rx.borrow() {
+                                return Ok(pending_non_lan.take().expect("pending non-LAN present"));
+                            }
+                        }
+                        None => {
+                            return Ok(pending_non_lan.take().expect("pending non-LAN present"));
+                        }
+                    }
+                }
+                _ = lan_watch.wait_for(|&done| done) => {
+                    return Ok(pending_non_lan.take().expect("pending non-LAN present"));
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Ok(pending_non_lan.take().expect("pending non-LAN present"));
+                }
+            }
+        } else if let Some(deadline) = relay_deadline {
             tokio::select! {
                 biased;
                 maybe_res = rx.recv() => {
@@ -252,7 +307,15 @@ pub(crate) async fn collect_happy_eyeballs_winner<S>(
                             if let Some((old_sess, _, _)) = pending_relay.take() {
                                 close_superseded(old_sess);
                             }
-                            return Ok(winner);
+                            relay_deadline = None;
+                            let is_lan_or_usb = is_lan_or_usb_winner_label(&winner.1);
+                            let lan_pending = !*lan_failed_rx.borrow();
+                            if !is_lan_or_usb && lan_pending && !lan_grace.is_zero() {
+                                pending_non_lan = Some(winner);
+                                lan_deadline = Some(tokio::time::Instant::now() + lan_grace);
+                            } else {
+                                return Ok(winner);
+                            }
                         }
                         Some(Err(err)) => {
                             errors.push(err);
@@ -277,6 +340,13 @@ pub(crate) async fn collect_happy_eyeballs_winner<S>(
                     if is_relay && higher_pending && !relay_grace.is_zero() {
                         pending_relay = Some(winner);
                         relay_deadline = Some(tokio::time::Instant::now() + relay_grace);
+                    } else if !is_relay
+                        && !is_lan_or_usb_winner_label(&winner.1)
+                        && !*lan_failed_rx.borrow()
+                        && !lan_grace.is_zero()
+                    {
+                        pending_non_lan = Some(winner);
+                        lan_deadline = Some(tokio::time::Instant::now() + lan_grace);
                     } else {
                         return Ok(winner);
                     }
@@ -349,6 +419,34 @@ pub async fn connect_race_with_options(
     usb_priority: UsbTransportPriority,
     connect_timeout: Duration,
 ) -> Result<(VelaSession, String, String), TransportError> {
+    connect_race_with_handoff(
+        candidates,
+        pinned_fp,
+        p2p_endpoint_id,
+        p2p_enabled,
+        custom_relay_url,
+        usb_bridge_port,
+        usb_priority,
+        connect_timeout,
+        None,
+    )
+    .await
+}
+
+/// As [`connect_race_with_options`], with the previous authenticated direct address
+/// for the first reconnect after a Windows session handoff. Never adds a candidate.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_race_with_handoff(
+    candidates: &[SocketAddr],
+    pinned_fp: Option<&str>,
+    p2p_endpoint_id: Option<&str>,
+    p2p_enabled: bool,
+    custom_relay_url: Option<&str>,
+    usb_bridge_port: Option<u16>,
+    usb_priority: UsbTransportPriority,
+    connect_timeout: Duration,
+    handoff_addr: Option<SocketAddr>,
+) -> Result<(VelaSession, String, String), TransportError> {
     tls::install_crypto_provider();
     let (pinned, recovered_p2p_id) = parse_pinned_tls_or_legacy_p2p(pinned_fp)?;
 
@@ -387,7 +485,8 @@ pub async fn connect_race_with_options(
     }
 
     let total_attempts = usize::from(use_usb) + candidates.len() + usize::from(use_p2p);
-    let mut handles = Vec::with_capacity(total_attempts);
+    // Dropping the race (including caller cancellation) cancels every pending dial and backoff.
+    let mut attempts = tokio::task::JoinSet::new();
     let (tx, mut rx) =
         tokio::sync::mpsc::channel::<Result<(VelaSession, String, String), String>>(total_attempts);
 
@@ -400,7 +499,7 @@ pub async fn connect_race_with_options(
         let has_direct = !candidates.is_empty();
         let mut direct_failed_rx = direct_failed_rx.clone();
         let usb_failed_tx = usb_failed_tx.clone();
-        handles.push(tokio::spawn(async move {
+        attempts.spawn(async move {
             if usb_priority == UsbTransportPriority::PreferLan && has_direct {
                 // Prefer native UDP LAN at t=0ms; start USB ADB bridge at +100ms
                 // (or immediately once all direct candidates fail).
@@ -420,7 +519,7 @@ pub async fn connect_race_with_options(
                     let _ = tx.send(Err(format!("usb:{port}: {e}"))).await;
                 }
             }
-        }));
+        });
     }
 
     let lan_count = candidates
@@ -464,7 +563,7 @@ pub async fn connect_race_with_options(
         let lan_failed_tx = lan_failed_tx.clone();
         let mut usb_failed_rx = usb_failed_rx.clone();
         let mut lan_failed_rx = lan_failed_rx.clone();
-        handles.push(tokio::spawn(async move {
+        attempts.spawn(async move {
             if tier == DirectCandidateTier::Lan {
                 if tier_index == 0 && usb_priority == UsbTransportPriority::PreferUsb && use_usb {
                     // Give USB ADB a 60ms head start; unplugged <1ms ECONNREFUSED wakes LAN immediately.
@@ -495,24 +594,50 @@ pub async fn connect_race_with_options(
                     }
                 }
             }
-            let res = connect_single(addr, pinned, connect_timeout).await;
-            match res {
-                Ok((sess, a, fp)) => {
-                    let _ = tx.send(Ok((sess, a.to_string(), fp))).await;
+            let started = Instant::now();
+            let mut res = connect_single(addr, pinned, connect_timeout).await;
+            if res.is_err() {
+                // Wake lower tiers on the initial failure even when the old Windows listener
+                // is still refusing connections. They can win at any point during handoff.
+                if tier == DirectCandidateTier::Lan
+                    && remaining_lan.fetch_sub(1, Ordering::AcqRel) == 1
+                {
+                    let _ = lan_failed_tx.send(true);
                 }
-                Err(e) => {
-                    if tier == DirectCandidateTier::Lan
-                        && remaining_lan.fetch_sub(1, Ordering::AcqRel) == 1
-                    {
-                        let _ = lan_failed_tx.send(true);
+                if remaining_direct.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _ = direct_failed_tx.send(true);
+                }
+                if handoff_addr == Some(addr) && pinned.is_some() {
+                    // The replacement listener typically takes ~1s to start. Retry only an
+                    // explicit QUIC refusal, never TLS, application close or a silent path.
+                    for delay_ms in [125, 250, 400, 600] {
+                        if !matches!(&res, Err(TransportError::Connection(
+                            quinn::ConnectionError::ConnectionClosed(close)
+                        )) if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED)
+                        {
+                            break;
+                        }
+                        let delay = Duration::from_millis(delay_ms);
+                        if connect_timeout.saturating_sub(started.elapsed()) <= delay {
+                            break;
+                        }
+                        tokio::time::sleep(delay).await;
+                        let remaining = connect_timeout.saturating_sub(started.elapsed());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        tracing::debug!(delay_ms, "redialing refused Windows handoff path");
+                        res = connect_single(addr, pinned, remaining).await;
                     }
-                    if remaining_direct.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        let _ = direct_failed_tx.send(true);
-                    }
-                    let _ = tx.send(Err(format!("{addr}: {e}"))).await;
                 }
             }
-        }));
+            let _ = tx
+                .send(
+                    res.map(|(sess, a, fp)| (sess, a.to_string(), fp))
+                        .map_err(|e| format!("{addr}: {e}")),
+                )
+                .await;
+        });
     }
 
     let local_tailscale_active = has_tailscale
@@ -528,12 +653,12 @@ pub async fn connect_race_with_options(
         let has_direct = !candidates.is_empty();
         let mut usb_failed_rx = usb_failed_rx.clone();
         let mut direct_failed_rx = direct_failed_rx.clone();
-        handles.push(tokio::spawn(async move {
+        attempts.spawn(async move {
             if let Some(delay) =
                 p2p_launch_delay(has_direct, has_tailscale, local_tailscale_active, use_usb)
             {
                 if has_direct {
-                    // Tier 3: P2P starts after `delay` (+1,200ms with Tailscale, +350ms otherwise),
+                    // Tier 3: P2P starts after `delay` (+1,200ms with active Tailscale, +350ms otherwise),
                     // waking immediately (<1ms) once BOTH USB and all direct candidates fail.
                     let all_higher_failed = async {
                         let _ = usb_failed_rx.wait_for(|&done| done).await;
@@ -557,7 +682,7 @@ pub async fn connect_race_with_options(
             let _ = tx
                 .send(res.map_err(|e| format!("p2p({p2p_id}): {e}")))
                 .await;
-        }));
+        });
     }
     drop(tx);
 
@@ -565,15 +690,15 @@ pub async fn connect_race_with_options(
         &mut rx,
         &usb_failed_rx,
         &direct_failed_rx,
+        &lan_failed_rx,
         RELAY_WINNER_DIRECT_GRACE,
+        LAN_WINNER_GRACE,
         |superseded: VelaSession| superseded.close(),
     )
     .await;
-    for h in handles {
-        h.abort();
-    }
+    drop(attempts);
     // Keep watch senders alive until the race completes so receivers only wake on explicit `true`.
-    drop((usb_failed_tx, direct_failed_tx));
+    drop((usb_failed_tx, direct_failed_tx, lan_failed_tx));
     match outcome {
         Ok(winner) => Ok(winner),
         Err(errors) => Err(TransportError::AllEndpointsFailed(errors.join("; "))),
@@ -646,10 +771,7 @@ async fn connect_single_with_identity(
     explicit_identity: Option<&ClientIdentity>,
     timeout: Duration,
 ) -> Result<(VelaSession, SocketAddr, String), TransportError> {
-    // Bind a dual-stack `[::]:0` socket (`IPV6_V6ONLY = false`) with transparent IPv4 / pure-IPv6
-    // fallback so one QUIC endpoint can dial IPv4 or IPv6 literals (`[240e:...]:47890`) and
-    // migrate cleanly across IPv4 Wi-Fi and IPv6 5G cellular.
-    let (udp_sock, is_dual_stack_v6) = create_client_udp_socket_for_target(addr)?;
+    let (udp_sock, dial_addr) = create_client_udp_socket_for_target(addr)?;
     let mut endpoint = Endpoint::new(
         EndpointConfig::default(),
         None,
@@ -669,12 +791,6 @@ async fn connect_single_with_identity(
     ));
     endpoint.set_default_client_config(client_config);
 
-    let dial_addr = match (is_dual_stack_v6, addr) {
-        (true, SocketAddr::V4(v4)) => {
-            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
-        }
-        _ => addr,
-    };
     let connecting = endpoint.connect(dial_addr, "vela.local")?;
     // Strictly attempt TLS 1.3 0-RTT session resumption ONLY for pinned-fingerprint reconnects
     // (never TOFU/unpinned). Await `zero_rtt_accepted` before opening Stream-0 so callers never
@@ -1222,11 +1338,14 @@ mod tests {
         drop(tx);
 
         let closed_ref = closed.clone();
+        let (_lan_tx, lan_rx) = watch::channel(true);
         let winner = collect_happy_eyeballs_winner(
             &mut rx,
             &usb_rx,
             &dir_rx,
+            &lan_rx,
             Duration::from_millis(400),
+            LAN_WINNER_GRACE,
             move |s| closed_ref.lock().unwrap().push(s),
         )
         .await
@@ -1240,6 +1359,7 @@ mod tests {
         let (tx2, mut rx2) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
         let (_usb_tx2, usb_rx2) = watch::channel(true);
         let (dir_tx2, dir_rx2) = watch::channel(false);
+        let (_lan_tx2, lan_rx2) = watch::channel(true);
         let started = Instant::now();
         tokio::spawn(async move {
             let _ = tx2
@@ -1253,7 +1373,9 @@ mod tests {
             &mut rx2,
             &usb_rx2,
             &dir_rx2,
+            &lan_rx2,
             Duration::from_millis(400),
+            LAN_WINNER_GRACE,
             |_| {},
         )
         .await
@@ -1265,10 +1387,12 @@ mod tests {
             started.elapsed()
         );
 
-        // 3. p2p:direct (hole-punched direct UDP) wins immediately with zero grace wait.
+        // 3. p2p:direct (hole-punched direct UDP) wins immediately with zero grace wait when no
+        //    LAN candidate is pending.
         let (tx3, mut rx3) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
         let (_usb_tx3, usb_rx3) = watch::channel(true);
         let (_dir_tx3, dir_rx3) = watch::channel(false);
+        let (_lan_tx3, lan_rx3) = watch::channel(true);
         let started3 = Instant::now();
         tx3.send(Ok((
             "p2p_direct",
@@ -1281,13 +1405,87 @@ mod tests {
             &mut rx3,
             &usb_rx3,
             &dir_rx3,
+            &lan_rx3,
             Duration::from_millis(400),
+            LAN_WINNER_GRACE,
             |_| {},
         )
         .await
         .expect("p2p direct winner");
         assert_eq!(winner3.0, "p2p_direct");
         assert!(started3.elapsed() < Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_lan_winner_grace_yields_to_in_flight_lan_and_fast_wakes_on_lan_failure()
+    {
+        let (tx, mut rx) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
+        let (_usb_tx, usb_rx) = watch::channel(true);
+        let (_dir_tx, dir_rx) = watch::channel(false);
+        let (_lan_tx, lan_rx) = watch::channel(false);
+        let closed = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+        let tx_bg = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx_bg
+                .send(Ok((
+                    "tailscale_sess",
+                    "100.97.36.39:47890".into(),
+                    "fp".into(),
+                )))
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx_bg
+                .send(Ok(("lan_sess", "192.168.1.42:47890".into(), "fp".into())))
+                .await;
+        });
+        drop(tx);
+
+        let closed_ref = closed.clone();
+        let winner = collect_happy_eyeballs_winner(
+            &mut rx,
+            &usb_rx,
+            &dir_rx,
+            &lan_rx,
+            RELAY_WINNER_DIRECT_GRACE,
+            LAN_WINNER_GRACE,
+            move |s| closed_ref.lock().unwrap().push(s),
+        )
+        .await
+        .expect("LAN winner");
+        assert_eq!(winner.0, "lan_sess");
+        assert_eq!(winner.1, "192.168.1.42:47890");
+        assert_eq!(*closed.lock().unwrap(), vec!["tailscale_sess"]);
+
+        let (tx2, mut rx2) = mpsc::channel::<Result<(&'static str, String, String), String>>(4);
+        let (_usb_tx2, usb_rx2) = watch::channel(true);
+        let (_dir_tx2, dir_rx2) = watch::channel(false);
+        let (lan_tx2, lan_rx2) = watch::channel(false);
+        let started2 = Instant::now();
+        tokio::spawn(async move {
+            let _ = tx2
+                .send(Ok((
+                    "tailscale_sess",
+                    "100.97.36.39:47890".into(),
+                    "fp".into(),
+                )))
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = lan_tx2.send(true);
+        });
+        let winner2 = collect_happy_eyeballs_winner(
+            &mut rx2,
+            &usb_rx2,
+            &dir_rx2,
+            &lan_rx2,
+            RELAY_WINNER_DIRECT_GRACE,
+            Duration::from_millis(300),
+            |_| {},
+        )
+        .await
+        .expect("Tailscale fallback");
+        assert_eq!(winner2.0, "tailscale_sess");
+        assert!(started2.elapsed() < Duration::from_millis(120));
     }
 
     #[tokio::test]

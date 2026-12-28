@@ -52,6 +52,8 @@ fun VelaLockUnlockOverlay(
     rfbFrame: ImageBitmap?,
     biometricAvailable: Boolean = false,
     hasSavedBiometricCredential: Boolean = false,
+    isQuicMode: Boolean = false,
+    isPreLogon: Boolean = false,
     onStartUnlock: (username: String, password: String, autoType: Boolean, rememberBiometric: Boolean) -> Unit,
     onBiometricUnlockClick: () -> Unit = {},
     onClearSavedCredential: () -> Unit = {},
@@ -290,7 +292,11 @@ fun VelaLockUnlockOverlay(
                     }
 
                     Text(
-                        text = if (isMacLocked) "$hostName 已锁屏" else "远程解锁 $hostName",
+                        text = when {
+                            isPreLogon -> "$hostName 登录界面"
+                            isMacLocked -> "$hostName 已锁屏"
+                            else -> "远程解锁 $hostName"
+                        },
                         fontSize = 20.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.TextPrimary,
@@ -298,10 +304,13 @@ fun VelaLockUnlockOverlay(
                     )
 
                     Text(
-                        text = if (screenSharingAvailable) {
-                            "输入 Mac 登录密码，通过系统屏幕共享一键解锁后自动切回副屏"
-                        } else {
-                            "请先在 Mac「系统设置 → 通用 → 共享」中开启「屏幕共享」"
+                        text = when {
+                            !screenSharingAvailable ->
+                                "请先在 Mac「系统设置 → 通用 → 共享」中开启「屏幕共享」"
+                            isQuicMode ->
+                                "输入 Mac 登录密码，通过加密 QUIC 隧道远程解锁后自动切回副屏"
+                            else ->
+                                "输入 Mac 登录密码，通过系统屏幕共享一键解锁后自动切回副屏"
                         },
                         fontSize = 13.sp,
                         lineHeight = 19.sp,

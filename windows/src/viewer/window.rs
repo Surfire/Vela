@@ -3,6 +3,9 @@
 //! top-edge auto-hide HUD, child D3D11 SwapChain canvas, hardware remote `HCURSOR`, and
 //! bidirectional Win32 clipboard sync.
 
+use crate::viewer::client_conn::{
+    DisconnectKind, SESSION_HANDOFF_RETRY_DELAYS_MS, is_session_handoff_disconnect,
+};
 use crate::viewer::input_map::{ViewerShortcut, match_viewer_shortcut};
 use crate::viewer::renderer::VideoColorRange;
 use crate::viewer::saved_hosts::{SavedHost, SavedHostsStore};
@@ -11,14 +14,18 @@ use bytes::Bytes;
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(windows, test))]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, AtomicU32},
+};
 use std::time::{Duration, Instant};
 use vela_protocol::{
-    ControlMessage, FastInputOp, FastInputPacket, InputEvent, MouseButton,
+    ControlMessage, DesktopStateKind, FastInputOp, FastInputPacket, InputEvent, MouseButton,
     POINTER_DELTA_FLAG_CUMULATIVE, POINTER_DELTA_FLAG_RAW_RELATIVE, StillFrameHeader, VideoCodec,
     VideoFrameHeader,
 };
 use vela_transport::playout_pacer::AdaptivePlayoutPacer;
+use zeroize::Zeroizing;
 
 /// Maximum queued video/still frames held by [`ViewerMediaQueue`] before non-blocking backpressure
 /// drops stale/excess frames rather than blocking Tokio network worker threads.
@@ -52,6 +59,9 @@ pub enum ViewerMediaCmd {
         color_range: VideoColorRange,
     },
     Resize(u32, u32),
+    /// Resets video decoder state across a fast session handoff WITHOUT clearing the D3D11
+    /// swapchain to black so the last rendered frame remains visible until the new IDR arrives.
+    SoftReconnect,
     Reset,
     Shutdown,
 }
@@ -75,6 +85,7 @@ struct MediaQueueState {
     frames: VecDeque<QueuedMediaItem>,
     pending_resize: Option<(u32, u32)>,
     pending_color_space: Option<(bool, VideoColorRange)>,
+    pending_soft_reconnect: bool,
     pending_reset: bool,
     shutdown: bool,
     shutdown_delivered: bool,
@@ -207,12 +218,23 @@ impl ViewerMediaQueue {
         }
     }
 
+    pub fn send_soft_reconnect(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.shutdown {
+            g.frames.clear();
+            g.pending_soft_reconnect = true;
+            cvar.notify_one();
+        }
+    }
+
     pub fn send_reset(&self) {
         let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !g.shutdown {
             g.frames.clear();
             g.pending_color_space = None;
+            g.pending_soft_reconnect = false;
             g.pending_reset = true;
             cvar.notify_one();
         }
@@ -282,7 +304,12 @@ impl ViewerMediaQueue {
             }
             if g.pending_reset {
                 g.pending_reset = false;
+                g.pending_soft_reconnect = false;
                 return Some(ViewerMediaCmd::Reset);
+            }
+            if g.pending_soft_reconnect {
+                g.pending_soft_reconnect = false;
+                return Some(ViewerMediaCmd::SoftReconnect);
             }
             if let Some((w, h)) = g.pending_resize.take() {
                 return Some(ViewerMediaCmd::Resize(w, h));
@@ -815,9 +842,14 @@ impl RawMouseCaptureController {
 }
 
 /// Predicate governing whether `canvas_hwnd` is visible (`SW_SHOW`) vs hidden behind status UI.
+///
+/// Preserves `SW_SHOW` across `"session handoff"` / `"server shutdown (code 0)"` auto-reconnects
+/// (`is_handoff_reconnecting`) so the last rendered frame stays intact without black flicker.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn should_show_viewer_canvas(slot: Option<&ViewerHostSlotState>) -> bool {
-    slot.is_some_and(|s| s.is_connected && s.has_received_first_frame)
+    slot.is_some_and(|s| {
+        s.has_received_first_frame && (s.is_connected || s.is_handoff_reconnecting)
+    })
 }
 
 /// Tracks locally held remote keys and mouse buttons for the currently active host slot, ensuring
@@ -972,14 +1004,32 @@ where
     had_capture
 }
 
-/// Returns `true` ONLY when Windows Desktop Viewer can genuinely unlock a locked remote host by
-/// typing directly into the live remote session (`host_os == "windows"` with LocalSystem Winlogon
-/// `LockGdiPump` / `screen_sharing_available == true`).
-///
-/// Locked macOS Hosts pause `CapturePipeline` and rely on Apple Screen Sharing RFB (`:5900`),
-/// which Desktop Viewers do not run; returning `false` keeps the lock prompt honest.
-pub fn is_remote_lock_live_unlock_available(host_os: &str, screen_sharing_available: bool) -> bool {
-    host_os.trim().eq_ignore_ascii_case("windows") && screen_sharing_available
+/// Returns `true` when Windows Desktop Viewer can unlock a locked / pre-logon remote host over QUIC
+/// (`UnlockSessionRequest` on v0.8.3+ Windows AND macOS hosts, or `TextCommit` on legacy Windows).
+pub fn is_remote_lock_live_unlock_available(
+    _host_os: &str,
+    screen_sharing_available: bool,
+) -> bool {
+    screen_sharing_available
+}
+
+/// Builds the pair of `ControlMessage::Input(InputEvent::Key)` frames representing a one-click
+/// `Ctrl+Alt+Del` (`SendSAS`) chord for Windows hosts.
+pub fn build_ctrl_alt_del_messages() -> [ControlMessage; 2] {
+    let modifiers = crate::keymap::mac_modifiers::CONTROL | crate::keymap::mac_modifiers::OPTION;
+    let mac_keycode = crate::lock_screen::MAC_KEYCODE_FORWARD_DELETE;
+    [
+        ControlMessage::Input(InputEvent::Key {
+            mac_keycode,
+            modifiers,
+            down: true,
+        }),
+        ControlMessage::Input(InputEvent::Key {
+            mac_keycode,
+            modifiers,
+            down: false,
+        }),
+    ]
 }
 
 /// Formats the honest lock-screen status text shown in the Desktop Viewer toolbar/overlay.
@@ -990,15 +1040,15 @@ pub fn format_remote_lock_banner_text(
 ) -> String {
     if is_remote_lock_live_unlock_available(host_os, screen_sharing_available) {
         if zh {
-            "远程已锁屏 · 可直接输密码".to_string()
+            "远程已锁屏 · 可在上方解锁栏输密码解锁".to_string()
         } else {
-            "Locked · Type to unlock".to_string()
+            "Locked · Enter password in Unlock Bar".to_string()
         }
     } else if host_os.trim().eq_ignore_ascii_case("macos") {
         if zh {
-            "远程 Mac 已锁屏 · 请在 Mac 本机或屏幕共享解锁".to_string()
+            "请先在远程 Mac 开启屏幕共享".to_string()
         } else {
-            "Mac locked · Unlock on Mac or via Screen Sharing".to_string()
+            "Enable Screen Sharing on remote Mac first".to_string()
         }
     } else if zh {
         "远程已锁屏 · 请在宿主机本地解锁".to_string()
@@ -1007,67 +1057,1094 @@ pub fn format_remote_lock_banner_text(
     }
 }
 
-/// Per-slot lock-screen UI state tracked in `ViewerState` and tested host-side.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Inline focus field inside the Viewer compact Unlock Bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnlockBarFocusField {
+    #[default]
+    None,
+    Username,
+    Password,
+}
+
+static NEXT_VIEWER_UNLOCK_REQ_ID: AtomicU32 = AtomicU32::new(1);
+
+fn next_unlock_request_id() -> u32 {
+    NEXT_VIEWER_UNLOCK_REQ_ID
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .max(1)
+}
+
+/// Per-slot desktop state (`DesktopStateV2` + legacy `ScreenLockState`) and compact inline Unlock
+/// Bar state tracked in `ViewerState` and unit-tested across Windows + macOS hosts.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewerLockUiState {
+    pub desktop_state: DesktopStateKind,
     pub locked: bool,
     pub screen_sharing_available: bool,
     pub remote_lock_unlock_available: bool,
+    pub can_send_sas: bool,
+    pub peer_supports_ext_v2: bool,
+    pub suggested_username: String,
+    pub username_input: String,
+    pub username_dirty: bool,
+    pub password_input: Zeroizing<String>,
+    pub focused_field: UnlockBarFocusField,
+    pub unlock_in_flight_req_id: Option<u32>,
+    windows_unlock: Option<(u32, crate::viewer::client_conn::SendReceipt)>,
+    pub feedback_message: Option<String>,
+    pub feedback_is_error: bool,
+}
+
+impl Default for ViewerLockUiState {
+    fn default() -> Self {
+        Self {
+            desktop_state: DesktopStateKind::Interactive,
+            locked: false,
+            screen_sharing_available: false,
+            remote_lock_unlock_available: false,
+            can_send_sas: false,
+            peer_supports_ext_v2: false,
+            suggested_username: String::new(),
+            username_input: String::new(),
+            username_dirty: false,
+            password_input: Zeroizing::new(String::new()),
+            focused_field: UnlockBarFocusField::None,
+            unlock_in_flight_req_id: None,
+            windows_unlock: None,
+            feedback_message: None,
+            feedback_is_error: false,
+        }
+    }
 }
 
 impl ViewerLockUiState {
+    pub fn clear_secrets(&mut self) {
+        self.password_input.clear();
+        self.unlock_in_flight_req_id = None;
+    }
+
+    fn sync_suggested_username(&mut self, suggested: &str) {
+        let trimmed = suggested.trim();
+        if !trimmed.is_empty() {
+            self.suggested_username = trimmed.to_string();
+            if !self.username_dirty && self.username_input.is_empty() {
+                self.username_input = trimmed.to_string();
+            }
+        }
+    }
+
+    fn ensure_default_focus_when_unlockable(&mut self, host_os: &str) {
+        if !self.should_show_unlock_bar(host_os) {
+            self.focused_field = UnlockBarFocusField::None;
+            return;
+        }
+        if self.focused_field == UnlockBarFocusField::None && self.remote_lock_unlock_available {
+            if (host_os.trim().eq_ignore_ascii_case("macos")
+                || self.desktop_state == DesktopStateKind::PreLogon)
+                && self.username_input.trim().is_empty()
+            {
+                self.focused_field = UnlockBarFocusField::Username;
+            } else {
+                self.focused_field = UnlockBarFocusField::Password;
+            }
+        }
+    }
+
+    pub fn should_show_unlock_bar(&self, host_os: &str) -> bool {
+        matches!(
+            self.desktop_state,
+            DesktopStateKind::PreLogon | DesktopStateKind::Locked
+        ) && (self.remote_lock_unlock_available || self.should_show_sas_button(host_os))
+    }
+
+    pub fn should_show_sas_button(&self, host_os: &str) -> bool {
+        host_os.trim().eq_ignore_ascii_case("windows")
+            && (self.can_send_sas || self.screen_sharing_available)
+            && matches!(
+                self.desktop_state,
+                DesktopStateKind::PreLogon
+                    | DesktopStateKind::Locked
+                    | DesktopStateKind::SecurePrompt
+            )
+    }
+
+    pub fn is_secure_prompt(&self) -> bool {
+        self.desktop_state == DesktopStateKind::SecurePrompt
+    }
+
+    pub fn is_access_denied(&self) -> bool {
+        self.desktop_state == DesktopStateKind::AccessDenied
+    }
+
     pub fn apply_screen_lock(
         &mut self,
         host_os: &str,
         locked: bool,
         screen_sharing_available: bool,
     ) {
-        self.locked = locked;
-        self.screen_sharing_available = locked && screen_sharing_available;
-        self.remote_lock_unlock_available =
-            locked && is_remote_lock_live_unlock_available(host_os, screen_sharing_available);
+        self.apply_screen_lock_with_user(host_os, locked, screen_sharing_available, "");
+    }
+
+    pub fn apply_screen_lock_with_user(
+        &mut self,
+        host_os: &str,
+        locked: bool,
+        screen_sharing_available: bool,
+        suggested_username: &str,
+    ) {
+        self.sync_suggested_username(suggested_username);
+        if self.peer_supports_ext_v2 {
+            return;
+        }
+        if !locked {
+            self.desktop_state = DesktopStateKind::Interactive;
+            self.locked = false;
+            self.screen_sharing_available = false;
+            self.remote_lock_unlock_available = false;
+            self.can_send_sas = false;
+            self.focused_field = UnlockBarFocusField::None;
+            self.feedback_message = None;
+            self.feedback_is_error = false;
+            self.clear_secrets();
+            return;
+        }
+        self.locked = true;
+        self.screen_sharing_available = screen_sharing_available;
+        if host_os.trim().eq_ignore_ascii_case("macos") && !screen_sharing_available {
+            self.desktop_state = DesktopStateKind::AccessDenied;
+            self.remote_lock_unlock_available = false;
+            self.can_send_sas = false;
+        } else {
+            self.desktop_state = DesktopStateKind::Locked;
+            self.remote_lock_unlock_available =
+                is_remote_lock_live_unlock_available(host_os, screen_sharing_available);
+            self.can_send_sas =
+                host_os.trim().eq_ignore_ascii_case("windows") && screen_sharing_available;
+        }
+        self.ensure_default_focus_when_unlockable(host_os);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_desktop_state_v2(
+        &mut self,
+        host_os: &str,
+        state: DesktopStateKind,
+        can_capture_secure_desktop: bool,
+        can_send_sas: bool,
+        suggested_username: &str,
+    ) {
+        self.peer_supports_ext_v2 = true;
+        self.sync_suggested_username(suggested_username);
+        self.desktop_state = state;
+        self.can_send_sas = can_send_sas;
+        match state {
+            DesktopStateKind::Interactive => {
+                self.locked = false;
+                self.screen_sharing_available = false;
+                self.remote_lock_unlock_available = false;
+                self.focused_field = UnlockBarFocusField::None;
+                self.feedback_message = None;
+                self.feedback_is_error = false;
+                self.clear_secrets();
+            }
+            DesktopStateKind::PreLogon | DesktopStateKind::Locked => {
+                self.locked = true;
+                self.screen_sharing_available = can_capture_secure_desktop;
+                self.remote_lock_unlock_available =
+                    is_remote_lock_live_unlock_available(host_os, can_capture_secure_desktop);
+                self.ensure_default_focus_when_unlockable(host_os);
+            }
+            DesktopStateKind::AccessDenied => {
+                self.windows_unlock = None;
+                self.locked = true;
+                self.screen_sharing_available = false;
+                self.remote_lock_unlock_available = false;
+                self.focused_field = UnlockBarFocusField::None;
+                self.clear_secrets();
+            }
+            DesktopStateKind::SecurePrompt => {
+                self.locked = false;
+                self.screen_sharing_available = can_capture_secure_desktop;
+                self.remote_lock_unlock_available = false;
+                self.focused_field = UnlockBarFocusField::None;
+                self.feedback_message = None;
+                self.feedback_is_error = false;
+                self.clear_secrets();
+            }
+            DesktopStateKind::Transitioning => {
+                self.focused_field = UnlockBarFocusField::None;
+            }
+        }
+    }
+
+    pub fn apply_unlock_response(
+        &mut self,
+        request_id: u32,
+        accepted: bool,
+        error_code: Option<&str>,
+        message: &str,
+        zh: bool,
+    ) {
+        if !accepted
+            && self
+                .windows_unlock
+                .as_ref()
+                .is_some_and(|(id, _)| *id == request_id)
+        {
+            self.windows_unlock = None;
+        }
+        if self.unlock_in_flight_req_id == Some(request_id)
+            || self.unlock_in_flight_req_id.is_none()
+        {
+            self.unlock_in_flight_req_id = None;
+        }
+        if accepted {
+            self.feedback_is_error = false;
+            self.feedback_message = Some(if zh {
+                "正在验证解锁…".to_string()
+            } else {
+                "Verifying unlock…".to_string()
+            });
+        } else {
+            self.feedback_is_error = true;
+            let fallback = match error_code {
+                Some(code) if !code.is_empty() => {
+                    if zh {
+                        format!("解锁失败 ({code})")
+                    } else {
+                        format!("Unlock failed ({code})")
+                    }
+                }
+                _ => {
+                    if zh {
+                        "解锁被拒绝，请重试".to_string()
+                    } else {
+                        "Unlock rejected; please retry".to_string()
+                    }
+                }
+            };
+            let trimmed = message.trim();
+            self.feedback_message = Some(if trimmed.is_empty() {
+                fallback
+            } else {
+                trimmed.to_string()
+            });
+            if self.remote_lock_unlock_available {
+                self.focused_field = UnlockBarFocusField::Password;
+            }
+        }
     }
 
     pub fn refresh_host_os(&mut self, host_os: &str) {
-        self.remote_lock_unlock_available = self.locked
-            && is_remote_lock_live_unlock_available(host_os, self.screen_sharing_available);
+        if !host_os.trim().eq_ignore_ascii_case("windows") {
+            self.windows_unlock = None;
+        }
+        if self.desktop_state == DesktopStateKind::Locked
+            && !self.peer_supports_ext_v2
+            && host_os.trim().eq_ignore_ascii_case("macos")
+            && !self.screen_sharing_available
+        {
+            self.desktop_state = DesktopStateKind::AccessDenied;
+        }
+        self.remote_lock_unlock_available =
+            matches!(
+                self.desktop_state,
+                DesktopStateKind::PreLogon | DesktopStateKind::Locked
+            ) && is_remote_lock_live_unlock_available(host_os, self.screen_sharing_available);
+        if !self.peer_supports_ext_v2 {
+            self.can_send_sas =
+                host_os.trim().eq_ignore_ascii_case("windows") && self.screen_sharing_available;
+        }
+        self.ensure_default_focus_when_unlockable(host_os);
+    }
+
+    pub fn push_char(&mut self, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        match self.focused_field {
+            UnlockBarFocusField::None => false,
+            UnlockBarFocusField::Username => {
+                if self.username_input.chars().count() < 128 {
+                    self.username_input.push(ch);
+                    self.username_dirty = true;
+                    self.feedback_message = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            UnlockBarFocusField::Password => {
+                if self.password_input.chars().count() < 256 {
+                    self.password_input.push(ch);
+                    self.feedback_message = None;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn push_text(&mut self, text: &str) -> bool {
+        let mut changed = false;
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                continue;
+            }
+            if self.push_char(ch) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        match self.focused_field {
+            UnlockBarFocusField::None => false,
+            UnlockBarFocusField::Username => {
+                let popped = self.username_input.pop().is_some();
+                if popped {
+                    self.username_dirty = true;
+                    self.feedback_message = None;
+                }
+                popped
+            }
+            UnlockBarFocusField::Password => {
+                let popped = self.password_input.pop().is_some();
+                if popped {
+                    self.feedback_message = None;
+                }
+                popped
+            }
+        }
+    }
+
+    pub fn toggle_focus_field(&mut self) {
+        self.focused_field = match self.focused_field {
+            UnlockBarFocusField::Username => UnlockBarFocusField::Password,
+            UnlockBarFocusField::Password | UnlockBarFocusField::None => {
+                UnlockBarFocusField::Username
+            }
+        };
+    }
+
+    pub fn build_submit_unlock_message(&mut self, host_os: &str) -> Option<ControlMessage> {
+        if !self.remote_lock_unlock_available || self.password_input.is_empty() {
+            return None;
+        }
+        let secret_zeroizing = Zeroizing::new(self.password_input.as_str().to_string());
+        self.password_input.clear();
+        self.feedback_message = None;
+        self.feedback_is_error = false;
+
+        if self.peer_supports_ext_v2 || host_os.trim().eq_ignore_ascii_case("macos") {
+            let req_id = next_unlock_request_id();
+            self.unlock_in_flight_req_id = Some(req_id);
+            let username = if self.username_input.trim().is_empty() {
+                self.suggested_username.trim().to_string()
+            } else {
+                self.username_input.trim().to_string()
+            };
+            Some(ControlMessage::UnlockSessionRequest {
+                request_id: req_id,
+                username,
+                secret: secret_zeroizing.as_str().to_string(),
+                auto_submit: true,
+            })
+        } else {
+            Some(ControlMessage::Input(InputEvent::TextCommit {
+                text: secret_zeroizing.as_str().to_string(),
+                bracketed_paste_if_multiline: false,
+            }))
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn submit_unlock(
+        &mut self,
+        host_os: &str,
+        handle: &crate::viewer::client_conn::ViewerSlotHandle,
+    ) -> bool {
+        let Some(msg) = self.build_submit_unlock_message(host_os) else {
+            return false;
+        };
+        self.windows_unlock = match &msg {
+            ControlMessage::UnlockSessionRequest { request_id, .. }
+                if host_os.trim().eq_ignore_ascii_case("windows")
+                    && matches!(
+                        self.desktop_state,
+                        DesktopStateKind::PreLogon | DesktopStateKind::Locked
+                    ) =>
+            {
+                Some((*request_id, Default::default()))
+            }
+            _ => None,
+        };
+        let receipt = self
+            .windows_unlock
+            .as_ref()
+            .map(|(_, receipt)| Arc::clone(receipt));
+        if !handle.send_control_with_receipt(msg, receipt) {
+            self.unlock_in_flight_req_id = None;
+            self.windows_unlock = None;
+            return false;
+        }
+        true
+    }
+
+    /// A successful response can precede the old session disappearing. Keep only its write
+    /// timestamp until disconnect, never the password or a command to replay.
+    #[cfg(any(windows, test))]
+    fn take_recent_windows_unlock(&mut self, now: Instant) -> bool {
+        self.clear_secrets();
+        self.windows_unlock.take().is_some_and(|(_, receipt)| {
+            receipt
+                .get()
+                .is_some_and(|&sent| now.saturating_duration_since(sent) <= Duration::from_secs(30))
+        })
     }
 
     pub fn status_banner(&self, host_os: &str, zh: bool) -> Option<String> {
-        self.locked
-            .then(|| format_remote_lock_banner_text(host_os, self.screen_sharing_available, zh))
+        match self.desktop_state {
+            DesktopStateKind::Interactive => None,
+            DesktopStateKind::SecurePrompt => Some(if zh {
+                "安全输入 / UAC".to_string()
+            } else {
+                "Secure Input / UAC".to_string()
+            }),
+            DesktopStateKind::AccessDenied => {
+                Some(if host_os.trim().eq_ignore_ascii_case("macos") {
+                    if zh {
+                        "请先在远程 Mac 开启屏幕共享".to_string()
+                    } else {
+                        "Enable Screen Sharing on remote Mac first".to_string()
+                    }
+                } else if zh {
+                    "安全桌面无权限 · 请启动 VelaHostService".to_string()
+                } else {
+                    "Secure desktop denied · Start VelaHostService".to_string()
+                })
+            }
+            DesktopStateKind::Transitioning => Some(if zh {
+                "正在切换远程桌面…".to_string()
+            } else {
+                "Switching remote desktop…".to_string()
+            }),
+            DesktopStateKind::PreLogon => {
+                if let Some(ref fb) = self.feedback_message {
+                    return Some(fb.clone());
+                }
+                if self.remote_lock_unlock_available {
+                    Some(if zh {
+                        "远程待登录 · 可在上方解锁栏输入账号密码".to_string()
+                    } else {
+                        "Pre-logon · Sign in via Unlock Bar".to_string()
+                    })
+                } else {
+                    Some(format_remote_lock_banner_text(
+                        host_os,
+                        self.screen_sharing_available,
+                        zh,
+                    ))
+                }
+            }
+            DesktopStateKind::Locked => {
+                if let Some(ref fb) = self.feedback_message {
+                    return Some(fb.clone());
+                }
+                Some(format_remote_lock_banner_text(
+                    host_os,
+                    self.screen_sharing_available,
+                    zh,
+                ))
+            }
+        }
     }
 }
 
-/// Builds the honest rejection [`ControlMessage::FileResponse`] sent when a Host sends
-/// [`ControlMessage::FileOffer`] to Windows Desktop Viewer so Hosts immediately clear
-/// `outgoingFiles` instead of stranding pending transfers.
-pub fn reject_incoming_file_offer(transfer_id: u64) -> ControlMessage {
+/// Builds a [`ControlMessage::FileResponse`] rejecting an incoming [`ControlMessage::FileOffer`]
+/// with an explicit reason so Hosts immediately clear `outgoingFiles`.
+pub fn reject_incoming_file_offer_with_reason(transfer_id: u64, reason: &str) -> ControlMessage {
     ControlMessage::FileResponse {
         transfer_id,
         accepted: false,
-        reason: "Windows Desktop Viewer does not support receiving files yet".to_string(),
+        reason: reason.to_string(),
     }
 }
 
-/// Pure policy handler for `ScreenLockState` and `FileOffer` control messages shared between
-/// `win32::ViewerState::handle_host_control` and cross-platform unit tests.
+/// Formats a byte count into a concise human-readable label (e.g. `1.5 MB`, `512 KB`, `42 B`).
+pub fn format_file_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncomingFileOfferUi {
+    pub transfer_id: u64,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub expected_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundFilePending {
+    pub transfer_id: u64,
+    pub path: std::path::PathBuf,
+    pub filename: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileTransferDirection {
+    Sending,
+    Receiving,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveFileTransferUi {
+    pub transfer_id: u64,
+    pub direction: FileTransferDirection,
+    pub filename: String,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTransferBannerUi {
+    pub message: String,
+    pub is_error: bool,
+    pub awaiting_receipt: bool,
+    pub saved_path: Option<std::path::PathBuf>,
+}
+
+/// Per-slot bidirectional file-transfer UI state machine shared between the Win32 Desktop Viewer
+/// and cross-platform unit tests.
+#[derive(Clone, Debug)]
+pub struct ViewerFileTransferState {
+    pub pending_incoming: std::collections::VecDeque<IncomingFileOfferUi>,
+    pub accepted_incoming: std::collections::HashMap<u64, IncomingFileOfferUi>,
+    pub pending_outgoing: std::collections::HashMap<u64, OutboundFilePending>,
+    awaiting_receipt: std::collections::HashMap<u64, (String, u64)>,
+    pub active_transfer: Option<ActiveFileTransferUi>,
+    pub banner: Option<FileTransferBannerUi>,
+    next_transfer_id: u64,
+}
+
+impl Default for ViewerFileTransferState {
+    fn default() -> Self {
+        Self {
+            pending_incoming: std::collections::VecDeque::new(),
+            accepted_incoming: std::collections::HashMap::new(),
+            pending_outgoing: std::collections::HashMap::new(),
+            active_transfer: None,
+            banner: None,
+            awaiting_receipt: Default::default(),
+            next_transfer_id: 1 << 40, // Keep viewer offers distinct from legacy and host IDs.
+        }
+    }
+}
+
+impl ViewerFileTransferState {
+    pub fn allocate_transfer_id(&mut self) -> u64 {
+        let id = self.next_transfer_id;
+        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn has_visible_bar(&self) -> bool {
+        !self.pending_incoming.is_empty() || self.active_transfer.is_some() || self.banner.is_some()
+    }
+
+    pub fn front_incoming_offer(&self) -> Option<&IncomingFileOfferUi> {
+        self.pending_incoming.front()
+    }
+
+    /// Validates an incoming `FileOffer`. Returns `Some(FileResponse(accepted=false))` ONLY for
+    /// invalid/empty/oversized (`> 512 MiB`) offers; valid offers are queued for explicit user
+    /// consent and return `None`.
+    pub fn on_incoming_offer(
+        &mut self,
+        transfer_id: u64,
+        raw_filename: &str,
+        size_bytes: u64,
+        sha256_hex: &str,
+        zh: bool,
+    ) -> Option<ControlMessage> {
+        if self.pending_outgoing.contains_key(&transfer_id)
+            || self.awaiting_receipt.contains_key(&transfer_id)
+            || self.accepted_incoming.contains_key(&transfer_id)
+            || self
+                .pending_incoming
+                .iter()
+                .any(|offer| offer.transfer_id == transfer_id)
+        {
+            return Some(reject_incoming_file_offer_with_reason(
+                transfer_id,
+                "duplicate transfer ID",
+            ));
+        }
+        let Some(safe_name) = crate::session::file_transfer::sanitize_offer_filename(raw_filename)
+        else {
+            return Some(reject_incoming_file_offer_with_reason(
+                transfer_id,
+                "invalid filename",
+            ));
+        };
+        if size_bytes == 0 {
+            return Some(reject_incoming_file_offer_with_reason(
+                transfer_id,
+                "empty file",
+            ));
+        }
+        if size_bytes > crate::session::file_transfer::MAX_INCOMING_FILE_BYTES {
+            self.banner = Some(FileTransferBannerUi {
+                message: if zh {
+                    format!("已拒收「{safe_name}」：超过 512 MiB 传输上限")
+                } else {
+                    format!("Rejected '{safe_name}': exceeds 512 MiB limit")
+                },
+                is_error: true,
+                awaiting_receipt: false,
+                saved_path: None,
+            });
+            return Some(reject_incoming_file_offer_with_reason(
+                transfer_id,
+                "file exceeds 512 MiB limit",
+            ));
+        }
+        if self.pending_incoming.len() >= crate::session::file_transfer::MAX_PENDING_FILE_OFFERS {
+            return Some(reject_incoming_file_offer_with_reason(
+                transfer_id,
+                "too many pending file offers",
+            ));
+        }
+        self.pending_incoming.push_back(IncomingFileOfferUi {
+            transfer_id,
+            filename: safe_name,
+            size_bytes,
+            expected_sha256: sha256_hex.trim().to_ascii_lowercase(),
+        });
+        None
+    }
+
+    /// Accepts a queued incoming offer by `transfer_id`, returning the `PendingFileOffer` to
+    /// authorize in `ViewerSlotHandle::authorize_incoming_file`.
+    pub fn accept_incoming_offer(
+        &mut self,
+        transfer_id: u64,
+    ) -> Option<crate::session::file_transfer::PendingFileOffer> {
+        let pos = self
+            .pending_incoming
+            .iter()
+            .position(|o| o.transfer_id == transfer_id)?;
+        let offer = self.pending_incoming.remove(pos)?;
+        let pending = crate::session::file_transfer::PendingFileOffer {
+            filename: offer.filename.clone(),
+            size_bytes: offer.size_bytes,
+            expected_sha256: offer.expected_sha256.clone(),
+        };
+        self.active_transfer = Some(ActiveFileTransferUi {
+            transfer_id,
+            direction: FileTransferDirection::Receiving,
+            filename: offer.filename.clone(),
+            bytes_done: 0,
+            total_bytes: offer.size_bytes,
+        });
+        self.banner = None;
+        self.accepted_incoming.insert(transfer_id, offer);
+        Some(pending)
+    }
+
+    /// Declines a queued incoming offer and returns `ControlMessage::FileResponse(accepted=false)`.
+    pub fn decline_incoming_offer(&mut self, transfer_id: u64) -> Option<ControlMessage> {
+        let pos = self
+            .pending_incoming
+            .iter()
+            .position(|o| o.transfer_id == transfer_id)?;
+        self.pending_incoming.remove(pos);
+        Some(reject_incoming_file_offer_with_reason(
+            transfer_id,
+            "user_declined",
+        ))
+    }
+
+    /// Validates a local file before computing SHA-256 or sending `FileOffer`.
+    pub fn validate_outbound_file(
+        path: &std::path::Path,
+        zh: bool,
+    ) -> Result<(String, u64), String> {
+        let meta = std::fs::metadata(path).map_err(|_| {
+            if zh {
+                "无法读取本地文件".to_string()
+            } else {
+                "Cannot read local file".to_string()
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(if zh {
+                "仅支持发送单个文件，暂不支持直接拖拽文件夹".to_string()
+            } else {
+                "Only regular files can be sent (folders are not supported)".to_string()
+            });
+        }
+        let size = meta.len();
+        if size == 0 {
+            return Err(if zh {
+                "无法发送空文件".to_string()
+            } else {
+                "Cannot send an empty file".to_string()
+            });
+        }
+        if size > crate::session::file_transfer::MAX_INCOMING_FILE_BYTES {
+            return Err(if zh {
+                "文件超过 512 MiB 传输上限".to_string()
+            } else {
+                "File exceeds 512 MiB transfer limit".to_string()
+            });
+        }
+        let raw_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+        let safe_name = crate::session::file_transfer::sanitize_offer_filename(raw_name)
+            .ok_or_else(|| {
+                if zh {
+                    "文件名无效".to_string()
+                } else {
+                    "Invalid filename".to_string()
+                }
+            })?;
+        Ok((safe_name, size))
+    }
+
+    pub fn register_outgoing_offer(
+        &mut self,
+        transfer_id: u64,
+        path: std::path::PathBuf,
+        filename: String,
+        size_bytes: u64,
+    ) {
+        self.pending_outgoing.insert(
+            transfer_id,
+            OutboundFilePending {
+                transfer_id,
+                path,
+                filename: filename.clone(),
+                size_bytes,
+            },
+        );
+        self.active_transfer = Some(ActiveFileTransferUi {
+            transfer_id,
+            direction: FileTransferDirection::Sending,
+            filename,
+            bytes_done: 0,
+            total_bytes: size_bytes,
+        });
+        self.banner = None;
+    }
+
+    pub fn set_error_banner(&mut self, msg: String) {
+        self.banner = Some(FileTransferBannerUi {
+            message: msg,
+            is_error: true,
+            awaiting_receipt: false,
+            saved_path: None,
+        });
+    }
+
+    /// Handles `ControlMessage::FileResponse` for an outbound file offer.
+    /// Returns `Some(OutboundFilePending)` when the remote host accepted and streaming should start.
+    pub fn on_file_response(
+        &mut self,
+        transfer_id: u64,
+        accepted: bool,
+        reason: &str,
+        zh: bool,
+    ) -> Option<OutboundFilePending> {
+        let pending = self.pending_outgoing.remove(&transfer_id)?;
+        if accepted {
+            self.awaiting_receipt
+                .insert(transfer_id, (pending.filename.clone(), pending.size_bytes));
+            self.active_transfer = Some(ActiveFileTransferUi {
+                transfer_id,
+                direction: FileTransferDirection::Sending,
+                filename: pending.filename.clone(),
+                bytes_done: 0,
+                total_bytes: pending.size_bytes,
+            });
+            self.banner = None;
+            Some(pending)
+        } else {
+            if self
+                .active_transfer
+                .as_ref()
+                .is_some_and(|a| a.transfer_id == transfer_id)
+            {
+                self.active_transfer = None;
+            }
+            let detail = reason.trim();
+            let message = if detail.is_empty() {
+                if zh {
+                    format!("对方已拒绝接收「{}」", pending.filename)
+                } else {
+                    format!("Remote host declined '{}'", pending.filename)
+                }
+            } else if zh {
+                format!("对方拒绝了「{}」：{detail}", pending.filename)
+            } else {
+                format!("Remote host declined '{}': {detail}", pending.filename)
+            };
+            self.banner = Some(FileTransferBannerUi {
+                message,
+                is_error: true,
+                awaiting_receipt: false,
+                saved_path: None,
+            });
+            None
+        }
+    }
+
+    /// Handles `ControlMessage::FileProgress` for both outbound and incoming transfers.
+    pub fn on_file_progress(
+        &mut self,
+        transfer_id: u64,
+        bytes_done: u64,
+        total_bytes: u64,
+        done: bool,
+        error: &str,
+        zh: bool,
+    ) {
+        let outgoing = self.awaiting_receipt.get(&transfer_id);
+        let incoming = self.accepted_incoming.get(&transfer_id);
+        let Some((name, size)) = outgoing
+            .map(|(name, size)| (name, *size))
+            .or_else(|| incoming.map(|offer| (&offer.filename, offer.size_bytes)))
+        else {
+            return;
+        };
+        let active = self
+            .active_transfer
+            .as_mut()
+            .filter(|t| t.transfer_id == transfer_id);
+        if error.is_empty() && (incoming.is_some() || (!done && bytes_done < size)) {
+            // A legacy sender can report done before our local verification and rename.
+            if let Some(active) = active {
+                active.bytes_done = bytes_done.min(size);
+            }
+            return;
+        }
+        let mismatch = bytes_done != size || total_bytes != size;
+        let failed = !error.is_empty() || mismatch;
+        let message = if failed {
+            let detail = if !error.is_empty() {
+                error
+            } else if zh {
+                "回执大小不符"
+            } else {
+                "receipt size mismatch"
+            };
+            if zh {
+                format!("文件「{name}」传输失败：{detail}")
+            } else {
+                format!("Transfer failed for '{name}': {detail}")
+            }
+        } else if !done {
+            if zh {
+                format!("对方保存未确认：「{name}」")
+            } else {
+                format!("Remote save unconfirmed: '{name}'")
+            }
+        } else if zh {
+            format!("对方已保存「{name}」")
+        } else {
+            format!("Remote saved '{name}'")
+        };
+        if active.is_some() {
+            self.active_transfer = None;
+        }
+        if done || failed {
+            self.awaiting_receipt.remove(&transfer_id);
+            self.accepted_incoming.remove(&transfer_id);
+        }
+        self.banner = Some(FileTransferBannerUi {
+            message,
+            is_error: failed,
+            awaiting_receipt: !failed && !done,
+            saved_path: None,
+        });
+    }
+
+    /// Handles local completion of an incoming QUIC file stream after SHA-256 verification and
+    /// collision-safe commit into Downloads.
+    pub fn on_file_received(
+        &mut self,
+        transfer_id: u64,
+        filename: &str,
+        saved_path: Option<std::path::PathBuf>,
+        size_bytes: u64,
+        error: &str,
+        zh: bool,
+    ) {
+        let accepted = self.accepted_incoming.remove(&transfer_id);
+        if self
+            .active_transfer
+            .as_ref()
+            .is_some_and(|a| a.transfer_id == transfer_id)
+        {
+            self.active_transfer = None;
+        }
+        let display_name = if !filename.is_empty() {
+            filename.to_string()
+        } else if let Some(ref p) = saved_path {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_string()
+        } else {
+            accepted
+                .map(|o| o.filename)
+                .unwrap_or_else(|| format!("#{transfer_id}"))
+        };
+
+        let trimmed_err = error.trim();
+        if !trimmed_err.is_empty() || saved_path.is_none() {
+            self.banner = Some(FileTransferBannerUi {
+                message: if zh {
+                    format!("接收「{display_name}」失败：{trimmed_err}")
+                } else {
+                    format!("Failed to receive '{display_name}': {trimmed_err}")
+                },
+                is_error: true,
+                awaiting_receipt: false,
+                saved_path: None,
+            });
+        } else {
+            let final_name = saved_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(&display_name);
+            let size_label = format_file_size(size_bytes);
+            self.banner = Some(FileTransferBannerUi {
+                message: if zh {
+                    format!("已保存到下载：{final_name} ({size_label})")
+                } else {
+                    format!("Saved to Downloads: {final_name} ({size_label})")
+                },
+                is_error: false,
+                awaiting_receipt: false,
+                saved_path,
+            });
+        }
+    }
+
+    pub fn dismiss_banner(&mut self) {
+        self.banner = None;
+    }
+
+    pub fn reset_on_disconnect(&mut self, zh: bool) {
+        if !self.banner.as_ref().is_some_and(|b| b.is_error)
+            && (!self.awaiting_receipt.is_empty()
+                || !self.pending_outgoing.is_empty()
+                || !self.accepted_incoming.is_empty())
+        {
+            self.set_error_banner(
+                if zh {
+                    "连接中断，文件保存未确认"
+                } else {
+                    "Disconnected — file save unconfirmed"
+                }
+                .into(),
+            );
+        }
+        self.awaiting_receipt.clear();
+        self.pending_incoming.clear();
+        self.accepted_incoming.clear();
+        self.pending_outgoing.clear();
+        self.active_transfer = None;
+    }
+}
+
+/// Pure policy handler for `ProtocolExtensionCapabilities`, `DesktopStateV2`, `UnlockSessionResponse`,
+/// and `ScreenLockState` control messages shared between `win32::ViewerState::handle_host_control`
+/// and cross-platform unit tests. Incoming `FileOffer` messages are handled by
+/// [`ViewerFileTransferState`] for explicit user consent instead of auto-rejection.
 pub fn handle_viewer_lock_or_file_control(
     host_os: &str,
     lock_state: &mut ViewerLockUiState,
     msg: &ControlMessage,
 ) -> Option<ControlMessage> {
+    handle_viewer_lock_or_file_control_i18n(host_os, lock_state, msg, true)
+}
+
+pub fn handle_viewer_lock_or_file_control_i18n(
+    host_os: &str,
+    lock_state: &mut ViewerLockUiState,
+    msg: &ControlMessage,
+    zh: bool,
+) -> Option<ControlMessage> {
     match msg {
+        ControlMessage::ProtocolExtensionCapabilities {
+            supports_desktop_state_v2,
+            ..
+        } => {
+            if *supports_desktop_state_v2 {
+                lock_state.peer_supports_ext_v2 = true;
+            }
+            None
+        }
+        ControlMessage::DesktopStateV2 {
+            state,
+            can_capture_secure_desktop,
+            can_send_sas,
+            suggested_username,
+            ..
+        } => {
+            lock_state.apply_desktop_state_v2(
+                host_os,
+                *state,
+                *can_capture_secure_desktop,
+                *can_send_sas,
+                suggested_username,
+            );
+            None
+        }
+        ControlMessage::UnlockSessionResponse {
+            request_id,
+            accepted,
+            error_code,
+            message,
+        } => {
+            lock_state.apply_unlock_response(
+                *request_id,
+                *accepted,
+                error_code.as_deref(),
+                message,
+                zh,
+            );
+            None
+        }
         ControlMessage::ScreenLockState {
             locked,
             screen_sharing_available,
-            ..
+            suggested_username,
         } => {
-            lock_state.apply_screen_lock(host_os, *locked, *screen_sharing_available);
+            lock_state.apply_screen_lock_with_user(
+                host_os,
+                *locked,
+                *screen_sharing_available,
+                suggested_username,
+            );
             None
-        }
-        ControlMessage::FileOffer { transfer_id, .. } => {
-            Some(reject_incoming_file_offer(*transfer_id))
         }
         _ => None,
     }
@@ -1434,12 +2511,22 @@ pub struct InPlaceRetryPlan {
     pub switch_commands: Vec<ViewerSlotCommand>,
 }
 
+/// Scheduled auto-reconnect for a host session switch or silent loss after Windows unlock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffReconnectSchedule {
+    pub delay_ms: u64,
+    pub attempt_number: usize,
+    pub max_attempts: usize,
+}
+
 /// Cross-platform pure-Rust Viewer session lifecycle coordinator (generation gating, connecting-tab
-/// cancellation, in-place retry focus tracking, and fullscreen/HUD state transitions).
+/// cancellation, in-place retry focus tracking, seamless session-handoff auto-reconnect, and
+/// fullscreen/HUD state transitions).
 #[derive(Debug, Default)]
 pub struct ViewerSessionCoordinator {
     next_conn_gen: u64,
     slot_generations: HashMap<String, u64>,
+    handoff_retries: HashMap<String, usize>,
     is_fullscreen: bool,
     hud_visible: bool,
     focus_restore_slot_id: Option<String>,
@@ -1472,6 +2559,9 @@ impl ViewerSessionCoordinator {
         if let Some(moved_gen) = self.slot_generations.remove(old_id) {
             self.slot_generations.insert(new_id.to_string(), moved_gen);
         }
+        if let Some(moved_retry) = self.handoff_retries.remove(old_id) {
+            self.handoff_retries.insert(new_id.to_string(), moved_retry);
+        }
         if self.focus_restore_slot_id.as_deref() == Some(old_id) {
             self.focus_restore_slot_id = Some(new_id.to_string());
         }
@@ -1481,6 +2571,7 @@ impl ViewerSessionCoordinator {
     /// `slot_id` so stale callbacks from a cancelled or closed connection are strictly ignored.
     pub fn invalidate_slot(&mut self, slot_id: &str) -> u64 {
         self.slot_generations.remove(slot_id);
+        self.handoff_retries.remove(slot_id);
         if self.focus_restore_slot_id.as_deref() == Some(slot_id) {
             self.focus_restore_slot_id = None;
         }
@@ -1490,8 +2581,95 @@ impl ViewerSessionCoordinator {
     /// Invalidates all active slot generations (e.g. on `disconnect_all`).
     pub fn clear_all_generations(&mut self) {
         self.slot_generations.clear();
+        self.handoff_retries.clear();
         self.focus_restore_slot_id = None;
         let _ = self.bump_gen();
+    }
+
+    /// Clears any in-progress session-handoff retry counter once `slot_id` reconnects cleanly.
+    pub fn clear_handoff_retry(&mut self, slot_id: &str) {
+        self.handoff_retries.remove(slot_id);
+    }
+
+    /// Evaluates whether a disconnect on `slot_id` should trigger frame-preserving &
+    /// fullscreen-preserving auto-reconnect (`[200, 450, 900, 1800, 3500, 6000]` ms) with subtle
+    /// status `"正在切换远程会话…"`. A confirmed unlock probe timeout consumes the first attempt immediately.
+    pub fn evaluate_handoff_disconnect(
+        &mut self,
+        pool: &ViewerSessionPool,
+        slot_id: &str,
+        kind: DisconnectKind,
+        reason: &str,
+        recent_windows_unlock: bool,
+        zh: bool,
+    ) -> Option<HandoffReconnectSchedule> {
+        if matches!(
+            kind,
+            DisconnectKind::UserRequested
+                | DisconnectKind::PairingRejected
+                | DisconnectKind::RemoteClosed
+        ) {
+            self.handoff_retries.remove(slot_id);
+            return None;
+        }
+        let in_progress = self.handoff_retries.contains_key(slot_id);
+        if !in_progress && !recent_windows_unlock && !is_session_handoff_disconnect(reason) {
+            return None;
+        }
+        let attempt_idx = self.handoff_retries.get(slot_id).copied().unwrap_or(0);
+        let Some(&scheduled_delay) = SESSION_HANDOFF_RETRY_DELAYS_MS.get(attempt_idx) else {
+            self.handoff_retries.remove(slot_id);
+            return None;
+        };
+        // The transport already waited for the unlocked host. Spend the usual first
+        // attempt immediately, preserving the remaining retry budget and backoff.
+        let delay_ms = if attempt_idx == 0
+            && recent_windows_unlock
+            && reason == vela_transport::TransportError::UnlockProbeTimeout.to_string()
+        {
+            0
+        } else {
+            scheduled_delay
+        };
+        let status = if zh {
+            "正在切换远程会话…"
+        } else {
+            "Switching remote session…"
+        };
+        pool.mark_slot_handoff_reconnecting(slot_id, status)?;
+        self.slot_generations.remove(slot_id);
+        let _ = self.bump_gen();
+        self.handoff_retries
+            .insert(slot_id.to_string(), attempt_idx + 1);
+        Some(HandoffReconnectSchedule {
+            delay_ms,
+            attempt_number: attempt_idx + 1,
+            max_attempts: SESSION_HANDOFF_RETRY_DELAYS_MS.len(),
+        })
+    }
+
+    /// Allocates a fresh connection generation for a due session-handoff auto-reconnect timer tick
+    /// while preserving `is_handoff_reconnecting`, fullscreen, and the last rendered frame.
+    pub fn begin_scheduled_handoff_attempt(
+        &mut self,
+        pool: &ViewerSessionPool,
+        slot_id: &str,
+    ) -> Option<InPlaceRetryPlan> {
+        if !self.handoff_retries.contains_key(slot_id) {
+            return None;
+        }
+        let slot = pool.slot(slot_id)?;
+        if !slot.is_handoff_reconnecting {
+            return None;
+        }
+        let conn_gen = self.allocate_generation(slot_id);
+        self.focus_restore_slot_id = Some(slot_id.to_string());
+        Some(InPlaceRetryPlan {
+            host: slot.saved_host,
+            conn_gen,
+            is_active: pool.is_slot_active(slot_id),
+            switch_commands: Vec::new(),
+        })
     }
 
     /// Returns the currently valid generation for `active_slot_id` (or `0` if none).
@@ -1652,6 +2830,8 @@ const PRODUCTION_TOOLBAR_PILL_LABELS: &[&str] = &[
     "声音关",
     "静音",
     "剪贴板",
+    "传文件",
+    "Send",
     "窗口",
     "全屏",
     "全屏 F11",
@@ -1687,13 +2867,14 @@ const PRODUCTION_TOOLBAR_PILL_LABELS: &[&str] = &[
 #[cfg(windows)]
 mod win32 {
     use super::{
-        HeldRemoteInputState, MediaPushOutcome, MediaStatsMsg, MediaWorkerState,
-        OnDemandPointerTimer, PointerTimerAction, RawMouseCaptureController, RawMouseTransition,
-        SCROLL_IDLE_END_MS, ScrollPhaseTracker, ShortcutDispatch, ViewerActiveSlotSummary,
-        ViewerControlMsg, ViewerLockUiState, ViewerMediaCmd, ViewerMediaQueue,
-        ViewerPlayoutAction, ViewerSessionCoordinator, evaluate_viewer_playout_step,
-        flush_held_input_to_outgoing_slot, format_remote_lock_banner_text,
-        handle_viewer_lock_or_file_control, is_raw_mouse_toggle_shortcut,
+        FileTransferDirection, HeldRemoteInputState, MediaPushOutcome, MediaStatsMsg,
+        MediaWorkerState, OnDemandPointerTimer, PointerTimerAction, RawMouseCaptureController,
+        RawMouseTransition, SCROLL_IDLE_END_MS, ScrollPhaseTracker, ShortcutDispatch,
+        UnlockBarFocusField, ViewerActiveSlotSummary, ViewerControlMsg, ViewerFileTransferState,
+        ViewerLockUiState, ViewerMediaCmd, ViewerMediaQueue, ViewerPlayoutAction,
+        ViewerSessionCoordinator, build_ctrl_alt_del_messages, evaluate_viewer_playout_step,
+        flush_held_input_to_outgoing_slot, format_file_size, format_remote_lock_banner_text,
+        handle_viewer_lock_or_file_control_i18n, is_raw_mouse_toggle_shortcut,
         is_remote_lock_live_unlock_available, scale_px, should_show_viewer_canvas,
         toolbar_pill_text_inset_x, toolbar_pill_width,
     };
@@ -1731,7 +2912,8 @@ mod win32 {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use vela_domain::ClipboardDedupRing;
     use vela_protocol::{
-        ControlMessage, CursorUpdateHeader, FastInputOp, FastInputPacket, InputEvent, MouseButton,
+        ControlMessage, CursorUpdateHeader, DesktopStateKind, FastInputOp, FastInputPacket,
+        InputEvent, MouseButton,
     };
     use vela_transport::playout_pacer::AdaptivePlayoutPacer;
     use windows::Win32::Foundation::{
@@ -1747,7 +2929,8 @@ mod win32 {
         SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
     use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -1760,22 +2943,27 @@ mod win32 {
         RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RID_INPUT, RIDEV_REMOVE, RIM_TYPEMOUSE,
         RegisterRawInputDevices,
     };
+    use windows::Win32::UI::Shell::{
+        DragAcceptFiles, DragFinish, DragQueryFileW, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
+        FOS_PATHMUSTEXIST, FileOpenDialog, HDROP, IFileOpenDialog, SIGDN_FILESYSPATH,
+        ShellExecuteW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, ClipCursor, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
         DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect,
         GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
         HCURSOR, HMENU, IDC_ARROW, IsIconic, KillTimer, LoadCursorW, MF_CHECKED, MF_GRAYED,
         MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE,
-        SW_SHOW, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetForegroundWindow,
-        SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowCursor,
-        ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
-        TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATEAPP, WM_APP, WM_CAPTURECHANGED,
-        WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_INPUT,
-        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-        WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_POPUP,
-        WS_VISIBLE,
+        SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor,
+        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+        SetWindowTextW, ShowCursor, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_ACTIVATEAPP, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
+        WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+        WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+        WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -1788,8 +2976,11 @@ mod win32 {
     const TIMER_RESIZE_DEBOUNCE: usize = 3;
     const TIMER_FOCUS_NOTICE_CLEAR: usize = 4;
     const TIMER_SCROLL_END: usize = 5;
+    const TIMER_HANDOFF_RECONNECT: usize = 6;
 
     const TOOLBAR_BASE_H: i32 = 42;
+    const UNLOCK_BAR_BASE_H: i32 = 38;
+    const FILE_BAR_BASE_H: i32 = 36;
     const ID_MENU_DISPLAY_BASE: u32 = 4000;
     const ID_MENU_MODE_BASE: u32 = 4100;
     const ID_MENU_REFRESH_AUTO: u32 = 4200;
@@ -1859,9 +3050,18 @@ mod win32 {
         RefreshMenu(RECT),
         ToggleAudio,
         ToggleClipboard,
+        SendFile,
         ToggleFullScreen,
         DisconnectActive,
         ConfirmFocusBorrow,
+        FocusUnlockUsername,
+        FocusUnlockPassword,
+        SubmitRemoteUnlock,
+        SendCtrlAltDel,
+        AcceptIncomingFile(u64),
+        DeclineIncomingFile(u64),
+        RevealReceivedFile,
+        DismissFileBanner,
     }
 
     struct ToolbarHitBox {
@@ -1893,6 +3093,29 @@ mod win32 {
             slot_id: String,
             conn_gen: u64,
             msg: ControlMessage,
+        },
+        FileReceived {
+            slot_id: String,
+            conn_gen: u64,
+            transfer_id: u64,
+            filename: String,
+            saved_path: Option<std::path::PathBuf>,
+            size_bytes: u64,
+            error: String,
+        },
+        OutboundOfferReady {
+            slot_id: String,
+            conn_gen: u64,
+            transfer_id: u64,
+            path: std::path::PathBuf,
+            filename: String,
+            size_bytes: u64,
+            sha256_hex: String,
+        },
+        OutboundOfferError {
+            slot_id: String,
+            conn_gen: u64,
+            message: String,
         },
     }
 
@@ -1967,6 +3190,10 @@ mod win32 {
                             } => {
                                 worker_state.on_set_color_space(is_hdr_pq, color_range);
                                 renderer.set_color_range(color_range);
+                            }
+                            ViewerMediaCmd::SoftReconnect => {
+                                decoder.hard_reset();
+                                worker_state.on_reset(Instant::now());
                             }
                             ViewerMediaCmd::Reset => {
                                 decoder.hard_reset();
@@ -2122,6 +3349,10 @@ mod win32 {
             self.queue.send_color_space(is_hdr_pq, color_range);
         }
 
+        fn soft_reconnect(&self) {
+            self.queue.send_soft_reconnect();
+        }
+
         fn reset(&self) {
             self.queue.send_reset();
         }
@@ -2161,6 +3392,8 @@ mod win32 {
         coordinator: RefCell<ViewerSessionCoordinator>,
         active_conn_gen: Arc<AtomicU64>,
         slot_lock_states: RefCell<HashMap<String, ViewerLockUiState>>,
+        slot_file_states: RefCell<HashMap<String, ViewerFileTransferState>>,
+        pending_handoff_deadlines: RefCell<HashMap<String, Instant>>,
         active_kf_slot: Arc<Mutex<Option<ViewerSlotHandle>>>,
         media: RefCell<Option<MediaWorkerHandle>>,
         audio: Arc<ViewerAudioPlayer>,
@@ -2210,6 +3443,61 @@ mod win32 {
                 }
             } else {
                 scale_px(TOOLBAR_BASE_H, self.dpi())
+            }
+        }
+
+        fn active_slot_shows_unlock_bar(&self) -> bool {
+            let Some(slot) = self.pool.active_slot() else {
+                return false;
+            };
+            if !slot.is_connected {
+                return false;
+            }
+            self.slot_lock_states
+                .borrow()
+                .get(&slot.id)
+                .is_some_and(|st| st.should_show_unlock_bar(&slot.host_os))
+        }
+
+        fn active_unlock_bar_has_focus(&self) -> bool {
+            let Some(slot) = self.pool.active_slot() else {
+                return false;
+            };
+            if !slot.is_connected {
+                return false;
+            }
+            self.slot_lock_states
+                .borrow()
+                .get(&slot.id)
+                .is_some_and(|st| {
+                    st.should_show_unlock_bar(&slot.host_os)
+                        && st.focused_field != UnlockBarFocusField::None
+                })
+        }
+
+        fn unlock_bar_height(&self) -> i32 {
+            if self.active_slot_shows_unlock_bar() {
+                scale_px(UNLOCK_BAR_BASE_H, self.dpi())
+            } else {
+                0
+            }
+        }
+
+        fn active_slot_shows_file_bar(&self) -> bool {
+            let Some(slot) = self.pool.active_slot() else {
+                return false;
+            };
+            self.slot_file_states
+                .borrow()
+                .get(&slot.id)
+                .is_some_and(ViewerFileTransferState::has_visible_bar)
+        }
+
+        fn file_bar_height(&self) -> i32 {
+            if self.active_slot_shows_file_bar() {
+                scale_px(FILE_BAR_BASE_H, self.dpi())
+            } else {
+                0
             }
         }
 
@@ -2303,7 +3591,13 @@ mod win32 {
             let total_w = (rc.right - rc.left).max(2);
             let total_h = (rc.bottom - rc.top).max(2);
             let tb_h = self.toolbar_height();
-            let canvas_y = if self.is_fullscreen() { 0 } else { tb_h };
+            let ub_h = self.unlock_bar_height();
+            let fb_h = self.file_bar_height();
+            let canvas_y = if self.is_fullscreen() {
+                ub_h + fb_h
+            } else {
+                tb_h + ub_h + fb_h
+            };
             let canvas_h = (total_h - canvas_y).max(2);
 
             unsafe {
@@ -2339,10 +3633,14 @@ mod win32 {
         }
 
         fn restore_focus_for_active_tab(&self) {
-            let show_video = self
-                .pool
-                .active_slot()
-                .is_some_and(|s| s.is_connected && s.has_received_first_frame);
+            if self.active_unlock_bar_has_focus() {
+                unsafe {
+                    let _ = SetFocus(Some(self.root_hwnd));
+                }
+                return;
+            }
+            let active = self.pool.active_slot();
+            let show_video = should_show_viewer_canvas(active.as_ref());
             let target = if show_video {
                 self.canvas_hwnd
             } else {
@@ -2693,6 +3991,7 @@ mod win32 {
         }
 
         fn cancel_connecting_slot(&self, slot_id: &str) {
+            self.pending_handoff_deadlines.borrow_mut().remove(slot_id);
             let Some(was_active) = self
                 .coordinator
                 .borrow_mut()
@@ -2700,7 +3999,9 @@ mod win32 {
             else {
                 return;
             };
-            self.slot_lock_states.borrow_mut().remove(slot_id);
+            if let Some(mut st) = self.slot_lock_states.borrow_mut().remove(slot_id) {
+                st.clear_secrets();
+            }
             self.sync_active_conn_gen();
             if let Some(prev) = self.slots.borrow_mut().remove(slot_id) {
                 prev.disconnect();
@@ -2720,6 +4021,10 @@ mod win32 {
         }
 
         fn reconnect_slot(&self, slot_id: &str) {
+            if let Some(state) = self.slot_file_states.borrow_mut().get_mut(slot_id) {
+                state.reset_on_disconnect(self.is_zh());
+            }
+            self.pending_handoff_deadlines.borrow_mut().remove(slot_id);
             if self.pool.is_slot_active(slot_id) {
                 self.release_held_input_to_slot(Some(slot_id), true);
             }
@@ -2743,7 +4048,21 @@ mod win32 {
         }
 
         fn spawn_slot_connection_with_gen(&self, slot_id: String, host: SavedHost, conn_gen: u64) {
-            self.slot_lock_states.borrow_mut().remove(&slot_id);
+            self.spawn_slot_connection_inner(slot_id, host, conn_gen, false);
+        }
+
+        fn spawn_slot_connection_inner(
+            &self,
+            slot_id: String,
+            host: SavedHost,
+            conn_gen: u64,
+            preserve_handoff_lock_state: bool,
+        ) {
+            if !preserve_handoff_lock_state
+                && let Some(mut st) = self.slot_lock_states.borrow_mut().remove(&slot_id)
+            {
+                st.clear_secrets();
+            }
             self.sync_active_conn_gen();
 
             let initial_target = self.plan_target_for(host.display_mode, &host.host_os, false);
@@ -2925,6 +4244,33 @@ mod win32 {
                             );
                         }
                     }
+                    ClientSlotEvent::FileReceived {
+                        slot_id,
+                        transfer_id,
+                        filename,
+                        saved_path,
+                        size_bytes,
+                        error,
+                    } => {
+                        let _ = net_tx_cb.send(NetUiMsg::FileReceived {
+                            slot_id,
+                            conn_gen,
+                            transfer_id,
+                            filename,
+                            saved_path,
+                            size_bytes,
+                            error,
+                        });
+                        let target = HWND(root_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_VIEWER_NET_EVENT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                 },
             );
 
@@ -2947,6 +4293,7 @@ mod win32 {
             self.sync_active_kf_handle();
             self.apply_local_audio_state();
             self.apply_display_target_to_remote(false);
+            self.layout_children();
             self.sync_canvas_visibility();
             self.repaint_toolbar();
             self.notify_slots_changed();
@@ -2988,13 +4335,17 @@ mod win32 {
         }
 
         fn disconnect_runtime_slot(&self, slot_id: &str) {
+            self.slot_file_states.borrow_mut().remove(slot_id);
+            self.pending_handoff_deadlines.borrow_mut().remove(slot_id);
             if self.pool.is_slot_active(slot_id) {
                 self.release_raw_mouse_capture(true);
                 self.release_held_input_to_slot(Some(slot_id), true);
             }
             let closing_host = self.pool.slot(slot_id).map(|s| s.saved_host);
             self.coordinator.borrow_mut().invalidate_slot(slot_id);
-            self.slot_lock_states.borrow_mut().remove(slot_id);
+            if let Some(mut st) = self.slot_lock_states.borrow_mut().remove(slot_id) {
+                st.clear_secrets();
+            }
             if let Some(h) = self.slots.borrow_mut().remove(slot_id) {
                 h.disconnect();
             }
@@ -3026,7 +4377,11 @@ mod win32 {
             self.release_held_input_to_active_slot(true);
             let ids = self.pool.clear_all();
             self.coordinator.borrow_mut().clear_all_generations();
-            self.slot_lock_states.borrow_mut().clear();
+            self.pending_handoff_deadlines.borrow_mut().clear();
+            let _ = unsafe { KillTimer(Some(self.root_hwnd), TIMER_HANDOFF_RECONNECT) };
+            for (_, mut st) in self.slot_lock_states.borrow_mut().drain() {
+                st.clear_secrets();
+            }
             let mut slots = self.slots.borrow_mut();
             for id in ids {
                 if let Some(h) = slots.remove(&id) {
@@ -3049,6 +4404,149 @@ mod win32 {
             self.notify_slots_changed();
         }
 
+        fn arm_next_handoff_timer(&self) {
+            let now = Instant::now();
+            let min_rem = self
+                .pending_handoff_deadlines
+                .borrow()
+                .values()
+                .map(|&dl| dl.saturating_duration_since(now))
+                .min();
+            if let Some(rem) = min_rem {
+                let ms = (rem.as_millis() as u32).clamp(15, 10_000);
+                unsafe {
+                    let _ = SetTimer(Some(self.root_hwnd), TIMER_HANDOFF_RECONNECT, ms, None);
+                }
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(self.root_hwnd), TIMER_HANDOFF_RECONNECT);
+                }
+            }
+        }
+
+        fn process_due_handoff_reconnects(&self) {
+            let now = Instant::now() + Duration::from_millis(5);
+            let due_ids: Vec<String> = self
+                .pending_handoff_deadlines
+                .borrow()
+                .iter()
+                .filter(|&(_, &dl)| dl <= now)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &due_ids {
+                self.pending_handoff_deadlines.borrow_mut().remove(id);
+            }
+            self.arm_next_handoff_timer();
+
+            for slot_id in due_ids {
+                let Some(plan) = self
+                    .coordinator
+                    .borrow_mut()
+                    .begin_scheduled_handoff_attempt(&self.pool, &slot_id)
+                else {
+                    continue;
+                };
+                self.spawn_slot_connection_inner(slot_id, plan.host, plan.conn_gen, true);
+            }
+        }
+
+        fn submit_active_unlock(&self) {
+            let Some(slot) = self.pool.active_slot() else {
+                return;
+            };
+            if let Some(st) = self.slot_lock_states.borrow_mut().get_mut(&slot.id)
+                && let Some(h) = self.slots.borrow().get(&slot.id)
+            {
+                st.submit_unlock(&slot.host_os, h);
+            }
+            self.repaint_toolbar();
+        }
+
+        fn send_active_ctrl_alt_del(&self) {
+            let Some(slot) = self.pool.active_slot() else {
+                return;
+            };
+            if let Some(h) = self.slots.borrow().get(&slot.id) {
+                for msg in build_ctrl_alt_del_messages() {
+                    h.send_control(msg);
+                }
+            }
+        }
+
+        fn handle_unlock_bar_keydown(&self, vk_code: u16) -> bool {
+            use crate::keymap::vk;
+            let Some(slot) = self.pool.active_slot() else {
+                return false;
+            };
+            if !self.active_unlock_bar_has_focus() {
+                return false;
+            }
+            let (_, ctrl, alt, win) = current_modifiers();
+            if ctrl && !alt && !win && vk_code == b'V' as u16 {
+                if let Some(clip) = clipboard::read_clipboard_text_if_safe() {
+                    let mut states = self.slot_lock_states.borrow_mut();
+                    if let Some(st) = states.get_mut(&slot.id)
+                        && st.push_text(&clip)
+                    {
+                        drop(states);
+                        self.repaint_toolbar();
+                    }
+                }
+                return true;
+            }
+            match vk_code {
+                vk::RETURN => {
+                    self.submit_active_unlock();
+                    true
+                }
+                vk::TAB => {
+                    if let Some(st) = self.slot_lock_states.borrow_mut().get_mut(&slot.id) {
+                        st.toggle_focus_field();
+                    }
+                    self.repaint_toolbar();
+                    true
+                }
+                vk::BACK => {
+                    let changed = self
+                        .slot_lock_states
+                        .borrow_mut()
+                        .get_mut(&slot.id)
+                        .is_some_and(ViewerLockUiState::backspace);
+                    if changed {
+                        self.repaint_toolbar();
+                    }
+                    true
+                }
+                vk::ESCAPE => {
+                    if let Some(st) = self.slot_lock_states.borrow_mut().get_mut(&slot.id) {
+                        st.focused_field = UnlockBarFocusField::None;
+                    }
+                    self.restore_focus_for_active_tab();
+                    self.repaint_toolbar();
+                    true
+                }
+                _ => true,
+            }
+        }
+
+        fn handle_unlock_bar_char(&self, ch: char) -> bool {
+            let Some(slot) = self.pool.active_slot() else {
+                return false;
+            };
+            if !self.active_unlock_bar_has_focus() {
+                return false;
+            }
+            let changed = self
+                .slot_lock_states
+                .borrow_mut()
+                .get_mut(&slot.id)
+                .is_some_and(|st| st.push_char(ch));
+            if changed {
+                self.repaint_toolbar();
+            }
+            true
+        }
+
         fn handle_net_events(&self) {
             while let Ok(ev) = self.net_rx.try_recv() {
                 match ev {
@@ -3061,10 +4559,12 @@ mod win32 {
                         if !self.coordinator.borrow().accepts_event(&slot_id, conn_gen) {
                             continue;
                         }
-                        // Only reached AFTER the remote host confirmed authentication via HelloAck.
+                        self.pending_handoff_deadlines.borrow_mut().remove(&slot_id);
+                        self.arm_next_handoff_timer();
                         let is_wan = is_likely_wan_remote(&remote_label);
                         let final_id =
                             self.persist_connected_host(&slot_id, &remote_label, &fingerprint);
+                        self.coordinator.borrow_mut().clear_handoff_retry(&final_id);
                         if let Some(outcome) =
                             self.pool
                                 .mark_slot_connected(&final_id, &remote_label, is_wan)
@@ -3085,6 +4585,7 @@ mod win32 {
                             .coordinator
                             .borrow_mut()
                             .take_focus_restore_for_slot(&final_id, active_id.as_deref());
+                        self.layout_children();
                         self.sync_canvas_visibility();
                         if should_restore_focus {
                             self.restore_focus_for_active_tab();
@@ -3108,12 +4609,66 @@ mod win32 {
                                 self.release_capture_safe();
                             }
                         }
-                        self.coordinator.borrow_mut().invalidate_slot(&slot_id);
                         if let Some(h) = self.slots.borrow_mut().remove(&slot_id) {
                             h.disconnect();
                         }
+
+                        if let Some(state) = self.slot_file_states.borrow_mut().get_mut(&slot_id) {
+                            state.reset_on_disconnect(self.is_zh());
+                        }
+                        // Only the matching generation may consume this slot's unlock receipt.
+                        let recent_windows_unlock = self
+                            .slot_lock_states
+                            .borrow_mut()
+                            .get_mut(&slot_id)
+                            .is_some_and(|st| st.take_recent_windows_unlock(Instant::now()));
+                        let handoff_sched =
+                            self.coordinator.borrow_mut().evaluate_handoff_disconnect(
+                                &self.pool,
+                                &slot_id,
+                                kind,
+                                &reason,
+                                recent_windows_unlock,
+                                self.is_zh(),
+                            );
+                        if let Some(sched) = handoff_sched {
+                            tracing::info!(
+                                "Viewer slot '{slot_id}' observed session handoff ({reason}); scheduling auto-reconnect #{}/{} in {}ms",
+                                sched.attempt_number,
+                                sched.max_attempts,
+                                sched.delay_ms
+                            );
+                            self.sync_active_kf_handle();
+                            if self.pool.is_slot_active(&slot_id) {
+                                if let Some(ref media) = *self.media.borrow() {
+                                    media.soft_reconnect();
+                                }
+                                self.audio.stop();
+                                self.coalescer.borrow_mut().clear();
+                                self.held_input.borrow_mut().clear_without_emitting();
+                            }
+                            self.pending_handoff_deadlines.borrow_mut().insert(
+                                slot_id.clone(),
+                                Instant::now() + Duration::from_millis(sched.delay_ms),
+                            );
+                            if sched.delay_ms == 0 {
+                                self.process_due_handoff_reconnects();
+                            } else {
+                                self.arm_next_handoff_timer();
+                            }
+                            self.layout_children();
+                            self.sync_canvas_visibility();
+                            self.repaint_toolbar();
+                            self.notify_slots_changed();
+                            continue;
+                        }
+
+                        self.pending_handoff_deadlines.borrow_mut().remove(&slot_id);
+                        self.arm_next_handoff_timer();
+                        self.coordinator.borrow_mut().invalidate_slot(&slot_id);
                         self.slot_lock_states.borrow_mut().remove(&slot_id);
                         if kind == DisconnectKind::UserRequested {
+                            self.slot_file_states.borrow_mut().remove(&slot_id);
                             // Explicit local disconnect already removed the slot in disconnect_slot.
                             if self.pool.slot(&slot_id).is_some() {
                                 let rem = self.pool.remove_slot(&slot_id);
@@ -3149,6 +4704,7 @@ mod win32 {
                                 }
                             }
                         }
+                        self.layout_children();
                         self.sync_canvas_visibility();
                         self.restore_focus_for_active_tab();
                         self.repaint_toolbar();
@@ -3163,6 +4719,102 @@ mod win32 {
                             continue;
                         }
                         self.handle_host_control(&slot_id, msg);
+                    }
+                    NetUiMsg::FileReceived {
+                        slot_id,
+                        conn_gen,
+                        transfer_id,
+                        filename,
+                        saved_path,
+                        size_bytes,
+                        error,
+                    } => {
+                        if !self.coordinator.borrow().accepts_event(&slot_id, conn_gen) {
+                            continue;
+                        }
+                        let zh = self.is_zh();
+                        self.slot_file_states
+                            .borrow_mut()
+                            .entry(slot_id.clone())
+                            .or_default()
+                            .on_file_received(
+                                transfer_id,
+                                &filename,
+                                saved_path,
+                                size_bytes,
+                                &error,
+                                zh,
+                            );
+                        if self.pool.is_slot_active(&slot_id) {
+                            self.layout_children();
+                            self.repaint_toolbar();
+                        }
+                    }
+                    NetUiMsg::OutboundOfferReady {
+                        slot_id,
+                        conn_gen,
+                        transfer_id,
+                        path,
+                        filename,
+                        size_bytes,
+                        sha256_hex,
+                    } => {
+                        if !self.coordinator.borrow().accepts_event(&slot_id, conn_gen) {
+                            continue;
+                        }
+                        if let Some(h) = self.slots.borrow().get(&slot_id).cloned() {
+                            self.slot_file_states
+                                .borrow_mut()
+                                .entry(slot_id.clone())
+                                .or_default()
+                                .register_outgoing_offer(
+                                    transfer_id,
+                                    path,
+                                    filename.clone(),
+                                    size_bytes,
+                                );
+                            if !h.send_control(ControlMessage::FileOffer {
+                                transfer_id,
+                                filename,
+                                size_bytes,
+                                sha256_hex,
+                            }) {
+                                let mut states = self.slot_file_states.borrow_mut();
+                                let st = states.entry(slot_id.clone()).or_default();
+                                st.pending_outgoing.remove(&transfer_id);
+                                st.active_transfer = None;
+                                st.set_error_banner(
+                                    if self.is_zh() {
+                                        "发送文件请求失败"
+                                    } else {
+                                        "Failed to send file offer"
+                                    }
+                                    .into(),
+                                );
+                            }
+                            if self.pool.is_slot_active(&slot_id) {
+                                self.layout_children();
+                                self.repaint_toolbar();
+                            }
+                        }
+                    }
+                    NetUiMsg::OutboundOfferError {
+                        slot_id,
+                        conn_gen,
+                        message,
+                    } => {
+                        if !self.coordinator.borrow().accepts_event(&slot_id, conn_gen) {
+                            continue;
+                        }
+                        self.slot_file_states
+                            .borrow_mut()
+                            .entry(slot_id.clone())
+                            .or_default()
+                            .set_error_banner(message);
+                        if self.pool.is_slot_active(&slot_id) {
+                            self.layout_children();
+                            self.repaint_toolbar();
+                        }
                     }
                 }
             }
@@ -3189,16 +4841,33 @@ mod win32 {
             {
                 draft.p2p_endpoint_id = recovered_p2p;
             }
-            if draft.lan_ip.is_empty()
-                && !remote_label.is_empty()
+            if !remote_label.is_empty()
                 && !remote_label.contains("p2p")
                 && let Ok(sock) = remote_label.parse::<std::net::SocketAddr>()
             {
                 let ip = sock.ip().to_string();
-                if ip.starts_with("100.") {
-                    draft.tailscale_ip = ip;
-                } else {
-                    draft.lan_ip = ip;
+                match sock.ip() {
+                    std::net::IpAddr::V6(v6) if crate::pairing::is_global_unicast_ipv6(v6) => {
+                        if !draft.global_ipv6s.contains(&ip) {
+                            draft.global_ipv6s.insert(0, ip);
+                            draft.global_ipv6s.truncate(8);
+                        }
+                    }
+                    std::net::IpAddr::V6(v6)
+                        if v6.segments()[0] == 0xfd7a
+                            && v6.segments()[1] == 0x115c
+                            && v6.segments()[2] == 0xa1e0 =>
+                    {
+                        draft.tailscale_ip = ip;
+                    }
+                    _ if draft.lan_ip.is_empty() => {
+                        if ip.starts_with("100.") {
+                            draft.tailscale_ip = ip;
+                        } else {
+                            draft.lan_ip = ip;
+                        }
+                    }
+                    _ => {}
                 }
                 draft.port = sock.port();
             }
@@ -3354,6 +5023,28 @@ mod win32 {
                         media.set_color_space(is_hdr_pq, resolved_range);
                     }
                 }
+                ControlMessage::HostDirectEndpoints {
+                    lan_ipv4,
+                    tailscale_ip,
+                    global_ipv6s,
+                    port,
+                } => {
+                    let mut saved_update = None;
+                    self.pool.update_slot(slot_id, |s| {
+                        if s.saved_host.apply_direct_endpoints(
+                            &lan_ipv4,
+                            &tailscale_ip,
+                            &global_ipv6s,
+                            port,
+                        ) {
+                            saved_update = Some(s.saved_host.clone());
+                        }
+                    });
+                    if let Some(su) = saved_update {
+                        let _ = self.saved_store.upsert(su);
+                    }
+                    self.notify_slots_changed();
+                }
                 ControlMessage::HostDisplaysUpdate {
                     displays,
                     active_display_id,
@@ -3476,18 +5167,26 @@ mod win32 {
                         self.repaint_toolbar();
                     }
                 }
-                msg @ ControlMessage::ScreenLockState { .. } => {
+                msg @ (ControlMessage::ProtocolExtensionCapabilities { .. }
+                | ControlMessage::DesktopStateV2 { .. }
+                | ControlMessage::UnlockSessionResponse { .. }
+                | ControlMessage::ScreenLockState { .. }) => {
                     let host_os = self
                         .pool
                         .slot(slot_id)
                         .map(|s| s.host_os)
                         .unwrap_or_default();
+                    let zh = self.is_zh();
                     let locked = {
                         let mut states = self.slot_lock_states.borrow_mut();
                         let entry = states.entry(slot_id.to_string()).or_default();
-                        let _ = handle_viewer_lock_or_file_control(&host_os, entry, &msg);
+                        let _ = handle_viewer_lock_or_file_control_i18n(&host_os, entry, &msg, zh);
                         let locked = entry.locked;
-                        if !locked {
+                        let keep = locked
+                            || entry.desktop_state != DesktopStateKind::Interactive
+                            || entry.peer_supports_ext_v2;
+                        if !keep {
+                            entry.clear_secrets();
                             states.remove(slot_id);
                         }
                         locked
@@ -3496,16 +5195,89 @@ mod win32 {
                         s.remote_screen_locked = locked;
                     });
                     if is_active {
+                        self.layout_children();
+                        self.restore_focus_for_active_tab();
                         self.repaint_toolbar();
                     }
                 }
-                msg @ ControlMessage::FileOffer { .. } => {
-                    let mut unused_lock = ViewerLockUiState::default();
-                    if let Some(reply) =
-                        handle_viewer_lock_or_file_control("", &mut unused_lock, &msg)
+                ControlMessage::FileOffer {
+                    transfer_id,
+                    filename,
+                    size_bytes,
+                    sha256_hex,
+                } => {
+                    let zh = self.is_zh();
+                    let immediate_reject = self
+                        .slot_file_states
+                        .borrow_mut()
+                        .entry(slot_id.to_string())
+                        .or_default()
+                        .on_incoming_offer(transfer_id, &filename, size_bytes, &sha256_hex, zh);
+                    if let Some(reply) = immediate_reject
                         && let Some(h) = self.slots.borrow().get(slot_id)
                     {
                         h.send_control(reply);
+                    }
+                    if is_active {
+                        self.layout_children();
+                        self.repaint_toolbar();
+                    }
+                }
+                ControlMessage::FileResponse {
+                    transfer_id,
+                    accepted,
+                    reason,
+                } => {
+                    let zh = self.is_zh();
+                    let accepted_pending = self
+                        .slot_file_states
+                        .borrow_mut()
+                        .entry(slot_id.to_string())
+                        .or_default()
+                        .on_file_response(transfer_id, accepted, &reason, zh);
+                    if let Some(pending) = accepted_pending
+                        && !self.slots.borrow().get(slot_id).is_some_and(|h| {
+                            h.send_file(pending.transfer_id, pending.path, pending.size_bytes)
+                        })
+                    {
+                        self.slot_file_states
+                            .borrow_mut()
+                            .entry(slot_id.to_string())
+                            .or_default()
+                            .on_file_progress(
+                                transfer_id,
+                                0,
+                                pending.size_bytes,
+                                true,
+                                if zh {
+                                    "无法启动发送"
+                                } else {
+                                    "could not start sending"
+                                },
+                                zh,
+                            );
+                    }
+                    if is_active {
+                        self.layout_children();
+                        self.repaint_toolbar();
+                    }
+                }
+                ControlMessage::FileProgress {
+                    transfer_id,
+                    bytes_done,
+                    total_bytes,
+                    done,
+                    error,
+                } => {
+                    let zh = self.is_zh();
+                    self.slot_file_states
+                        .borrow_mut()
+                        .entry(slot_id.to_string())
+                        .or_default()
+                        .on_file_progress(transfer_id, bytes_done, total_bytes, done, &error, zh);
+                    if is_active {
+                        self.layout_children();
+                        self.repaint_toolbar();
                     }
                 }
                 _ => {}
@@ -3932,13 +5704,14 @@ mod win32 {
         fn paint_toolbar(&self, hdc: HDC, client_rc: RECT) {
             let dpi = self.dpi();
             let tb_h = self.toolbar_height();
+            let ub_h = self.unlock_bar_height();
             let mut hit_boxes = Vec::new();
             let full_bg = unsafe { CreateSolidBrush(rgb(0x0B, 0x0C, 0x10)) };
             unsafe {
                 FillRect(hdc, &client_rc, full_bg);
                 let _ = DeleteObject(HGDIOBJ(full_bg.0));
             }
-            if tb_h <= 0 {
+            if tb_h <= 0 && ub_h <= 0 {
                 *self.hit_boxes.borrow_mut() = hit_boxes;
                 return;
             }
@@ -4222,6 +5995,16 @@ mod win32 {
                 ToolbarHitAction::ToggleClipboard,
             );
 
+            if active_slot.as_ref().is_some_and(|s| s.is_connected) {
+                add_right_btn(
+                    if zh { "传文件" } else { "Send" },
+                    rgb(0x1E, 0x22, 0x2B),
+                    rgb(0x32, 0x37, 0x45),
+                    rgb(0xE2, 0xE8, 0xF0),
+                    ToolbarHitAction::SendFile,
+                );
+            }
+
             let audio_on = active_slot.as_ref().is_some_and(|s| s.audio_enabled);
             add_right_btn(
                 if audio_on {
@@ -4319,7 +6102,7 @@ mod win32 {
                         slot_lock_state.screen_sharing_available,
                     );
                     let mut parts: Vec<String> = Vec::new();
-                    if slot.is_disconnected {
+                    if slot.is_handoff_reconnecting || slot.is_disconnected {
                         parts.push(slot.status_text.clone());
                     } else if slot.is_connecting {
                         parts.push(if zh {
@@ -4327,12 +6110,10 @@ mod win32 {
                         } else {
                             "Handshaking…".into()
                         });
-                    } else if slot.remote_screen_locked {
-                        parts.push(format_remote_lock_banner_text(
-                            &slot.host_os,
-                            slot_lock_state.screen_sharing_available,
-                            zh,
-                        ));
+                    } else if let Some(lock_banner) =
+                        slot_lock_state.status_banner(&slot.host_os, zh)
+                    {
+                        parts.push(lock_banner);
                     } else if !slot.has_received_first_frame {
                         parts.push(if zh {
                             "已连接 · 等待首帧…".into()
@@ -4364,10 +6145,13 @@ mod win32 {
                             right: rx - scale_px(4, dpi),
                             bottom: btn_y + btn_h,
                         };
-                        let color = if slot.is_disconnected {
+                        let color = if slot.is_disconnected || slot_lock_state.feedback_is_error {
                             rgb(0xFF, 0x8A, 0x80)
-                        } else if slot.is_connecting
+                        } else if slot.is_handoff_reconnecting
+                            || slot.is_connecting
                             || slot.focus_notice_text.is_some()
+                            || slot_lock_state.is_secure_prompt()
+                            || slot_lock_state.is_access_denied()
                             || (slot.remote_screen_locked && !remote_lock_unlock_available)
                         {
                             rgb(0xFB, 0xBF, 0x24)
@@ -4391,16 +6175,430 @@ mod win32 {
                 }
             }
 
+            // Compact inline Unlock Bar (shown for BOTH Windows AND macOS hosts on PreLogon/Locked):
+            // Username (optional/pre-filled) + masked Password input + Unlock button + Windows Ctrl+Alt+Del button.
+            let fb_h = self.file_bar_height();
+            let chrome_bottom = tb_h.max(0) + ub_h + fb_h;
+            if ub_h > 0
+                && let Some(ref slot) = active_slot
+            {
+                let ub_top = tb_h.max(0);
+                let ub_rc = RECT {
+                    left: 0,
+                    top: ub_top,
+                    right: client_rc.right,
+                    bottom: ub_top + ub_h,
+                };
+                let ub_bg = unsafe { CreateSolidBrush(rgb(0x13, 0x16, 0x1F)) };
+                let ub_border = unsafe { CreateSolidBrush(rgb(0x28, 0x30, 0x3F)) };
+                unsafe {
+                    FillRect(hdc, &ub_rc, ub_bg);
+                    let line_rc = RECT {
+                        left: 0,
+                        top: ub_rc.bottom - 1,
+                        right: client_rc.right,
+                        bottom: ub_rc.bottom,
+                    };
+                    FillRect(hdc, &line_rc, ub_border);
+                    let _ = DeleteObject(HGDIOBJ(ub_bg.0));
+                    let _ = DeleteObject(HGDIOBJ(ub_border.0));
+                    SelectObject(hdc, HGDIOBJ(font.0));
+                }
+
+                let lock_st = self
+                    .slot_lock_states
+                    .borrow()
+                    .get(&slot.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let u_btn_h = scale_px(26, dpi);
+                let u_y = ub_top + (ub_h - u_btn_h) / 2;
+                let mut ux = pad;
+
+                let tag_label = if lock_st.desktop_state == DesktopStateKind::PreLogon {
+                    if zh { "远程登录" } else { "Sign In" }
+                } else if zh {
+                    "远程解锁"
+                } else {
+                    "Unlock"
+                };
+                let tag_w = measure_text_width(hdc, tag_label) + scale_px(12, dpi);
+                let tag_rc = RECT {
+                    left: ux,
+                    top: u_y,
+                    right: ux + tag_w,
+                    bottom: u_y + u_btn_h,
+                };
+                draw_text_aligned(
+                    hdc,
+                    tag_label,
+                    tag_rc,
+                    rgb(0x7A, 0xF0, 0xFA),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                ux = tag_rc.right + gap;
+
+                if lock_st.remote_lock_unlock_available {
+                    let user_focused = lock_st.focused_field == UnlockBarFocusField::Username;
+                    let user_rc = RECT {
+                        left: ux,
+                        top: u_y,
+                        right: ux + scale_px(150, dpi),
+                        bottom: u_y + u_btn_h,
+                    };
+                    draw_pill(
+                        hdc,
+                        user_rc,
+                        rgb(0x1B, 0x1F, 0x2B),
+                        if user_focused {
+                            rgb(0x17, 0xC2, 0xD6)
+                        } else {
+                            rgb(0x32, 0x37, 0x45)
+                        },
+                        scale_px(6, dpi),
+                    );
+                    let (user_disp, user_fg) = if !lock_st.username_input.is_empty() {
+                        (lock_st.username_input.clone(), rgb(0xF5, 0xF7, 0xFA))
+                    } else if zh {
+                        ("用户名(可选)".to_string(), rgb(0x6E, 0x77, 0x8A))
+                    } else {
+                        ("Username (opt)".to_string(), rgb(0x6E, 0x77, 0x8A))
+                    };
+                    let user_text_rc = RECT {
+                        left: user_rc.left + scale_px(8, dpi),
+                        top: user_rc.top,
+                        right: user_rc.right - scale_px(8, dpi),
+                        bottom: user_rc.bottom,
+                    };
+                    draw_text_aligned(
+                        hdc,
+                        &user_disp,
+                        user_text_rc,
+                        user_fg,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    hit_boxes.push(ToolbarHitBox {
+                        rect: user_rc,
+                        action: ToolbarHitAction::FocusUnlockUsername,
+                    });
+                    ux = user_rc.right + gap;
+
+                    let pass_focused = lock_st.focused_field == UnlockBarFocusField::Password;
+                    let pass_rc = RECT {
+                        left: ux,
+                        top: u_y,
+                        right: ux + scale_px(188, dpi),
+                        bottom: u_y + u_btn_h,
+                    };
+                    draw_pill(
+                        hdc,
+                        pass_rc,
+                        rgb(0x1B, 0x1F, 0x2B),
+                        if pass_focused {
+                            rgb(0x17, 0xC2, 0xD6)
+                        } else {
+                            rgb(0x32, 0x37, 0x45)
+                        },
+                        scale_px(6, dpi),
+                    );
+                    let pass_len = lock_st.password_input.chars().count();
+                    let (pass_disp, pass_fg) = if pass_len > 0 {
+                        ("•".repeat(pass_len.min(28)), rgb(0xF5, 0xF7, 0xFA))
+                    } else if zh {
+                        ("输入密码 / PIN 回车解锁".to_string(), rgb(0x6E, 0x77, 0x8A))
+                    } else {
+                        ("Password / PIN (Enter)".to_string(), rgb(0x6E, 0x77, 0x8A))
+                    };
+                    let pass_text_rc = RECT {
+                        left: pass_rc.left + scale_px(8, dpi),
+                        top: pass_rc.top,
+                        right: pass_rc.right - scale_px(8, dpi),
+                        bottom: pass_rc.bottom,
+                    };
+                    draw_text_aligned(
+                        hdc,
+                        &pass_disp,
+                        pass_text_rc,
+                        pass_fg,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    hit_boxes.push(ToolbarHitBox {
+                        rect: pass_rc,
+                        action: ToolbarHitAction::FocusUnlockPassword,
+                    });
+                    ux = pass_rc.right + gap;
+
+                    let submit_label = if lock_st.unlock_in_flight_req_id.is_some() {
+                        if zh { "解锁中…" } else { "Unlocking…" }
+                    } else if zh {
+                        "解锁"
+                    } else {
+                        "Unlock"
+                    };
+                    let submit_w = toolbar_pill_width(measure_text_width(hdc, submit_label), dpi);
+                    let submit_rc = RECT {
+                        left: ux,
+                        top: u_y,
+                        right: ux + submit_w,
+                        bottom: u_y + u_btn_h,
+                    };
+                    draw_pill(
+                        hdc,
+                        submit_rc,
+                        rgb(0x10, 0x38, 0x44),
+                        rgb(0x17, 0xC2, 0xD6),
+                        scale_px(6, dpi),
+                    );
+                    draw_text_aligned(
+                        hdc,
+                        submit_label,
+                        submit_rc,
+                        rgb(0xF5, 0xF7, 0xFA),
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    hit_boxes.push(ToolbarHitBox {
+                        rect: submit_rc,
+                        action: ToolbarHitAction::SubmitRemoteUnlock,
+                    });
+                    ux = submit_rc.right + gap;
+                }
+
+                if lock_st.should_show_sas_button(&slot.host_os) {
+                    let sas_label = "Ctrl+Alt+Del";
+                    let sas_w = toolbar_pill_width(measure_text_width(hdc, sas_label), dpi);
+                    let sas_rc = RECT {
+                        left: ux,
+                        top: u_y,
+                        right: ux + sas_w,
+                        bottom: u_y + u_btn_h,
+                    };
+                    draw_pill(
+                        hdc,
+                        sas_rc,
+                        rgb(0x1E, 0x22, 0x2B),
+                        rgb(0x3B, 0x42, 0x54),
+                        scale_px(6, dpi),
+                    );
+                    draw_text_aligned(
+                        hdc,
+                        sas_label,
+                        sas_rc,
+                        rgb(0xE2, 0xE8, 0xF0),
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    hit_boxes.push(ToolbarHitBox {
+                        rect: sas_rc,
+                        action: ToolbarHitAction::SendCtrlAltDel,
+                    });
+                    ux = sas_rc.right + gap;
+                }
+
+                if let Some(ref fb) = lock_st.feedback_message
+                    && client_rc.right - ux > scale_px(80, dpi)
+                {
+                    unsafe {
+                        SelectObject(hdc, HGDIOBJ(font_small.0));
+                    }
+                    let fb_rc = RECT {
+                        left: ux + scale_px(4, dpi),
+                        top: u_y,
+                        right: client_rc.right - pad,
+                        bottom: u_y + u_btn_h,
+                    };
+                    draw_text_aligned(
+                        hdc,
+                        fb,
+                        fb_rc,
+                        if lock_st.feedback_is_error {
+                            rgb(0xFF, 0x8A, 0x80)
+                        } else {
+                            rgb(0x7A, 0xF0, 0xFA)
+                        },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+            }
+
+            // Compact inline File Transfer Bar (incoming consent / active progress / completed reveal or error).
+            if fb_h > 0
+                && let Some(ref slot) = active_slot
+                && let Some(ft_state) = self.slot_file_states.borrow().get(&slot.id).cloned()
+            {
+                let fb_top = tb_h.max(0) + ub_h;
+                let fb_rc = RECT {
+                    left: 0,
+                    top: fb_top,
+                    right: client_rc.right,
+                    bottom: fb_top + fb_h,
+                };
+                let fb_bg = unsafe { CreateSolidBrush(rgb(0x11, 0x18, 0x22)) };
+                let fb_border = unsafe { CreateSolidBrush(rgb(0x1E, 0x3A, 0x4A)) };
+                unsafe {
+                    FillRect(hdc, &fb_rc, fb_bg);
+                    let line_rc = RECT {
+                        left: 0,
+                        top: fb_rc.bottom - 1,
+                        right: client_rc.right,
+                        bottom: fb_rc.bottom,
+                    };
+                    FillRect(hdc, &line_rc, fb_border);
+                    let _ = DeleteObject(HGDIOBJ(fb_bg.0));
+                    let _ = DeleteObject(HGDIOBJ(fb_border.0));
+                }
+
+                let f_btn_h = scale_px(24, dpi);
+                let f_y = fb_top + (fb_h - f_btn_h) / 2;
+                let mut frx = client_rc.right - pad;
+                let mut add_file_btn =
+                    |label: &str,
+                     bg: COLORREF,
+                     border: COLORREF,
+                     fg: COLORREF,
+                     action: ToolbarHitAction| {
+                        unsafe {
+                            SelectObject(hdc, HGDIOBJ(font.0));
+                        }
+                        let tw = measure_text_width(hdc, label);
+                        let w =
+                            (tw + scale_px(20, dpi)).clamp(scale_px(56, dpi), scale_px(160, dpi));
+                        let left = frx - w;
+                        let rc = RECT {
+                            left,
+                            top: f_y,
+                            right: frx,
+                            bottom: f_y + f_btn_h,
+                        };
+                        draw_pill(hdc, rc, bg, border, scale_px(6, dpi));
+                        draw_text_aligned(
+                            hdc,
+                            label,
+                            rc,
+                            fg,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                        hit_boxes.push(ToolbarHitBox { rect: rc, action });
+                        frx = left - scale_px(6, dpi);
+                    };
+
+                let (text_msg, text_color) = if let Some(offer) = ft_state.front_incoming_offer() {
+                    add_file_btn(
+                        if zh { "拒绝" } else { "Decline" },
+                        rgb(0x3E, 0x1E, 0x22),
+                        rgb(0x7F, 0x2D, 0x34),
+                        rgb(0xFF, 0x8A, 0x80),
+                        ToolbarHitAction::DeclineIncomingFile(offer.transfer_id),
+                    );
+                    add_file_btn(
+                        if zh { "接收" } else { "Accept" },
+                        rgb(0x10, 0x3A, 0x44),
+                        rgb(0x17, 0xC2, 0xD6),
+                        rgb(0x7A, 0xF0, 0xFA),
+                        ToolbarHitAction::AcceptIncomingFile(offer.transfer_id),
+                    );
+                    let size_lbl = format_file_size(offer.size_bytes);
+                    let msg = if zh {
+                        format!(
+                            "收到来自 {} 的文件：{} ({size_lbl})",
+                            slot.host_name, offer.filename
+                        )
+                    } else {
+                        format!(
+                            "Incoming file from {}: {} ({size_lbl})",
+                            slot.host_name, offer.filename
+                        )
+                    };
+                    (msg, rgb(0xE2, 0xE8, 0xF0))
+                } else if let Some(ref active) = ft_state.active_transfer {
+                    let pct = active
+                        .bytes_done
+                        .saturating_mul(100)
+                        .checked_div(active.total_bytes)
+                        .unwrap_or(0)
+                        .min(100);
+                    let verb = match active.direction {
+                        FileTransferDirection::Sending => {
+                            if zh {
+                                "正在发送"
+                            } else {
+                                "Sending"
+                            }
+                        }
+                        FileTransferDirection::Receiving => {
+                            if zh {
+                                "正在接收"
+                            } else {
+                                "Receiving"
+                            }
+                        }
+                    };
+                    let msg = format!(
+                        "{verb} {} · {pct}% ({} / {})",
+                        active.filename,
+                        format_file_size(active.bytes_done),
+                        format_file_size(active.total_bytes),
+                    );
+                    (msg, rgb(0x7A, 0xF0, 0xFA))
+                } else if let Some(ref banner) = ft_state.banner {
+                    add_file_btn(
+                        if zh { "关闭" } else { "Dismiss" },
+                        rgb(0x1E, 0x22, 0x2B),
+                        rgb(0x32, 0x37, 0x45),
+                        rgb(0x94, 0xA3, 0xB8),
+                        ToolbarHitAction::DismissFileBanner,
+                    );
+                    if banner.saved_path.is_some() {
+                        add_file_btn(
+                            if zh {
+                                "打开文件夹"
+                            } else {
+                                "Show in Folder"
+                            },
+                            rgb(0x10, 0x2E, 0x38),
+                            rgb(0x17, 0xC2, 0xD6),
+                            rgb(0x7A, 0xF0, 0xFA),
+                            ToolbarHitAction::RevealReceivedFile,
+                        );
+                    }
+                    let col = if banner.is_error {
+                        rgb(0xFF, 0x8A, 0x80)
+                    } else if banner.awaiting_receipt {
+                        rgb(0xFF, 0xCC, 0x80)
+                    } else {
+                        rgb(0x86, 0xEF, 0xAC)
+                    };
+                    (banner.message.clone(), col)
+                } else {
+                    (String::new(), rgb(0xE2, 0xE8, 0xF0))
+                };
+
+                if !text_msg.is_empty() && frx > pad + scale_px(60, dpi) {
+                    unsafe {
+                        SelectObject(hdc, HGDIOBJ(font.0));
+                    }
+                    let txt_rc = RECT {
+                        left: pad + scale_px(4, dpi),
+                        top: f_y,
+                        right: frx - scale_px(8, dpi),
+                        bottom: f_y + f_btn_h,
+                    };
+                    draw_text_aligned(
+                        hdc,
+                        &text_msg,
+                        txt_rc,
+                        text_color,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+            }
+
             // When video canvas is hidden (handshaking, waiting for first frame, pairing rejected,
             // network lost, or idle after last disconnect), paint a clean dark status card below
             // the toolbar with 1-click Re-pair / Reconnect / Add Host action buttons.
-            let show_overlay = !active_slot
-                .as_ref()
-                .is_some_and(|s| s.is_connected && s.has_received_first_frame);
-            if show_overlay && client_rc.bottom > tb_h {
+            let show_overlay = !should_show_viewer_canvas(active_slot.as_ref());
+            if show_overlay && client_rc.bottom > chrome_bottom {
                 let body_rc = RECT {
                     left: 0,
-                    top: tb_h,
+                    top: chrome_bottom,
                     right: client_rc.right,
                     bottom: client_rc.bottom,
                 };
@@ -4417,9 +6615,9 @@ mod win32 {
                 let card_h = scale_px(180, dpi);
                 let card_rc = RECT {
                     left: cx - card_w / 2,
-                    top: (cy - card_h / 2).max(tb_h + scale_px(16, dpi)),
+                    top: (cy - card_h / 2).max(chrome_bottom + scale_px(16, dpi)),
                     right: cx + card_w / 2,
-                    bottom: (cy + card_h / 2).max(tb_h + scale_px(16, dpi) + card_h),
+                    bottom: (cy + card_h / 2).max(chrome_bottom + scale_px(16, dpi) + card_h),
                 };
 
                 let (headline, detail, accent, primary_btn): (
@@ -4505,6 +6703,20 @@ mod win32 {
                             )),
                         ),
                     },
+                    Some(ref slot) if slot.is_handoff_reconnecting => (
+                        slot.status_text.clone(),
+                        if zh {
+                            "远程主机正在切换桌面会话，即将自动恢复画面…".to_string()
+                        } else {
+                            "Remote host is switching desktop sessions; reconnecting automatically…"
+                                .to_string()
+                        },
+                        rgb(0x17, 0xC2, 0xD6),
+                        Some((
+                            if zh { "取消重连" } else { "Cancel" }.to_string(),
+                            ToolbarHitAction::CancelConnectingSlot(slot.id.clone()),
+                        )),
+                    ),
                     Some(ref slot) if slot.is_connecting => (
                         if zh {
                             format!("正在连接 {}…", slot.host_name)
@@ -4529,22 +6741,18 @@ mod win32 {
                             .get(&slot.id)
                             .cloned()
                             .unwrap_or_default();
-                        let can_live_unlock = is_remote_lock_live_unlock_available(
-                            &slot.host_os,
-                            lock_state.screen_sharing_available,
-                        );
-                        let detail = if can_live_unlock {
+                        let detail = if lock_state.remote_lock_unlock_available {
                             if zh {
-                                "正在接收 Windows 锁屏画面，可直接键入密码解锁。".to_string()
+                                "可直接在上方解锁栏输入密码并回车完成远程解锁。".to_string()
                             } else {
-                                "Receiving Windows lock screen; type your password to unlock."
+                                "Enter your password in the Unlock Bar above to unlock remotely."
                                     .to_string()
                             }
                         } else if slot.host_os.eq_ignore_ascii_case("macos") {
                             if zh {
-                                "macOS 锁屏后系统暂停画面采集，桌面端暂不支持 RFB 解锁；请在 Mac 本机或通过屏幕共享解锁后自动恢复。".to_string()
+                                "请先在远程 Mac「系统设置 → 通用 → 共享」中开启「屏幕共享」，即可远程预览锁屏并直接输密码解锁。".to_string()
                             } else {
-                                "macOS pauses screen capture while locked and Desktop Viewer does not support RFB unlock; unlock on the Mac or via Screen Sharing to resume.".to_string()
+                                "Enable Screen Sharing in System Settings → General → Sharing on the remote Mac to unlock remotely.".to_string()
                             }
                         } else if zh {
                             "当前宿主机未启用后台解锁服务，请在远程电脑本地解锁后自动恢复画面。"
@@ -4554,11 +6762,15 @@ mod win32 {
                                 .to_string()
                         };
                         (
-                            format_remote_lock_banner_text(
-                                &slot.host_os,
-                                lock_state.screen_sharing_available,
-                                zh,
-                            ),
+                            lock_state
+                                .status_banner(&slot.host_os, zh)
+                                .unwrap_or_else(|| {
+                                    format_remote_lock_banner_text(
+                                        &slot.host_os,
+                                        lock_state.screen_sharing_available,
+                                        zh,
+                                    )
+                                }),
                             detail,
                             rgb(0xF5, 0x9E, 0x0B),
                             None,
@@ -4759,6 +6971,83 @@ mod win32 {
                     drop(c);
                     self.repaint_toolbar();
                 }
+                ToolbarHitAction::SendFile => {
+                    self.open_send_file_dialog();
+                }
+                ToolbarHitAction::AcceptIncomingFile(transfer_id) => {
+                    if let Some(slot_id) = self.pool.active_slot_id() {
+                        let pending = self
+                            .slot_file_states
+                            .borrow_mut()
+                            .get_mut(&slot_id)
+                            .and_then(|st| st.accept_incoming_offer(transfer_id));
+                        if let Some(offer) = pending
+                            && !self
+                                .slots
+                                .borrow()
+                                .get(&slot_id)
+                                .is_some_and(|h| h.authorize_incoming_file(transfer_id, offer))
+                        {
+                            let zh = self.is_zh();
+                            self.slot_file_states
+                                .borrow_mut()
+                                .entry(slot_id)
+                                .or_default()
+                                .on_file_received(
+                                    transfer_id,
+                                    "",
+                                    None,
+                                    0,
+                                    if zh {
+                                        "无法授权接收"
+                                    } else {
+                                        "could not authorize transfer"
+                                    },
+                                    zh,
+                                );
+                        }
+                        self.layout_children();
+                        self.repaint_toolbar();
+                    }
+                }
+                ToolbarHitAction::DeclineIncomingFile(transfer_id) => {
+                    if let Some(slot_id) = self.pool.active_slot_id() {
+                        let reply = self
+                            .slot_file_states
+                            .borrow_mut()
+                            .get_mut(&slot_id)
+                            .and_then(|st| st.decline_incoming_offer(transfer_id));
+                        if let Some(msg) = reply
+                            && let Some(h) = self.slots.borrow().get(&slot_id)
+                        {
+                            h.send_control(msg);
+                        }
+                        self.layout_children();
+                        self.repaint_toolbar();
+                    }
+                }
+                ToolbarHitAction::RevealReceivedFile => {
+                    if let Some(slot_id) = self.pool.active_slot_id() {
+                        let saved = self
+                            .slot_file_states
+                            .borrow()
+                            .get(&slot_id)
+                            .and_then(|st| st.banner.as_ref())
+                            .and_then(|b| b.saved_path.clone());
+                        if let Some(path) = saved {
+                            Self::reveal_file_in_explorer(&path);
+                        }
+                    }
+                }
+                ToolbarHitAction::DismissFileBanner => {
+                    if let Some(slot_id) = self.pool.active_slot_id() {
+                        if let Some(st) = self.slot_file_states.borrow_mut().get_mut(&slot_id) {
+                            st.dismiss_banner();
+                        }
+                        self.layout_children();
+                        self.repaint_toolbar();
+                    }
+                }
                 ToolbarHitAction::ToggleFullScreen => {
                     let next = !self.is_fullscreen();
                     self.set_fullscreen(next);
@@ -4785,6 +7074,208 @@ mod win32 {
                         self.repaint_toolbar();
                     }
                 }
+                ToolbarHitAction::FocusUnlockUsername => {
+                    if let Some(id) = self.pool.active_slot_id()
+                        && let Some(st) = self.slot_lock_states.borrow_mut().get_mut(&id)
+                    {
+                        st.focused_field = UnlockBarFocusField::Username;
+                    }
+                    unsafe {
+                        let _ = SetFocus(Some(self.root_hwnd));
+                    }
+                    self.repaint_toolbar();
+                }
+                ToolbarHitAction::FocusUnlockPassword => {
+                    if let Some(id) = self.pool.active_slot_id()
+                        && let Some(st) = self.slot_lock_states.borrow_mut().get_mut(&id)
+                    {
+                        st.focused_field = UnlockBarFocusField::Password;
+                    }
+                    unsafe {
+                        let _ = SetFocus(Some(self.root_hwnd));
+                    }
+                    self.repaint_toolbar();
+                }
+                ToolbarHitAction::SubmitRemoteUnlock => {
+                    self.submit_active_unlock();
+                }
+                ToolbarHitAction::SendCtrlAltDel => {
+                    self.send_active_ctrl_alt_del();
+                }
+            }
+        }
+
+        fn open_send_file_dialog(&self) {
+            let Some(slot) = self.pool.active_slot() else {
+                return;
+            };
+            if !slot.is_connected {
+                return;
+            }
+            let picked: Vec<std::path::PathBuf> = unsafe {
+                let Ok(dialog): windows::core::Result<IFileOpenDialog> =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                else {
+                    return;
+                };
+                if let Ok(opts) = dialog.GetOptions() {
+                    let _ = dialog.SetOptions(
+                        opts | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST,
+                    );
+                }
+                if dialog.Show(Some(self.root_hwnd)).is_err() {
+                    return;
+                }
+                let Ok(results) = dialog.GetResults() else {
+                    return;
+                };
+                let count = results.GetCount().unwrap_or(0);
+                let mut paths = Vec::with_capacity(count as usize);
+                for idx in 0..count {
+                    if let Ok(item) = results.GetItemAt(idx)
+                        && let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH)
+                    {
+                        if let Ok(s) = pwstr.to_string()
+                            && !s.is_empty()
+                        {
+                            paths.push(std::path::PathBuf::from(s));
+                        }
+                        CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+                    }
+                }
+                paths
+            };
+            if !picked.is_empty() {
+                self.send_files_to_active_slot(picked);
+            }
+        }
+
+        fn handle_drop_files(&self, hdrop: HDROP) {
+            let mut paths = Vec::new();
+            unsafe {
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                for idx in 0..count {
+                    let len = DragQueryFileW(hdrop, idx, None);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len as usize) + 1];
+                    let copied = DragQueryFileW(hdrop, idx, Some(&mut buf));
+                    if copied > 0 {
+                        let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                        if !s.is_empty() {
+                            paths.push(std::path::PathBuf::from(s));
+                        }
+                    }
+                }
+                DragFinish(hdrop);
+            }
+            if !paths.is_empty() {
+                self.send_files_to_active_slot(paths);
+            }
+        }
+
+        fn send_files_to_active_slot(&self, paths: Vec<std::path::PathBuf>) {
+            let Some(slot) = self.pool.active_slot() else {
+                return;
+            };
+            if !slot.is_connected {
+                return;
+            }
+            let slot_id = slot.id;
+            let conn_gen = self.coordinator.borrow().active_generation(Some(&slot_id));
+            let zh = self.is_zh();
+            let root_raw = self.root_hwnd.0 as isize;
+            let net_tx = self.net_tx.clone();
+
+            for path in paths {
+                let (safe_name, size_bytes) =
+                    match ViewerFileTransferState::validate_outbound_file(&path, zh) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.slot_file_states
+                                .borrow_mut()
+                                .entry(slot_id.clone())
+                                .or_default()
+                                .set_error_banner(err);
+                            self.layout_children();
+                            self.repaint_toolbar();
+                            continue;
+                        }
+                    };
+                let transfer_id = self
+                    .slot_file_states
+                    .borrow_mut()
+                    .entry(slot_id.clone())
+                    .or_default()
+                    .allocate_transfer_id();
+                let slot_bg = slot_id.clone();
+                let tx_bg = net_tx.clone();
+                self.rt_handle.spawn_blocking(move || {
+                    use sha2::{Digest, Sha256};
+                    use std::io::Read;
+
+                    let hash_res: std::io::Result<String> = (|| {
+                        let mut file = std::fs::File::open(&path)?;
+                        let mut hasher = Sha256::new();
+                        let mut buf = vec![0u8; 256 * 1024];
+                        loop {
+                            let n = file.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                        let digest = hasher.finalize();
+                        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+                    })();
+
+                    match hash_res {
+                        Ok(sha256_hex) => {
+                            let _ = tx_bg.send(NetUiMsg::OutboundOfferReady {
+                                slot_id: slot_bg,
+                                conn_gen,
+                                transfer_id,
+                                path,
+                                filename: safe_name,
+                                size_bytes,
+                                sha256_hex,
+                            });
+                        }
+                        Err(err) => {
+                            let message = if zh {
+                                format!("读取文件失败：{err}")
+                            } else {
+                                format!("Failed to read file: {err}")
+                            };
+                            let _ = tx_bg.send(NetUiMsg::OutboundOfferError {
+                                slot_id: slot_bg,
+                                conn_gen,
+                                message,
+                            });
+                        }
+                    }
+                    let target = HWND(root_raw as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ =
+                            PostMessageW(Some(target), WM_VIEWER_NET_EVENT, WPARAM(0), LPARAM(0));
+                    }
+                });
+            }
+        }
+
+        fn reveal_file_in_explorer(path: &std::path::Path) {
+            let arg = format!("/select,\"{}\"", path.display());
+            let arg_h = HSTRING::from(arg.as_str());
+            unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("explorer.exe"),
+                    PCWSTR(arg_h.as_ptr()),
+                    None,
+                    SW_SHOWNORMAL,
+                );
             }
         }
 
@@ -5007,6 +7498,8 @@ mod win32 {
             coordinator: RefCell::new(ViewerSessionCoordinator::new()),
             active_conn_gen,
             slot_lock_states: RefCell::new(HashMap::new()),
+            slot_file_states: RefCell::new(HashMap::new()),
+            pending_handoff_deadlines: RefCell::new(HashMap::new()),
             active_kf_slot,
             media: RefCell::new(Some(media)),
             audio: Arc::new(ViewerAudioPlayer::new()),
@@ -5031,6 +7524,8 @@ mod win32 {
         unsafe {
             SetWindowLongPtrW(root_hwnd, GWLP_USERDATA, raw_ptr);
             SetWindowLongPtrW(canvas_hwnd, GWLP_USERDATA, raw_ptr);
+            DragAcceptFiles(root_hwnd, true);
+            DragAcceptFiles(canvas_hwnd, true);
             let _ = clipboard::register_clipboard_listener(root_hwnd);
         }
         state.layout_children();
@@ -5062,6 +7557,7 @@ mod win32 {
             clipboard::unregister_clipboard_listener(root_hwnd);
             let _ = KillTimer(Some(root_hwnd), TIMER_POINTER_FLUSH);
             let _ = KillTimer(Some(root_hwnd), TIMER_SCROLL_END);
+            let _ = KillTimer(Some(root_hwnd), TIMER_HANDOFF_RECONNECT);
             SetWindowLongPtrW(canvas_hwnd, GWLP_USERDATA, 0);
             SetWindowLongPtrW(root_hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(root_hwnd);
@@ -5263,6 +7759,9 @@ mod win32 {
                             state.repaint_toolbar();
                         }
                     }
+                    TIMER_HANDOFF_RECONNECT => {
+                        state.process_due_handoff_reconnects();
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -5279,13 +7778,12 @@ mod win32 {
                 LRESULT(0)
             }
             WM_SETFOCUS => {
-                let show_video = state
-                    .pool
-                    .active_slot()
-                    .is_some_and(|s| s.is_connected && s.has_received_first_frame);
-                if show_video {
-                    unsafe {
-                        let _ = SetFocus(Some(state.canvas_hwnd));
+                if !state.active_unlock_bar_has_focus() {
+                    let active = state.pool.active_slot();
+                    if should_show_viewer_canvas(active.as_ref()) {
+                        unsafe {
+                            let _ = SetFocus(Some(state.canvas_hwnd));
+                        }
                     }
                 }
                 LRESULT(0)
@@ -5311,9 +7809,24 @@ mod win32 {
                 if state.try_handle_shortcut_keydown(vk_code, is_repeat) {
                     return LRESULT(0);
                 }
+                if state.handle_unlock_bar_keydown(vk_code) {
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_CHAR => {
+                if let Some(ch) = char::from_u32(wparam.0 as u32)
+                    && state.handle_unlock_bar_char(ch)
+                {
+                    return LRESULT(0);
+                }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_DROPFILES => {
+                state.handle_drop_files(HDROP(wparam.0 as *mut core::ffi::c_void));
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -5353,6 +7866,10 @@ mod win32 {
         }
         let state = unsafe { &*ptr };
         match msg {
+            WM_DROPFILES => {
+                state.handle_drop_files(HDROP(wparam.0 as *mut core::ffi::c_void));
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == 1 {
@@ -5455,6 +7972,14 @@ mod win32 {
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let (x_norm, y_norm) = state.canvas_dest_rect().normalize_point(px, py);
                 if down {
+                    if state.active_unlock_bar_has_focus() {
+                        if let Some(id) = state.pool.active_slot_id()
+                            && let Some(st) = state.slot_lock_states.borrow_mut().get_mut(&id)
+                        {
+                            st.focused_field = UnlockBarFocusField::None;
+                        }
+                        state.repaint_toolbar();
+                    }
                     state.held_input.borrow_mut().on_button_down(
                         button,
                         x_norm as f32,
@@ -5728,8 +8253,10 @@ mod win32 {
 mod cross_platform_tests {
     use super::*;
     use crate::keymap::vk;
-    use crate::viewer::client_conn::DisconnectKind;
+    use crate::viewer::client_conn::{ClientSlotEvent, DisconnectKind, ViewerSlotHandle};
     use crate::viewer::display_planner::ViewerDisplayMode;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use vela_transport::{VelaServer, VelaSession};
 
     fn sample_host(id: &str, name: &str) -> SavedHost {
         SavedHost {
@@ -5738,6 +8265,7 @@ mod cross_platform_tests {
             host_os: "windows".into(),
             lan_ip: "192.168.1.50".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: 47890,
             fingerprint: String::new(),
             p2p_endpoint_id: String::new(),
@@ -5866,6 +8394,589 @@ mod cross_platform_tests {
         assert!(coord.set_fullscreen(false));
         assert!(!coord.is_fullscreen());
         assert!(!coord.hud_visible());
+    }
+
+    async fn open_unlock_slot(
+        server: &VelaServer,
+        host: SavedHost,
+        pool: &ViewerSessionPool,
+    ) -> (
+        ViewerSlotHandle,
+        VelaSession,
+        UnboundedReceiver<ClientSlotEvent>,
+    ) {
+        use crate::viewer::client_conn::spawn_viewer_slot;
+        use crate::viewer::display_planner::ViewerDisplayTarget;
+        use vela_protocol::{Orientation, PROTOCOL_VERSION};
+
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let handle = spawn_viewer_slot(
+            &tokio::runtime::Handle::current(),
+            "win".into(),
+            host,
+            ViewerDisplayTarget {
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                orientation: Orientation::Landscape,
+            },
+            60,
+            None,
+            move |event| {
+                let _ = tx.send(event);
+            },
+        );
+        let sess = server.accept().await.unwrap();
+        let ControlMessage::Hello {
+            prefer_codec,
+            pairing_token,
+            ..
+        } = sess.recv_control().await.unwrap()
+        else {
+            panic!("missing Hello")
+        };
+        if pool.slot("win").unwrap().is_handoff_reconnecting {
+            assert!(pairing_token.is_none(), "pairing token was replayed");
+        }
+        sess.send_control(&ControlMessage::HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            host_name: "WinStation".into(),
+            display_width: 1920,
+            display_height: 1080,
+            scale: 1,
+            orientation: Orientation::Landscape,
+            active_codec: prefer_codec,
+        })
+        .await
+        .unwrap();
+        sess.send_control(&ControlMessage::HostCapabilities {
+            host_os: "windows".into(),
+            audio_supported: true,
+            file_transfer_supported: true,
+            p2p_endpoint_id: String::new(),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            sess.recv_control().await.unwrap(),
+            ControlMessage::ClientCapabilities { .. }
+        ));
+        assert!(matches!(
+            sess.recv_control().await.unwrap(),
+            ControlMessage::ProtocolExtensionCapabilities {
+                supports_desktop_state_v2: true,
+                ..
+            }
+        ));
+        let Some(ClientSlotEvent::Connected {
+            fingerprint,
+            remote_label,
+            ..
+        }) = events.recv().await
+        else {
+            panic!("missing Connected")
+        };
+        assert!(fingerprint == server.fingerprint_hex());
+        pool.mark_slot_connected("win", &remote_label, false)
+            .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(ClientSlotEvent::Control {
+                msg: ControlMessage::HelloAck { .. },
+                ..
+            })
+        ));
+        let Some(ClientSlotEvent::Control {
+            msg: ControlMessage::HostCapabilities { host_os, .. },
+            ..
+        }) = events.recv().await
+        else {
+            panic!("missing HostCapabilities")
+        };
+        assert_eq!(host_os, "windows");
+        pool.update_slot("win", |slot| slot.host_os = host_os);
+        (handle, sess, events)
+    }
+
+    async fn echo_ping(session: &VelaSession, ts_us: u64) {
+        session
+            .send_control(&ControlMessage::Pong {
+                ts_us,
+                rtt_us: 0,
+                fps: 60,
+                bitrate_kbps: 0,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn windows_unlock_silent_loss_before_response() {
+        verify_silent_unlock_recovery(None).await;
+    }
+
+    #[tokio::test]
+    async fn windows_unlock_silent_loss_after_acceptance() {
+        verify_silent_unlock_recovery(Some(Duration::ZERO)).await;
+    }
+
+    #[tokio::test]
+    async fn windows_unlock_silent_loss_after_healthy_probes() {
+        // Remain connected longer than the recovery deadline before cutting the link.
+        verify_silent_unlock_recovery(Some(Duration::from_millis(1150))).await;
+    }
+
+    async fn verify_silent_unlock_recovery(delay: Option<Duration>) {
+        use tokio::net::UdpSocket;
+        let local = "127.0.0.1:0".parse().unwrap();
+        let server = VelaServer::bind_with_auth_policy(local, None, true).unwrap();
+        let dest = server.local_addr().unwrap();
+        let relay = UdpSocket::bind(local).await.unwrap();
+        let mut host = sample_host("win", "WinStation");
+        host.lan_ip = "127.0.0.1".into();
+        host.port = relay.local_addr().unwrap().port();
+        host.fingerprint = server.fingerprint_hex();
+        host.pairing_token = server.pairing_token();
+        let pool = ViewerSessionPool::new();
+        pool.open_slot(host.clone());
+        let mut coord = ViewerSessionCoordinator::new();
+        let generation = coord.allocate_generation("win");
+        let mut lock = ViewerLockUiState::default();
+
+        // Keep both UDP endpoints open. Drop packets in both directions without sending
+        // a close, handoff notice or ICMP error to the viewer.
+        let cut = Arc::new(AtomicBool::new(false));
+        let blocked = cut.clone();
+        let proxy = tokio::spawn(async move {
+            let mut buf = [0; 65536];
+            let mut client = None;
+            loop {
+                let (len, src) = relay.recv_from(&mut buf).await.unwrap();
+                if blocked.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let dst = if src == dest {
+                    client.unwrap()
+                } else {
+                    client = Some(src);
+                    dest
+                };
+                relay.send_to(&buf[..len], dst).await.unwrap();
+            }
+        });
+
+        let (handle, old, mut events) = tokio::time::timeout(Duration::from_secs(5), async {
+            let (handle, old, mut events) = open_unlock_slot(&server, host.clone(), &pool).await;
+            host.pairing_token.clear();
+            pool.reconcile_persisted_host("win", host);
+            let host_os = pool.slot("win").unwrap().host_os;
+            let state = if delay.is_some() {
+                DesktopStateKind::PreLogon
+            } else {
+                DesktopStateKind::Locked
+            };
+            old.send_control(&ControlMessage::DesktopStateV2 {
+                session_id: 1,
+                desktop_epoch: 1,
+                state,
+                desktop_name: "Winlogon".into(),
+                can_capture_secure_desktop: true,
+                can_send_sas: true,
+                input_frozen: false,
+                suggested_username: "alice".into(),
+            })
+            .await
+            .unwrap();
+            let Some(ClientSlotEvent::Control { msg, .. }) = events.recv().await else {
+                panic!("missing desktop state")
+            };
+            handle_viewer_lock_or_file_control(&host_os, &mut lock, &msg);
+            assert_eq!(lock.desktop_state, state);
+            assert!(lock.push_text("test"));
+            assert!(lock.submit_unlock(&host_os, &handle));
+            let request_id = loop {
+                if let ControlMessage::UnlockSessionRequest { request_id, .. } =
+                    old.recv_control().await.unwrap()
+                {
+                    break request_id;
+                }
+            };
+            if let Some(delay) = delay {
+                old.send_control(&ControlMessage::UnlockSessionResponse {
+                    request_id,
+                    accepted: true,
+                    error_code: None,
+                    message: String::new(),
+                })
+                .await
+                .unwrap();
+                let Some(ClientSlotEvent::Control { msg, .. }) = events.recv().await else {
+                    panic!("missing unlock response")
+                };
+                handle_viewer_lock_or_file_control(&host_os, &mut lock, &msg);
+                assert!(lock.unlock_in_flight_req_id.is_none());
+                // If the old desktop stays reachable for a while, answer its probes normally.
+                if !delay.is_zero() {
+                    let until = tokio::time::sleep(delay);
+                    tokio::pin!(until);
+                    loop {
+                        tokio::select! {
+                            _ = &mut until => break,
+                            msg = old.recv_control() => {
+                                let ControlMessage::Ping { ts_us } = msg.unwrap() else {
+                                    panic!("unexpected command after unlock")
+                                };
+                                echo_ping(&old, ts_us).await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            (handle, old, events)
+        })
+        .await
+        .expect("unlock on original authenticated connection");
+
+        assert!(
+            !handle.is_closed(),
+            "viewer disconnected before the silent cut"
+        );
+        let start = Instant::now();
+        cut.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (kind, reason) = loop {
+                match events.recv().await.unwrap() {
+                    ClientSlotEvent::Control {
+                        msg: ControlMessage::Pong { .. },
+                        ..
+                    } => continue,
+                    ClientSlotEvent::Disconnected { kind, reason, .. } => break (kind, reason),
+                    _ => panic!("unexpected event during loss"),
+                }
+            };
+            let detection = start.elapsed();
+            assert!(handle.is_closed());
+            assert_eq!(kind, DisconnectKind::NetworkLost);
+            assert_eq!(reason, "unlock probe timeout");
+            let schedule = coord
+                .evaluate_handoff_disconnect(
+                    &pool,
+                    "win",
+                    kind,
+                    &reason,
+                    lock.take_recent_windows_unlock(Instant::now()),
+                    true,
+                )
+                .expect("a recent unlock must trigger recovery on silent loss");
+            assert_eq!(schedule.delay_ms, 0);
+            assert!(!coord.accepts_event("win", generation));
+            let plan = coord.begin_scheduled_handoff_attempt(&pool, "win").unwrap();
+            assert!(coord.accepts_event("win", plan.conn_gen));
+            assert!(plan.host.pairing_token.is_empty());
+            assert!(lock.build_submit_unlock_message("windows").is_none());
+            cut.store(false, Ordering::Relaxed);
+            let (handle, fresh, mut events) = open_unlock_slot(&server, plan.host, &pool).await;
+            assert!(old.peer_auth_id().is_some() && old.peer_auth_id() == fresh.peer_auth_id());
+            assert!(handle.send_control(ControlMessage::Ping { ts_us: 12345 }));
+            loop {
+                match fresh.recv_control().await.unwrap() {
+                    ControlMessage::UnlockSessionRequest { .. } => panic!("replayed unlock"),
+                    ControlMessage::Ping { ts_us: 12345 } => break,
+                    _ => {}
+                }
+            }
+            echo_ping(&fresh, 12345).await;
+            assert!(matches!(
+                events.recv().await,
+                Some(ClientSlotEvent::Control {
+                    msg: ControlMessage::Pong { ts_us: 12345, .. },
+                    ..
+                })
+            ));
+            let total = start.elapsed();
+            eprintln!("unlock recovery delay={delay:?} detection={detection:?} total={total:?}");
+            assert!(total < Duration::from_secs(1));
+        })
+        .await
+        .expect("silent cut to authenticated Pong in under one second");
+        proxy.abort();
+    }
+
+    #[tokio::test]
+    async fn windows_unlock_handoff_recovers_after_quic_timeout() {
+        use crate::viewer::client_conn::classify_disconnect_reason;
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let mut host = sample_host("win", "WinStation");
+        host.lan_ip = "127.0.0.1".into();
+        host.port = server.local_addr().unwrap().port();
+        host.fingerprint = server.fingerprint_hex();
+        host.pairing_token = server.pairing_token();
+        let pool = ViewerSessionPool::new();
+        let mut coord = ViewerSessionCoordinator::new();
+        pool.open_slot(host.clone());
+        let conn_gen = coord.allocate_generation("win");
+        let mut lock = ViewerLockUiState::default();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (handle, sess, _events) = open_unlock_slot(&server, host, &pool).await;
+            for (os, state) in [
+                ("macos", DesktopStateKind::Locked),
+                ("windows", DesktopStateKind::Locked),
+                ("windows", DesktopStateKind::PreLogon),
+            ] {
+                lock.apply_desktop_state_v2(os, state, true, true, "alice");
+                assert!(lock.push_text("test"));
+                assert!(lock.submit_unlock(os, &handle));
+                // The single-threaded runtime has not yet polled the writer.
+                assert!(!lock.clone().take_recent_windows_unlock(Instant::now()));
+                let request_id = loop {
+                    if let ControlMessage::UnlockSessionRequest { request_id, .. } =
+                        sess.recv_control().await.unwrap()
+                    {
+                        break request_id;
+                    }
+                };
+                let now = Instant::now();
+                assert_eq!(
+                    lock.clone().take_recent_windows_unlock(now),
+                    os == "windows"
+                );
+                assert!(
+                    !lock
+                        .clone()
+                        .take_recent_windows_unlock(now + Duration::from_secs(31))
+                );
+                let mut rejected = lock.clone();
+                rejected.apply_unlock_response(request_id, false, None, "", true);
+                assert!(!rejected.take_recent_windows_unlock(now));
+                lock.apply_unlock_response(request_id, true, None, "", true);
+            }
+            sess.close();
+        })
+        .await
+        .expect("host must receive the unlock request");
+        assert!(lock.password_input.is_empty());
+        let reason = "control closed: QUIC read error: connection lost (timed out)";
+        let schedule = coord
+            .evaluate_handoff_disconnect(
+                &pool,
+                "win",
+                classify_disconnect_reason(reason, false),
+                reason,
+                lock.take_recent_windows_unlock(Instant::now() + Duration::from_secs(20)),
+                true,
+            )
+            .expect("timeout after Windows pre-logon unlock must retry");
+        assert_eq!(schedule.delay_ms, 200);
+        assert!(!coord.accepts_event("win", conn_gen));
+        assert!(pool.slot("win").unwrap().is_handoff_reconnecting);
+        assert!(!lock.take_recent_windows_unlock(Instant::now()));
+        assert!(lock.build_submit_unlock_message("windows").is_none());
+        let plan = coord.begin_scheduled_handoff_attempt(&pool, "win").unwrap();
+        assert!(!coord.accepts_event("win", conn_gen));
+        assert!(!coord.accepts_event("other-device", plan.conn_gen));
+        assert!(coord.accepts_event("win", plan.conn_gen));
+        assert!(
+            coord
+                .evaluate_handoff_disconnect(
+                    &pool,
+                    "win",
+                    classify_disconnect_reason("certificate fingerprint mismatch", false),
+                    "certificate fingerprint mismatch",
+                    false,
+                    true
+                )
+                .is_none()
+        );
+        assert!(
+            coord
+                .begin_scheduled_handoff_attempt(&pool, "win")
+                .is_none()
+        );
+        server.close();
+    }
+
+    #[test]
+    fn windows_unlock_probe_only_accelerates_the_first_valid_attempt() {
+        let pool = ViewerSessionPool::new();
+        let mut coord = ViewerSessionCoordinator::new();
+        pool.open_slot(sample_host("win", "WinStation"));
+        coord.allocate_generation("win");
+        pool.mark_slot_connected("win", "127.0.0.1", false);
+        let reason = "unlock probe timeout";
+        let mut next = |recent| {
+            coord
+                .evaluate_handoff_disconnect(
+                    &pool,
+                    "win",
+                    DisconnectKind::NetworkLost,
+                    reason,
+                    recent,
+                    true,
+                )
+                .map(|s| s.delay_ms)
+        };
+        assert_eq!(next(false), None);
+        assert_eq!(next(true), Some(0));
+        for delay in [450, 900, 1800, 3500, 6000] {
+            assert_eq!(next(false), Some(delay));
+        }
+        assert_eq!(next(false), None);
+    }
+
+    #[test]
+    fn windows_unlock_does_not_override_intentional_close_or_auth_rejection() {
+        use crate::viewer::client_conn::classify_disconnect_reason;
+        for (reason, user_closed) in [
+            ("connection closed", true),
+            ("unlock probe timeout", true),
+            ("remote host disconnected", false),
+            ("error 401", false),
+            ("cancelled", false),
+            ("closed by peer: session handoff (code 503)", false),
+            ("closed by peer: maintenance (code 503)", false),
+            ("closed by peer: session handoff failed (code 0)", false),
+            (
+                "TLS error: peer closed connection (503: session handoff)",
+                false,
+            ),
+        ] {
+            let kind = classify_disconnect_reason(reason, user_closed);
+            let pool = ViewerSessionPool::new();
+            let mut coord = ViewerSessionCoordinator::new();
+            pool.open_slot(sample_host("win", "WinStation"));
+            coord.allocate_generation("win");
+            pool.mark_slot_connected("win", "127.0.0.1", false);
+            assert!(
+                coord
+                    .evaluate_handoff_disconnect(&pool, "win", kind, reason, true, true)
+                    .is_none(),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_explicit_handoff_reconnects_without_an_unlock() {
+        for (reason, should_retry) in [
+            ("session handoff", true),
+            ("server shutdown", true),
+            ("closed by peer: session handoff (code 503)", false),
+            (
+                "QUIC read error: connection lost (closed by peer: session handoff failed (code 0))",
+                false,
+            ),
+            ("closed by peer: unexpected server shutdown (code 0)", false),
+        ] {
+            let pool = ViewerSessionPool::new();
+            let mut coord = ViewerSessionCoordinator::new();
+            pool.open_slot(sample_host("win", "WinStation"));
+            coord.allocate_generation("win");
+            pool.mark_slot_connected("win", "127.0.0.1", false);
+            assert_eq!(
+                coord
+                    .evaluate_handoff_disconnect(
+                        &pool,
+                        "win",
+                        DisconnectKind::NetworkLost,
+                        reason,
+                        false,
+                        true
+                    )
+                    .is_some(),
+                should_retry,
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_handoff_auto_reconnect_preserves_fullscreen_and_last_frame_across_schedule() {
+        let pool = ViewerSessionPool::new();
+        let mut coord = ViewerSessionCoordinator::new();
+        assert!(coord.set_fullscreen(true));
+
+        let open = pool.open_slot(sample_host("win-handoff", "WinStation"));
+        let gen1 = coord.allocate_generation(&open.slot_id);
+        let _ = pool.mark_slot_connected("win-handoff", "192.168.1.50:47890", false);
+        pool.mark_slot_media_stats("win-handoff", 120, 2560, 1440, "HEVC", true);
+        assert!(should_show_viewer_canvas(pool.active_slot().as_ref()));
+
+        // 1. Remote host exits for session switch (`"server shutdown (code 0)"`):
+        //    schedules retry #1 at 200ms, keeps fullscreen=true, and preserves last rendered frame!
+        let sched1 = coord
+            .evaluate_handoff_disconnect(
+                &pool,
+                "win-handoff",
+                DisconnectKind::NetworkLost,
+                "closed by peer: server shutdown (code 0)",
+                false,
+                true,
+            )
+            .expect("server shutdown (code 0) must schedule handoff retry");
+        assert_eq!(sched1.delay_ms, 200);
+        assert_eq!(sched1.attempt_number, 1);
+        assert_eq!(sched1.max_attempts, 6);
+        assert!(coord.is_fullscreen());
+        assert!(!coord.accepts_event("win-handoff", gen1));
+        let slot_h1 = pool.slot("win-handoff").unwrap();
+        assert!(slot_h1.is_handoff_reconnecting);
+        assert!(slot_h1.has_received_first_frame);
+        assert_eq!(slot_h1.status_text, "正在切换远程会话…");
+        assert!(should_show_viewer_canvas(Some(&slot_h1)));
+
+        // 2. Subsequent transient dial failures while Session 1 agent is still starting advance
+        //    through `[450, 900, 1800, 3500, 6000]` ms while keeping last frame visible.
+        let expected_delays = [450u64, 900, 1_800, 3_500, 6_000];
+        let mut latest_gen = gen1;
+        for (idx, &expected_ms) in expected_delays.iter().enumerate() {
+            let plan = coord
+                .begin_scheduled_handoff_attempt(&pool, "win-handoff")
+                .expect("due handoff attempt plan");
+            assert!(plan.conn_gen > latest_gen);
+            latest_gen = plan.conn_gen;
+            let sched = coord
+                .evaluate_handoff_disconnect(
+                    &pool,
+                    "win-handoff",
+                    DisconnectKind::NetworkLost,
+                    "connect timeout while new session agent starting",
+                    false,
+                    true,
+                )
+                .expect("intermediate transient failure should advance handoff schedule");
+            assert_eq!(sched.delay_ms, expected_ms);
+            assert_eq!(sched.attempt_number, idx + 2);
+            assert!(should_show_viewer_canvas(pool.active_slot().as_ref()));
+        }
+
+        // 3. Attempt #6 succeeds -> `has_received_first_frame` stays true (0 black flash) and
+        //    handoff retry counter resets so a later normal network drop does NOT masquerade as handoff!
+        let final_plan = coord
+            .begin_scheduled_handoff_attempt(&pool, "win-handoff")
+            .expect("6th attempt plan");
+        assert!(coord.accepts_event("win-handoff", final_plan.conn_gen));
+        coord.clear_handoff_retry("win-handoff");
+        let _ = pool.mark_slot_connected("win-handoff", "192.168.1.50:47890", false);
+        let recovered = pool.slot("win-handoff").unwrap();
+        assert!(recovered.is_connected);
+        assert!(!recovered.is_handoff_reconnecting);
+        assert!(recovered.has_received_first_frame);
+        assert!(should_show_viewer_canvas(Some(&recovered)));
+
+        assert!(
+            coord
+                .evaluate_handoff_disconnect(
+                    &pool,
+                    "win-handoff",
+                    DisconnectKind::NetworkLost,
+                    "ordinary network idle timeout",
+                    false,
+                    true,
+                )
+                .is_none()
+        );
     }
 }
 
@@ -6002,6 +9113,7 @@ mod tests {
             host_os: "windows".to_string(),
             lan_ip: "127.0.0.1".to_string(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: addr.port(),
             fingerprint: fp,
             p2p_endpoint_id: String::new(),
@@ -6352,6 +9464,7 @@ mod tests {
             host_os: "windows".to_string(),
             lan_ip: "127.0.0.1".to_string(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: addr.port(),
             fingerprint: fp,
             p2p_endpoint_id: String::new(),
@@ -6495,6 +9608,7 @@ mod tests {
             host_os: "windows".to_string(),
             lan_ip: "127.0.0.1".to_string(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: addr.port(),
             fingerprint: fp,
             p2p_endpoint_id: String::new(),
@@ -6748,6 +9862,7 @@ mod host_tests {
                 host_os: "macos".into(),
                 lan_ip: "192.168.1.20".into(),
                 tailscale_ip: String::new(),
+                global_ipv6s: Vec::new(),
                 port: 47890,
                 fingerprint: fp.into(),
                 p2p_endpoint_id: String::new(),
@@ -6918,6 +10033,7 @@ mod host_tests {
             host_os: "windows".into(),
             lan_ip: "192.168.1.99".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: 47890,
             fingerprint: "ee".repeat(32),
             p2p_endpoint_id: String::new(),
@@ -6979,6 +10095,7 @@ mod host_tests {
             host_os: "unknown".into(),
             lan_ip: "192.168.1.50".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: 47890,
             fingerprint: "aa".repeat(32),
             p2p_endpoint_id: String::new(),
@@ -7018,6 +10135,7 @@ mod host_tests {
             host_os: "unknown".into(),
             lan_ip: "192.168.1.51".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: 47890,
             fingerprint: "bb".repeat(32),
             p2p_endpoint_id: String::new(),
@@ -7078,30 +10196,110 @@ mod host_tests {
 
     #[test]
     fn screen_lock_state_gates_live_password_prompt_and_file_offer_returns_rejection() {
-        // 1. Windows Host with screen_sharing_available=true -> live-typing unlock enabled!
+        // 1. Windows Host DesktopStateV2(PreLogon) -> pre-fills suggested_username ("alice"),
+        //    enables Unlock Bar + Ctrl+Alt+Del button, sends UnlockSessionRequest, and zeroizes secret!
         let mut win_lock = ViewerLockUiState::default();
         let reply = handle_viewer_lock_or_file_control(
             "windows",
             &mut win_lock,
-            &ControlMessage::ScreenLockState {
-                locked: true,
-                screen_sharing_available: true,
-                suggested_username: "Alice".into(),
+            &ControlMessage::DesktopStateV2 {
+                session_id: 2,
+                desktop_epoch: 3,
+                state: DesktopStateKind::PreLogon,
+                desktop_name: "Winlogon".into(),
+                can_capture_secure_desktop: true,
+                can_send_sas: true,
+                input_frozen: false,
+                suggested_username: "alice".into(),
             },
         );
         assert!(reply.is_none());
         assert!(win_lock.locked);
         assert!(win_lock.remote_lock_unlock_available);
+        assert!(win_lock.should_show_unlock_bar("windows"));
+        assert!(win_lock.should_show_sas_button("windows"));
+        assert_eq!(win_lock.username_input, "alice");
+        assert_eq!(win_lock.focused_field, UnlockBarFocusField::Password);
+
+        // Verify Ctrl+Alt+Del chord matches host `is_sas_key_chord`.
+        for msg in build_ctrl_alt_del_messages() {
+            match msg {
+                ControlMessage::Input(InputEvent::Key {
+                    mac_keycode,
+                    modifiers,
+                    ..
+                }) => assert!(crate::lock_screen::is_sas_key_chord(mac_keycode, modifiers)),
+                other => panic!("unexpected SAS message: {other:?}"),
+            }
+        }
+
+        // Type password into Unlock Bar -> submit emits UnlockSessionRequest & zeroizes password_input!
+        assert!(win_lock.push_text("MyPin9900"));
+        let unlock_req = win_lock
+            .build_submit_unlock_message("windows")
+            .expect("must emit UnlockSessionRequest");
+        assert!(
+            win_lock.password_input.is_empty(),
+            "password buffer must be zeroized immediately upon submit"
+        );
+        let req_id = match unlock_req {
+            ControlMessage::UnlockSessionRequest {
+                request_id,
+                username,
+                secret,
+                auto_submit,
+            } => {
+                assert_eq!(username, "alice");
+                assert_eq!(secret, "MyPin9900");
+                assert!(auto_submit);
+                request_id
+            }
+            other => panic!("expected UnlockSessionRequest, got {other:?}"),
+        };
+
+        // UnlockSessionResponse(accepted=false) surfaces error and re-focuses Password.
+        win_lock.focused_field = UnlockBarFocusField::None;
+        let _ = handle_viewer_lock_or_file_control(
+            "windows",
+            &mut win_lock,
+            &ControlMessage::UnlockSessionResponse {
+                request_id: req_id,
+                accepted: false,
+                error_code: Some("INVALID_PIN".into()),
+                message: "PIN 错误，请重试".into(),
+            },
+        );
+        assert!(win_lock.feedback_is_error);
         assert_eq!(
             win_lock.status_banner("windows", true).as_deref(),
-            Some("远程已锁屏 · 可直接输密码")
+            Some("PIN 错误，请重试")
         );
+        assert_eq!(win_lock.focused_field, UnlockBarFocusField::Password);
+
+        // SecurePrompt (UAC) shows subtle `"安全输入 / UAC"` indicator without locking screen.
+        let _ = handle_viewer_lock_or_file_control(
+            "windows",
+            &mut win_lock,
+            &ControlMessage::DesktopStateV2 {
+                session_id: 1,
+                desktop_epoch: 4,
+                state: DesktopStateKind::SecurePrompt,
+                desktop_name: "Winlogon".into(),
+                can_capture_secure_desktop: true,
+                can_send_sas: true,
+                input_frozen: false,
+                suggested_username: "alice".into(),
+            },
+        );
+        assert!(!win_lock.locked);
+        assert!(win_lock.is_secure_prompt());
+        assert!(!win_lock.should_show_unlock_bar("windows"));
         assert_eq!(
-            win_lock.status_banner("windows", false).as_deref(),
-            Some("Locked · Type to unlock")
+            win_lock.status_banner("windows", true).as_deref(),
+            Some("安全输入 / UAC")
         );
 
-        // 2. Windows Host with screen_sharing_available=false (non-SYSTEM) -> NO live password prompt!
+        // 2. Windows Host without service (`can_capture_secure_desktop=false, can_send_sas=false`) -> honest local unlock hint.
         let mut win_no_svc = ViewerLockUiState::default();
         let _ = handle_viewer_lock_or_file_control(
             "windows",
@@ -7114,80 +10312,85 @@ mod host_tests {
         );
         assert!(win_no_svc.locked);
         assert!(!win_no_svc.remote_lock_unlock_available);
-        assert!(
-            !win_no_svc
-                .status_banner("windows", true)
-                .unwrap()
-                .contains("输密码")
-        );
-        assert!(
-            !win_no_svc
-                .status_banner("windows", false)
-                .unwrap()
-                .contains("Type to unlock")
-        );
+        assert!(!win_no_svc.should_show_unlock_bar("windows"));
 
-        // 3. Locked macOS Host (EVEN with screen_sharing_available=true for RFB :5900) ->
-        //    Desktop Viewer lacks RFB unlock and MUST show honest Mac unlock notice instead of
-        //    a broken live-typing password prompt!
-        for screen_sharing in [false, true] {
-            let mut mac_lock = ViewerLockUiState::default();
-            let _ = handle_viewer_lock_or_file_control(
-                "macos",
-                &mut mac_lock,
-                &ControlMessage::ScreenLockState {
-                    locked: true,
-                    screen_sharing_available: screen_sharing,
-                    suggested_username: "macuser".into(),
-                },
-            );
-            assert!(mac_lock.locked);
-            assert!(
-                !mac_lock.remote_lock_unlock_available,
-                "locked macOS Host must never advertise live-typing unlock in Desktop Viewer"
-            );
-            let zh_banner = mac_lock.status_banner("macos", true).unwrap();
-            let en_banner = mac_lock.status_banner("macos", false).unwrap();
-            assert!(!zh_banner.contains("输密码"), "got: {zh_banner}");
-            assert!(zh_banner.contains("Mac"), "got: {zh_banner}");
-            assert!(!en_banner.contains("Type to unlock"), "got: {en_banner}");
-            assert!(en_banner.contains("Mac"), "got: {en_banner}");
+        // 3. macOS Host Parity:
+        //    - Locked with `can_capture_secure_desktop=true` (Screen Sharing enabled) -> Unlock Bar ENABLED
+        //      (no Ctrl+Alt+Del button on macOS), sends `UnlockSessionRequest`!
+        //    - `AccessDenied` (Screen Sharing disabled) -> actionable `"请先在远程 Mac 开启屏幕共享"` hint!
+        let mut mac_lock = ViewerLockUiState::default();
+        let _ = handle_viewer_lock_or_file_control(
+            "macos",
+            &mut mac_lock,
+            &ControlMessage::DesktopStateV2 {
+                session_id: 1,
+                desktop_epoch: 2,
+                state: DesktopStateKind::Locked,
+                desktop_name: "LoginWindow".into(),
+                can_capture_secure_desktop: true,
+                can_send_sas: false,
+                input_frozen: true,
+                suggested_username: "bob".into(),
+            },
+        );
+        assert!(mac_lock.locked);
+        assert!(mac_lock.remote_lock_unlock_available);
+        assert!(mac_lock.should_show_unlock_bar("macos"));
+        assert!(!mac_lock.should_show_sas_button("macos"));
+        assert_eq!(mac_lock.username_input, "bob");
+        assert!(mac_lock.push_text("MacSecret!"));
+        match mac_lock.build_submit_unlock_message("macos") {
+            Some(ControlMessage::UnlockSessionRequest {
+                username, secret, ..
+            }) => {
+                assert_eq!(username, "bob");
+                assert_eq!(secret, "MacSecret!");
+            }
+            other => panic!("expected macOS UnlockSessionRequest, got {other:?}"),
         }
 
-        // 4. Ordering resilience: ScreenLockState arriving before HostCapabilities resolves once
-        //    HostCapabilities sets host_os="windows".
-        let mut deferred = ViewerLockUiState::default();
         let _ = handle_viewer_lock_or_file_control(
-            "unknown",
-            &mut deferred,
-            &ControlMessage::ScreenLockState {
-                locked: true,
-                screen_sharing_available: true,
-                suggested_username: String::new(),
+            "macos",
+            &mut mac_lock,
+            &ControlMessage::DesktopStateV2 {
+                session_id: 1,
+                desktop_epoch: 3,
+                state: DesktopStateKind::AccessDenied,
+                desktop_name: "LoginWindow".into(),
+                can_capture_secure_desktop: false,
+                can_send_sas: false,
+                input_frozen: true,
+                suggested_username: "bob".into(),
             },
         );
-        assert!(!deferred.remote_lock_unlock_available);
-        deferred.refresh_host_os("windows");
-        assert!(deferred.remote_lock_unlock_available);
-        deferred.refresh_host_os("macos");
-        assert!(!deferred.remote_lock_unlock_available);
+        assert!(mac_lock.is_access_denied());
+        assert!(!mac_lock.should_show_unlock_bar("macos"));
+        assert_eq!(
+            mac_lock.status_banner("macos", true).as_deref(),
+            Some("请先在远程 Mac 开启屏幕共享")
+        );
 
-        // Unlock clears lock state.
+        // 4. Interactive transition clears lock state and zeroizes secrets.
         let _ = handle_viewer_lock_or_file_control(
-            "windows",
-            &mut win_lock,
-            &ControlMessage::ScreenLockState {
-                locked: false,
-                screen_sharing_available: false,
-                suggested_username: String::new(),
+            "macos",
+            &mut mac_lock,
+            &ControlMessage::DesktopStateV2 {
+                session_id: 1,
+                desktop_epoch: 4,
+                state: DesktopStateKind::Interactive,
+                desktop_name: "Default".into(),
+                can_capture_secure_desktop: true,
+                can_send_sas: false,
+                input_frozen: false,
+                suggested_username: "bob".into(),
             },
         );
-        assert!(!win_lock.locked);
-        assert!(!win_lock.remote_lock_unlock_available);
-        assert_eq!(win_lock.status_banner("windows", false), None);
+        assert!(!mac_lock.locked);
+        assert!(!mac_lock.remote_lock_unlock_available);
+        assert_eq!(mac_lock.status_banner("macos", false), None);
 
-        // 5. Incoming ControlMessage::FileOffer MUST immediately emit FileResponse(accepted=false)
-        //    with matching transfer_id and non-empty reason so Hosts clear outgoingFiles cleanly.
+        // 5. Incoming ControlMessage::FileOffer MUST NOT be auto-rejected by the lock helper;
+        //    it is queued in ViewerFileTransferState for explicit user consent.
         let mut lock_dummy = ViewerLockUiState::default();
         let response = handle_viewer_lock_or_file_control(
             "macos",
@@ -7198,20 +10401,11 @@ mod host_tests {
                 size_bytes: 123_456,
                 sha256_hex: "aa".repeat(32),
             },
-        )
-        .expect("FileOffer must emit immediate FileResponse rejection");
-        match response {
-            ControlMessage::FileResponse {
-                transfer_id,
-                accepted,
-                reason,
-            } => {
-                assert_eq!(transfer_id, 7742);
-                assert!(!accepted);
-                assert!(!reason.trim().is_empty());
-            }
-            other => panic!("expected FileResponse, got {other:?}"),
-        }
+        );
+        assert!(
+            response.is_none(),
+            "FileOffer should be routed to ViewerFileTransferState for explicit user consent, not auto-rejected"
+        );
     }
 
     #[test]
@@ -7227,6 +10421,8 @@ mod host_tests {
         assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"虚拟副屏"));
         assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"声音开"));
         assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"剪贴板"));
+        assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"传文件"));
+        assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"Send"));
         assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"退出全屏 F11"));
         assert!(PRODUCTION_TOOLBAR_PILL_LABELS.contains(&"重新连接"));
 
@@ -7475,5 +10671,200 @@ mod host_tests {
         assert_eq!(ctl.force_release(true), RawMouseTransition::Exit);
         assert!(!ctl.is_active());
         assert!(!ctl.is_opted_in());
+    }
+
+    #[test]
+    fn file_receipts_are_bound_to_accepted_transfers_even_with_duplicate_names() {
+        let mut state = ViewerFileTransferState::default();
+        for id in [20, 21] {
+            state.register_outgoing_offer(id, "report.pdf".into(), "report.pdf".into(), id);
+            state.on_file_progress(id, id, id, true, "", false);
+            assert!(
+                state.banner.is_none(),
+                "an unaccepted offer cannot be delivered"
+            );
+            assert!(state.on_file_response(id, true, "", false).is_some());
+        }
+        state.on_file_progress(20, 20, 20, false, "", false);
+        assert!(
+            state
+                .banner
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("unconfirmed")
+        );
+        assert!(state.banner.as_ref().unwrap().awaiting_receipt);
+        state.on_file_progress(20, 20, 20, true, "", false);
+        assert!(state.banner.as_ref().unwrap().message.contains("saved"));
+        assert_eq!(state.active_transfer.as_ref().unwrap().transfer_id, 21);
+        state.on_file_progress(20, 20, 20, true, "stale", false);
+        assert!(!state.banner.as_ref().unwrap().is_error);
+        state.on_file_progress(21, 21, 22, true, "", false);
+        assert!(state.banner.as_ref().unwrap().is_error);
+        state.reset_on_disconnect(false);
+        assert!(state.banner.as_ref().unwrap().is_error);
+        state.register_outgoing_offer(22, "old.bin".into(), "old.bin".into(), 8);
+        state.on_file_response(22, true, "", false);
+        state.on_file_progress(22, 8, 8, false, "", false);
+        state.reset_on_disconnect(false);
+        state.on_file_progress(22, 8, 8, true, "", false);
+        assert!(
+            state
+                .banner
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("unconfirmed")
+        );
+        state.on_incoming_offer(23, "blocked.bin", 8, "", false);
+        state.accept_incoming_offer(23);
+        state.on_file_progress(23, 8, 8, true, "", false);
+        state.on_file_received(23, "blocked.bin", None, 8, "commit_failed", false);
+        state.reset_on_disconnect(false);
+        assert!(
+            state
+                .banner
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("commit_failed")
+        );
+    }
+
+    #[test]
+    fn viewer_file_transfer_state_consent_progress_and_limits() {
+        let mut state = ViewerFileTransferState::default();
+        assert!(!state.has_visible_bar());
+
+        // 1. Oversized (> 512 MiB) and 0-byte incoming offers are rejected immediately.
+        let oversized = state
+            .on_incoming_offer(
+                10,
+                "huge.bin",
+                crate::session::file_transfer::MAX_INCOMING_FILE_BYTES + 1,
+                &"aa".repeat(32),
+                true,
+            )
+            .expect("oversized offer must be rejected");
+        assert!(matches!(
+            oversized,
+            ControlMessage::FileResponse {
+                transfer_id: 10,
+                accepted: false,
+                ..
+            }
+        ));
+        assert!(state.banner.as_ref().is_some_and(|b| b.is_error));
+        state.dismiss_banner();
+
+        let empty = state
+            .on_incoming_offer(11, "empty.txt", 0, &"bb".repeat(32), false)
+            .expect("0-byte offer must be rejected");
+        assert!(matches!(
+            empty,
+            ControlMessage::FileResponse {
+                transfer_id: 11,
+                accepted: false,
+                ..
+            }
+        ));
+
+        // 2. Valid offer with traversal characters is sanitized and queued for explicit consent.
+        assert!(
+            state
+                .on_incoming_offer(42, "../../secret/report.pdf", 4096, &"CC".repeat(32), true)
+                .is_none()
+        );
+        assert!(state.has_visible_bar());
+        let front = state.front_incoming_offer().expect("queued offer");
+        assert_eq!(front.transfer_id, 42);
+        assert_eq!(front.filename, "report.pdf");
+        assert_eq!(front.expected_sha256, "cc".repeat(32));
+
+        // 3. Declining a queued offer emits FileResponse(accepted=false).
+        assert!(
+            state
+                .on_incoming_offer(43, "notes.txt", 128, &"dd".repeat(32), false)
+                .is_none()
+        );
+        let decline = state
+            .decline_incoming_offer(43)
+            .expect("decline must emit FileResponse");
+        assert!(matches!(
+            decline,
+            ControlMessage::FileResponse {
+                transfer_id: 43,
+                accepted: false,
+                ..
+            }
+        ));
+
+        // 4. Accepting offer #42 authorizes it and transitions active_transfer to Receiving.
+        let accepted = state
+            .accept_incoming_offer(42)
+            .expect("accept should return PendingFileOffer");
+        assert_eq!(accepted.filename, "report.pdf");
+        assert_eq!(accepted.size_bytes, 4096);
+        assert_eq!(
+            state.active_transfer.as_ref().map(|a| a.direction),
+            Some(FileTransferDirection::Receiving)
+        );
+
+        state.on_file_progress(42, 4096, 4096, true, "", false);
+        assert!(state.accepted_incoming.contains_key(&42));
+        assert!(state.banner.is_none());
+        // 5. Completing receipt with a saved path clears active_transfer and sets a revealable banner.
+        let saved = std::path::PathBuf::from("/tmp/Downloads/report.pdf");
+        state.on_file_received(42, "report.pdf", Some(saved.clone()), 4096, "", false);
+        assert!(state.active_transfer.is_none());
+        let banner = state.banner.as_ref().expect("completion banner");
+        assert!(!banner.is_error);
+        assert_eq!(banner.saved_path.as_ref(), Some(&saved));
+
+        // 6. Outbound offer -> FileResponse(accepted=true) -> FileProgress(done=true).
+        let tid = state.allocate_transfer_id();
+        state.register_outgoing_offer(
+            tid,
+            std::path::PathBuf::from("/tmp/send.bin"),
+            "send.bin".into(),
+            2048,
+        );
+        let started = state
+            .on_file_response(tid, true, "", false)
+            .expect("accepted response should return pending outbound file");
+        assert_eq!(started.transfer_id, tid);
+        state.on_file_progress(tid, 1024, 2048, false, "", false);
+        assert_eq!(
+            state.active_transfer.as_ref().map(|a| a.bytes_done),
+            Some(1024)
+        );
+        state.on_file_progress(tid, 2048, 2048, true, "", false);
+        assert!(state.active_transfer.is_none());
+        assert!(state.banner.as_ref().is_some_and(|b| !b.is_error));
+
+        // 7. Outbound offer rejected by peer sets error banner and returns None.
+        let tid2 = state.allocate_transfer_id();
+        state.register_outgoing_offer(
+            tid2,
+            std::path::PathBuf::from("/tmp/blocked.bin"),
+            "blocked.bin".into(),
+            512,
+        );
+        assert!(
+            state
+                .on_file_response(tid2, false, "user_declined", true)
+                .is_none()
+        );
+        assert!(state.active_transfer.is_none());
+        assert!(state.banner.as_ref().is_some_and(|b| b.is_error));
+
+        // 8. Dismissed errors stay dismissed after disconnect.
+        state.dismiss_banner();
+        state.reset_on_disconnect(false);
+        assert!(!state.has_visible_bar());
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2048), "2.0 KB");
+        assert_eq!(format_file_size(5 * 1024 * 1024), "5.0 MB");
     }
 }

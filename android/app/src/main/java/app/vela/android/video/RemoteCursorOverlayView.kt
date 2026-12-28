@@ -442,6 +442,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
     private var latestHostYNorm = 0.5f
     private var latestHostUpdateAtMs = Long.MIN_VALUE
     private var hasKnownInBoundsPosition = false
+    private var hasEverHadInBoundsPosition = false
+    private var hasUnflushedLocalInput = false
     private var lastLocalInputSeq = 0
     private var lastEchoedInputSeq = 0
     private var deferredReconcileScheduled = false
@@ -466,6 +468,17 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
 
     val isRelativeMouseForced: Boolean
         get() = relativeMouseForced
+
+    internal val currentActiveShapeHash: Long
+        get() = activeShapeHash
+
+    internal val currentLastEchoedInputSeq: Int
+        get() = lastEchoedInputSeq
+
+    internal val currentLastLocalInputSeq: Int
+        get() = lastLocalInputSeq
+
+    internal fun hasCachedShape(shapeHash: Long): Boolean = shapeCache.containsKey(shapeHash)
 
     /**
      * Updates the live measured transport RTT (milliseconds) so cursor reconciliation adapts its
@@ -531,9 +544,10 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             latestHostVisible = latestHostVisible,
             relativeMouseForced = relativeMouseForced
         )
-        if (!cursorVisible && !hasKnownInBoundsPosition) {
-            // Match macOS/Windows host behavior: only warp to display center when the cursor is
-            // genuinely off-display or no in-bounds coordinate is known yet.
+        if (!cursorVisible && !hasKnownInBoundsPosition && !hasEverHadInBoundsPosition) {
+            // Only default to display center on a brand-new session/display before ANY in-bounds
+            // coordinate has ever been seen; otherwise resume from last known in-bounds position
+            // to match Windows `VirtualCursorState::resolve_effective_point` 1:1.
             cursorXNorm = 0.5f
             cursorYNorm = 0.5f
         }
@@ -541,20 +555,30 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         cursorYNorm = (cursorYNorm + dyNorm).coerceIn(0f, 1f)
         cursorVisible = showCursor
         hasKnownInBoundsPosition = true
-        lastLocalInputSeq = inputSeq and 0xFFFF
+        hasEverHadInBoundsPosition = true
+        val maskedSeq = inputSeq and 0xFFFF
+        if (maskedSeq != 0) {
+            lastLocalInputSeq = maskedSeq
+            hasUnflushedLocalInput = false
+        } else {
+            // Delta is queued in InputCoalescer awaiting flush-time monotonic seq assignment:
+            // never wipe `lastLocalInputSeq` and hold off zero-wait causal snap until flushed.
+            hasUnflushedLocalInput = true
+        }
         val nowMs = SystemClock.uptimeMillis()
         lastLocalPredictionMs = nowMs
         if (cursorVisible) {
             onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
         }
         if (hasAuthoritativeHostState && !relativeMouseForced) {
+            val effectiveEchoSeq = if (hasUnflushedLocalInput) 0 else lastEchoedInputSeq
             scheduleDeferredReconcile(
                 delayMs = computeEffectiveHoldMs(
                     liveRttMs = liveTransportRttMs,
                     lastLocalPredictionMs = lastLocalPredictionMs,
                     hostUpdateAtMs = latestHostUpdateAtMs,
                     localInputSeq = lastLocalInputSeq,
-                    hostEchoSeq = lastEchoedInputSeq
+                    hostEchoSeq = effectiveEchoSeq
                 ),
                 nowMs = nowMs
             )
@@ -574,13 +598,48 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         cursorYNorm = yNorm.coerceIn(0f, 1f)
         cursorVisible = !relativeMouseForced
         hasKnownInBoundsPosition = true
-        lastLocalInputSeq = inputSeq and 0xFFFF
+        hasEverHadInBoundsPosition = true
+        val maskedSeq = inputSeq and 0xFFFF
+        if (maskedSeq != 0) {
+            lastLocalInputSeq = maskedSeq
+            hasUnflushedLocalInput = false
+        } else {
+            hasUnflushedLocalInput = true
+        }
         val nowMs = SystemClock.uptimeMillis()
         lastLocalPredictionMs = nowMs
         if (cursorVisible) {
             onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
         }
         if (hasAuthoritativeHostState && !relativeMouseForced) {
+            val effectiveEchoSeq = if (hasUnflushedLocalInput) 0 else lastEchoedInputSeq
+            scheduleDeferredReconcile(
+                delayMs = computeEffectiveHoldMs(
+                    liveRttMs = liveTransportRttMs,
+                    lastLocalPredictionMs = lastLocalPredictionMs,
+                    hostUpdateAtMs = latestHostUpdateAtMs,
+                    localInputSeq = lastLocalInputSeq,
+                    hostEchoSeq = effectiveEchoSeq
+                ),
+                nowMs = nowMs
+            )
+        } else {
+            cancelDeferredReconcile()
+        }
+        invalidateCursorDirty()
+    }
+
+    /**
+     * Stamps the flush-time monotonic sequence number emitted on the wire by `InputCoalescer`
+     * so causal reconciliation matches the exact emitted packet without creating artificial seq gaps.
+     */
+    fun updateLastLocalInputSeq(inputSeq: Int) {
+        val masked = inputSeq and 0xFFFF
+        if (masked == 0) return
+        lastLocalInputSeq = masked
+        hasUnflushedLocalInput = false
+        if (hasAuthoritativeHostState && !relativeMouseForced && lastLocalPredictionMs > 0L) {
+            val nowMs = SystemClock.uptimeMillis()
             scheduleDeferredReconcile(
                 delayMs = computeEffectiveHoldMs(
                     liveRttMs = liveTransportRttMs,
@@ -591,10 +650,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
                 ),
                 nowMs = nowMs
             )
-        } else {
-            cancelDeferredReconcile()
         }
-        invalidateCursorDirty()
     }
 
     /**
@@ -607,6 +663,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         latestHostVisible = false
         latestHostUpdateAtMs = Long.MIN_VALUE
         hasKnownInBoundsPosition = false
+        hasEverHadInBoundsPosition = false
+        hasUnflushedLocalInput = false
         lastLocalInputSeq = 0
         lastEchoedInputSeq = 0
         cancelDeferredReconcile()
@@ -641,25 +699,55 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             activeShapeHash = shapeHash
         }
 
+        val maskedEchoSeq = inputEchoSeq and 0xFFFF
+        val isStaleEcho = maskedEchoSeq != 0 &&
+            lastEchoedInputSeq != 0 &&
+            !isSeqAtLeast(maskedEchoSeq, lastEchoedInputSeq)
+        if (isStaleEcho) {
+            // Delayed out-of-order host cursor packet: keep updated shape bitmap & hash,
+            // NEVER overwrite latest host coordinates or snap cursor position backward!
+            if (overlayEnabled) {
+                invalidateCursorDirty(forceShapeDirty = decodedBitmap != null)
+            }
+            return
+        }
+
+        // Mid-swipe PNG shape packet with `inputEchoSeq == 0` while causal local motion is still
+        // in flight: apply the cursor shape immediately without overwriting position!
+        val hasInFlightCausalMotion = hasUnflushedLocalInput || (
+            lastLocalInputSeq != 0 &&
+                lastEchoedInputSeq != 0 &&
+                !isSeqAtLeast(lastEchoedInputSeq, lastLocalInputSeq)
+            )
+        if (maskedEchoSeq == 0 && decodedBitmap != null && hasInFlightCausalMotion) {
+            if (overlayEnabled) {
+                invalidateCursorDirty(forceShapeDirty = true)
+            }
+            return
+        }
+
         val nowMs = SystemClock.uptimeMillis()
         val effectiveInBounds = visible || inBounds
         hasAuthoritativeHostState = true
         latestHostVisible = visible
         hasKnownInBoundsPosition = effectiveInBounds
         latestHostUpdateAtMs = nowMs
-        if (inputEchoSeq != 0) {
-            val masked = inputEchoSeq and 0xFFFF
-            if (lastEchoedInputSeq == 0 || isSeqAtLeast(masked, lastEchoedInputSeq)) {
-                lastEchoedInputSeq = masked
-            }
+        if (maskedEchoSeq != 0) {
+            lastEchoedInputSeq = maskedEchoSeq
+        }
+        val effectiveHostEchoSeq = if (maskedEchoSeq != 0 && !hasUnflushedLocalInput) {
+            lastEchoedInputSeq
+        } else {
+            0
         }
         val hasValidCoords = effectiveInBounds && xNorm.isFinite() && yNorm.isFinite()
         if (hasValidCoords) {
+            hasEverHadInBoundsPosition = true
             latestHostXNorm = xNorm.coerceIn(0f, 1f)
             latestHostYNorm = yNorm.coerceIn(0f, 1f)
             // Keep internal coordinate anchored while hidden-in-bounds (e.g. macOS typing auto-hide)
             // so the next trackpad swipe resumes seamlessly without warping to screen center.
-            if (!visible && (lastLocalPredictionMs == 0L || (lastLocalInputSeq != 0 && lastEchoedInputSeq != 0 && isSeqAtLeast(lastEchoedInputSeq, lastLocalInputSeq)))) {
+            if (!visible && (lastLocalPredictionMs == 0L || (lastLocalInputSeq != 0 && effectiveHostEchoSeq != 0 && isSeqAtLeast(effectiveHostEchoSeq, lastLocalInputSeq)))) {
                 cursorXNorm = latestHostXNorm
                 cursorYNorm = latestHostYNorm
             }
@@ -681,7 +769,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             deadzoneYNorm = deadzoneY,
             hostUpdateAtMs = latestHostUpdateAtMs,
             localInputSeq = lastLocalInputSeq,
-            hostEchoSeq = lastEchoedInputSeq
+            hostEchoSeq = effectiveHostEchoSeq
         )
         cursorXNorm = step.xNorm
         cursorYNorm = step.yNorm
@@ -711,6 +799,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         latestHostVisible = false
         latestHostUpdateAtMs = Long.MIN_VALUE
         hasKnownInBoundsPosition = false
+        hasEverHadInBoundsPosition = false
+        hasUnflushedLocalInput = false
         lastLocalInputSeq = 0
         lastEchoedInputSeq = 0
         invalidateCursorDirty(forceShapeDirty = true)
@@ -892,7 +982,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             deadzoneYNorm = currentDeadzoneYNorm(),
             hostUpdateAtMs = latestHostUpdateAtMs,
             localInputSeq = lastLocalInputSeq,
-            hostEchoSeq = lastEchoedInputSeq
+            hostEchoSeq = if (hasUnflushedLocalInput) 0 else lastEchoedInputSeq
         )
         cursorXNorm = step.xNorm
         cursorYNorm = step.yNorm

@@ -1,6 +1,8 @@
+import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import IOSurface
 import os
 import VideoToolbox
 
@@ -8,10 +10,9 @@ import VideoToolbox
 public enum VelaVideoDecodeOutcome {
     /// Successfully hardware-decoded into a zero-copy `IOSurface`-backed `CVPixelBuffer`.
     case decoded(CVPixelBuffer, isTenBit: Bool)
-    /// Frame was skipped cleanly (e.g. duplicate or waiting for IDR after a continuity gap);
-    /// caller should request a keyframe if `requestKeyframe` is true.
+    /// No usable picture. Request a new keyframe, subject to the viewer's cooldown.
     case needsKeyframe(reason: String)
-    /// Non-fatal ignorable frame (duplicate / parameter-only frame with no VCL slice).
+    /// Non-fatal ignorable frame (duplicate / standalone non-keyframe parameters).
     case ignored
     /// Hardware decoder reported an error (`OSStatus`, e.g. `-12909`); decoder has been armed
     /// to await the next IDR and caller should immediately request a keyframe.
@@ -32,6 +33,38 @@ public enum VelaVideoDecodeOutcome {
 ///    `CALayer.contents = IOSurface` displays every decoded frame with zero `FigVideoQueue` lag.
 public final class VelaHardwareVideoDecoder {
     private static let logger = Logger(subsystem: "app.vela.host", category: "viewer-video")
+    private static let srgbColorSpace: CGColorSpace? = CGColorSpace(name: CGColorSpace.sRGB)
+
+    /// Aligns 8-bit SDR `32BGRA` decoded `CVPixelBuffer` / `IOSurface` buffers to `sRGB`
+    /// (`ITU_R_709_2` primaries + `sRGB` transfer) so macOS ColorSync renders live SDR video
+    /// through the exact same `sRGB -> Display P3` pipeline as lossless `StillFrame` overlays
+    /// (avoiding the ~1.96 vs 2.2 gamma/brightness jump on BT.709 VUI tagged Windows streams).
+    /// NEVER called on 10-bit HDR PQ (`P010`) buffers.
+    internal static func normalizeSdrPixelBufferColorSpace(_ pixelBuffer: CVPixelBuffer) {
+        if let srgb = srgbColorSpace {
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferCGColorSpaceKey,
+                srgb,
+                .shouldPropagate
+            )
+        }
+        CVBufferSetAttachment(
+            pixelBuffer,
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_709_2,
+            .shouldPropagate
+        )
+        CVBufferSetAttachment(
+            pixelBuffer,
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_sRGB,
+            .shouldPropagate
+        )
+        if let ioSurface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() {
+            IOSurfaceSetValue(ioSurface, kIOSurfaceColorSpace, CGColorSpace.sRGB)
+        }
+    }
 
     /// Output pixel format for 8-bit SDR hardware decoding (`420f` = 12bpp vs 32bpp `32BGRA`).
     public static let sdrOutputPixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -152,7 +185,12 @@ public final class VelaHardwareVideoDecoder {
 
         // 2. Zero-copy Annex-B NAL scan directly over borrowed buffer (no intermediate Data or nalTypes alloc).
         let count = annexB.count
-        guard count >= 4, let base = annexB.baseAddress else { return .ignored }
+        guard count >= 4, let base = annexB.baseAddress else {
+            guard header.isKeyframe else { return .ignored }
+            awaitingKeyframe = true
+            hasDecodedFrame = false
+            return .needsKeyframe(reason: "missing-keyframe-picture")
+        }
 
         reusableNalRanges.removeAll(keepingCapacity: true)
         var i = 0
@@ -177,7 +215,12 @@ public final class VelaHardwareVideoDecoder {
         if nalStart >= 0 && nalStart < count {
             reusableNalRanges.append(nalStart..<count)
         }
-        guard !reusableNalRanges.isEmpty else { return .ignored }
+        guard !reusableNalRanges.isEmpty else {
+            guard header.isKeyframe else { return .ignored }
+            awaitingKeyframe = true
+            hasDecodedFrame = false
+            return .needsKeyframe(reason: "missing-keyframe-picture")
+        }
 
         reusableVclRanges.removeAll(keepingCapacity: true)
         var paramsUpdated = false
@@ -247,7 +290,12 @@ public final class VelaHardwareVideoDecoder {
             return .needsKeyframe(reason: "missing-param-sets")
         }
         guard !reusableVclRanges.isEmpty else {
-            return .ignored
+            // A switch IDR truncated after its parameter sets cannot start a GOP.
+            // A static desktop may send no further frame to expose the gap.
+            guard header.isKeyframe else { return .ignored }
+            awaitingKeyframe = true
+            hasDecodedFrame = false
+            return .needsKeyframe(reason: "missing-keyframe-picture")
         }
 
         // 3. Single copy: write 4-byte length-prefixed AVCC/HVCC directly from borrowed pointer into CMBlockBuffer.
@@ -365,6 +413,10 @@ public final class VelaHardwareVideoDecoder {
                 invalidateSession()
             }
             return .decodeError(finalStatus, reason: "vt-decode-\(finalStatus)")
+        }
+
+        if !header.isTenBit {
+            Self.normalizeSdrPixelBufferColorSpace(pixelBuffer)
         }
 
         decodedFrameCount &+= 1

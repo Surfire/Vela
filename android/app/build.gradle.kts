@@ -1,7 +1,12 @@
 import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
@@ -34,6 +39,40 @@ abstract class CopyVelaLicenseAssetsTask : DefaultTask() {
     }
 }
 
+abstract class CheckNativeLibFreshnessTask : DefaultTask() {
+    @get:InputFiles
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val cargoInputs: ConfigurableFileCollection
+
+    @get:Input
+    abstract val strictFailure: Property<Boolean>
+
+    @get:Optional
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val nativeLibFile: RegularFileProperty
+
+    @TaskAction
+    fun checkFreshness() {
+        val soFile = nativeLibFile.orNull?.asFile
+        val newestInput = cargoInputs.files.filter { it.isFile }.maxByOrNull { it.lastModified() }
+        val problem = when {
+            soFile == null || !soFile.isFile || soFile.length() == 0L ->
+                "Missing or empty Android JNI library: ${soFile?.path ?: "<unset>"}"
+            newestInput != null && newestInput.lastModified() > soFile.lastModified() ->
+                "Stale Android JNI library: ${soFile.path}; newer Cargo input: ${newestInput.path}"
+            else -> return
+        }
+
+        val message = "$problem. Run scripts/build-rust-android.sh to rebuild it."
+        if (strictFailure.get()) {
+            throw GradleException(message)
+        }
+        logger.warn(message)
+    }
+}
+
 android {
     namespace = "app.vela.android"
     compileSdk = 36
@@ -42,8 +81,8 @@ android {
         applicationId = "app.vela.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 43
-        versionName = "0.8.2"
+        versionCode = 58
+        versionName = "0.8.7"
 
         ((project.findProperty("VELA_VERSION_CODE") as String?)?.takeIf { it.isNotBlank() }
             ?: System.getenv("VELA_VERSION_CODE")?.takeIf { it.isNotBlank() })
@@ -104,6 +143,10 @@ android {
     }
     kotlinOptions {
         jvmTarget = "17"
+        allWarningsAsErrors = true
+    }
+    lint {
+        abortOnError = true
     }
     buildFeatures {
         compose = true
@@ -145,6 +188,31 @@ androidComponents {
             CopyVelaLicenseAssetsTask::outputDir,
         )
     }
+}
+
+val checkNativeLibFreshness = tasks.register<CheckNativeLibFreshnessTask>("checkNativeLibFreshness") {
+    val repoRoot = rootProject.projectDir.parentFile
+    val core = repoRoot.resolve("core")
+    cargoInputs.from(
+        core.resolve("Cargo.toml"),
+        core.resolve("Cargo.lock"),
+        repoRoot.resolve("scripts/build-rust-android.sh"),
+        fileTree(repoRoot) { include(".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml") },
+        fileTree(core) { include(".cargo/config", ".cargo/config.toml") },
+    )
+    // Local Cargo dependencies of the Android vela-ffi build, excluding the standalone CLI.
+    listOf("vela-domain", "vela-ffi", "vela-protocol", "vela-rfb", "vela-transport").forEach { crate ->
+        cargoInputs.from(fileTree(core.resolve(crate)) { include("Cargo.toml", "build.rs", "src/**", "include/**") })
+    }
+    nativeLibFile.set(layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libvela_ffi.so"))
+    strictFailure.set(
+        (project.findProperty("VELA_STRICT_NATIVE_FRESHNESS") as String?)
+            ?.equals("true", ignoreCase = true) == true
+    )
+}
+
+tasks.matching { it.name == "mergeDebugJniLibFolders" || it.name == "mergeReleaseJniLibFolders" }.configureEach {
+    dependsOn(checkNativeLibFreshness)
 }
 
 dependencies {

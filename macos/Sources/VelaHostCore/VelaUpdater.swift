@@ -513,8 +513,8 @@ public enum VelaAutoUpdateDecision: Equatable, Sendable {
 // MARK: - Updater Core
 
 public final class VelaUpdater: Sendable {
-    public static let defaultVersion = "0.8.2"
-    public static let defaultBuild = "43"
+    public static let defaultVersion = "0.8.7"
+    public static let defaultBuild = "58"
     public static let autoUpdateMinIdleSeconds: TimeInterval = 60
     public static let backgroundPollInterval: TimeInterval = 6 * 60 * 60
     public static let pendingIdleRecheckInterval: TimeInterval = 30
@@ -1864,7 +1864,7 @@ public final class VelaUpdater: Sendable {
         let mirrors = await resolveGitHubMirrors()
         let directManifestURL: URL = switch channel {
         case .stable:
-            Self.stableFeedURL
+            URL(string: "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-stable.json")!
         case .prerelease:
             URL(string: "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json")!
         }
@@ -1877,9 +1877,8 @@ public final class VelaUpdater: Sendable {
                   let mirrorHost = URL(string: normalized)?.host?.lowercased() else {
                 continue
             }
-            let allowRawFeed = (channel == .prerelease)
             let validator: @Sendable (URL) -> Bool = { url in
-                Self.isAllowedMirrorURL(url, mirrorHost: mirrorHost, allowRawFeed: allowRawFeed)
+                Self.isAllowedMirrorURL(url, mirrorHost: mirrorHost, allowRawFeed: true)
             }
             do {
                 let manifestData = try await downloadBytes(
@@ -3016,7 +3015,9 @@ public final class VelaUpdateStore: ObservableObject {
                 self.errorMessage = nil
                 if let rel = result.release {
                     let buildSuffix = rel.build.isEmpty ? "" : " (build \(rel.build))"
-                    self.statusMessage = "发现新版本 v\(rel.version)\(buildSuffix)"
+                    self.statusMessage = result.installableInPlace
+                        ? "发现新版本 v\(rel.version)\(buildSuffix)"
+                        : "需手动下载 v\(rel.version)\(buildSuffix)"
                     self.evaluatePendingAutoInstall()
                 } else {
                     self.cancelIdleWait()

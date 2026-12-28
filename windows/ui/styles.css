@@ -201,8 +201,16 @@ body.vela-hydrating .vela-shell {
   background: var(--accent-soft);
   color: var(--accent);
 }
+.nav-update-badge.is-warn {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
 .nav-item.active .nav-update-badge {
   background: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+}
+.nav-item.active .nav-update-badge.is-warn {
+  background: var(--amber-soft);
   color: #ffffff;
 }
 .nav-title { font-size: 12.5px; font-weight: 600; }
@@ -229,6 +237,7 @@ body.vela-hydrating .vela-shell {
 }
 .status-pill.neutral { background: var(--well-bg); color: var(--text-secondary); }
 .status-pill.green { background: var(--green-soft); color: var(--green); }
+.status-pill.amber { background: var(--amber-soft); color: var(--amber); }
 .update-pill {
   display: inline-flex;
   align-items: center;
@@ -403,6 +412,32 @@ details[open] > .disclosure-summary .disclosure-chevron {
 .sub-disclosure-body {
   padding: 8px 11px 10px;
   border-top: 1px solid var(--hairline);
+}
+
+.readiness-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 10px 15px;
+  transition: border-color 0.16s ease;
+}
+.readiness-bar.is-degraded {
+  border-color: var(--amber);
+}
+.readiness-pills {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+.readiness-action {
+  flex: 0 0 auto;
+  padding: 5px 11px;
+  font-size: 11.5px;
 }
 
 .danger-zone {
@@ -694,7 +729,8 @@ details[open] > .disclosure-summary .disclosure-chevron {
 .switch:checked::after { transform: translateX(16px); }
 
 .field-row { display: flex; flex-direction: column; gap: 5px; }
-.field-row.split { flex-direction: row; gap: 16px; align-items: flex-end; }
+.field-row.split { flex-direction: row; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.field-col { display: flex; flex-direction: column; gap: 5px; }
 .align-end { display: flex; align-items: flex-end; }
 
 .text-input {
@@ -708,8 +744,39 @@ details[open] > .disclosure-summary .disclosure-chevron {
   font-size: 12.5px;
 }
 .text-input.short { width: 170px; }
-
-.save-bar { display: flex; justify-content: flex-end; padding-top: 6px; }
+.text-input.is-invalid {
+  border-color: var(--red);
+}
+.field-error {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--red);
+}
+.settings-status-row {
+  position: fixed;
+  right: 20px;
+  bottom: 58px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.settings-save-status {
+  background: var(--well-bg);
+  display: inline-flex;
+  align-items: center;
+  padding: 2.5px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.settings-save-status.is-saved {
+  background: var(--green-soft);
+  color: var(--green);
+}
+.settings-save-status.is-error {
+  background: var(--red-soft);
+  color: var(--red);
+}
 .update-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
 .update-status {

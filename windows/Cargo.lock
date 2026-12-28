@@ -2211,8 +2211,7 @@ dependencies = [
 [[package]]
 name = "quinn"
 version = "0.11.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
+source = "git+https://github.com/quinn-rs/quinn?rev=bae3f1fa1a610ddd06306e0bf0a325c5f3754f48#bae3f1fa1a610ddd06306e0bf0a325c5f3754f48"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2221,7 +2220,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2231,8 +2230,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
+source = "git+https://github.com/quinn-rs/quinn?rev=bae3f1fa1a610ddd06306e0bf0a325c5f3754f48#bae3f1fa1a610ddd06306e0bf0a325c5f3754f48"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -2253,15 +2251,14 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
+source = "git+https://github.com/quinn-rs/quinn?rev=bae3f1fa1a610ddd06306e0bf0a325c5f3754f48#bae3f1fa1a610ddd06306e0bf0a325c5f3754f48"
 dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3319,7 +3316,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vela-client-core"
-version = "0.8.2"
+version = "0.8.7"
 dependencies = [
  "serde",
  "vela-protocol",
@@ -3327,7 +3324,7 @@ dependencies = [
 
 [[package]]
 name = "vela-domain"
-version = "0.8.2"
+version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -3339,7 +3336,7 @@ dependencies = [
 
 [[package]]
 name = "vela-protocol"
-version = "0.8.2"
+version = "0.8.7"
 dependencies = [
  "bytes",
  "postcard",
@@ -3349,7 +3346,7 @@ dependencies = [
 
 [[package]]
 name = "vela-transport"
-version = "0.8.2"
+version = "0.8.7"
 dependencies = [
  "bytes",
  "getrandom 0.2.17",
@@ -3371,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "vela-win"
-version = "0.8.2"
+version = "0.8.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3395,6 +3392,7 @@ dependencies = [
  "windows",
  "windows-core 0.62.2",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]

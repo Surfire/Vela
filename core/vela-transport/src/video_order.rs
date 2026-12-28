@@ -309,9 +309,9 @@ impl VideoReorderBuffer {
             .map(|(_, (arrived_at, _, _))| *arrived_at);
     }
 
-    pub(crate) fn mark_disposable_dropped(&mut self, gop_id: u32, frame_id: u32) {
+    pub(crate) fn mark_disposable_dropped(&mut self, gop_id: u32, frame_id: u32) -> bool {
         if gop_id < self.latest_gop {
-            return;
+            return false;
         }
         if self.dropped_disposable.len() >= 256 {
             self.dropped_disposable.pop_first();
@@ -320,6 +320,7 @@ impl VideoReorderBuffer {
         if gop_id == self.latest_gop {
             self.advance_over_dropped_disposable();
         }
+        true
     }
 
     pub(crate) fn pop_ready(&mut self) -> Option<(VideoFrameHeader, Bytes)> {

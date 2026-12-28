@@ -40,7 +40,7 @@ echo "[vela] Building Android release APK..."
     cd "$ROOT/android"
     VELA_VERSION_NAME="${VELA_VERSION:-${VELA_VERSION_NAME:-}}" \
     VELA_VERSION_CODE="${VELA_VERSION_CODE:-}" \
-    ./gradlew :app:assembleRelease
+    ./gradlew :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
 )
 
 find_apksigner() {

@@ -86,8 +86,14 @@ public final class AxTreeSnapshotEngine: @unchecked Sendable {
     }
 
     private let axTreeQueue = DispatchQueue(label: "app.vela.axtree.serial", qos: .userInitiated)
+    private let epochLock = NSLock()
+    private var _sessionEpoch: UInt64 = 0
     private var currentGeneration: UInt32 = 0
     private var cachedNodes: [Int: CachedNode] = [:]
+
+    private func currentSessionEpoch() -> UInt64 {
+        epochLock.withLock { _sessionEpoch }
+    }
 
     public init() {}
 
@@ -135,8 +141,71 @@ public final class AxTreeSnapshotEngine: @unchecked Sendable {
         return (gen, idx)
     }
 
-    /// Normalizes a screen-space element rectangle into `[x, y, width, height]` inside `containerBounds`,
-    /// clamped cleanly to `[0.0, 1.0]`.
+    /// Lightweight metadata for an on-screen window candidate used by pure cross-display culling
+    /// and target selection before any Accessibility traversal begins.
+    public struct WindowCandidate: Sendable, Equatable {
+        public let windowId: UInt32
+        public let pid: pid_t
+        public let layer: Int
+        public let bounds: CGRect
+
+        public init(windowId: UInt32, pid: pid_t, layer: Int = 0, bounds: CGRect) {
+            self.windowId = windowId
+            self.pid = pid
+            self.layer = layer
+            self.bounds = bounds
+        }
+    }
+
+    /// Returns `true` strictly when `frame` has a non-empty geometric intersection with `displayBounds`.
+    /// Used to cull cross-display windows before Accessibility traversal.
+    public static func intersectsDisplay(_ frame: CGRect, displayBounds: CGRect) -> Bool {
+        guard displayBounds.width > 0, displayBounds.height > 0,
+              frame.width > 0, frame.height > 0
+        else {
+            return false
+        }
+        let overlap = frame.intersection(displayBounds)
+        return !overlap.isNull && !overlap.isEmpty && overlap.width > 0 && overlap.height > 0
+    }
+
+    /// Filters out windows whose frames have no intersection with target `displayBounds`,
+    /// eliminating cross-display pollution prior to AX tree traversal.
+    public static func filterWindowsOnDisplay(
+        _ candidates: [WindowCandidate],
+        displayBounds: CGRect
+    ) -> [WindowCandidate] {
+        candidates.filter { intersectsDisplay($0.bounds, displayBounds: displayBounds) }
+    }
+
+    /// Pure target window resolver executed before AX traversal:
+    /// 1. Culls all windows that do not intersect `displayBounds` (even when `windowId != nil`).
+    /// 2. Enforces the self-PID AX crash guard (`skipPid`).
+    /// 3. Resolves either the explicitly requested `windowId` or the topmost normal layer-0 window
+    ///    with meaningful overlap on `displayBounds`.
+    public static func selectTargetWindow(
+        from candidates: [WindowCandidate],
+        windowId: UInt32?,
+        displayBounds: CGRect,
+        skipPid: (pid_t) -> Bool = { InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: $0) }
+    ) -> WindowCandidate? {
+        let onDisplay = filterWindowsOnDisplay(candidates, displayBounds: displayBounds)
+        if let requestedWid = windowId {
+            return onDisplay.first { $0.windowId == requestedWid && !skipPid($0.pid) }
+        }
+        return onDisplay.first { candidate in
+            guard candidate.layer == 0,
+                  !skipPid(candidate.pid),
+                  candidate.bounds.width >= 80,
+                  candidate.bounds.height >= 60
+            else { return false }
+            let overlap = candidate.bounds.intersection(displayBounds)
+            return !overlap.isNull && (overlap.width * overlap.height) >= 1000
+        }
+    }
+
+    /// Normalizes a screen-space element rectangle into `[x, y, width, height]` inside `displayBounds`,
+    /// clamped cleanly to `[0.0, 1.0]`. Supports negative-origin secondary monitors cleanly.
     public static func normalizeRect(_ rect: CGRect, in containerBounds: CGRect) -> [Double] {
         guard containerBounds.width > 0, containerBounds.height > 0 else {
             return [0.0, 0.0, 0.0, 0.0]
@@ -146,6 +215,37 @@ public final class AxTreeSnapshotEngine: @unchecked Sendable {
         let x1 = max(x0, min(1.0, (rect.maxX - containerBounds.minX) / containerBounds.width))
         let y1 = max(y0, min(1.0, (rect.maxY - containerBounds.minY) / containerBounds.height))
         return [x0, y0, max(0.0, x1 - x0), max(0.0, y1 - y0)]
+    }
+
+    /// Quantizes a normalized `[x, y, width, height]` rect in `[0.0, 1.0]` into `norm1000` (`0...1000`)
+    /// using dual-endpoint quantization: quantizes `(x0, y0)` and `(x1, y1)` independently first, then
+    /// computes `w = x1 - x0`, `h = y1 - y0` to prevent +/-2pt right/bottom edge rounding drift.
+    public static func quantizeRectNormToNorm1000(
+        _ rectNorm: [Double]
+    ) -> (x: UInt16, y: UInt16, w: UInt16, h: UInt16) {
+        guard rectNorm.count == 4 else { return (0, 0, 0, 0) }
+        let rawX0 = rectNorm[0].isFinite ? rectNorm[0] : 0.0
+        let rawY0 = rectNorm[1].isFinite ? rectNorm[1] : 0.0
+        let rawW = rectNorm[2].isFinite ? max(0.0, rectNorm[2]) : 0.0
+        let rawH = rectNorm[3].isFinite ? max(0.0, rectNorm[3]) : 0.0
+        let fx0 = max(0.0, min(1.0, rawX0))
+        let fy0 = max(0.0, min(1.0, rawY0))
+        let fx1 = max(fx0, min(1.0, rawX0 + rawW))
+        let fy1 = max(fy0, min(1.0, rawY0 + rawH))
+        let x0 = UInt16((fx0 * 1000.0).rounded())
+        let y0 = UInt16((fy0 * 1000.0).rounded())
+        let x1 = max(x0, UInt16((fx1 * 1000.0).rounded()))
+        let y1 = max(y0, UInt16((fy1 * 1000.0).rounded()))
+        return (x: x0, y: y0, w: x1 - x0, h: y1 - y0)
+    }
+
+    /// Normalizes a screen-space `CGRect` relative to target `displayBounds` and converts it into
+    /// dual-endpoint quantized `norm1000` coordinates (`[x, y, w, h]` in `0...1000`).
+    public static func normalizeRectToNorm1000(
+        _ rect: CGRect,
+        in displayBounds: CGRect
+    ) -> (x: UInt16, y: UInt16, w: UInt16, h: UInt16) {
+        quantizeRectNormToNorm1000(normalizeRect(rect, in: displayBounds))
     }
 
     /// Maps canonical cross-platform action names (`press`, `show_menu`, etc.) to macOS `AX*` action identifiers.
@@ -173,8 +273,11 @@ public final class AxTreeSnapshotEngine: @unchecked Sendable {
         }
     }
 
-    /// Resets cached snapshot tokens when a session ends or restarts.
+    /// Resets cached snapshot tokens when a session ends, restarts, or emergency-stops.
+    /// Synchronously bumps the session epoch so any already-queued `performAction` closures
+    /// waiting on `axTreeQueue` immediately cancel without executing OS Accessibility actions.
     public func resetSession() {
+        epochLock.withLock { _sessionEpoch &+= 1 }
         axTreeQueue.async {
             self.cachedNodes.removeAll(keepingCapacity: false)
         }
@@ -363,6 +466,14 @@ public final class AxTreeSnapshotEngine: @unchecked Sendable {
                 let enabled = Self.copyBoolAttribute(el, kAXEnabledAttribute, defaultValue: true)
                 let focused = Self.copyBoolAttribute(el, kAXFocusedAttribute, defaultValue: false)
                 let frame = Self.copyFrame(el)
+                if role == "AXWindow",
+                   let frame,
+                   frame.width > 0,
+                   frame.height > 0,
+                   !Self.intersectsDisplay(frame, displayBounds: resolved.containerBounds)
+                {
+                    continue
+                }
                 let rectNorm = frame.map { Self.normalizeRect($0, in: resolved.containerBounds) } ?? [0.0, 0.0, 0.0, 0.0]
 
                 if Self.shouldEmitNode(role: role, name: name, value: value, actions: actions, isSecure: isSecure, focused: focused) {
@@ -416,7 +527,16 @@ public final class AxTreeSnapshotEngine: @unchecked Sendable {
         text: String?,
         completion: @escaping @Sendable (VelaAxActionResult) -> Void
     ) {
+        let enqueuedEpoch = currentSessionEpoch()
         axTreeQueue.async {
+            guard enqueuedEpoch == self.currentSessionEpoch() else {
+                completion(.failure(
+                    code: "STALE_ELEMENT",
+                    message: "AX action cancelled because the session was reset or emergency-stopped",
+                    retryable: false
+                ))
+                return
+            }
             guard AXIsProcessTrusted() else {
                 completion(.failure(
                     code: "PERMISSION_DENIED",
@@ -597,72 +717,63 @@ public final class AxTreeSnapshotEngine: @unchecked Sendable {
     }
 
     private func resolveTargetRoot(windowId: UInt32?, displayBounds: CGRect) -> ResolvedRoot? {
+        guard displayBounds.width > 0, displayBounds.height > 0 else {
+            return nil
+        }
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
 
-        let targetInfo: (wid: UInt32, pid: pid_t, bounds: CGRect)?
-        if let requestedWid = windowId {
-            targetInfo = list.compactMap { info -> (UInt32, pid_t, CGRect)? in
-                guard let wid = info[kCGWindowNumber as String] as? UInt32, wid == requestedWid,
-                      let pid = info[kCGWindowOwnerPID as String] as? pid_t,
-                      let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat]
-                else { return nil }
-                let rect = CGRect(
-                    x: boundsDict["X"] ?? 0,
-                    y: boundsDict["Y"] ?? 0,
-                    width: boundsDict["Width"] ?? 0,
-                    height: boundsDict["Height"] ?? 0
-                )
-                return (wid, pid, rect)
-            }.first
-        } else {
-            // Pick the topmost normal layer-0 window overlapping `displayBounds`, strictly skipping VelaHost self-PID.
-            targetInfo = list.compactMap { info -> (UInt32, pid_t, CGRect)? in
-                let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
-                guard layer == 0,
-                      let wid = info[kCGWindowNumber as String] as? UInt32,
-                      let pid = info[kCGWindowOwnerPID as String] as? pid_t,
-                      !InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: pid),
-                      let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat]
-                else { return nil }
-                let rect = CGRect(
-                    x: boundsDict["X"] ?? 0,
-                    y: boundsDict["Y"] ?? 0,
-                    width: boundsDict["Width"] ?? 0,
-                    height: boundsDict["Height"] ?? 0
-                )
-                guard rect.width >= 80, rect.height >= 60 else { return nil }
-                let overlap = rect.intersection(displayBounds)
-                guard !overlap.isNull, overlap.width * overlap.height >= 1000 else { return nil }
-                return (wid, pid, rect)
-            }.first
+        let candidates: [WindowCandidate] = list.compactMap { info in
+            guard let wid = info[kCGWindowNumber as String] as? UInt32,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat]
+            else { return nil }
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+            let rect = CGRect(
+                x: boundsDict["X"] ?? 0,
+                y: boundsDict["Y"] ?? 0,
+                width: boundsDict["Width"] ?? 0,
+                height: boundsDict["Height"] ?? 0
+            )
+            return WindowCandidate(windowId: wid, pid: pid, layer: layer, bounds: rect)
         }
 
-        guard let chosen = targetInfo else { return nil }
+        // Cull cross-display windows BEFORE resolving/traversing, and normalize ALL `rectNorm`
+        // strictly relative to the target display's `displayBounds` (never window-relative).
+        guard let chosen = Self.selectTargetWindow(
+            from: candidates,
+            windowId: windowId,
+            displayBounds: displayBounds
+        ) else {
+            return nil
+        }
         guard !InputAndAXEngine.shouldSkipSelfProcessAX(targetPid: chosen.pid) else { return nil }
 
         let appEl = AXUIElementCreateApplication(chosen.pid)
         AXUIElementSetMessagingTimeout(appEl, Self.perCallTimeoutSec)
 
         var winsRef: CFTypeRef?
-        let containerBounds = windowId != nil ? chosen.bounds : displayBounds
+        let containerBounds = displayBounds
         if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsRef) == .success,
            let wins = winsRef as? [AXUIElement]
         {
             for win in wins {
                 var wid: CGWindowID = 0
-                if _velaAxTreeGetWindow(win, &wid) == .success && wid == chosen.wid {
+                if _velaAxTreeGetWindow(win, &wid) == .success && wid == chosen.windowId {
                     AXUIElementSetMessagingTimeout(win, Self.perCallTimeoutSec)
-                    return ResolvedRoot(root: win, windowId: chosen.wid, containerBounds: containerBounds)
+                    return ResolvedRoot(root: win, windowId: chosen.windowId, containerBounds: containerBounds)
                 }
             }
-            if let first = wins.first {
-                AXUIElementSetMessagingTimeout(first, Self.perCallTimeoutSec)
-                return ResolvedRoot(root: first, windowId: chosen.wid, containerBounds: containerBounds)
+            if let onDisplayFallback = wins.first(where: { win in
+                AXUIElementSetMessagingTimeout(win, Self.perCallTimeoutSec)
+                guard let frame = Self.copyFrame(win) else { return false }
+                return Self.intersectsDisplay(frame, displayBounds: displayBounds)
+            }) {
+                return ResolvedRoot(root: onDisplayFallback, windowId: chosen.windowId, containerBounds: containerBounds)
             }
         }
-        return ResolvedRoot(root: appEl, windowId: chosen.wid, containerBounds: containerBounds)
+        return ResolvedRoot(root: appEl, windowId: chosen.windowId, containerBounds: containerBounds)
     }
 
     private static func copyStringAttribute(_ el: AXUIElement, _ attr: String) -> String {

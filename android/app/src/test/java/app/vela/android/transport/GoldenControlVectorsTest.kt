@@ -1162,7 +1162,7 @@ class GoldenControlVectorsTest {
         assertEquals(738, d1.encodedHeight)
         assertTrue(d1.isVirtual)
 
-        // 3. sendFastPointerDelta rawRelative flag packing (bit 0 = 0x01)
+        // 3. sendFastPointerDelta rawRelative flag packing (bit 0 = 0x01) & caller inputSeq preservation
         client.sendFastPointerDelta(dx = 12.5f, dy = -4.0f, inputSeq = 42, rawRelative = false)
         val autoDelta = bridge.lastFastInput!!
         assertEquals(VelaNativeClient.FAST_INPUT_OP_POINTER_DELTA, autoDelta.op)

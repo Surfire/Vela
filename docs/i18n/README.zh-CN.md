@@ -10,10 +10,10 @@
 
 *把手机、平板或另一台电脑变成 120Hz 高清扩展屏。免账号、零订阅、不经过第三方云中转；高铁 5G 与跨国高丢包下不卡成 PPT，还自带开源 AI 远程控机底座，让 AI 在虚拟副屏里干活、不抢你鼠标。*
 
-**[官网主页](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[实测数据](#实测数据)** &nbsp;·&nbsp; **[快速上手](#快速上手)** &nbsp;·&nbsp; **[底层技术原理](#底层技术原理)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.2](https://github.com/Surfire/Vela/releases/tag/v0.8.2)**
+**[官网主页](https://surfire.github.io/Vela/)** &nbsp;·&nbsp; **[实测数据](#实测数据)** &nbsp;·&nbsp; **[快速上手](#快速上手)** &nbsp;·&nbsp; **[底层技术原理](#底层技术原理)** &nbsp;·&nbsp; **[SKILL.md](../../SKILL.md)** &nbsp;·&nbsp; **[v0.8.4](https://github.com/Surfire/Vela/releases/tag/v0.8.4)**
 
 <p>
-  <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.2"><img src="https://img.shields.io/github/v/release/Surfire/Vela?style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
+  <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.4"><img src="https://img.shields.io/github/v/release/Surfire/Vela?style=flat-square&color=0284c7&label=Release" alt="Latest Release" /></a>
   <a href="https://github.com/Surfire/Vela/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Vela/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/Host-macOS_15%2B_(Apple_Silicon)_%7C_Windows_10%2F11_x64-1e293b?style=flat-square" alt="Host Platforms" />
   <img src="https://img.shields.io/badge/Viewer-Android_10%2B_%7C_macOS_%7C_Windows-0f172a?style=flat-square" alt="Viewer Platforms" />
@@ -83,7 +83,7 @@
 
 > **测试口径透明说明：**  
 > **\*** Vela `56.27 fps`（`240ms / 2%`）与 `119.77 fps`（LAN）使用真实加密 QUIC + H.264 通过开源 Chaos Proxy（[`scripts/run-vela-rtc-rdbench.py`](../../scripts/run-vela-rtc-rdbench.py)）实测；`47.81 fps` 为真实 ~300ms 中国↔洛杉矶电信 IPv6 链路实测。  
-> **†** 竞品数据引用自 TailRemote 公开的 `rd-bench` 实机录屏测试结果，仅供透明参考。开源同机同网横评工具链位于 `benchmarks/vela-bench/`，现在即可使用 `v0.8.2` 自行复现传输层基准。
+> **†** 竞品数据引用自 TailRemote 公开的 `rd-bench` 实机录屏测试结果，仅供透明参考。开源同机同网横评工具链位于 `benchmarks/vela-bench/`，现在即可使用 `v0.8.4` 自行复现传输层基准。
 
 ---
 
@@ -103,7 +103,7 @@
 - **暂不支持 iOS / iPadOS 客户端** — 如需 iPad 或 iPhone 观看端，可选 TailRemote（浏览器）、Moonlight、RustDesk 或 AnyDesk。
 - **暂不支持 Linux 宿主** — 当前支持 Apple Silicon macOS 15+ 与 Windows 10 (2004+) / 11 (x64)。
 - **Windows 虚拟副屏与手柄震动需免费开源驱动** — 分别使用 [MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) / SudoVDA 与 `ViGEmBus`。
-- **社区 macOS 构建采用 Ad-hoc 签名** — 手动 DMG 安装首次需执行一次解除隔离命令，运行 `./scripts/setup-local-signing.sh` 可在更新后保留权限。
+- **社区 macOS 构建采用 ad-hoc 签名** — 手动升级后可能需要重新授予辅助功能与录屏权限。
 
 ---
 
@@ -119,18 +119,21 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 
 所有发行包均附带 `SHA256SUMS.txt` 校验文件与 Ed25519 签名更新清单（`*.json.sig`）。
 
-| 平台 | 系统要求 | **`v0.8.2` 正式版** *(直链下载)* | **滚动最新通道** |
+| 平台 | 系统要求 | **`v0.8.4` 正式版** *(直链下载)* | **滚动最新通道** |
 | :--- | :--- | :--- | :--- |
-| **macOS**（宿主 + 桌面 Viewer + `vela` CLI） | macOS 15.0+（Apple Silicon） | [`Vela-macos-arm64.dmg`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-macos-arm64.dmg) · [`.zip`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-macos-arm64.zip) | `brew install --cask --no-quarantine surfire/tap/vela`<br />[`最新稳定版 (.dmg)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg) |
-| **Windows**（宿主 + 桌面 Viewer） | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.2-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2-win64-setup.exe) · [`便携版 .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-windows-x64-portable.zip) | [`最新稳定版发布页`](https://github.com/Surfire/Vela/releases/latest) · [`便携版 .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
-| **Android**（手机 / 平板 / 折叠屏） | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-android-arm64.apk) | [`最新稳定版 (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
+| **macOS**（宿主 + 桌面 Viewer + `vela` CLI） | macOS 15.0+（Apple Silicon） | [`Vela-macos-arm64.dmg`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-macos-arm64.dmg) · [`.zip`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-macos-arm64.zip) | `brew install --cask --no-quarantine surfire/tap/vela`<br />[`最新稳定版 (.dmg)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg) |
+| **Windows**（宿主 + 桌面 Viewer） | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.4-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-0.8.4-win64-setup.exe) · [`便携版 .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-windows-x64-portable.zip) | [`最新稳定版发布页`](https://github.com/Surfire/Vela/releases/latest) · [`便携版 .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
+| **Android**（手机 / 平板 / 折叠屏） | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-android-arm64.apk) | [`最新稳定版 (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
 
-> **macOS 首次启动与持久权限说明**：  
+> **macOS 安装与升级权限**
 > 从 `.dmg` 拖入 `/Applications` 后首次打开前请执行一次：
 > ```sh
 > xattr -dr com.apple.quarantine /Applications/VelaHost.app
 > ```
-> 运行一次 `./scripts/setup-local-signing.sh` 可在后续应用内更新后自动保留「屏幕录制」与「辅助功能」权限。
+>
+> 社区构建采用 ad-hoc 签名，请在能直接操作 Mac 时升级。如果 Vela 显示「核心权限待开启」，在「系统设置 → 隐私与安全性」中为新版 VelaHost 开启「辅助功能」和「录屏与系统录音」。若旧条目已开启但仍提示缺少权限，在对应列表中移除旧条目，再添加 `/Applications/VelaHost.app` 并开启权限。退出并重新打开 Vela。
+>
+> 如需使用基于本机签名的应用内更新，可在 Mac 上从仓库目录运行 `./scripts/setup-local-signing.sh`。首次切换到本机签名后可能需要重新授权。
 
 **3 步连上电脑**：
 1. 在 Mac 或 Windows 启动 **Vela** 并授予屏幕录制/辅助功能权限（Windows 如需锁屏/UAC 解锁可勾选 `VelaHostService`；如需虚拟副屏请安装 [MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 或 SudoVDA）。

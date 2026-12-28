@@ -1070,6 +1070,76 @@ fn profile_e_finite_12mbps_tun_burst_25ms_no_collapse() {
 }
 
 #[tokio::test]
+async fn quic_e2e_missing_whole_idr_requests_recovery_before_delivering_any_deltas() {
+    let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+    let (accepted, client) = tokio::join!(server.accept(), async {
+        let (client, _, _) = connect_race(
+            &[server.local_addr().unwrap()],
+            Some(&server.fingerprint_hex()),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        client
+    });
+    let host = accepted.unwrap();
+    host.recv_control().await.unwrap();
+    host.set_peer_rtc_capabilities(
+        RTC_PROTOCOL_VERSION,
+        RTC_MAX_DATAGRAM_BYTES as u16,
+        RTC_FEC_RS_GF256,
+        true,
+    );
+    host.set_rtc_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+
+    let frame = |gop_id, frame_id, flags| VideoFrameHeader {
+        gop_id,
+        frame_id,
+        pts_us: u64::from(frame_id) * 16_666,
+        width: 640,
+        height: 360,
+        codec: VideoCodec::Hevc,
+        flags,
+    };
+    let data = Bytes::from(build_frame_payload(1, 1, 4000));
+    let first = frame(1, 1, VIDEO_FLAG_KEYFRAME);
+    host.send_video_frame(first, data.clone()).await.unwrap();
+    let next = || tokio::time::timeout(Duration::from_secs(2), client.recv_media());
+    assert!(
+        matches!(next().await.unwrap().unwrap(), ReceivedMedia::Video {header,..} if header == first)
+    );
+
+    // Omit the entire GOP 2 IDR, including all parity. From the viewer's perspective
+    // the following P is intact but can never reach its decoder without the IDR.
+    host.send_video_frame(frame(2, 3, 0), data.clone())
+        .await
+        .unwrap();
+    tokio::select! {
+        early = next() => panic!("viewer stalled or displayed a delta without IDR: {early:?}"),
+        _ = async {
+            while host.rtc_sender_telemetry().pli_received == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => {}
+    }
+    assert!(
+        host.send_video_frame(frame(2, 4, 0), data.clone())
+            .await
+            .unwrap()
+    );
+    let recovery = frame(3, 5, VIDEO_FLAG_KEYFRAME);
+    host.send_video_frame(recovery, data.clone()).await.unwrap();
+    assert!(
+        matches!(next().await.unwrap().unwrap(), ReceivedMedia::Video {header,payload} if header == recovery && payload == data)
+    );
+    assert_eq!(host.rtc_sender_telemetry().pli_received, 1);
+}
+
+#[tokio::test]
 async fn quic_e2e_legacy_peer_stays_on_stream_per_frame() {
     let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
     let srv_addr = server.local_addr().unwrap();

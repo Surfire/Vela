@@ -75,7 +75,8 @@ pub fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) -> 
 }
 
 fn assemble_png(width: u32, height: u32, color_type: u8, idat: &[u8]) -> Result<Vec<u8>> {
-    let mut png = Vec::with_capacity(PNG_SIGNATURE.len() + 25 + 12 + idat.len() + 12);
+    // 8 (sig) + 25 (IHDR) + 13 (sRGB) + (12 + idat.len()) (IDAT) + 12 (IEND)
+    let mut png = Vec::with_capacity(PNG_SIGNATURE.len() + 25 + 13 + 12 + idat.len() + 12);
     png.extend_from_slice(&PNG_SIGNATURE);
 
     let mut ihdr = [0u8; 13];
@@ -87,6 +88,9 @@ fn assemble_png(width: u32, height: u32, color_type: u8, idat: &[u8]) -> Result<
     ihdr[11] = 0; // filter method: adaptive
     ihdr[12] = 0; // interlace: none
     write_png_chunk(&mut png, b"IHDR", &ihdr)?;
+    // Tag every PNG explicitly as standard sRGB (Perceptual intent = 0) immediately after IHDR
+    // so macOS/Android/Windows match SDR video color space with zero gamma/brightness jump.
+    write_png_chunk(&mut png, b"sRGB", &[0u8])?;
     write_png_chunk(&mut png, b"IDAT", idat)?;
     write_png_chunk(&mut png, b"IEND", &[])?;
     Ok(png)
@@ -580,8 +584,13 @@ mod tests {
         assert_eq!(png_rgba, png_bgra.as_ref());
         assert_eq!(&png_rgba[..8], &PNG_SIGNATURE);
 
-        // Verify IDAT decompresses and reconstructs exact RGBA bytes.
-        let idat_off = 8 + 4 + 4 + 13 + 4;
+        // Verify sRGB chunk (13 bytes) sits immediately after IHDR (25 bytes), followed by IDAT.
+        let srgb_off = 8 + 4 + 4 + 13 + 4;
+        assert_eq!(&png_rgba[srgb_off..srgb_off + 4], &1u32.to_be_bytes());
+        assert_eq!(&png_rgba[srgb_off + 4..srgb_off + 8], b"sRGB");
+        assert_eq!(png_rgba[srgb_off + 8], 0);
+        let idat_off = srgb_off + 4 + 4 + 1 + 4;
+        assert_eq!(&png_rgba[idat_off + 4..idat_off + 8], b"IDAT");
         let idat_len =
             u32::from_be_bytes(png_rgba[idat_off..idat_off + 4].try_into().unwrap()) as usize;
         let mut raw = Vec::new();
@@ -606,9 +615,10 @@ mod tests {
         let png = encode_bgra_to_png(&bgra, 3, 2, 16, true).unwrap();
         assert_eq!(&png[..8], &PNG_SIGNATURE);
 
-        // Parse & CRC-verify all PNG chunks (IHDR, IDAT, IEND).
+        // Parse & CRC-verify all PNG chunks (IHDR, sRGB, IDAT, IEND).
         let mut off = 8usize;
         let mut ihdr_data: Option<&[u8]> = None;
+        let mut saw_srgb = false;
         let mut idat_data = Vec::new();
         let mut saw_iend = false;
         while off < png.len() {
@@ -621,6 +631,10 @@ mod tests {
             assert_eq!(crc, crc32_png(&ctype, payload), "CRC mismatch on {ctype:?}");
             match &ctype {
                 b"IHDR" => ihdr_data = Some(payload),
+                b"sRGB" => {
+                    assert_eq!(payload, &[0u8]);
+                    saw_srgb = true;
+                }
                 b"IDAT" => idat_data.extend_from_slice(payload),
                 b"IEND" => {
                     assert_eq!(len, 0);
@@ -630,6 +644,7 @@ mod tests {
             }
             off += 12 + len;
         }
+        assert!(saw_srgb);
         assert!(saw_iend);
         let ihdr = ihdr_data.expect("missing IHDR");
         assert_eq!(u32::from_be_bytes(ihdr[0..4].try_into().unwrap()), 3);
@@ -666,6 +681,34 @@ mod tests {
                 0, 128, 255, 128, 128, 128, 255, 0, 1, // row 1 RGB
             ]
         );
+    }
+
+    #[test]
+    fn png_writes_standard_srgb_chunk_immediately_after_ihdr_with_valid_crc32() {
+        let bgra = [0x10u8, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF];
+        let png = encode_bgra_to_png(&bgra, 2, 1, 8, true).unwrap();
+
+        assert_eq!(&png[..8], &PNG_SIGNATURE);
+        // Chunk 0: IHDR (len=13, total=25 bytes at offsets 8..33)
+        assert_eq!(u32::from_be_bytes(png[8..12].try_into().unwrap()), 13);
+        assert_eq!(&png[12..16], b"IHDR");
+
+        // Chunk 1: sRGB (len=1, Perceptual intent=0, total=13 bytes at offsets 33..46)
+        let srgb_off = 8 + 25;
+        assert_eq!(
+            u32::from_be_bytes(png[srgb_off..srgb_off + 4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(&png[srgb_off + 4..srgb_off + 8], b"sRGB");
+        assert_eq!(png[srgb_off + 8], 0, "expected Perceptual rendering intent");
+        let stored_crc = u32::from_be_bytes(png[srgb_off + 9..srgb_off + 13].try_into().unwrap());
+        let expected_crc = crc32_png(b"sRGB", &[0u8]);
+        assert_eq!(stored_crc, expected_crc);
+        assert_eq!(stored_crc, 0xAECE_1CE9);
+
+        // Chunk 2: IDAT immediately follows sRGB
+        let idat_off = srgb_off + 13;
+        assert_eq!(&png[idat_off + 4..idat_off + 8], b"IDAT");
     }
 
     #[test]

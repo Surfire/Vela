@@ -949,6 +949,388 @@ pub fn backup_old_exe_path(exe_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Returns `true` when `candidate_name` is a stale or retired backup of `exe_file_name`:
+/// `<exe>.old`, `<exe>.old.<digits>`, or `<exe>.old.<digits>.<digits>` (collision suffix).
+pub fn is_retired_backup_filename(exe_file_name: &str, candidate_name: &str) -> bool {
+    if exe_file_name.is_empty() {
+        return false;
+    }
+    let old_prefix = format!("{exe_file_name}.old");
+    if candidate_name.eq_ignore_ascii_case(&old_prefix) {
+        return true;
+    }
+    let dotted_prefix = format!("{old_prefix}.");
+    if candidate_name.len() <= dotted_prefix.len() {
+        return false;
+    }
+    let Some(head) = candidate_name.get(..dotted_prefix.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(&dotted_prefix) {
+        return false;
+    }
+    let suffix = &candidate_name[dotted_prefix.len()..];
+    let mut parts = suffix.split('.');
+    let Some(ts) = parts.next() else {
+        return false;
+    };
+    if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(seq) => {
+            !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()) && parts.next().is_none()
+        }
+    }
+}
+
+/// If `path` points to a retired executable image (`<name>.exe.old`, `<name>.exe.old.<digits>`,
+/// or `<name>.exe.old.<digits>.<digits>`), returns the canonical sibling path (`<name>.exe`).
+///
+/// Works identically for both Windows (`\`) and POSIX (`/`) path separators across platforms.
+pub fn canonical_exe_path_from_retired_image(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    let sep_idx = raw.rfind(['/', '\\']);
+    let file_start = sep_idx.map(|i| i + 1).unwrap_or(0);
+    let file_name = &raw[file_start..];
+    let lower_name = file_name.to_ascii_lowercase();
+    let rel_idx = lower_name.rfind(".exe.old")?;
+    let exe_name_end = rel_idx + ".exe".len();
+    let base_exe_name = &file_name[..exe_name_end];
+    if base_exe_name.len() <= ".exe".len() {
+        return None;
+    }
+    if is_retired_backup_filename(base_exe_name, file_name) {
+        Some(PathBuf::from(&raw[..file_start + exe_name_end]))
+    } else {
+        None
+    }
+}
+
+fn next_retired_backup_path(backup_old_exe: &Path, unix_ms: u64) -> Result<PathBuf> {
+    let parent = backup_old_exe
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "backup executable path has no parent directory: {}",
+                backup_old_exe.display()
+            )
+        })?;
+    let base_name = backup_old_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "backup executable path has invalid filename: {}",
+                backup_old_exe.display()
+            )
+        })?;
+
+    for attempt in 0u32..64 {
+        let candidate_name = if attempt == 0 {
+            format!("{base_name}.{unix_ms}")
+        } else {
+            format!("{base_name}.{unix_ms}.{attempt}")
+        };
+        let candidate = parent.join(candidate_name);
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to inspect retired backup candidate {}",
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+
+    bail!(
+        "failed to allocate unique retired backup path for {} at timestamp {unix_ms}",
+        backup_old_exe.display()
+    )
+}
+
+/// Best-effort deletion of stale `.old` and retired `.old.<digits>[.<digits>]` backup executables
+/// in `exe_path`'s directory. Rejects reparse points, ignores subdirectories/unrelated files, and
+/// silently skips still-locked files without returning an error.
+pub fn prune_retired_backup_executables(exe_path: &Path) -> usize {
+    let canonical = canonical_exe_path_from_retired_image(exe_path);
+    let base_path = canonical.as_deref().unwrap_or(exe_path);
+    let Some(parent) = base_path.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return 0;
+    };
+    let Some(base_exe_name) = base_path.file_name().and_then(|n| n.to_str()) else {
+        return 0;
+    };
+    if config::reject_dir_and_parent_reparse_points(parent).is_err() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(parent) else {
+        return 0;
+    };
+
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !is_retired_backup_filename(base_exe_name, name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if config::reject_if_reparse_point(&path).is_err() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Environment variable passed to a newly spawned canonical interactive tray process so an
+/// unchanged binary on disk never enters a relaunch loop while consecutive upgrades (`v1 -> v2 -> v3`)
+/// still hand off cleanly.
+pub const TRAY_HANDOFF_GUARD_ENV: &str = "VELA_TRAY_HANDOFF_FROM";
+
+/// Reason an interactive user-session tray process should hand off to the canonical `vela-win.exe`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayHandoffReason {
+    /// Current process image was renamed on NTFS to `.old` / `.old.<digits>` while canonical
+    /// `vela-win.exe` exists alongside it.
+    RetiredProcessImage,
+    /// `update-status.json` (`Succeeded`) or live `VelaHostService` metadata reports a strictly
+    /// newer installed release than this running tray binary.
+    NewerInstalledVersion,
+}
+
+/// Outcome of the pure interactive user-session tray self-handoff decision helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TraySelfHandoffDecision {
+    KeepCurrent,
+    Handoff {
+        target_exe: PathBuf,
+        reason: TrayHandoffReason,
+        guard_value: String,
+    },
+}
+
+/// Pure inputs for [`decide_interactive_tray_self_handoff`].
+#[derive(Clone, Debug)]
+pub struct TraySelfHandoffInput<'a> {
+    /// Current live process image path (preferring Win32 `QueryFullProcessImageNameW` so
+    /// in-place NTFS renames to `.old` / `.old.<digits>` are observed immediately).
+    pub current_image_path: &'a Path,
+    /// `true` when `current_image_path` came from live NTFS kernel state
+    /// (`QueryFullProcessImageNameW`), proving whether `canonical_exe_path` is physically the
+    /// exact active `SEC_IMAGE` file on disk.
+    pub current_image_is_live_ntfs_path: bool,
+    /// Canonical `vela-win.exe` path expected on disk.
+    pub canonical_exe_path: &'a Path,
+    /// Whether `canonical_exe_path` currently exists as a non-empty file on disk.
+    pub canonical_exe_exists: bool,
+    /// Compiled version of this running tray process.
+    pub running_version: &'a str,
+    /// Compiled build number of this running tray process.
+    pub running_build: Option<&'a str>,
+    /// Latest relevant `update-status.json` record for `canonical_exe_path` (if any).
+    pub update_status: Option<&'a UpdateStatusRecord>,
+    /// Live `VelaHostService` `(version, build)` from `service-instance.json` / `service-state.json`.
+    pub running_service_release: Option<(&'a str, Option<&'a str>)>,
+    /// Inherited value of [`TRAY_HANDOFF_GUARD_ENV`] from a prior handoff (if any).
+    pub handoff_guard_env: Option<&'a str>,
+}
+
+/// Returns `true` when an interactive tray process must defer self-handoff to avoid dropping an
+/// active outgoing Viewer connection, an active Standalone Host session, or an in-flight update
+/// install. Deferring never blocks consecutive service swaps because `swap_running_executable`
+/// rotates locked `.old -> .old.<unix_ms>`.
+pub fn should_defer_interactive_tray_handoff(
+    active_viewer_count: usize,
+    update_install_in_flight: bool,
+    is_standalone_host_connected: bool,
+) -> bool {
+    active_viewer_count > 0 || update_install_in_flight || is_standalone_host_connected
+}
+
+/// Reads the `update-status.json` scoped to `canonical_exe` from explicit system/user paths:
+/// - Protected service binaries (`%ProgramFiles%\Vela\vela-win.exe`) read `system_status_path`.
+/// - Standalone / per-user binaries read ONLY `user_status_path`, strictly ignoring leftover
+///   `%ProgramData%\Vela\update-status.json` after service uninstall.
+pub fn read_update_status_for_tray_target_from(
+    canonical_exe: &Path,
+    system_status_path: &Path,
+    user_status_path: &Path,
+) -> Option<UpdateStatusRecord> {
+    if crate::service::is_safe_service_binary_path(canonical_exe) {
+        read_update_status_from(system_status_path)
+    } else {
+        read_update_status_from(user_status_path)
+    }
+}
+
+/// Reads the `update-status.json` scoped strictly to `canonical_exe` (`%ProgramData%` for
+/// protected service binaries, `%APPDATA%\Vela\updates` for standalone / per-user binaries).
+pub fn read_update_status_for_tray_target(canonical_exe: &Path) -> Option<UpdateStatusRecord> {
+    read_update_status_for_tray_target_from(
+        canonical_exe,
+        &config::program_data_update_status_path(),
+        &config::user_update_status_path(),
+    )
+}
+
+fn normalize_compare_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+/// Formats the deterministic [`TRAY_HANDOFF_GUARD_ENV`] token binding the departing process's
+/// `(version, build)` and target executable path.
+pub fn format_tray_handoff_guard(
+    running_version: &str,
+    running_build: Option<&str>,
+    target_exe: &Path,
+) -> String {
+    let ver = running_version.trim();
+    let build = running_build.map(str::trim).unwrap_or("");
+    let target_norm = normalize_compare_path(target_exe);
+    format!("{ver}|{build}|{target_norm}")
+}
+
+/// Resolves the canonical `vela-win.exe` path that an interactive tray process should hand off to:
+/// - Retired image (`*.exe.old` / `*.exe.old.<digits>`) -> canonical sibling `*.exe` (or protected
+///   `%ProgramFiles%\Vela\vela-win.exe` if the sibling is a stale per-user install while the
+///   service is running).
+/// - Protected service binary (`%ProgramFiles%\Vela\vela-win.exe`) -> itself (so live in-place
+///   service upgrades hand off cleanly to the new on-disk `vela-win.exe`).
+/// - Per-user install (`%LOCALAPPDATA%\Programs\Vela\vela-win.exe`) -> `%ProgramFiles%\Vela\vela-win.exe`
+///   when the service is running, otherwise itself.
+/// - Unrelated / dev builds (e.g. `target\debug\vela-win.exe`) -> `None` unless retired (`.old*`).
+pub fn resolve_tray_handoff_canonical_exe(
+    current_image_path: &Path,
+    service_exe_path: &Path,
+    service_running: bool,
+) -> Option<PathBuf> {
+    if let Some(sibling) = canonical_exe_path_from_retired_image(current_image_path) {
+        if service_running
+            && crate::service::is_per_user_vela_exe_path(&sibling)
+            && crate::service::is_safe_service_binary_path(service_exe_path)
+        {
+            return Some(service_exe_path.to_path_buf());
+        }
+        return Some(sibling);
+    }
+    if crate::service::is_safe_service_binary_path(current_image_path) {
+        return Some(current_image_path.to_path_buf());
+    }
+    if crate::service::is_per_user_vela_exe_path(current_image_path) {
+        if service_running && crate::service::is_safe_service_binary_path(service_exe_path) {
+            return Some(service_exe_path.to_path_buf());
+        }
+        return Some(current_image_path.to_path_buf());
+    }
+    None
+}
+
+/// Pure, cross-platform decision helper determining whether an interactive user-session tray
+/// process should spawn the canonical `vela-win.exe` binary and gracefully exit to release its
+/// OS image lock on `.old` / `.old.<digits>`.
+pub fn decide_interactive_tray_self_handoff(
+    input: &TraySelfHandoffInput<'_>,
+) -> TraySelfHandoffDecision {
+    if !input.canonical_exe_exists {
+        return TraySelfHandoffDecision::KeepCurrent;
+    }
+    // Never race a service swap transaction that is actively mid-flight (`Applying`).
+    if input
+        .update_status
+        .is_some_and(|st| st.phase == UpdateStatusPhase::Applying)
+    {
+        return TraySelfHandoffDecision::KeepCurrent;
+    }
+    // Canonical target must be a `.exe` binary (never another `.old*` backup).
+    let current_norm = normalize_compare_path(input.current_image_path);
+    let canonical_norm = normalize_compare_path(input.canonical_exe_path);
+    if canonical_exe_path_from_retired_image(input.canonical_exe_path).is_some()
+        || !canonical_norm.ends_with(".exe")
+    {
+        return TraySelfHandoffDecision::KeepCurrent;
+    }
+
+    // On Windows NTFS, an active `SEC_IMAGE` executable cannot be overwritten in-place without
+    // renaming it (which immediately updates `QueryFullProcessImageNameW` to `.old` / `.old.*`).
+    // If the live NTFS image path still equals `canonical_exe_path`, disk and memory are the
+    // exact same binary — never trigger a bogus same-file self-relaunch on stale status files.
+    if input.current_image_is_live_ntfs_path && current_norm == canonical_norm {
+        return TraySelfHandoffDecision::KeepCurrent;
+    }
+
+    let guard_value = format_tray_handoff_guard(
+        input.running_version,
+        input.running_build,
+        input.canonical_exe_path,
+    );
+    if input
+        .handoff_guard_env
+        .map(str::trim)
+        .is_some_and(|existing| existing == guard_value)
+    {
+        return TraySelfHandoffDecision::KeepCurrent;
+    }
+
+    if canonical_exe_path_from_retired_image(input.current_image_path).is_some()
+        && current_norm != canonical_norm
+    {
+        return TraySelfHandoffDecision::Handoff {
+            target_exe: input.canonical_exe_path.to_path_buf(),
+            reason: TrayHandoffReason::RetiredProcessImage,
+            guard_value,
+        };
+    }
+
+    // When live `VelaHostService` release metadata is available, treat it as authoritative so a
+    // stale `update-status.json` from before a reinstall/downgrade never overrides live OS truth.
+    let newer_installed = if let Some((ver, build)) = input.running_service_release {
+        !ver.trim().is_empty()
+            && updater::is_newer_release(ver, build, input.running_version, input.running_build)
+    } else {
+        input.update_status.is_some_and(|st| {
+            st.phase == UpdateStatusPhase::Succeeded
+                && !st.current_version.trim().is_empty()
+                && updater::is_newer_release(
+                    &st.current_version,
+                    (!st.current_build.trim().is_empty()).then_some(st.current_build.as_str()),
+                    input.running_version,
+                    input.running_build,
+                )
+        })
+    };
+
+    if newer_installed {
+        return TraySelfHandoffDecision::Handoff {
+            target_exe: input.canonical_exe_path.to_path_buf(),
+            reason: TrayHandoffReason::NewerInstalledVersion,
+            guard_value,
+        };
+    }
+
+    TraySelfHandoffDecision::KeepCurrent
+}
+
 /// Probes whether `dir` is safely writable by the current process without UAC (rejecting symlinks,
 /// NTFS junctions, and protected `Program Files` service directories).
 pub fn is_exe_dir_user_writable(exe_path: &Path) -> bool {
@@ -977,20 +1359,25 @@ pub fn is_exe_dir_user_writable(exe_path: &Path) -> bool {
 /// Atomically swaps a running Windows executable on the same NTFS volume:
 /// 1. Rejects symlinks/reparse points on `current_exe`, `staged_new_exe`, `backup_old_exe`, and
 ///    their parent directories.
-/// 2. Renames `current_exe -> backup_old_exe` (`MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` on
+/// 2. Removes any stale `backup_old_exe`; if deletion fails (e.g. `PermissionDenied` / sharing
+///    violation because a stale interactive tray still maps `.old`), rotates it aside to a unique
+///    retired sibling (`<backup_old_exe>.<unix_ms>[.<n>]`) so consecutive upgrades never stall.
+/// 3. Renames `current_exe -> backup_old_exe` (`MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` on
 ///    Windows, `fs::rename` on Unix).
-/// 3. Renames `staged_new_exe -> current_exe`, automatically rolling back
-///    `backup_old_exe -> current_exe` if step 2 fails!
+/// 4. Renames `staged_new_exe -> current_exe`, automatically rolling back
+///    `backup_old_exe -> current_exe` if step 4 fails!
 pub fn swap_running_executable(
     current_exe: &Path,
     staged_new_exe: &Path,
     backup_old_exe: &Path,
 ) -> Result<()> {
-    swap_running_executable_with_mover(
+    swap_running_executable_with_ops(
         current_exe,
         staged_new_exe,
         backup_old_exe,
+        |p| fs::remove_file(p),
         config::replace_file_atomic,
+        config::current_unix_ms,
     )
 }
 
@@ -1000,10 +1387,36 @@ pub fn swap_running_executable_with_mover<M>(
     current_exe: &Path,
     staged_new_exe: &Path,
     backup_old_exe: &Path,
-    mut move_atomic: M,
+    move_atomic: M,
 ) -> Result<()>
 where
     M: FnMut(&Path, &Path) -> Result<()>,
+{
+    swap_running_executable_with_ops(
+        current_exe,
+        staged_new_exe,
+        backup_old_exe,
+        |p| fs::remove_file(p),
+        move_atomic,
+        config::current_unix_ms,
+    )
+}
+
+/// Fully injectable core of [`swap_running_executable`] enabling cross-platform tests to simulate
+/// locked `.old` deletion failures (`PermissionDenied` / sharing violations), rotation to unique
+/// `.old.<unix_ms>[.<n>]` paths, and deterministic step-2 rollback.
+pub fn swap_running_executable_with_ops<R, M, C>(
+    current_exe: &Path,
+    staged_new_exe: &Path,
+    backup_old_exe: &Path,
+    mut remove_old: R,
+    mut move_atomic: M,
+    mut now_unix_ms: C,
+) -> Result<()>
+where
+    R: FnMut(&Path) -> std::io::Result<()>,
+    M: FnMut(&Path, &Path) -> Result<()>,
+    C: FnMut() -> u64,
 {
     for p in [current_exe, staged_new_exe, backup_old_exe] {
         config::reject_if_reparse_point(p)?;
@@ -1022,12 +1435,26 @@ where
         staged_new_exe.display()
     );
     if backup_old_exe.exists() {
-        fs::remove_file(backup_old_exe).with_context(|| {
-            format!(
-                "failed to remove stale backup executable {} before swap",
-                backup_old_exe.display()
-            )
-        })?;
+        match remove_old(backup_old_exe) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(remove_err) => {
+                let retired_path = next_retired_backup_path(backup_old_exe, now_unix_ms())?;
+                config::reject_if_reparse_point(&retired_path)?;
+                move_atomic(backup_old_exe, &retired_path).with_context(|| {
+                    format!(
+                        "failed to remove stale backup executable {} ({remove_err}) AND failed to rotate it to {}",
+                        backup_old_exe.display(),
+                        retired_path.display()
+                    )
+                })?;
+                tracing::info!(
+                    "Rotated locked stale backup executable {} -> {} before swap",
+                    backup_old_exe.display(),
+                    retired_path.display()
+                );
+            }
+        }
     }
 
     move_atomic(current_exe, backup_old_exe).with_context(|| {
@@ -1924,6 +2351,7 @@ mod tests {
         write_update_pending_to(&pending_path, &pending2, None).unwrap();
 
         let good_marker = ServiceInstanceMarker {
+            edition: crate::config::SERVICE_EDITION.into(),
             service_instance_id: "svc-900-3000".into(),
             service_version: "0.8.4".into(),
             service_build: "45".into(),
@@ -1997,5 +2425,444 @@ mod tests {
         assert_eq!(ok_status.current_version, "0.8.4");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consecutive_swaps_rotate_locked_old_backup_preserve_rollback_and_prune_when_unlocked() {
+        let dir = temp_test_dir("consecutive-locked-old");
+        let cur = dir.join("vela-win.exe");
+        let backup = backup_old_exe_path(&cur);
+        let unrelated = dir.join("README.txt");
+        let non_digit_old = dir.join("vela-win.exe.old.keep");
+        fs::write(&cur, b"v1-binary").unwrap();
+        fs::write(&unrelated, b"keep-me").unwrap();
+        fs::write(&non_digit_old, b"keep-me-too").unwrap();
+
+        // Swap #1 (v1 -> v2): moves v1 into `vela-win.exe.old`, v2 into `vela-win.exe`.
+        let staged_v2 = dir.join("vela-win.exe.new-v2");
+        fs::write(&staged_v2, b"v2-binary").unwrap();
+        swap_running_executable(&cur, &staged_v2, &backup).unwrap();
+        assert_eq!(fs::read(&cur).unwrap(), b"v2-binary");
+        assert_eq!(fs::read(&backup).unwrap(), b"v1-binary");
+
+        // Swap #2 (v2 -> v3) while `vela-win.exe.old` is image-locked (cannot delete, CAN rename!):
+        // MUST rotate `vela-win.exe.old` -> `vela-win.exe.old.1700000000000` and succeed cleanly!
+        let staged_v3 = dir.join("vela-win.exe.new-v3");
+        fs::write(&staged_v3, b"v3-binary").unwrap();
+        swap_running_executable_with_ops(
+            &cur,
+            &staged_v3,
+            &backup,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated Windows image lock on vela-win.exe.old (os error 5)",
+                ))
+            },
+            |src, dst| {
+                fs::rename(src, dst)?;
+                Ok(())
+            },
+            || 1_700_000_000_000,
+        )
+        .unwrap();
+        let retired1 = dir.join("vela-win.exe.old.1700000000000");
+        assert_eq!(fs::read(&cur).unwrap(), b"v3-binary");
+        assert_eq!(fs::read(&backup).unwrap(), b"v2-binary");
+        assert_eq!(fs::read(&retired1).unwrap(), b"v1-binary");
+
+        // Swap #3 (v3 -> v4) at the EXACT same unix_ms while `.old` is STILL locked:
+        // collision guard MUST pick `.old.1700000000000.1`, AND a simulated step-2 failure MUST
+        // roll back `v3` cleanly without corrupting `cur` or losing `retired1`/`retired2`!
+        let staged_v4 = dir.join("vela-win.exe.new-v4");
+        fs::write(&staged_v4, b"v4-binary").unwrap();
+        let mut move_calls = 0usize;
+        let step2_fail = swap_running_executable_with_ops(
+            &cur,
+            &staged_v4,
+            &backup,
+            |_| Err(std::io::Error::from_raw_os_error(32)),
+            |src, dst| {
+                move_calls += 1;
+                // Call 1 = retire `.old -> .old.<ts>.1`, Call 2 = step 1 (`cur -> .old`),
+                // Call 3 = step 2 (`staged -> cur`) -> fail!, Call 4 = rollback (`.old -> cur`).
+                if move_calls == 3 {
+                    bail!("simulated step-2 sharing violation");
+                }
+                fs::rename(src, dst)?;
+                Ok(())
+            },
+            || 1_700_000_000_000,
+        );
+        assert!(step2_fail.is_err());
+        let retired2 = dir.join("vela-win.exe.old.1700000000000.1");
+        assert_eq!(
+            fs::read(&cur).unwrap(),
+            b"v3-binary",
+            "step-2 failure after retiring locked .old must cleanly roll back cur to v3"
+        );
+        assert!(!backup.exists(), "rollback moved .old back into cur");
+        assert_eq!(fs::read(&retired1).unwrap(), b"v1-binary");
+        assert_eq!(fs::read(&retired2).unwrap(), b"v2-binary");
+        assert_eq!(fs::read(&staged_v4).unwrap(), b"v4-binary");
+
+        // Re-run Swap #3 cleanly so `backup` exists again alongside `retired1` and `retired2`.
+        swap_running_executable(&cur, &staged_v4, &backup).unwrap();
+        assert_eq!(fs::read(&cur).unwrap(), b"v4-binary");
+        assert_eq!(fs::read(&backup).unwrap(), b"v3-binary");
+
+        // Once locks are released, `prune_retired_backup_executables` removes `.old`, `.old.<ts>`,
+        // and `.old.<ts>.1` while preserving `vela-win.exe` and all non-matching sibling files!
+        let removed = prune_retired_backup_executables(&cur);
+        assert_eq!(removed, 3);
+        assert!(!backup.exists());
+        assert!(!retired1.exists());
+        assert!(!retired2.exists());
+        assert_eq!(fs::read(&cur).unwrap(), b"v4-binary");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep-me");
+        assert_eq!(fs::read(&non_digit_old).unwrap(), b"keep-me-too");
+
+        // Second prune is a clean idempotent no-op.
+        assert_eq!(prune_retired_backup_executables(&cur), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_tray_self_handoff_triggers_on_retired_image_or_newer_version_without_looping() {
+        let prog_exe = Path::new(r"C:\Program Files\Vela\vela-win.exe");
+        let prog_old = Path::new(r"C:\Program Files\Vela\vela-win.exe.old");
+        let prog_retired = Path::new(r"C:\Program Files\Vela\vela-win.exe.old.1700000000000");
+        let prog_retired_seq = Path::new(r"C:\Program Files\Vela\vela-win.exe.old.1700000000000.2");
+        let per_user = Path::new(r"C:\Users\Alice\AppData\Local\Programs\Vela\vela-win.exe");
+        let dev_build = Path::new(r"D:\src\vela\target\debug\vela-win.exe");
+
+        // Filename & retired-path parsing.
+        assert!(is_retired_backup_filename(
+            "vela-win.exe",
+            "vela-win.exe.old"
+        ));
+        assert!(is_retired_backup_filename(
+            "vela-win.exe",
+            "vela-win.exe.old.1700000000000"
+        ));
+        assert!(is_retired_backup_filename(
+            "vela-win.exe",
+            "VELA-WIN.EXE.OLD.1700000000000.1"
+        ));
+        assert!(!is_retired_backup_filename("vela-win.exe", "vela-win.exe"));
+        assert!(!is_retired_backup_filename(
+            "vela-win.exe",
+            "vela-win.exe.old.bak"
+        ));
+        assert!(!is_retired_backup_filename(
+            "vela-win.exe",
+            "vela-win.exe.old."
+        ));
+        assert_eq!(
+            canonical_exe_path_from_retired_image(prog_old).as_deref(),
+            Some(prog_exe)
+        );
+        assert_eq!(
+            canonical_exe_path_from_retired_image(prog_retired).as_deref(),
+            Some(prog_exe)
+        );
+        assert_eq!(
+            canonical_exe_path_from_retired_image(prog_retired_seq).as_deref(),
+            Some(prog_exe)
+        );
+        assert_eq!(canonical_exe_path_from_retired_image(prog_exe), None);
+
+        // Canonical path resolution preserves dev builds and resolves Program Files / per-user / retired.
+        assert_eq!(
+            resolve_tray_handoff_canonical_exe(prog_old, prog_exe, true).as_deref(),
+            Some(prog_exe)
+        );
+        assert_eq!(
+            resolve_tray_handoff_canonical_exe(prog_exe, prog_exe, true).as_deref(),
+            Some(prog_exe)
+        );
+        assert_eq!(
+            resolve_tray_handoff_canonical_exe(per_user, prog_exe, true).as_deref(),
+            Some(prog_exe)
+        );
+        assert_eq!(
+            resolve_tray_handoff_canonical_exe(dev_build, prog_exe, true),
+            None
+        );
+
+        // 1. Running image is `.old` or `.old.<ts>` (even with live NTFS path = true!) while
+        //    canonical `vela-win.exe` exists -> Handoff!
+        let retired_decision = decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+            current_image_path: prog_retired,
+            current_image_is_live_ntfs_path: true,
+            canonical_exe_path: prog_exe,
+            canonical_exe_exists: true,
+            running_version: "0.8.7",
+            running_build: Some("58"),
+            update_status: None,
+            running_service_release: None,
+            handoff_guard_env: None,
+        });
+        let guard_v1 = match retired_decision {
+            TraySelfHandoffDecision::Handoff {
+                target_exe,
+                reason,
+                guard_value,
+            } => {
+                assert_eq!(target_exe, prog_exe);
+                assert_eq!(reason, TrayHandoffReason::RetiredProcessImage);
+                guard_value
+            }
+            other => panic!("expected RetiredProcessImage handoff, got {other:?}"),
+        };
+
+        // 2. `update-status.json` (`Succeeded`) reports strictly newer version or build when
+        //    fallback `current_exe` is used (`live_ntfs = false`) -> Handoff!
+        let succeeded_newer_build = UpdateStatusRecord {
+            phase: UpdateStatusPhase::Succeeded,
+            current_version: "0.8.7".into(),
+            current_build: "59".into(),
+            target_version: Some("0.8.7".into()),
+            target_build: Some("59".into()),
+            message: "upgraded".into(),
+            updated_unix_ms: 10_000,
+        };
+        let status_decision = decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+            current_image_path: prog_exe,
+            current_image_is_live_ntfs_path: false,
+            canonical_exe_path: prog_exe,
+            canonical_exe_exists: true,
+            running_version: "0.8.7",
+            running_build: Some("58"),
+            update_status: Some(&succeeded_newer_build),
+            running_service_release: None,
+            handoff_guard_env: None,
+        });
+        assert!(matches!(
+            status_decision,
+            TraySelfHandoffDecision::Handoff {
+                reason: TrayHandoffReason::NewerInstalledVersion,
+                ..
+            }
+        ));
+
+        // 2b. Live NTFS same-file guard: when `QueryFullProcessImageNameW` (`live_ntfs = true`)
+        //     confirms the process is STILL running the exact canonical `vela-win.exe` on disk,
+        //     NEVER trigger a bogus same-file self-relaunch even if `update-status.json` is stale!
+        assert_eq!(
+            decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+                current_image_path: prog_exe,
+                current_image_is_live_ntfs_path: true,
+                canonical_exe_path: prog_exe,
+                canonical_exe_exists: true,
+                running_version: "0.8.7",
+                running_build: Some("58"),
+                update_status: Some(&succeeded_newer_build),
+                running_service_release: Some(("0.8.8", Some("60"))),
+                handoff_guard_env: None,
+            }),
+            TraySelfHandoffDecision::KeepCurrent
+        );
+
+        // 2c. Live NTFS path differs (per-user tray -> Program Files service binary) AND
+        //     authoritative `running_service_release` overrides stale `update-status.json`!
+        let stale_status_v88 = UpdateStatusRecord {
+            phase: UpdateStatusPhase::Succeeded,
+            current_version: "0.8.8".into(),
+            current_build: "60".into(),
+            ..succeeded_newer_build.clone()
+        };
+        assert_eq!(
+            decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+                current_image_path: per_user,
+                current_image_is_live_ntfs_path: true,
+                canonical_exe_path: prog_exe,
+                canonical_exe_exists: true,
+                running_version: "0.8.7",
+                running_build: Some("58"),
+                update_status: Some(&stale_status_v88),
+                running_service_release: Some(("0.8.7", Some("58"))),
+                handoff_guard_env: None,
+            }),
+            TraySelfHandoffDecision::KeepCurrent,
+            "authoritative running_service_release (0.8.7) must override stale update-status.json (0.8.8)"
+        );
+        // When live `running_service_release` IS newer than per-user tray, handoff fires even with live_ntfs=true!
+        assert!(matches!(
+            decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+                current_image_path: per_user,
+                current_image_is_live_ntfs_path: true,
+                canonical_exe_path: prog_exe,
+                canonical_exe_exists: true,
+                running_version: "0.8.7",
+                running_build: Some("58"),
+                update_status: None,
+                running_service_release: Some(("0.8.8", Some("60"))),
+                handoff_guard_env: None,
+            }),
+            TraySelfHandoffDecision::Handoff {
+                reason: TrayHandoffReason::NewerInstalledVersion,
+                ..
+            }
+        ));
+
+        // 3. Anti-loop guard: if the spawned process somehow STILL runs the same `(version, build)`
+        //    targeting the same exe, guard MUST return `KeepCurrent` (max 1 handoff attempt)!
+        assert_eq!(
+            decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+                current_image_path: prog_exe,
+                current_image_is_live_ntfs_path: false,
+                canonical_exe_path: prog_exe,
+                canonical_exe_exists: true,
+                running_version: "0.8.7",
+                running_build: Some("58"),
+                update_status: Some(&succeeded_newer_build),
+                running_service_release: Some(("0.8.8", Some("60"))),
+                handoff_guard_env: Some(&guard_v1),
+            }),
+            TraySelfHandoffDecision::KeepCurrent
+        );
+
+        // 4. Consecutive upgrade (`v1 -> v2 -> v3`): once the spawned tray actually advanced to
+        //    build 59 (`v2`), the inherited `v1` guard MUST NOT block a subsequent handoff to `v3`!
+        let succeeded_v3 = UpdateStatusRecord {
+            phase: UpdateStatusPhase::Succeeded,
+            current_version: "0.8.8".into(),
+            current_build: "60".into(),
+            ..succeeded_newer_build.clone()
+        };
+        assert!(matches!(
+            decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+                current_image_path: prog_exe,
+                current_image_is_live_ntfs_path: false,
+                canonical_exe_path: prog_exe,
+                canonical_exe_exists: true,
+                running_version: "0.8.7",
+                running_build: Some("59"),
+                update_status: Some(&succeeded_v3),
+                running_service_release: Some(("0.8.8", Some("60"))),
+                handoff_guard_env: Some(&guard_v1),
+            }),
+            TraySelfHandoffDecision::Handoff {
+                reason: TrayHandoffReason::NewerInstalledVersion,
+                ..
+            }
+        ));
+
+        // 5. Already running canonical latest binary, `Applying`, `Error`, `RolledBack`, or missing
+        //    canonical binary MUST NOT trigger handoff!
+        for status in [
+            UpdateStatusRecord {
+                phase: UpdateStatusPhase::Succeeded,
+                current_version: "0.8.8".into(),
+                current_build: "60".into(),
+                ..Default::default()
+            },
+            UpdateStatusRecord {
+                phase: UpdateStatusPhase::Error,
+                current_version: "0.8.9".into(),
+                current_build: "61".into(),
+                ..Default::default()
+            },
+            UpdateStatusRecord {
+                phase: UpdateStatusPhase::RolledBack,
+                current_version: "0.8.9".into(),
+                current_build: "61".into(),
+                ..Default::default()
+            },
+            UpdateStatusRecord {
+                phase: UpdateStatusPhase::Applying,
+                current_version: "0.8.8".into(),
+                current_build: "60".into(),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+                    current_image_path: prog_exe,
+                    current_image_is_live_ntfs_path: false,
+                    canonical_exe_path: prog_exe,
+                    canonical_exe_exists: true,
+                    running_version: "0.8.8",
+                    running_build: Some("60"),
+                    update_status: Some(&status),
+                    running_service_release: Some(("0.8.8", Some("60"))),
+                    handoff_guard_env: None,
+                }),
+                TraySelfHandoffDecision::KeepCurrent,
+                "must not hand off for phase {:?}",
+                status.phase
+            );
+        }
+
+        // Mid-swap `Applying` defers even when current image is already `.old`!
+        let applying = UpdateStatusRecord {
+            phase: UpdateStatusPhase::Applying,
+            current_version: "0.8.7".into(),
+            current_build: "58".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+                current_image_path: prog_old,
+                current_image_is_live_ntfs_path: true,
+                canonical_exe_path: prog_exe,
+                canonical_exe_exists: true,
+                running_version: "0.8.7",
+                running_build: Some("58"),
+                update_status: Some(&applying),
+                running_service_release: None,
+                handoff_guard_env: None,
+            }),
+            TraySelfHandoffDecision::KeepCurrent
+        );
+
+        // Missing canonical exe on disk -> KeepCurrent even if running `.old`.
+        assert_eq!(
+            decide_interactive_tray_self_handoff(&TraySelfHandoffInput {
+                current_image_path: prog_old,
+                current_image_is_live_ntfs_path: true,
+                canonical_exe_path: prog_exe,
+                canonical_exe_exists: false,
+                running_version: "0.8.7",
+                running_build: Some("58"),
+                update_status: Some(&succeeded_v3),
+                running_service_release: Some(("0.8.8", Some("60"))),
+                handoff_guard_env: None,
+            }),
+            TraySelfHandoffDecision::KeepCurrent
+        );
+
+        // 6. Active session deferral: MUST defer while Viewer slots, install, or standalone host
+        //    connection is active, and allow immediately once all three are idle!
+        assert!(should_defer_interactive_tray_handoff(1, false, false));
+        assert!(should_defer_interactive_tray_handoff(0, true, false));
+        assert!(should_defer_interactive_tray_handoff(0, false, true));
+        assert!(!should_defer_interactive_tray_handoff(0, false, false));
+
+        // 7. Scoped `update-status.json` lookup: standalone per-user binary MUST ignore leftover
+        //    `%ProgramData%\Vela\update-status.json` when user status is absent!
+        let scope_dir = temp_test_dir("tray-status-scope");
+        let sys_status_path = scope_dir.join("programdata-update-status.json");
+        let usr_status_path = scope_dir.join("appdata-update-status.json");
+        write_update_status_to(&sys_status_path, &stale_status_v88, None).unwrap();
+        assert_eq!(
+            read_update_status_for_tray_target_from(per_user, &sys_status_path, &usr_status_path),
+            None,
+            "standalone per-user target must ignore leftover ProgramData service update-status.json"
+        );
+        assert_eq!(
+            read_update_status_for_tray_target_from(prog_exe, &sys_status_path, &usr_status_path),
+            Some(stale_status_v88.clone()),
+            "Program Files service target reads ProgramData update-status.json"
+        );
+        write_update_status_to(&usr_status_path, &succeeded_newer_build, None).unwrap();
+        assert_eq!(
+            read_update_status_for_tray_target_from(per_user, &sys_status_path, &usr_status_path),
+            Some(succeeded_newer_build),
+            "standalone per-user target reads user update-status.json"
+        );
+        let _ = fs::remove_dir_all(&scope_dir);
     }
 }

@@ -11,6 +11,9 @@ on:
         type: string
         default: ''
 
+permissions:
+  contents: read
+
 concurrency:
   group: soak-${{ github.ref }}
   cancel-in-progress: false

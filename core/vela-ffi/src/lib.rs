@@ -20,7 +20,7 @@ mod updater_ffi;
 
 pub use updater_ffi::*;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -37,6 +37,7 @@ use vela_protocol::{
     AssetFrameHeader, AssetKind, AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader,
     FastInputOp, FastInputPacket, StillFormat, StillFrameHeader, VideoCodec, VideoFrameHeader,
 };
+use vela_rfb::RfbConnectOptions;
 use vela_transport::rtc::VideoTransportMode;
 use vela_transport::{
     ABR_DEFAULT_MAX_FPS, ABR_DEFAULT_MAX_KBPS, AbrAction, ClientPermissionTier,
@@ -44,10 +45,11 @@ use vela_transport::{
     ReceivedMedia, TransportStatsSample, UsbTransportPriority, VelaServer, VelaSession,
     connect_race_with_p2p_and_usb,
 };
+use zeroize::Zeroizing;
 
 pub(crate) use barrier::CallbackBarrier;
 pub(crate) use fast_input::{
-    AudioFreshSender, FastInputSender, HOST_AUDIO_QUEUE_CAPACITY, HOST_VIDEO_QUEUE_CAPACITY,
+    AudioFreshSender, FastInputSender, HOST_AUDIO_QUEUE_DEPTH, HOST_VIDEO_QUEUE_CAPACITY,
     audio_fresh_channel, fast_input_channel,
 };
 pub(crate) use handle_table::HandleTable;
@@ -86,6 +88,12 @@ pub const VELA_CLIENT_EVENT_STILL_FRAME: u32 = 5;
 pub const VELA_CLIENT_EVENT_AUDIO_FRAME: u32 = 6;
 pub const VELA_CLIENT_EVENT_CURSOR_UPDATE: u32 = 7;
 pub const VELA_CLIENT_EVENT_BINARY_ASSET: u32 = 8;
+pub const VELA_CLIENT_EVENT_FILE_RECEIVED: u32 = 9;
+
+pub const VELA_RFB_EVENT_CONNECTED: u32 = 1;
+pub const VELA_RFB_EVENT_FRAME_RGBA: u32 = 2;
+pub const VELA_RFB_EVENT_DISCONNECTED: u32 = 3;
+pub const VELA_RFB_EVENT_ERROR: u32 = 4;
 
 /// Status codes returned by `vela_server_send_video_ex` so hosts distinguish transient
 /// queue backpressure from disconnect without copying payloads into a full queue.
@@ -101,6 +109,16 @@ pub type VelaHostEventCallback = Option<VelaHostEventCallbackFn>;
 pub type VelaClientEventCallbackFn =
     extern "C" fn(userdata: *mut c_void, event_kind: u32, data: *const u8, len: usize);
 pub type VelaClientEventCallback = Option<VelaClientEventCallbackFn>;
+
+pub type VelaRfbEventCallbackFn = extern "C" fn(
+    user_ctx: *mut c_void,
+    event_kind: u32,
+    width: u16,
+    height: u16,
+    data: *const u8,
+    data_len: usize,
+);
+pub type VelaRfbEventCallback = Option<VelaRfbEventCallbackFn>;
 
 /// Zero-concat split-slice video callback passing decoded `VideoFrameHeader` fields by value
 /// alongside a direct borrowed slice into the incoming Annex-B payload bytes.
@@ -230,7 +248,7 @@ struct CallbackCtx {
 }
 
 impl CallbackCtx {
-    fn emit(&self, kind: u32, bytes: &[u8]) {
+    fn emit(&self, kind: u32, bytes: &[u8]) -> bool {
         self.barrier.run(|| {
             (self.cb)(
                 self.userdata as *mut c_void,
@@ -238,7 +256,193 @@ impl CallbackCtx {
                 bytes.as_ptr(),
                 bytes.len(),
             );
-        });
+        })
+    }
+}
+
+type AuthorizedUpload = (u64, Option<vela_transport::tls::FileUploadPermit>);
+
+pub(crate) fn clear_failed_upload<T>(msg: &ControlMessage, pending: &Mutex<HashMap<u64, T>>) {
+    if let ControlMessage::FileProgress {
+        transfer_id, error, ..
+    } = msg
+        && !error.is_empty()
+    {
+        pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(transfer_id);
+    }
+}
+
+/// Pure-Rust host Opus encoder (`rusty-opus`, `RestrictedLowDelay`, `128 kbps`) buffering
+/// arbitrary-length interleaved float32 capture callbacks (e.g., macOS `ScreenCaptureKit`) into
+/// exact 10ms frames (for `ext_v3` `0x19` redundant datagram peers) or 20ms frames (for legacy
+/// `0x03` stream peers).
+const HOST_OPUS_BITRATE_BPS: i32 = 128_000;
+
+struct HostOpusPcmEncoder {
+    encoder: Option<rusty_opus::OpusEncoder>,
+    sample_rate: u32,
+    channels: u8,
+    pcm_fifo: VecDeque<f32>,
+    frame_scratch: Vec<f32>,
+    out_scratch: Vec<u8>,
+    next_seq: u32,
+}
+
+impl Default for HostOpusPcmEncoder {
+    fn default() -> Self {
+        Self {
+            encoder: None,
+            sample_rate: 0,
+            channels: 0,
+            pcm_fifo: VecDeque::with_capacity(4_096),
+            frame_scratch: Vec::with_capacity(2_048),
+            out_scratch: vec![0u8; 1_024],
+            next_seq: 1,
+        }
+    }
+}
+
+impl HostOpusPcmEncoder {
+    fn ensure_encoder(&mut self, sample_rate: u32, channels: u8) -> bool {
+        if !matches!(sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000)
+            || !(1..=2).contains(&channels)
+        {
+            return false;
+        }
+        if self.encoder.is_some() && self.sample_rate == sample_rate && self.channels == channels {
+            return true;
+        }
+        let Ok(mut enc) = rusty_opus::OpusEncoder::new(
+            sample_rate as i32,
+            usize::from(channels),
+            rusty_opus::Application::RestrictedLowDelay,
+        ) else {
+            return false;
+        };
+        enc.bitrate_bps = HOST_OPUS_BITRATE_BPS;
+        enc.complexity = 5;
+        enc.use_cbr = false;
+        enc.use_dtx = true;
+        enc.lsb_depth = 16;
+        enc.max_bandwidth = rusty_opus::Bandwidth::Fullband;
+        self.encoder = Some(enc);
+        self.sample_rate = sample_rate;
+        self.channels = channels;
+        self.pcm_fifo.clear();
+        true
+    }
+
+    fn submit_pcm_f32(
+        &mut self,
+        pts_us: u64,
+        sample_rate: u32,
+        channels: u8,
+        pcm_f32: &[f32],
+        frame_10ms: bool,
+        audio_tx: &AudioFreshSender,
+    ) -> bool {
+        if pcm_f32.is_empty() || !self.ensure_encoder(sample_rate, channels) {
+            return false;
+        }
+        let ch = usize::from(channels);
+        let frame_samples_per_ch = if frame_10ms {
+            (sample_rate as usize) / 100
+        } else {
+            (sample_rate as usize) / 50
+        };
+        let packet_samples = frame_samples_per_ch * ch;
+        if packet_samples == 0 {
+            return false;
+        }
+        let frame_duration_us = if frame_10ms { 10_000u64 } else { 20_000u64 };
+
+        // Cap buffered backlog strictly to 3 packets so capture stalls never build unbounded FIFO lag.
+        let prior_frames = self.pcm_fifo.len() / ch;
+        let max_fifo_samples = packet_samples * HOST_AUDIO_QUEUE_DEPTH;
+        for &s in pcm_f32 {
+            let clean = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            self.pcm_fifo.push_back(clean);
+        }
+        let mut dropped_samples = 0usize;
+        while self.pcm_fifo.len() > max_fifo_samples {
+            let drop_n = (self.pcm_fifo.len() - max_fifo_samples) / ch * ch;
+            let drop_n = drop_n.max(ch);
+            for _ in 0..drop_n {
+                self.pcm_fifo.pop_front();
+            }
+            dropped_samples = dropped_samples.saturating_add(drop_n);
+        }
+        let dropped_frames = dropped_samples / ch;
+        let base_pts_us = if prior_frames >= dropped_frames {
+            let offset_us = ((prior_frames - dropped_frames) as u64).saturating_mul(1_000_000)
+                / u64::from(sample_rate);
+            pts_us.saturating_sub(offset_us)
+        } else {
+            let offset_us = ((dropped_frames - prior_frames) as u64).saturating_mul(1_000_000)
+                / u64::from(sample_rate);
+            pts_us.saturating_add(offset_us)
+        };
+        // Bound 10ms Opus packets strictly <= 530 B so `20 + curr + prev <= 1080 B` always keeps
+        // 1-packet redundancy intact in `0x19` datagrams; give 20ms `0x03` frames full 1024 B VBR headroom.
+        let out_cap = if frame_10ms {
+            vela_protocol::AudioFrameDatagram::MAX_COMBINED_PAYLOAD_BYTES / 2
+        } else {
+            self.out_scratch.len()
+        };
+
+        let Some(enc) = self.encoder.as_mut() else {
+            return false;
+        };
+        let mut emitted_idx: u64 = 0;
+        let mut ok = true;
+        while self.pcm_fifo.len() >= packet_samples {
+            self.frame_scratch.clear();
+            self.frame_scratch.reserve(packet_samples);
+            for _ in 0..packet_samples {
+                if let Some(s) = self.pcm_fifo.pop_front() {
+                    self.frame_scratch.push(s);
+                }
+            }
+            match enc.encode(
+                &self.frame_scratch,
+                frame_samples_per_ch,
+                &mut self.out_scratch[..out_cap],
+            ) {
+                Ok(n) if n > 0 => {
+                    let seq = self.next_seq;
+                    self.next_seq = self.next_seq.wrapping_add(1).max(1);
+                    let hdr = AudioFrameHeader {
+                        seq,
+                        pts_us: base_pts_us
+                            .saturating_add(emitted_idx.saturating_mul(frame_duration_us)),
+                        sample_rate,
+                        channels,
+                        codec: AudioCodec::Opus,
+                    };
+                    if !audio_tx.push_latest(
+                        hdr,
+                        Bytes::copy_from_slice(&self.out_scratch[..n]),
+                        frame_10ms,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                    emitted_idx += 1;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ok
     }
 }
 
@@ -247,11 +451,12 @@ struct ActiveSessionSlot {
     session: Arc<VelaSession>,
     control_tx: mpsc::Sender<ControlMessage>,
     audio_tx: AudioFreshSender,
+    opus_encoder: Arc<Mutex<HostOpusPcmEncoder>>,
     video_tx: mpsc::Sender<(VideoFrameHeader, Bytes)>,
     still_tx: mpsc::Sender<(StillFrameHeader, Bytes)>,
     cursor_tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>,
     asset_tx: mpsc::Sender<(AssetFrameHeader, Bytes)>,
-    authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>>,
+    authorized_file_transfers: Arc<Mutex<HashMap<u64, AuthorizedUpload>>>,
     direct_endpoints_pushed: Arc<AtomicBool>,
     peer_permission_tier: Arc<AtomicU8>,
 }
@@ -331,7 +536,7 @@ fn parse_direct_endpoints_json(raw: &[u8], fallback_port: u16) -> Option<Control
     })
 }
 
-fn parse_control_json(raw: &[u8]) -> Option<ControlMessage> {
+pub(crate) fn parse_control_json(raw: &[u8]) -> Option<ControlMessage> {
     if let Ok(msg) = serde_json::from_slice::<ControlMessage>(raw) {
         return Some(msg);
     }
@@ -340,6 +545,40 @@ fn parse_control_json(raw: &[u8]) -> Option<ControlMessage> {
         return parse_direct_endpoints_json(raw, 0);
     }
     None
+}
+
+/// Produces a diagnostic summary for rejected control JSON without ever logging `secret`
+/// (e.g., `UnlockSessionRequest`) or `pairing_token` values.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) fn summarize_invalid_control_json_for_log(raw: &[u8]) -> String {
+    let raw_lower = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    let sensitive = raw_lower.contains("unlocksessionrequest")
+        || raw_lower.contains("\"secret\"")
+        || raw_lower.contains("pairing_token");
+
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) {
+        if let Some(obj) = val.as_object() {
+            let keys: Vec<&str> = obj.keys().map(String::as_str).take(4).collect();
+            if sensitive || keys.contains(&"UnlockSessionRequest") {
+                return format!("keys={keys:?} len={} (payload redacted)", raw.len());
+            }
+            let err = serde_json::from_slice::<ControlMessage>(raw)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown schema error".into());
+            return format!("keys={keys:?} len={} err={err}", raw.len());
+        }
+        return format!("non-object json len={}", raw.len());
+    }
+
+    if sensitive {
+        return format!("malformed json len={} (payload redacted)", raw.len());
+    }
+    let err = serde_json::from_slice::<ControlMessage>(raw)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "invalid json".into());
+    format!("malformed json len={} err={err}", raw.len())
 }
 
 fn push_initial_direct_endpoints(
@@ -493,6 +732,51 @@ async fn run_video_pump(
 /// `"usb:wired"` or server-side loopback `127.0.0.1:<port>` / `[::1]:<port>`).
 fn is_usb_or_loopback_remote(remote: &str) -> bool {
     remote.starts_with("usb:") || remote.starts_with("127.0.0.1:") || remote.starts_with("[::1]:")
+}
+
+async fn wait_for_download_dir(
+    notify: &Notify,
+    mut current: impl FnMut() -> Option<PathBuf>,
+) -> PathBuf {
+    loop {
+        // notify_waiters() retains no permit for a future created after publication.
+        let changed = notify.notified();
+        if let Some(dir) = current() {
+            return dir;
+        }
+        changed.await;
+    }
+}
+
+async fn receive_files(
+    session: Arc<VelaSession>,
+    directory: Arc<Mutex<Option<PathBuf>>>,
+    changed: Arc<Notify>,
+    callback: CallbackCtx,
+    event_kind: u32,
+) {
+    while !session.is_closed() {
+        let dir = wait_for_download_dir(&changed, || {
+            directory.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        })
+        .await;
+        let Ok((transfer_id, path, size_bytes, sha256_hex)) =
+            session.accept_file_stream(&dir).await
+        else {
+            continue;
+        };
+        let payload = serde_json::json!({
+            "transfer_id": transfer_id,
+            "path": path.to_string_lossy(),
+            "size_bytes": size_bytes,
+            "sha256_hex": sha256_hex,
+        });
+        // A disconnect may have closed the callback barrier during the final ACK.
+        // Until the native app receives the path, cleanup still belongs to us.
+        if !serde_json::to_vec(&payload).is_ok_and(|json| callback.emit(event_kind, &json)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 struct VelaServerInner {
@@ -665,7 +949,8 @@ pub unsafe extern "C" fn vela_server_start_ex(
 
                     // Bounded ordered FIFO per-session sender pumps (zero per-message `rt.spawn`).
                     let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(256);
-                    let (audio_tx, mut audio_rx) = audio_fresh_channel(HOST_AUDIO_QUEUE_CAPACITY);
+                    let (audio_tx, mut audio_rx) = audio_fresh_channel(HOST_AUDIO_QUEUE_DEPTH);
+                    let opus_encoder = Arc::new(Mutex::new(HostOpusPcmEncoder::default()));
                     let (video_tx, video_rx) =
                         mpsc::channel::<(VideoFrameHeader, Bytes)>(HOST_VIDEO_QUEUE_CAPACITY);
                     let (still_tx, mut still_rx) = mpsc::channel::<(StillFrameHeader, Bytes)>(4);
@@ -675,13 +960,14 @@ pub unsafe extern "C" fn vela_server_start_ex(
 
                     // Fail-closed file transfer authorizer: every incoming `0x04` file stream MUST
                     // be explicitly authorized via `vela_server_authorize_file_transfer` first.
-                    let authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>> =
+                    let authorized_file_transfers: Arc<Mutex<HashMap<u64, AuthorizedUpload>>> =
                         Arc::new(Mutex::new(HashMap::new()));
                     let file_auth_map = authorized_file_transfers.clone();
                     session.set_file_transfer_authorizer(move |xfer_id, size_bytes| {
                         let mut allowed = file_auth_map.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(&max_bytes) = allowed.get(&xfer_id)
-                            && size_bytes <= max_bytes
+                        if let Some((max_bytes, permit)) = allowed.get(&xfer_id)
+                            && size_bytes <= *max_bytes
+                            && permit.as_ref().is_none_or(|p| p.is_valid())
                         {
                             allowed.remove(&xfer_id);
                             true
@@ -708,17 +994,19 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     {
                         let mut guard = sess_slot.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(prev) = guard.take() {
+                            prev.audio_tx.close_sender();
                             prev.session.close();
                         }
                         *guard = Some(ActiveSessionSlot {
                             session: session.clone(),
                             control_tx,
-                            audio_tx,
+                            audio_tx: audio_tx.clone(),
+                            opus_encoder,
                             video_tx,
                             still_tx,
                             cursor_tx,
                             asset_tx,
-                            authorized_file_transfers,
+                            authorized_file_transfers: authorized_file_transfers.clone(),
                             direct_endpoints_pushed: direct_endpoints_pushed.clone(),
                             peer_permission_tier: peer_permission_tier.clone(),
                         });
@@ -737,11 +1025,14 @@ pub unsafe extern "C" fn vela_server_start_ex(
                         }
                     });
 
-                    // Strictly ordered FIFO audio sender pump
+                    // Depth-3 drop-oldest audio sender pump (upgrades to 0x19 datagram on ext_v3/v5)
                     let audio_sess = session.clone();
                     let audio_handle = tokio::spawn(async move {
-                        while let Some((hdr, data)) = audio_rx.recv().await {
-                            if audio_sess.send_audio_frame(hdr, data).await.is_err()
+                        while let Some((hdr, data, frame_10ms)) = audio_rx.recv().await {
+                            if audio_sess
+                                .send_audio_frame_with_cadence(hdr, data, frame_10ms)
+                                .await
+                                .is_err()
                                 && audio_sess.is_closed()
                             {
                                 break;
@@ -976,39 +1267,13 @@ pub unsafe extern "C" fn vela_server_start_ex(
                         }
                     });
 
-                    // Background incoming file transfer loop (activates once download_dir is set)
-                    let file_sess = session.clone();
-                    let file_cb = cb.clone();
-                    let file_handle = tokio::spawn(async move {
-                        loop {
-                            let maybe_dir = dl_dir_slot
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
-                            let Some(dir) = maybe_dir else {
-                                dl_notify.notified().await;
-                                continue;
-                            };
-                            match file_sess.accept_file_stream(&dir).await {
-                                Ok((transfer_id, path, size_bytes, sha256_hex)) => {
-                                    let payload = serde_json::json!({
-                                        "transfer_id": transfer_id,
-                                        "path": path.to_string_lossy(),
-                                        "size_bytes": size_bytes,
-                                        "sha256_hex": sha256_hex,
-                                    });
-                                    if let Ok(json) = serde_json::to_vec(&payload) {
-                                        file_cb.emit(VELA_EVENT_FILE_RECEIVED, &json);
-                                    }
-                                }
-                                Err(_) => {
-                                    if file_sess.is_closed() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    });
+                    let file_handle = tokio::spawn(receive_files(
+                        session.clone(),
+                        dl_dir_slot,
+                        dl_notify,
+                        cb.clone(),
+                        VELA_EVENT_FILE_RECEIVED,
+                    ));
 
                     // Backward-compatible 0x09 RtcCapabilities uni-stream receive & reply loop
                     let rtc_caps_sess = session.clone();
@@ -1053,6 +1318,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                                 cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
                             }
                             Ok(msg) => {
+                                clear_failed_upload(&msg, &authorized_file_transfers);
                                 if let ControlMessage::RtcMediaCapabilities {
                                     version,
                                     max_datagram_bytes,
@@ -1471,17 +1737,24 @@ pub unsafe extern "C" fn vela_server_authorize_file_transfer(
         let Some(h) = lookup_server_handle(handle) else {
             return false;
         };
-        let Some(auth_map) = h
-            .active_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|s| s.authorized_file_transfers.clone())
-        else {
+        let active = h.active_session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = active.as_ref() else {
             return false;
         };
-        let mut allowed = auth_map.lock().unwrap_or_else(|e| e.into_inner());
-        allowed.insert(transfer_id, max_size_bytes);
+        let permit = if let Some(peer) = slot.session.peer_auth_id() {
+            let Some(permit) = h.server.auth().file_upload_permit(peer) else {
+                return false;
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let mut allowed = slot
+            .authorized_file_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        allowed.retain(|_, (_, grant)| grant.as_ref().is_none_or(|p| p.is_valid()));
+        allowed.insert(transfer_id, (max_size_bytes, permit));
         true
     })
 }
@@ -1597,7 +1870,7 @@ pub unsafe extern "C" fn vela_server_send_file(
                     transfer_id,
                     bytes_done: sent_bytes,
                     total_bytes: sent_bytes,
-                    done: true,
+                    done: false, // 0x01 confirms staging. Only the receiver can confirm final save.
                     error: String::new(),
                 },
                 Err(e) => ControlMessage::FileProgress {
@@ -1911,6 +2184,65 @@ pub unsafe extern "C" fn vela_server_send_audio_frame(
     })
 }
 
+/// Submits interleaved float32 PCM audio (`num_frames * channels` floats) from the host capture
+/// callback for pure-Rust `rusty-opus` (`RestrictedLowDelay`, `128 kbps`) encoding and delivery:
+/// - `ext_v3+` peers (`peer_ext_version >= 3 && max_datagram >= 1080`): 10ms frames over `0x19`
+///   redundant audio datagrams.
+/// - Legacy peers (`v0.8.6` `version = 2` or older): 20ms frames over `0x03` uni-streams.
+///
+/// # Safety
+/// `handle` must be null or a live server handle; `pcm_f32` must be readable for
+/// `num_frames * channels` `f32` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_submit_audio_pcm_f32(
+    handle: *const VelaServerHandle,
+    pts_us: u64,
+    sample_rate: u32,
+    channels: u8,
+    pcm_f32: *const f32,
+    num_frames: usize,
+) -> bool {
+    ffi_guard(false, || {
+        if pcm_f32.is_null()
+            || num_frames == 0
+            || !(1..=2).contains(&channels)
+            || !matches!(sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000)
+        {
+            return false;
+        }
+        let Some(total_samples) = num_frames.checked_mul(usize::from(channels)) else {
+            return false;
+        };
+        // Sanity cap: <= 200ms per callback submission.
+        let max_samples = ((sample_rate as usize) / 5).saturating_mul(usize::from(channels));
+        if total_samples > max_samples {
+            return false;
+        }
+        let Some(h) = lookup_server_handle(handle) else {
+            return false;
+        };
+        let Some((session, audio_tx, opus_encoder)) = h
+            .active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| {
+                (
+                    s.session.clone(),
+                    s.audio_tx.clone(),
+                    s.opus_encoder.clone(),
+                )
+            })
+        else {
+            return false;
+        };
+        let pcm = unsafe { slice::from_raw_parts(pcm_f32, total_samples) };
+        let frame_10ms = session.can_send_audio_datagram();
+        let mut enc = opus_encoder.lock().unwrap_or_else(|e| e.into_inner());
+        enc.submit_pcm_f32(pts_us, sample_rate, channels, pcm, frame_10ms, &audio_tx)
+    })
+}
+
 /// Enqueues a client-rendered cursor update (position/visibility + optional PNG bitmap).
 /// `png_bytes` may be null when `png_len == 0`.
 ///
@@ -2219,10 +2551,14 @@ pub unsafe extern "C" fn vela_domain_sanitize_filename(
 struct VelaClientInner {
     rt: SafeRuntime,
     session: Arc<VelaSession>,
+    cb: CallbackCtx,
     control_tx: mpsc::Sender<ControlMessage>,
     fast_input_tx: FastInputSender,
     client_audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
     asset_tx: mpsc::Sender<(AssetFrameHeader, Bytes)>,
+    download_dir: Arc<Mutex<Option<PathBuf>>>,
+    download_dir_notify: Arc<Notify>,
+    authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>>,
     barrier: Arc<CallbackBarrier>,
     video_split_cb: Arc<Mutex<Option<(VelaClientVideoSplitCallbackFn, usize)>>>,
 }
@@ -2337,6 +2673,29 @@ pub unsafe extern "C" fn vela_client_connect(
         };
 
         let session = Arc::new(session);
+
+        // Fail-closed file transfer authorizer: every incoming `0x04` file stream MUST
+        // be explicitly authorized via `vela_client_authorize_file_transfer` first.
+        let authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let file_auth_map = authorized_file_transfers.clone();
+        session.set_file_transfer_authorizer(move |xfer_id, size_bytes| {
+            if size_bytes > MAX_INCOMING_FILE_BYTES {
+                return false;
+            }
+            let mut allowed = file_auth_map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&max_bytes) = allowed.get(&xfer_id)
+                && size_bytes <= max_bytes
+            {
+                allowed.remove(&xfer_id);
+                true
+            } else {
+                false
+            }
+        });
+        let download_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let download_dir_notify = Arc::new(Notify::new());
+
         let connected_json = serde_json::json!({
             "remote": remote_label,
             "fingerprint": host_fp,
@@ -2487,7 +2846,16 @@ pub unsafe extern "C" fn vela_client_connect(
             }
         });
 
+        let file_handle = rt.spawn(receive_files(
+            session.clone(),
+            download_dir.clone(),
+            download_dir_notify.clone(),
+            cb_ctx.clone(),
+            VELA_CLIENT_EVENT_FILE_RECEIVED,
+        ));
+
         // Control receive loop (drives session disconnect cleanup)
+        let ctrl_files = authorized_file_transfers.clone();
         let ctrl_recv_sess = session.clone();
         let ctrl_cb = cb_ctx.clone();
         rt.spawn(async move {
@@ -2501,6 +2869,7 @@ pub unsafe extern "C" fn vela_client_connect(
                         break "peer disconnected".to_string();
                     }
                     Ok(msg) => {
+                        clear_failed_upload(&msg, &ctrl_files);
                         match &msg {
                             ControlMessage::HelloAck { .. } if !sent_rtc_caps => {
                                 // Advertise vela-rtc over UniStreamKind::RtcCapabilities (0x09),
@@ -2546,16 +2915,21 @@ pub unsafe extern "C" fn vela_client_connect(
             media_handle.abort();
             cursor_handle.abort();
             asset_recv_handle.abort();
+            file_handle.abort();
             ctrl_cb.emit(VELA_CLIENT_EVENT_DISCONNECTED, reason.as_bytes());
         });
 
         register_client_c_handle(Arc::new(VelaClientInner {
             rt: SafeRuntime::new(rt),
             session,
+            cb: cb_ctx,
             control_tx,
             fast_input_tx,
             client_audio_tx,
             asset_tx,
+            download_dir,
+            download_dir_notify,
+            authorized_file_transfers,
             barrier,
             video_split_cb,
         }))
@@ -2803,6 +3177,437 @@ pub unsafe extern "C" fn vela_client_rebind_network(handle: *const VelaClientHan
         });
         true
     })
+}
+
+/// Sets the destination directory for incoming peer file transfers on this client handle.
+/// When set, authorized incoming file streams (bounded to 512 MiB) emit `VELA_CLIENT_EVENT_FILE_RECEIVED`.
+///
+/// # Safety
+/// `handle` must be null or a live client handle; `dir_path` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_client_set_file_download_dir(
+    handle: *const VelaClientHandle,
+    dir_path: *const c_char,
+) -> bool {
+    ffi_guard(false, || {
+        if dir_path.is_null() {
+            return false;
+        }
+        let Ok(path_str) = (unsafe { CStr::from_ptr(dir_path) }).to_str() else {
+            return false;
+        };
+        if path_str.is_empty() {
+            return false;
+        }
+        let Some(h) = lookup_client_c_handle(handle) else {
+            return false;
+        };
+        *h.download_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(path_str));
+        h.download_dir_notify.notify_waiters();
+        true
+    })
+}
+
+/// Authorizes an incoming file transfer (`transfer_id`, bounded to `max_size_bytes <= 512 MiB`)
+/// on this client session before `accept_file_stream` creates any temp file on disk.
+///
+/// # Safety
+/// `handle` must be null or a live client handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_client_authorize_file_transfer(
+    handle: *const VelaClientHandle,
+    transfer_id: u64,
+    max_size_bytes: u64,
+) -> bool {
+    ffi_guard(false, || {
+        if max_size_bytes == 0 || max_size_bytes > MAX_INCOMING_FILE_BYTES {
+            return false;
+        }
+        let Some(h) = lookup_client_c_handle(handle) else {
+            return false;
+        };
+        let mut allowed = h
+            .authorized_file_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        allowed.insert(transfer_id, max_size_bytes);
+        true
+    })
+}
+
+/// Streams a local file to the connected host over a secondary bidi QUIC stream (`0x04`),
+/// sending `ControlMessage::FileProgress` through 100% (done=false) or failure
+/// both to the peer and locally via `VELA_CLIENT_EVENT_CONTROL_JSON`.
+///
+/// # Safety
+/// `handle` must be null or a live client handle; `file_path` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_client_send_file(
+    handle: *const VelaClientHandle,
+    transfer_id: u64,
+    file_path: *const c_char,
+) -> bool {
+    ffi_guard(false, || {
+        if file_path.is_null() {
+            return false;
+        }
+        let Ok(path_str) = (unsafe { CStr::from_ptr(file_path) }).to_str() else {
+            return false;
+        };
+        if path_str.is_empty() {
+            return false;
+        }
+        let path = PathBuf::from(path_str);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let total_bytes = meta.len();
+        if total_bytes == 0 || total_bytes > MAX_INCOMING_FILE_BYTES {
+            return false;
+        }
+
+        let Some(h) = lookup_client_c_handle(handle) else {
+            return false;
+        };
+        let Some(rt_handle) = h.rt.handle() else {
+            return false;
+        };
+        let sess = h.session.clone();
+        let control_tx = h.control_tx.clone();
+        let local_cb = h.cb.clone();
+
+        rt_handle.spawn(async move {
+            let start_msg = ControlMessage::FileProgress {
+                transfer_id,
+                bytes_done: 0,
+                total_bytes,
+                done: false,
+                error: String::new(),
+            };
+            let _ = control_tx.send(start_msg.clone()).await;
+            if let Ok(json) = serde_json::to_vec(&start_msg) {
+                local_cb.emit(VELA_CLIENT_EVENT_CONTROL_JSON, &json);
+            }
+
+            let progress_tx = control_tx.clone();
+            let progress_cb = local_cb.clone();
+            let done_msg = match sess
+                .send_file_stream_with_progress(transfer_id, &path, move |bytes_done, total| {
+                    let progress_msg = ControlMessage::FileProgress {
+                        transfer_id,
+                        bytes_done,
+                        total_bytes: total,
+                        done: false,
+                        error: String::new(),
+                    };
+                    let _ = progress_tx.try_send(progress_msg.clone());
+                    if let Ok(json) = serde_json::to_vec(&progress_msg) {
+                        progress_cb.emit(VELA_CLIENT_EVENT_CONTROL_JSON, &json);
+                    }
+                })
+                .await
+            {
+                Ok((sent_bytes, _sha)) => ControlMessage::FileProgress {
+                    transfer_id,
+                    bytes_done: sent_bytes,
+                    total_bytes: sent_bytes,
+                    done: false, // 0x01 confirms staging. Only the receiver can confirm final save.
+                    error: String::new(),
+                },
+                Err(e) => ControlMessage::FileProgress {
+                    transfer_id,
+                    bytes_done: 0,
+                    total_bytes,
+                    done: true,
+                    error: e.to_string(),
+                },
+            };
+            let _ = control_tx.send(done_msg.clone()).await;
+            if let Ok(json) = serde_json::to_vec(&done_msg) {
+                local_cb.emit(VELA_CLIENT_EVENT_CONTROL_JSON, &json);
+            }
+        });
+        true
+    })
+}
+
+// ============================================================================
+// Cross-Platform `vela-rfb` Apple Screen Sharing (RFB 3.8/3.889) C-ABI
+// ============================================================================
+
+#[derive(Clone)]
+struct RfbCallbackCtx {
+    cb: VelaRfbEventCallbackFn,
+    user_ctx: usize,
+    barrier: Arc<CallbackBarrier>,
+}
+
+impl RfbCallbackCtx {
+    fn emit(&self, kind: u32, width: u16, height: u16, bytes: &[u8]) {
+        self.barrier.run(|| {
+            let ptr = if bytes.is_empty() {
+                std::ptr::null()
+            } else {
+                bytes.as_ptr()
+            };
+            (self.cb)(
+                self.user_ctx as *mut c_void,
+                kind,
+                width,
+                height,
+                ptr,
+                bytes.len(),
+            );
+        });
+    }
+}
+
+struct VelaRfbInner {
+    rt: SafeRuntime,
+    client: vela_rfb::RfbClientHandle,
+    barrier: Arc<CallbackBarrier>,
+}
+
+static RFB_C_HANDLES: LazyLock<HandleTable<VelaRfbInner>> = LazyLock::new(HandleTable::new);
+
+fn register_rfb_c_handle(inner: Arc<VelaRfbInner>) -> u64 {
+    RFB_C_HANDLES.insert(inner) as u64
+}
+
+fn lookup_rfb_c_handle(handle: u64) -> Option<Arc<VelaRfbInner>> {
+    usize::try_from(handle)
+        .ok()
+        .and_then(|id| RFB_C_HANDLES.get(id))
+}
+
+fn remove_rfb_c_handle(handle: u64) -> Option<Arc<VelaRfbInner>> {
+    usize::try_from(handle)
+        .ok()
+        .and_then(|id| RFB_C_HANDLES.remove(id))
+}
+
+fn read_c_utf8_allow_empty(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return Some(String::new());
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .ok()
+        .map(str::to_string)
+}
+
+/// Connects to comma-separated `host:port` RFB endpoints (e.g. `"127.0.0.1:5900"`) via
+/// `vela-rfb` with `RfbConnectOptions::default()` (never `allow_insecure_none_auth`).
+/// Returns a non-zero handle ID on success, or `0` on invalid args or connect/auth failure.
+///
+/// # Safety
+/// Non-null string arguments must be valid NUL-terminated UTF-8 C strings.
+/// `user_ctx` must remain valid until `vela_rfb_disconnect` returns (or until `vela_rfb_connect`
+/// returns `0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_connect(
+    endpoints_csv: *const c_char,
+    username: *const c_char,
+    password: *const c_char,
+    cb: VelaRfbEventCallback,
+    user_ctx: *mut c_void,
+) -> u64 {
+    ffi_guard(0, || {
+        let Some(cb_fn) = cb else {
+            return 0;
+        };
+        let mut candidates = Vec::new();
+        if let Some(csv) = parse_optional_cstr(endpoints_csv) {
+            for part in csv.split(',') {
+                let trimmed = part.trim();
+                if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+                    candidates.push(addr);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        let Some(user_str) = read_c_utf8_allow_empty(username) else {
+            return 0;
+        };
+        let Some(pass_raw) = read_c_utf8_allow_empty(password) else {
+            return 0;
+        };
+        let mut pass_zeroizing = Zeroizing::new(pass_raw);
+
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("vela-rfb-ffi")
+            .build()
+        else {
+            return 0;
+        };
+
+        let barrier = Arc::new(CallbackBarrier::new());
+        let cb_ctx = RfbCallbackCtx {
+            cb: cb_fn,
+            user_ctx: user_ctx as usize,
+            barrier: barrier.clone(),
+        };
+        let ev_cb = cb_ctx.clone();
+        let pass_for_connect = std::mem::take(&mut *pass_zeroizing);
+
+        let res = rt.block_on(async move {
+            vela_rfb::connect_and_run_with_options(
+                candidates,
+                user_str,
+                pass_for_connect,
+                false,
+                Duration::from_secs(10),
+                RfbConnectOptions::default(),
+                move |ev| match ev {
+                    vela_rfb::RfbEvent::Connected {
+                        width,
+                        height,
+                        server_name,
+                    } => ev_cb.emit(
+                        VELA_RFB_EVENT_CONNECTED,
+                        width,
+                        height,
+                        server_name.as_bytes(),
+                    ),
+                    vela_rfb::RfbEvent::Frame {
+                        width,
+                        height,
+                        rgba,
+                    } => ev_cb.emit(VELA_RFB_EVENT_FRAME_RGBA, width, height, &rgba),
+                    vela_rfb::RfbEvent::Disconnected(reason) => {
+                        ev_cb.emit(VELA_RFB_EVENT_DISCONNECTED, 0, 0, reason.as_bytes())
+                    }
+                    vela_rfb::RfbEvent::Error(msg) => {
+                        ev_cb.emit(VELA_RFB_EVENT_ERROR, 0, 0, msg.as_bytes())
+                    }
+                },
+            )
+            .await
+        });
+
+        match res {
+            Ok(client) => register_rfb_c_handle(Arc::new(VelaRfbInner {
+                rt: SafeRuntime::new(rt),
+                client,
+                barrier,
+            })),
+            Err(e) => {
+                let err_msg = e.to_string();
+                cb_ctx.emit(VELA_RFB_EVENT_ERROR, 0, 0, err_msg.as_bytes());
+                barrier.mark_stopped();
+                barrier.drain();
+                SafeRuntime::new(rt).shutdown();
+                0
+            }
+        }
+    })
+}
+
+/// Queues lock-screen wake + password typing over an active RFB handle.
+///
+/// # Safety
+/// `password` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_type_unlock_password(
+    handle: u64,
+    password: *const c_char,
+) -> bool {
+    ffi_guard(false, || {
+        if password.is_null() {
+            return false;
+        }
+        let Some(h) = lookup_rfb_c_handle(handle) else {
+            return false;
+        };
+        let Ok(s) = unsafe { CStr::from_ptr(password) }.to_str() else {
+            return false;
+        };
+        if s.is_empty() {
+            return false;
+        }
+        let mut pass = Zeroizing::new(s.to_string());
+        h.client.type_unlock_password(std::mem::take(&mut *pass));
+        true
+    })
+}
+
+/// Sends a normalized pointer event (`x_norm`, `y_norm` in `[0.0, 1.0]`, RFB `button_mask`).
+///
+/// # Safety
+/// `handle` may be `0` or any handle ID returned by `vela_rfb_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_send_pointer(
+    handle: u64,
+    x_norm: f32,
+    y_norm: f32,
+    button_mask: u8,
+) -> bool {
+    ffi_guard(false, || {
+        if !x_norm.is_finite() || !y_norm.is_finite() {
+            return false;
+        }
+        let Some(h) = lookup_rfb_c_handle(handle) else {
+            return false;
+        };
+        h.client.send_pointer(x_norm, y_norm, button_mask);
+        true
+    })
+}
+
+/// Sends an X11 keysym press/release event over an active RFB handle.
+///
+/// # Safety
+/// `handle` may be `0` or any handle ID returned by `vela_rfb_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_send_key(handle: u64, keysym: u32, down: bool) -> bool {
+    ffi_guard(false, || {
+        let Some(h) = lookup_rfb_c_handle(handle) else {
+            return false;
+        };
+        h.client.send_key(keysym, down);
+        true
+    })
+}
+
+/// Pauses or resumes RFB framebuffer rendering while keeping the TCP session alive.
+///
+/// # Safety
+/// `handle` may be `0` or any handle ID returned by `vela_rfb_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_set_paused(handle: u64, paused: bool) -> bool {
+    ffi_guard(false, || {
+        let Some(h) = lookup_rfb_c_handle(handle) else {
+            return false;
+        };
+        h.client.set_paused(paused);
+        true
+    })
+}
+
+/// Disconnects an active RFB handle, suppresses future callbacks, drains in-flight callbacks,
+/// and shuts down the underlying runtime cleanly. Idempotent for `0` or unknown handles.
+///
+/// # Safety
+/// `handle` may be `0` or any handle ID returned by `vela_rfb_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_rfb_disconnect(handle: u64) {
+    ffi_guard((), || {
+        let Some(h) = remove_rfb_c_handle(handle) else {
+            return;
+        };
+        h.barrier.mark_stopped();
+        h.client.close();
+        h.barrier.drain();
+        h.rt.shutdown();
+        drop(h);
+    });
 }
 
 #[cfg(test)]
@@ -3216,6 +4021,7 @@ mod tests {
                 p1,
                 ControlMessage::FileProgress {
                     transfer_id: 202,
+                    bytes_done: 0,
                     done: false,
                     ..
                 }
@@ -3224,9 +4030,10 @@ mod tests {
                 p2,
                 ControlMessage::FileProgress {
                     transfer_id: 202,
-                    done: true,
+                    bytes_done,
+                    done: false,
                     ..
-                }
+                } if bytes_done == srv_payload.len() as u64
             ));
 
             client.close();
@@ -3772,10 +4579,10 @@ mod tests {
                 assert_eq!(msg, ControlMessage::Ping { ts_us: expected });
             }
 
-            // Fire HOST_AUDIO_QUEUE_CAPACITY (8) audio frames rapidly; bounded FIFO pump opens
-            // QUIC streams in strict call order without exceeding the 8-frame freshness cap.
+            // Fire HOST_AUDIO_QUEUE_DEPTH (3) audio frames rapidly; bounded FIFO pump opens
+            // QUIC streams in strict call order without exceeding the depth-3 freshness cap.
             let audio_payload = b"OPUS20MS";
-            let count = HOST_AUDIO_QUEUE_CAPACITY as u32;
+            let count = HOST_AUDIO_QUEUE_DEPTH as u32;
             for seq in 1..=count {
                 assert!(unsafe {
                     vela_server_send_audio_frame(
@@ -5142,8 +5949,34 @@ mod tests {
             );
             assert_eq!(max_fps, 60);
 
-            // Also verify ABR ticks actually ramp above 25 Mbps all the way to 45 Mbps @ 60 fps.
-            for _ in 0..150 {
+            // Exercise actual loopback video traffic: idle timer ticks cannot establish bandwidth.
+            let payload = vec![0x42; 16 * 1024];
+            for fid in 0..150 {
+                assert!(unsafe {
+                    vela_server_send_video(
+                        handle,
+                        1,
+                        fid,
+                        u64::from(fid) * 50_000,
+                        1280,
+                        720,
+                        VideoCodec::Hevc as u8,
+                        if fid == 0 {
+                            vela_protocol::VIDEO_FLAG_KEYFRAME
+                        } else {
+                            0
+                        },
+                        payload.as_ptr(),
+                        payload.len(),
+                    )
+                });
+                let media = tokio::time::timeout(Duration::from_secs(1), client.recv_media())
+                    .await
+                    .expect("video receive deadline")
+                    .expect("loopback video");
+                assert!(
+                    matches!(media, ReceivedMedia::Video { header, .. } if header.frame_id == fid)
+                );
                 let hit_45m = state
                     .abr_updates
                     .lock()
@@ -5175,7 +6008,7 @@ mod tests {
             assert_eq!(recv_bytes, large_len as u64);
 
             let mut intermediate_bytes = Vec::new();
-            let mut saw_done = false;
+            let mut saw_all_bytes = false;
             for _ in 0..32 {
                 let msg = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
                     .await
@@ -5191,16 +6024,16 @@ mod tests {
                 {
                     assert!(error.is_empty());
                     assert_eq!(total_bytes, large_len as u64);
-                    if done {
-                        assert_eq!(bytes_done, large_len as u64);
-                        saw_done = true;
+                    assert!(!done, "0x01 staging confirms byte progress only, not final save");
+                    if bytes_done == large_len as u64 {
+                        saw_all_bytes = true;
                         break;
                     } else if bytes_done > 0 {
                         intermediate_bytes.push(bytes_done);
                     }
                 }
             }
-            assert!(saw_done, "must receive final done=true FileProgress");
+            assert!(saw_all_bytes, "must receive 100% done=false FileProgress");
             assert!(
                 intermediate_bytes.len() >= 2,
                 "expected >= 2 intermediate done=false FileProgress events, got {intermediate_bytes:?}"
@@ -5311,7 +6144,7 @@ mod tests {
             }
             assert!(state.connected.load(Ordering::SeqCst));
 
-            // 1. Successful transfer emits local intermediate done=false AND terminal done=true events
+            // 1. Successful transfer emits local intermediate AND 100% done=false staging progress
             let large_c = CString::new(large_src.to_str().unwrap()).unwrap();
             assert!(unsafe { vela_server_send_file(handle, 808, large_c.as_ptr()) });
             let (xfer_id, _recv_path, recv_bytes, _sha) =
@@ -5320,7 +6153,7 @@ mod tests {
             assert_eq!(recv_bytes, large_len as u64);
 
             for _ in 0..100 {
-                let done_seen = state
+                let full_seen = state
                     .local_controls
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -5330,12 +6163,13 @@ mod tests {
                             m,
                             ControlMessage::FileProgress {
                                 transfer_id: 808,
-                                done: true,
+                                bytes_done,
+                                done: false,
                                 ..
-                            }
+                            } if *bytes_done == large_len as u64
                         )
                     });
-                if done_seen {
+                if full_seen {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -5372,11 +6206,11 @@ mod tests {
                 "local intermediate bytes_done must be monotonic: {intermediate_808:?}"
             );
             assert!(
-                progress_808.iter().any(|(b, total, done, err)| *done
+                progress_808.iter().any(|(b, total, done, err)| !*done
                     && err.is_empty()
                     && *b == large_len as u64
                     && *total == large_len as u64),
-                "expected local terminal done=true success FileProgress, got {progress_808:?}"
+                "expected local 100% done=false staging FileProgress, got {progress_808:?}"
             );
 
             // 2. Peer-rejected transfer emits local terminal done=true error FileProgress event
@@ -6690,6 +7524,7 @@ mod tests {
                 session: srv_sess.clone(),
                 control_tx,
                 audio_tx,
+                opus_encoder: Arc::new(Mutex::new(HostOpusPcmEncoder::default())),
                 video_tx: video_tx.clone(),
                 still_tx,
                 cursor_tx,
@@ -7532,5 +8367,636 @@ mod tests {
             vela_server_stop(srv_handle);
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_control_json_roundtrips_prelogon_and_unlock_session_and_redacts_secrets() {
+        use vela_protocol::DesktopStateKind;
+
+        let samples = vec![
+            ControlMessage::DesktopStateV2 {
+                session_id: 2,
+                desktop_epoch: 9,
+                state: DesktopStateKind::PreLogon,
+                desktop_name: "LoginWindow".into(),
+                can_capture_secure_desktop: false,
+                can_send_sas: false,
+                input_frozen: true,
+                suggested_username: "alice".into(),
+            },
+            ControlMessage::UnlockSessionRequest {
+                request_id: 101,
+                username: "alice".into(),
+                secret: "top-secret-pw".into(),
+                auto_submit: true,
+            },
+            ControlMessage::UnlockSessionResponse {
+                request_id: 101,
+                accepted: false,
+                error_code: Some("bad_credentials".into()),
+                message: "invalid password".into(),
+            },
+        ];
+
+        for expected in samples {
+            let json = serde_json::to_string(&expected).expect("serialize control json");
+            let parsed = parse_control_json(json.as_bytes()).expect("parse control json");
+            assert_eq!(parsed, expected);
+        }
+
+        // Diagnostic redaction MUST never leak secret bytes from malformed UnlockSessionRequest.
+        let malformed_unlock = br#"{"UnlockSessionRequest":{"request_id":"bad","secret":"NEVER_LOG_THIS_SECRET_9876"}}"#;
+        assert!(parse_control_json(malformed_unlock).is_none());
+        let summary = summarize_invalid_control_json_for_log(malformed_unlock);
+        assert!(
+            !summary.contains("NEVER_LOG_THIS_SECRET_9876"),
+            "diagnostic summary leaked secret: {summary}"
+        );
+        assert!(
+            summary.contains("redacted"),
+            "expected redacted summary, got: {summary}"
+        );
+
+        let unknown_variant = br#"{"FutureUnknownVariant":{"foo":1}}"#;
+        assert!(parse_control_json(unknown_variant).is_none());
+        let unknown_summary = summarize_invalid_control_json_for_log(unknown_variant);
+        assert!(
+            unknown_summary.contains("FutureUnknownVariant"),
+            "expected variant name in diagnostic summary, got: {unknown_summary}"
+        );
+    }
+
+    #[test]
+    fn rfb_c_ffi_handles_invalid_handles_and_closed_loopback_cleanly() {
+        #[derive(Default)]
+        struct RfbTestState {
+            events: Mutex<Vec<(u32, u16, u16, String)>>,
+        }
+
+        extern "C" fn rfb_test_cb(
+            user_ctx: *mut c_void,
+            event_kind: u32,
+            width: u16,
+            height: u16,
+            data: *const u8,
+            data_len: usize,
+        ) {
+            if user_ctx.is_null() {
+                return;
+            }
+            let st = unsafe { &*(user_ctx as *const RfbTestState) };
+            let text = if !data.is_null() && data_len > 0 {
+                String::from_utf8_lossy(unsafe { slice::from_raw_parts(data, data_len) })
+                    .into_owned()
+            } else {
+                String::new()
+            };
+            st.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((event_kind, width, height, text));
+        }
+
+        let pw = CString::new("secret").unwrap();
+        assert!(!unsafe { vela_rfb_type_unlock_password(0, pw.as_ptr()) });
+        assert!(!unsafe { vela_rfb_type_unlock_password(999_999, pw.as_ptr()) });
+        assert!(!unsafe { vela_rfb_type_unlock_password(999_999, std::ptr::null()) });
+        assert!(!unsafe { vela_rfb_send_pointer(0, 0.5, 0.5, 1) });
+        assert!(!unsafe { vela_rfb_send_pointer(999_999, f32::NAN, 0.5, 1) });
+        assert!(!unsafe { vela_rfb_send_key(0, 0xFF0D, true) });
+        assert!(!unsafe { vela_rfb_set_paused(0, true) });
+
+        unsafe {
+            vela_rfb_disconnect(0);
+            vela_rfb_disconnect(999_999);
+        }
+
+        let user = CString::new("alice").unwrap();
+        let empty = CString::new("").unwrap();
+        let bad_ep = CString::new("not-an-endpoint").unwrap();
+        let state = Box::new(RfbTestState::default());
+        let ctx = &*state as *const RfbTestState as *mut c_void;
+        assert_eq!(
+            unsafe {
+                vela_rfb_connect(
+                    std::ptr::null(),
+                    user.as_ptr(),
+                    pw.as_ptr(),
+                    Some(rfb_test_cb),
+                    ctx,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                vela_rfb_connect(
+                    empty.as_ptr(),
+                    user.as_ptr(),
+                    pw.as_ptr(),
+                    Some(rfb_test_cb),
+                    ctx,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { vela_rfb_connect(bad_ep.as_ptr(), user.as_ptr(), pw.as_ptr(), None, ctx) },
+            0
+        );
+
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+            listener.local_addr().unwrap().port()
+        };
+        let ep_cstr = CString::new(format!("127.0.0.1:{closed_port}")).unwrap();
+        let handle = unsafe {
+            vela_rfb_connect(
+                ep_cstr.as_ptr(),
+                user.as_ptr(),
+                pw.as_ptr(),
+                Some(rfb_test_cb),
+                ctx,
+            )
+        };
+        assert_eq!(handle, 0);
+        unsafe { vela_rfb_disconnect(handle) };
+
+        let events = state.events.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            events.iter().any(|(kind, _, _, msg)| {
+                (*kind == VELA_RFB_EVENT_ERROR || *kind == VELA_RFB_EVENT_DISCONNECTED)
+                    && !msg.is_empty()
+            }),
+            "expected VELA_RFB_EVENT_ERROR or DISCONNECTED with non-empty reason, got: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_receiver_stopped_callback_does_not_orphan_staged_file() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let root = std::env::temp_dir().join(format!(
+            "vela_stopped_files_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dst = root.join("downloads");
+        std::fs::create_dir_all(&dst).unwrap();
+        let source = root.join("sample");
+        std::fs::write(&source, b"staged").unwrap();
+        let directory = Arc::new(Mutex::new(Some(dst.clone())));
+        let receiver = tokio::spawn(async move {
+            let session = server.accept().await.unwrap();
+            session.recv_control().await.unwrap();
+            let callback = CallbackCtx {
+                cb: test_cb,
+                userdata: 0,
+                barrier: Arc::new(CallbackBarrier::new()),
+            };
+            callback.barrier.mark_stopped();
+            receive_files(
+                Arc::new(session),
+                directory,
+                Arc::new(Notify::new()),
+                callback,
+                VELA_CLIENT_EVENT_FILE_RECEIVED,
+            )
+            .await;
+        });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        client.send_file_stream(9, &source).await.unwrap();
+        client.close();
+        tokio::time::timeout(Duration::from_secs(3), receiver)
+            .await
+            .unwrap()
+            .unwrap();
+        let remaining = std::fs::read_dir(&dst).unwrap().count();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(remaining, 0, "callback refused the transfer of ownership");
+    }
+
+    #[tokio::test]
+    async fn file_receiver_observes_directory_set_between_read_and_wait() {
+        let notify = Notify::new();
+        let mut directory = None;
+        let waiting = wait_for_download_dir(&notify, || {
+            let snapshot = directory.clone();
+            if snapshot.is_none() {
+                directory = Some(PathBuf::from("downloads"));
+                notify.notify_waiters();
+            }
+            snapshot
+        });
+        let dir = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the only directory notification must not be lost");
+        assert_eq!(dir, PathBuf::from("downloads"));
+    }
+
+    #[test]
+    fn ffi_client_file_transfer_auth_progress_and_512mib_guard() {
+        type ProgressTuple = (u64, u64, u64, bool, String);
+        struct CliState {
+            connected: AtomicBool,
+            files_received: Mutex<Vec<serde_json::Value>>,
+            progress_events: Mutex<Vec<ProgressTuple>>,
+        }
+
+        extern "C" fn cli_cb(userdata: *mut c_void, event_kind: u32, data: *const u8, len: usize) {
+            let st = unsafe { &*(userdata as *const CliState) };
+            match event_kind {
+                VELA_CLIENT_EVENT_CONNECTED => {
+                    st.connected.store(true, Ordering::SeqCst);
+                }
+                VELA_CLIENT_EVENT_FILE_RECEIVED if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                        st.files_received
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(val);
+                    }
+                }
+                VELA_CLIENT_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(ControlMessage::FileProgress {
+                        transfer_id,
+                        bytes_done,
+                        total_bytes,
+                        done,
+                        error,
+                    }) = serde_json::from_slice::<ControlMessage>(bytes)
+                    {
+                        st.progress_events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((transfer_id, bytes_done, total_bytes, done, error));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        extern "C" fn srv_cb(
+            _userdata: *mut c_void,
+            _event_kind: u32,
+            _data: *const u8,
+            _len: usize,
+        ) {
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vela-ffi-client-xfer-{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cert_dir = tmp.join("cert");
+        let srv_dl_dir = tmp.join("srv_dl");
+        let cli_dl_dir = tmp.join("cli_dl");
+        let _ = std::fs::create_dir_all(&cert_dir);
+        let _ = std::fs::create_dir_all(&srv_dl_dir);
+        let _ = std::fs::create_dir_all(&cli_dl_dir);
+
+        let bind_c = CString::new("127.0.0.1:0").unwrap();
+        let cert_c = CString::new(cert_dir.to_string_lossy().as_ref()).unwrap();
+        let srv_handle = unsafe {
+            vela_server_start(
+                bind_c.as_ptr(),
+                cert_c.as_ptr(),
+                Some(srv_cb),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!srv_handle.is_null());
+        assert!(unsafe { vela_server_set_auth_policy(srv_handle, false) });
+        let srv_dl_c = CString::new(srv_dl_dir.to_string_lossy().as_ref()).unwrap();
+        assert!(unsafe { vela_server_set_file_download_dir(srv_handle, srv_dl_c.as_ptr()) });
+
+        let port = unsafe { vela_server_port(srv_handle) };
+        let mut fp_buf = [0u8; 128];
+        let fp_len = unsafe {
+            vela_server_fingerprint(srv_handle, fp_buf.as_mut_ptr() as *mut c_char, fp_buf.len())
+        };
+        assert_eq!(fp_len, 64);
+        let fp_str = std::str::from_utf8(&fp_buf[..fp_len]).unwrap().to_string();
+
+        let state = Box::new(CliState {
+            connected: AtomicBool::new(false),
+            files_received: Mutex::new(Vec::new()),
+            progress_events: Mutex::new(Vec::new()),
+        });
+        let cand_c = CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let fp_c = CString::new(fp_str).unwrap();
+        let cli_handle = unsafe {
+            vela_client_connect(
+                cand_c.as_ptr(),
+                fp_c.as_ptr(),
+                std::ptr::null(),
+                Some(cli_cb),
+                (&*state as *const CliState) as *mut c_void,
+            )
+        };
+        assert!(!cli_handle.is_null());
+        assert!(state.connected.load(Ordering::SeqCst));
+
+        assert!(!unsafe { vela_client_authorize_file_transfer(cli_handle, 1, 0) });
+        assert!(!unsafe {
+            vela_client_authorize_file_transfer(cli_handle, 1, MAX_INCOMING_FILE_BYTES + 1)
+        });
+        assert!(!unsafe { vela_client_set_file_download_dir(cli_handle, std::ptr::null()) });
+
+        let cli_dl_c = CString::new(cli_dl_dir.to_string_lossy().as_ref()).unwrap();
+        assert!(unsafe { vela_client_set_file_download_dir(cli_handle, cli_dl_c.as_ptr()) });
+
+        let hello_json = serde_json::to_vec(&ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "test-viewer".into(),
+            width: 1280,
+            height: 720,
+            scale: 1,
+            orientation: Orientation::Landscape,
+            prefer_codec: VideoCodec::Hevc,
+            pairing_token: None,
+            client_id: Some("test-viewer-id".into()),
+        })
+        .unwrap();
+        assert!(unsafe {
+            vela_client_send_control_json(cli_handle, hello_json.as_ptr(), hello_json.len())
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let srv_src = tmp.join("host_push.bin");
+        let srv_payload = b"hello desktop viewer from vela host!".repeat(128);
+        std::fs::write(&srv_src, &srv_payload).unwrap();
+        let srv_src_c = CString::new(srv_src.to_string_lossy().as_ref()).unwrap();
+
+        let mut scheduled = false;
+        while std::time::Instant::now() < deadline {
+            if unsafe { vela_server_send_file(srv_handle, 501, srv_src_c.as_ptr()) } {
+                scheduled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(scheduled);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_unauth_err = false;
+        while std::time::Instant::now() < deadline {
+            if state
+                .progress_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tid, _, _, done, err)| *tid == 501 && *done && !err.is_empty())
+            {
+                saw_unauth_err = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_unauth_err);
+        assert!(state.files_received.lock().unwrap().is_empty());
+
+        assert!(unsafe {
+            vela_client_authorize_file_transfer(cli_handle, 502, srv_payload.len() as u64)
+        });
+        assert!(unsafe { vela_server_send_file(srv_handle, 502, srv_src_c.as_ptr()) });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut received_val = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(v) = state.files_received.lock().unwrap().first().cloned() {
+                received_val = Some(v);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let received = received_val.expect("expected VELA_CLIENT_EVENT_FILE_RECEIVED");
+        assert_eq!(received["transfer_id"].as_u64(), Some(502));
+        let recv_path = PathBuf::from(received["path"].as_str().unwrap());
+        assert_eq!(std::fs::read(&recv_path).unwrap(), srv_payload);
+
+        let empty_src = tmp.join("empty.bin");
+        std::fs::write(&empty_src, b"").unwrap();
+        let empty_c = CString::new(empty_src.to_string_lossy().as_ref()).unwrap();
+        assert!(!unsafe { vela_client_send_file(cli_handle, 600, empty_c.as_ptr()) });
+
+        let cli_src = tmp.join("client_drop.bin");
+        let cli_payload = vec![0x5Au8; 1_200_000];
+        std::fs::write(&cli_src, &cli_payload).unwrap();
+        let cli_src_c = CString::new(cli_src.to_string_lossy().as_ref()).unwrap();
+        assert!(unsafe {
+            vela_server_authorize_file_transfer(srv_handle, 601, cli_payload.len() as u64)
+        });
+        assert!(unsafe { vela_client_send_file(cli_handle, 601, cli_src_c.as_ptr()) });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        let mut saw_all_bytes = false;
+        while std::time::Instant::now() < deadline {
+            if state.progress_events.lock().unwrap().iter().any(
+                |(tid, done_b, total_b, done, err)| {
+                    *tid == 601
+                        && !*done
+                        && err.is_empty()
+                        && *done_b == cli_payload.len() as u64
+                        && *total_b == cli_payload.len() as u64
+                },
+            ) {
+                saw_all_bytes = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_all_bytes);
+        assert!(
+            !state
+                .progress_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _, _, done, _)| *id == 601 && *done)
+        );
+
+        unsafe { vela_client_disconnect(cli_handle) };
+        assert!(!unsafe { vela_client_authorize_file_transfer(cli_handle, 700, 1024) });
+        assert!(!unsafe { vela_client_send_file(cli_handle, 701, cli_src_c.as_ptr()) });
+        unsafe { vela_server_stop(srv_handle) };
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_audio_queue_depth_3_drops_oldest_stale_packets() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = audio_fresh_channel(HOST_AUDIO_QUEUE_DEPTH);
+            for seq in 1..=10u32 {
+                let hdr = AudioFrameHeader {
+                    seq,
+                    pts_us: u64::from(seq) * 10_000,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    codec: AudioCodec::Opus,
+                };
+                assert!(tx.push_latest(hdr, Bytes::from(vec![seq as u8; 4]), true));
+            }
+            assert_eq!(tx.dropped_stale_count(), 7);
+            tx.close_sender();
+            let mut got = Vec::new();
+            while let Some((h, payload, is_10ms)) = rx.recv().await {
+                assert!(is_10ms);
+                assert_eq!(payload[0], h.seq as u8);
+                got.push(h.seq);
+            }
+            assert_eq!(got, vec![8, 9, 10]);
+        });
+    }
+
+    #[test]
+    fn ffi_submit_audio_pcm_f32_encodes_20ms_for_legacy_v2_and_10ms_0x19_for_v3() {
+        let connected = Box::new(AtomicBool::new(false));
+        let connected_ptr = &*connected as *const AtomicBool as *mut c_void;
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(test_cb),
+                connected_ptr,
+            )
+        };
+        assert!(!handle.is_null());
+        let port = unsafe { vela_server_port(handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let dummy = [0.0f32; 4];
+        assert!(!unsafe {
+            vela_server_submit_audio_pcm_f32(std::ptr::null(), 0, 48_000, 2, dummy.as_ptr(), 2)
+        });
+        assert!(!unsafe {
+            vela_server_submit_audio_pcm_f32(handle, 0, 44_100, 2, dummy.as_ptr(), 2)
+        });
+        assert!(!unsafe {
+            vela_server_submit_audio_pcm_f32(handle, 0, 48_000, 3, dummy.as_ptr(), 2)
+        });
+
+        let client_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        client_rt.block_on(async {
+            let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .expect("connect client");
+            client
+                .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                    version: 2,
+                    supports_desktop_state_v2: true,
+                    supports_display_geometry_v2: true,
+                })
+                .await
+                .unwrap();
+            for _ in 0..50 {
+                if connected.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(connected.load(Ordering::SeqCst));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            let mut sine_960 = vec![0.0f32; 960 * 2];
+            for i in 0..960 {
+                let v = (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 0.4;
+                sine_960[i * 2] = v;
+                sine_960[i * 2 + 1] = v;
+            }
+            assert!(unsafe {
+                vela_server_submit_audio_pcm_f32(handle, 1_000, 48_000, 2, sine_960.as_ptr(), 480)
+            });
+            assert!(unsafe {
+                vela_server_submit_audio_pcm_f32(
+                    handle,
+                    11_000,
+                    48_000,
+                    2,
+                    sine_960[960..].as_ptr(),
+                    480,
+                )
+            });
+
+            let mut dec = rusty_opus::OpusDecoder::new(48_000, 2).unwrap();
+            let mut pcm_out = vec![0.0f32; 1920 * 2];
+            match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ReceivedMedia::Audio { header, payload } => {
+                    assert_eq!(header.codec, AudioCodec::Opus);
+                    assert_eq!(header.sample_rate, 48_000);
+                    assert_eq!(header.channels, 2);
+                    assert_eq!(header.pts_us, 1_000);
+                    let frames = dec.decode(&payload, 1920, &mut pcm_out).unwrap();
+                    assert_eq!(frames, 960);
+                }
+                other => panic!("expected Audio, got {other:?}"),
+            }
+
+            client
+                .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                    version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                    supports_desktop_state_v2: true,
+                    supports_display_geometry_v2: true,
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let mut sine_512 = vec![0.0f32; 512 * 2];
+            for i in 0..512 {
+                let v = (2.0 * std::f32::consts::PI * 880.0 * (i as f32) / 48_000.0).sin() * 0.4;
+                sine_512[i * 2] = v;
+                sine_512[i * 2 + 1] = v;
+            }
+            assert!(unsafe {
+                vela_server_submit_audio_pcm_f32(handle, 50_000, 48_000, 2, sine_512.as_ptr(), 512)
+            });
+            match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ReceivedMedia::Audio { header, payload } => {
+                    assert_eq!(header.codec, AudioCodec::Opus);
+                    assert!(
+                        payload.len()
+                            <= vela_protocol::AudioFrameDatagram::MAX_COMBINED_PAYLOAD_BYTES / 2
+                    );
+                    let frames = dec.decode(&payload, 1920, &mut pcm_out).unwrap();
+                    assert_eq!(frames, 480);
+                }
+                other => panic!("expected Audio, got {other:?}"),
+            }
+        });
+
+        unsafe { vela_server_stop(handle) };
     }
 }

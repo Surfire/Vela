@@ -6,9 +6,28 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u16 = 1;
+/// Minimum `ProtocolExtensionCapabilities.version` gating Phase 0/1/2 v3 wire extensions
+/// (`ControlMessage::ClientMediaTelemetry` discriminant `66`, `DatagramKind::AudioFrame = 0x19`,
+/// `FastInputOp::PointerButton = 6`, `FastInputOp::Key = 7`).
+///
+/// `v0.8.6` peers already advertise `ProtocolExtensionCapabilities.version = 2`, so every v3
+/// extension MUST gate strictly on `peer_ext_version >= PROTOCOL_EXTENSION_VERSION_V3` (`>= 3`),
+/// NEVER `>= 2`.
+pub const PROTOCOL_EXTENSION_VERSION_V3: u16 = 3;
+/// Minimum `ProtocolExtensionCapabilities.version` gating v4 dual-path speculative `0x15` +
+/// reliable `0x05` gamepad edge delivery with unwrapped generation deduplication on the receiver.
+pub const PROTOCOL_EXTENSION_VERSION_V4: u16 = 4;
+/// Minimum `ProtocolExtensionCapabilities.version` gating v5 trailing
+/// `ControlMessage::MediaCapabilitiesV2` (discriminant `67`) and its negotiated Wave 1A/1B
+/// capabilities (`0x19`/`0x1A` adaptive RED `AudioDatagram`, `0x1B`/`0x1C` `InputBundle`/`InputAck`,
+/// `0x07` `BinaryAsset` offload, and explicit YCbCr `color_range`).
+///
+/// v0.8.0–v0.8.7 GA peers advertise `version <= 4` and MUST NEVER receive discriminant `67`.
+pub const PROTOCOL_EXTENSION_VERSION_V5: u16 = 5;
 pub const DEFAULT_PORT: u16 = 47890;
 
-/// Protocol extension negotiation version advertising support for `MediaCapabilitiesV2` (`64`).
+/// Legacy v0.8.6 extension version constant (`2`). Do NOT gate `MediaCapabilitiesV2` (discriminant `67`)
+/// on `V2`; gate strictly on [`PROTOCOL_EXTENSION_VERSION_V5`] (`>= 5`).
 pub const PROTOCOL_EXTENSION_VERSION_V2: u16 = 2;
 
 /// `ControlMessage::MediaCapabilitiesV2.media_flags` bit 0: enables `0x19` (`AudioFrame`)
@@ -479,6 +498,10 @@ pub enum FastInputOp {
     Scroll = 3,
     Stylus = 4,
     GamepadState = 5,
+    /// Reliable binary mouse button edge over persistent `0x05` stream (gated on `ext_version >= 3`).
+    PointerButton = 6,
+    /// Reliable binary keyboard key edge over persistent `0x05` stream (gated on `ext_version >= 3`).
+    Key = 7,
 }
 
 impl TryFrom<u8> for FastInputOp {
@@ -491,10 +514,19 @@ impl TryFrom<u8> for FastInputOp {
             3 => Ok(Self::Scroll),
             4 => Ok(Self::Stylus),
             5 => Ok(Self::GamepadState),
+            6 => Ok(Self::PointerButton),
+            7 => Ok(Self::Key),
             _ => Err(ProtocolError::UnknownFastInputOp(v)),
         }
     }
 }
+
+/// Flag bit in `FastInputPacket::flags` for `FastInputOp::PointerButton` and `FastInputOp::Key`
+/// indicating key/button press (`1`) vs release (`0`).
+pub const FAST_INPUT_FLAG_DOWN: u8 = 0x01;
+/// Flag bit in `FastInputPacket::flags` for `FastInputOp::PointerButton` indicating that the host
+/// should click at its current virtual cursor position rather than warping to `(f0, f1)`.
+pub const FAST_INPUT_FLAG_USE_CURRENT_POS: u8 = 0x02;
 
 /// Flag bit in `FastInputPacket::flags` (when `op == FastInputOp::PointerDelta`) indicating
 /// explicit raw relative mouse motion (e.g. 3D game camera / Pointer Capture) that bypasses
@@ -572,11 +604,23 @@ impl PointerDeltaCumTracker {
                 Some((inc_dx, inc_dy))
             }
             Some(prev_seq) => {
-                if (pkt.aux.wrapping_sub(prev_seq) as i16) <= 0 {
+                let diff = pkt.aux.wrapping_sub(prev_seq) as i16;
+                if diff <= 0 {
                     return None;
                 }
-                let dx = (cum_x - self.last_cum_x) as f32;
-                let dy = (cum_y - self.last_cum_y) as f32;
+                // Sequence numbers skip 0 (`1..=65535`), so zero-loss consecutive arrival is
+                // `diff == 1` OR `65535 -> 1`. Returning exact `(inc_dx, inc_dy)` directly when no
+                // packet was lost eliminates long-session `f32` cumulative precision drift while
+                // keeping lossless cumulative hole-filling for `diff > 1`.
+                let is_consecutive = diff == 1 || (prev_seq == u16::MAX && pkt.aux == 1);
+                let (dx, dy) = if is_consecutive {
+                    (inc_dx, inc_dy)
+                } else {
+                    (
+                        (cum_x - self.last_cum_x) as f32,
+                        (cum_y - self.last_cum_y) as f32,
+                    )
+                };
                 self.last_seq = Some(pkt.aux);
                 self.last_cum_x = cum_x;
                 self.last_cum_y = cum_y;
@@ -724,6 +768,96 @@ impl FastInputPacket {
             f2: f32::from_be_bytes([src[12], src[13], src[14], src[15]]),
             f3: f32::from_be_bytes([src[16], src[17], src[18], src[19]]),
             f4: f32::from_be_bytes([src[20], src[21], src[22], src[23]]),
+        })
+    }
+
+    /// Encodes a reliable binary `FastInputOp::PointerButton = 6` packet for persistent `0x05` delivery.
+    pub fn pointer_button(
+        x_norm: f32,
+        y_norm: f32,
+        button: MouseButton,
+        down: bool,
+        use_current_pos: bool,
+    ) -> Self {
+        let mut flags = 0u8;
+        if down {
+            flags |= FAST_INPUT_FLAG_DOWN;
+        }
+        if use_current_pos {
+            flags |= FAST_INPUT_FLAG_USE_CURRENT_POS;
+        }
+        let aux = match button {
+            MouseButton::Left => 0u16,
+            MouseButton::Right => 1u16,
+            MouseButton::Middle => 2u16,
+        };
+        Self {
+            op: FastInputOp::PointerButton as u8,
+            flags,
+            aux,
+            f0: if x_norm.is_finite() { x_norm } else { 0.0 },
+            f1: if y_norm.is_finite() { y_norm } else { 0.0 },
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        }
+    }
+
+    /// Decodes a `FastInputOp::PointerButton` packet into its equivalent `InputEvent::PointerButton`.
+    pub fn decode_pointer_button(&self) -> Option<InputEvent> {
+        if self.op != FastInputOp::PointerButton as u8 {
+            return None;
+        }
+        let button = match self.aux {
+            0 => MouseButton::Left,
+            1 => MouseButton::Right,
+            2 => MouseButton::Middle,
+            _ => return None,
+        };
+        Some(InputEvent::PointerButton {
+            x_norm: if self.f0.is_finite() { self.f0 } else { 0.0 },
+            y_norm: if self.f1.is_finite() { self.f1 } else { 0.0 },
+            button,
+            down: (self.flags & FAST_INPUT_FLAG_DOWN) != 0,
+            use_current_pos: (self.flags & FAST_INPUT_FLAG_USE_CURRENT_POS) != 0,
+        })
+    }
+
+    /// Encodes a reliable binary `FastInputOp::Key = 7` packet for persistent `0x05` delivery.
+    /// Splits `modifiers: u32` into exact low/high `u16` integer floats in `(f0, f1)` so all 32
+    /// modifier bits survive JNI/Swift float bridges without NaN canonicalization hazards.
+    pub fn key(mac_keycode: u16, modifiers: u32, down: bool) -> Self {
+        Self {
+            op: FastInputOp::Key as u8,
+            flags: if down { FAST_INPUT_FLAG_DOWN } else { 0 },
+            aux: mac_keycode,
+            f0: (modifiers & 0xFFFF) as f32,
+            f1: ((modifiers >> 16) & 0xFFFF) as f32,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        }
+    }
+
+    /// Decodes a `FastInputOp::Key` packet into its equivalent `InputEvent::Key`.
+    pub fn decode_key(&self) -> Option<InputEvent> {
+        if self.op != FastInputOp::Key as u8 {
+            return None;
+        }
+        let lo = if self.f0.is_finite() && self.f0 >= 0.0 {
+            self.f0.clamp(0.0, 65535.0).round() as u32
+        } else {
+            0
+        };
+        let hi = if self.f1.is_finite() && self.f1 >= 0.0 {
+            self.f1.clamp(0.0, 65535.0).round() as u32
+        } else {
+            0
+        };
+        Some(InputEvent::Key {
+            mac_keycode: self.aux,
+            modifiers: lo | (hi << 16),
+            down: (self.flags & FAST_INPUT_FLAG_DOWN) != 0,
         })
     }
 }
@@ -1069,6 +1203,8 @@ pub enum DatagramKind {
     CursorPosition = 0x16,
     VideoShard = 0x17,
     VideoFeedback = 0x18,
+    /// Low-latency Opus audio datagram (`AudioFrameDatagram` on `ext_version >= 3` / `AudioDatagram`
+    /// with adaptive 0..=2x RED when `MEDIA_CAP_AUDIO_DATAGRAM_V1` is negotiated via `V5`).
     AudioFrame = 0x19,
     ClientAudioFrame = 0x1A,
     InputBundle = 0x1B,
@@ -1615,6 +1751,199 @@ impl CursorPositionDatagram {
     }
 }
 
+/// Flag bit in `AudioFrameDatagram::flags` indicating `prev_opus` carries the previous packet's
+/// Opus payload for zero-RTT 1-packet loss recovery.
+pub const AUDIO_DGRAM_FLAG_HAS_PREV: u8 = 0x01;
+/// Flag bit in `AudioFrameDatagram::flags` indicating 10ms Opus framing (`0` = 20ms framing).
+pub const AUDIO_DGRAM_FLAG_FRAME_10MS: u8 = 0x02;
+
+/// Compact binary QUIC unreliable datagram (`DatagramKind::AudioFrame = 0x19`) carrying a
+/// low-latency Opus audio packet plus optional 1-packet redundancy (`prev_opus`) strictly bounded
+/// to `<= RTC_MAX_DATAGRAM_BYTES` (`1080` B).
+///
+/// Wire layout (20-byte fixed header + `curr_len` + `prev_len` bytes, big-endian):
+/// `[0x19:u8, flags:u8, sample_rate_khz:u8, channels:u8, seq:u32, pts_us:u64, curr_len:u16,
+///   prev_len:u16, curr_opus[curr_len], prev_opus[prev_len]]`.
+///
+/// Gated strictly on `peer_ext_version >= PROTOCOL_EXTENSION_VERSION_V3 && max_datagram >= 1080`
+/// for v0.8.7 GA peers (`V3`/`V4`). V5 peers negotiating `MEDIA_CAP_AUDIO_DATAGRAM_V1` upgrade to
+/// [`AudioDatagram`] (adaptive 0..=2x RED).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFrameDatagram {
+    pub seq: u32,
+    pub pts_us: u64,
+    pub sample_rate_khz: u8,
+    pub channels: u8,
+    pub flags: u8,
+    pub curr_opus: Bytes,
+    pub prev_opus: Bytes,
+}
+
+impl AudioFrameDatagram {
+    pub const FIXED_HEADER_LEN: usize = 20;
+    pub const MAX_COMBINED_PAYLOAD_BYTES: usize = RTC_MAX_DATAGRAM_BYTES - Self::FIXED_HEADER_LEN;
+
+    pub fn is_valid_sample_rate_khz(khz: u8) -> bool {
+        matches!(khz, 8 | 12 | 16 | 24 | 48)
+    }
+
+    pub fn sample_rate_hz(&self) -> u32 {
+        u32::from(self.sample_rate_khz) * 1_000
+    }
+
+    pub fn is_10ms(&self) -> bool {
+        (self.flags & AUDIO_DGRAM_FLAG_FRAME_10MS) != 0
+    }
+
+    pub fn frame_duration_us(&self) -> u64 {
+        if self.is_10ms() { 10_000 } else { 20_000 }
+    }
+
+    pub fn has_prev(&self) -> bool {
+        !self.prev_opus.is_empty()
+    }
+
+    pub fn wire_len(&self) -> usize {
+        Self::FIXED_HEADER_LEN + self.curr_opus.len() + self.prev_opus.len()
+    }
+
+    pub fn to_audio_frame_header(&self) -> AudioFrameHeader {
+        AudioFrameHeader {
+            seq: self.seq,
+            pts_us: self.pts_us,
+            sample_rate: self.sample_rate_hz(),
+            channels: self.channels,
+            codec: AudioCodec::Opus,
+        }
+    }
+
+    pub fn prev_audio_frame_header(&self) -> AudioFrameHeader {
+        AudioFrameHeader {
+            seq: self.seq.wrapping_sub(1),
+            pts_us: self.pts_us.saturating_sub(self.frame_duration_us()),
+            sample_rate: self.sample_rate_hz(),
+            channels: self.channels,
+            codec: AudioCodec::Opus,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !Self::is_valid_sample_rate_khz(self.sample_rate_khz) {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram sample_rate_khz must be 8, 12, 16, 24, or 48",
+            ));
+        }
+        if !(1..=2).contains(&self.channels) {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram channels must be 1 or 2",
+            ));
+        }
+        if self.curr_opus.is_empty() {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram curr_opus cannot be empty",
+            ));
+        }
+        let total = self.wire_len();
+        if total > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram exceeds 1080B wire cap",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self, dst: &mut BytesMut) -> Result<(), ProtocolError> {
+        self.validate()?;
+        let mut flags = self.flags & !AUDIO_DGRAM_FLAG_HAS_PREV;
+        if !self.prev_opus.is_empty() {
+            flags |= AUDIO_DGRAM_FLAG_HAS_PREV;
+        }
+        let total = self.wire_len();
+        dst.reserve(total);
+        dst.put_u8(DatagramKind::AudioFrame as u8);
+        dst.put_u8(flags);
+        dst.put_u8(self.sample_rate_khz);
+        dst.put_u8(self.channels);
+        dst.put_u32(self.seq);
+        dst.put_u64(self.pts_us);
+        dst.put_u16(self.curr_opus.len() as u16);
+        dst.put_u16(self.prev_opus.len() as u16);
+        dst.extend_from_slice(&self.curr_opus);
+        dst.extend_from_slice(&self.prev_opus);
+        Ok(())
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtocolError> {
+        Self::decode_bytes(Bytes::copy_from_slice(src))
+    }
+
+    pub fn decode_bytes(src: Bytes) -> Result<Self, ProtocolError> {
+        if src.len() < Self::FIXED_HEADER_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::FIXED_HEADER_LEN,
+                actual: src.len(),
+            });
+        }
+        if src.len() > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram exceeds 1080B wire cap",
+            ));
+        }
+        if DatagramKind::try_from(src[0])? != DatagramKind::AudioFrame {
+            return Err(ProtocolError::UnknownDatagramKind(src[0]));
+        }
+        let flags = src[1];
+        let sample_rate_khz = src[2];
+        let channels = src[3];
+        let seq = u32::from_be_bytes([src[4], src[5], src[6], src[7]]);
+        let pts_us = u64::from_be_bytes([
+            src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
+        ]);
+        let curr_len = usize::from(u16::from_be_bytes([src[16], src[17]]));
+        let prev_len = usize::from(u16::from_be_bytes([src[18], src[19]]));
+        if curr_len == 0 {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram curr_len cannot be zero",
+            ));
+        }
+        if (flags & AUDIO_DGRAM_FLAG_HAS_PREV) != 0 && prev_len == 0 {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram HAS_PREV flag set with zero prev_len",
+            ));
+        }
+        if (flags & AUDIO_DGRAM_FLAG_HAS_PREV) == 0 && prev_len != 0 {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram non-zero prev_len without HAS_PREV flag",
+            ));
+        }
+        let expected_total = Self::FIXED_HEADER_LEN
+            .saturating_add(curr_len)
+            .saturating_add(prev_len);
+        if src.len() != expected_total {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram wire length mismatch",
+            ));
+        }
+        let curr_start = Self::FIXED_HEADER_LEN;
+        let prev_start = curr_start + curr_len;
+        let dg = Self {
+            seq,
+            pts_us,
+            sample_rate_khz,
+            channels,
+            flags,
+            curr_opus: src.slice(curr_start..prev_start),
+            prev_opus: if prev_len > 0 {
+                src.slice(prev_start..expected_total)
+            } else {
+                Bytes::new()
+            },
+        };
+        dg.validate()?;
+        Ok(dg)
+    }
+}
+
 /// Maximum number of redundant prior audio frames (RED) carried in one `0x19` / `0x1A`
 /// [`AudioDatagram`].
 pub const AUDIO_DATAGRAM_MAX_RED_FRAMES: usize = 2;
@@ -1640,6 +1969,8 @@ impl AudioRedFrame {
 /// Compact QUIC unreliable audio datagram carrying a primary audio frame plus `0..=2` redundant
 /// prior frames (adaptive RED) for both Host -> Client audio (`0x19`) and Client -> Host mic
 /// uplink (`0x1A`), strictly capped at `<= RTC_MAX_DATAGRAM_BYTES` (`1080 B`) on encode & decode.
+///
+/// Negotiated via `ControlMessage::MediaCapabilitiesV2` (`V5`, `MEDIA_CAP_AUDIO_DATAGRAM_V1`).
 ///
 /// Big-endian wire layout:
 /// - Fixed header (`22 B`): `[kind:u8 (0x19|0x1A), primary_seq:u32, pts_us:u64, sample_rate:u32,
@@ -2888,9 +3219,11 @@ pub struct WindowLocationEntry {
     pub is_frontmost: bool,
 }
 
-/// Five-state desktop classification used by trailing `ControlMessage::DesktopStateV2` (`61`).
+/// Six-state desktop classification used by trailing `ControlMessage::DesktopStateV2` (`61`).
 ///
 /// Never modifies the wire-frozen legacy `ControlMessage::ScreenLockState` (`24`) variant.
+/// `PreLogon` (discriminant `5`) is emitted only when `ProtocolExtensionCapabilities.version >= 2`
+/// (hosts fall back to `Locked` for `v1` peers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DesktopStateKind {
@@ -2900,6 +3233,9 @@ pub enum DesktopStateKind {
     SecurePrompt,
     AccessDenied,
     Transitioning,
+    /// Pre-logon / FileVault / reboot LoginWindow / Windows pre-signin desktop.
+    /// Emitted only when `ProtocolExtensionCapabilities.version >= 2` (fallback to `Locked` for `v1`).
+    PreLogon,
 }
 
 /// Immutable physical-pixel display geometry entry carried by trailing
@@ -3405,9 +3741,9 @@ pub enum ControlMessage {
         target_reselect_required: bool,
     },
     /// Discriminant 63 — Bidirectional: explicit capability negotiation for v0.9+ trailing
-    /// protocol extensions (`DesktopStateV2`, `DisplayGeometryV2`, and `MediaCapabilitiesV2` when
-    /// `version >= PROTOCOL_EXTENSION_VERSION_V2`). Older clients never send this variant,
-    /// guaranteeing zero unsolicited trailing discriminants on legacy sessions.
+    /// protocol extensions (`DesktopStateV2`, `DisplayGeometryV2`, v3/v4 extensions, and
+    /// `MediaCapabilitiesV2` when `version >= PROTOCOL_EXTENSION_VERSION_V5`). Older clients never
+    /// send this variant, guaranteeing zero unsolicited trailing discriminants on legacy sessions.
     ProtocolExtensionCapabilities {
         version: u16,
         #[serde(default)]
@@ -3415,10 +3751,57 @@ pub enum ControlMessage {
         #[serde(default)]
         supports_display_geometry_v2: bool,
     },
-    /// Discriminant 64 — Bidirectional: optional media/rendering capability & video color-range
+    /// Discriminant 64 — Client -> Host: encrypted credential/unlock submission over mTLS 1.3 QUIC
+    /// Stream 0 (used for unified macOS loopback RFB & Windows Winlogon unlock). Never log `secret`.
+    UnlockSessionRequest {
+        request_id: u32,
+        #[serde(default)]
+        username: String,
+        secret: String,
+        #[serde(default)]
+        auto_submit: bool,
+    },
+    /// Discriminant 65 — Host -> Client: authoritative unlock acceptance/rejection response.
+    UnlockSessionResponse {
+        request_id: u32,
+        accepted: bool,
+        #[serde(default)]
+        error_code: Option<String>,
+        #[serde(default)]
+        message: String,
+    },
+    /// Discriminant 66 — Client -> Host: periodic compact client media pipeline telemetry.
+    /// Sent ONLY when `ProtocolExtensionCapabilities.version >= PROTOCOL_EXTENSION_VERSION_V3` (`>= 3`).
+    ClientMediaTelemetry {
+        #[serde(default)]
+        ndk_decoder_active: bool,
+        #[serde(default)]
+        ultra_low_latency_active: bool,
+        #[serde(default)]
+        feeder_queue_depth: u8,
+        #[serde(default)]
+        playout_delay_ms_x10: u16,
+        #[serde(default)]
+        decode_time_us_p95: u16,
+        #[serde(default)]
+        rendered_fps: u8,
+        #[serde(default)]
+        aaudio_direct_bound: bool,
+        #[serde(default)]
+        aaudio_exclusive: bool,
+        #[serde(default)]
+        aaudio_ring_ms_x10: u16,
+        #[serde(default)]
+        aaudio_underruns: u32,
+        #[serde(default)]
+        pointer_delta_dgram_sent: u32,
+        #[serde(default)]
+        pointer_delta_stream_sent: u32,
+    },
+    /// Discriminant 67 — Bidirectional: optional media/rendering capability & video color-range
     /// metadata. Sent ONLY after both peers negotiate `ProtocolExtensionCapabilities` (`63`) with
-    /// `version >= PROTOCOL_EXTENSION_VERSION_V2` (`2`), keeping frozen postcard variants `0..=63`
-    /// byte-for-byte compatible with v0.1..v0.8.x peers.
+    /// `version >= PROTOCOL_EXTENSION_VERSION_V5` (`5`), keeping frozen postcard variants `0..=66`
+    /// byte-for-byte compatible with v0.1..v0.8.7 GA peers.
     MediaCapabilitiesV2 {
         /// Client -> Host: whether the client renders unlocked-desktop StillFrame PNG overlays
         /// (`Some(false)` on Android NDK zero-GC SurfaceView; `None` / `Some(true)` preserves
@@ -4938,16 +5321,142 @@ mod tests {
     }
 
     #[test]
-    fn v09_trailing_media_capabilities_v2_discriminant_64_roundtrip_and_compat() {
-        // ProtocolExtensionCapabilities with version=2 keeps exact 3-field 4-byte wire layout.
-        let caps_v2 = ControlMessage::ProtocolExtensionCapabilities {
-            version: PROTOCOL_EXTENSION_VERSION_V2,
+    fn v09_trailing_prelogon_and_unlock_session_golden_roundtrip() {
+        // DesktopStateKind::PreLogon MUST be discriminant 5 (trailing after Transitioning = 4).
+        let prelogon_raw = postcard::to_allocvec(&DesktopStateKind::PreLogon).unwrap();
+        assert_eq!(
+            prelogon_raw,
+            vec![5],
+            "DesktopStateKind::PreLogon MUST be discriminant 5"
+        );
+        assert_eq!(
+            serde_json::to_string(&DesktopStateKind::PreLogon).unwrap(),
+            "\"pre_logon\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DesktopStateKind>("\"pre_logon\"").unwrap(),
+            DesktopStateKind::PreLogon
+        );
+
+        let desktop_prelogon = ControlMessage::DesktopStateV2 {
+            session_id: 1,
+            desktop_epoch: 2,
+            state: DesktopStateKind::PreLogon,
+            desktop_name: "LoginWindow".into(),
+            can_capture_secure_desktop: false,
+            can_send_sas: false,
+            input_frozen: true,
+            suggested_username: "alice".into(),
+        };
+        let desktop_prelogon_golden: &[u8] = &[
+            61, 1, 2, 5, 11, b'L', b'o', b'g', b'i', b'n', b'W', b'i', b'n', b'd', b'o', b'w', 0,
+            0, 1, 5, b'a', b'l', b'i', b'c', b'e',
+        ];
+        let desktop_wire = encode_control(&desktop_prelogon).unwrap();
+        assert_eq!(&desktop_wire[4..], desktop_prelogon_golden);
+        assert_eq!(
+            decode_control(desktop_prelogon_golden).unwrap(),
+            desktop_prelogon
+        );
+        let desktop_json = serde_json::to_string(&desktop_prelogon).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&desktop_json).unwrap(),
+            desktop_prelogon
+        );
+
+        // UnlockSessionRequest MUST be discriminant 64.
+        let unlock_req = ControlMessage::UnlockSessionRequest {
+            request_id: 42,
+            username: "alice".into(),
+            secret: "s3cr3t".into(),
+            auto_submit: true,
+        };
+        let unlock_req_golden: &[u8] = &[
+            64, 42, 5, b'a', b'l', b'i', b'c', b'e', 6, b's', b'3', b'c', b'r', b'3', b't', 1,
+        ];
+        let req_wire = encode_control(&unlock_req).unwrap();
+        assert_eq!(
+            req_wire[4], 64,
+            "UnlockSessionRequest MUST be discriminant 64"
+        );
+        assert_eq!(&req_wire[4..], unlock_req_golden);
+        assert_eq!(decode_control(unlock_req_golden).unwrap(), unlock_req);
+        let req_json = serde_json::to_string(&unlock_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&req_json).unwrap(),
+            unlock_req
+        );
+        // Optional fields default cleanly in JSON.
+        let minimal_req: ControlMessage =
+            serde_json::from_str(r#"{"UnlockSessionRequest":{"request_id":7,"secret":"pw"}}"#)
+                .unwrap();
+        assert_eq!(
+            minimal_req,
+            ControlMessage::UnlockSessionRequest {
+                request_id: 7,
+                username: String::new(),
+                secret: "pw".into(),
+                auto_submit: false,
+            }
+        );
+
+        // UnlockSessionResponse MUST be discriminant 65.
+        let unlock_resp = ControlMessage::UnlockSessionResponse {
+            request_id: 42,
+            accepted: false,
+            error_code: Some("auth_failed".into()),
+            message: "bad password".into(),
+        };
+        let unlock_resp_golden: &[u8] = &[
+            65, 42, 0, 1, 11, b'a', b'u', b't', b'h', b'_', b'f', b'a', b'i', b'l', b'e', b'd', 12,
+            b'b', b'a', b'd', b' ', b'p', b'a', b's', b's', b'w', b'o', b'r', b'd',
+        ];
+        let resp_wire = encode_control(&unlock_resp).unwrap();
+        assert_eq!(
+            resp_wire[4], 65,
+            "UnlockSessionResponse MUST be discriminant 65"
+        );
+        assert_eq!(&resp_wire[4..], unlock_resp_golden);
+        assert_eq!(decode_control(unlock_resp_golden).unwrap(), unlock_resp);
+        let resp_json = serde_json::to_string(&unlock_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&resp_json).unwrap(),
+            unlock_resp
+        );
+        let minimal_resp: ControlMessage =
+            serde_json::from_str(r#"{"UnlockSessionResponse":{"request_id":42,"accepted":true}}"#)
+                .unwrap();
+        assert_eq!(
+            minimal_resp,
+            ControlMessage::UnlockSessionResponse {
+                request_id: 42,
+                accepted: true,
+                error_code: None,
+                message: String::new(),
+            }
+        );
+
+        // Truncation and trailing garbage fail closed on every new trailing variant.
+        for wire in [&desktop_wire, &req_wire, &resp_wire] {
+            assert!(decode_control(&wire[4..wire.len() - 1]).is_err());
+            let mut trailing = wire[4..].to_vec();
+            trailing.push(0x00);
+            assert!(decode_control(&trailing).is_err());
+        }
+    }
+
+    #[test]
+    fn v09_trailing_media_capabilities_v2_discriminant_67_roundtrip_and_compat() {
+        assert_eq!(PROTOCOL_EXTENSION_VERSION_V5, 5);
+        // ProtocolExtensionCapabilities with version=5 keeps exact 3-field 4-byte wire layout.
+        let caps_v5 = ControlMessage::ProtocolExtensionCapabilities {
+            version: PROTOCOL_EXTENSION_VERSION_V5,
             supports_desktop_state_v2: false,
             supports_display_geometry_v2: true,
         };
-        let caps_v2_wire = encode_control(&caps_v2).unwrap();
-        assert_eq!(&caps_v2_wire[4..], &[63, 2, 0, 1]);
-        assert_eq!(decode_control(&caps_v2_wire[4..]).unwrap(), caps_v2);
+        let caps_v5_wire = encode_control(&caps_v5).unwrap();
+        assert_eq!(&caps_v5_wire[4..], &[63, 5, 0, 1]);
+        assert_eq!(decode_control(&caps_v5_wire[4..]).unwrap(), caps_v5);
 
         // Client -> Host: disable unlocked still overlay on Android NDK + advertise Wave 1A flags.
         let client_media = ControlMessage::MediaCapabilitiesV2 {
@@ -4958,8 +5467,8 @@ mod tests {
         let client_wire = encode_control(&client_media).unwrap();
         assert_eq!(
             &client_wire[4..],
-            &[64, 1, 0, 0, 0],
-            "MediaCapabilitiesV2 MUST be discriminant 64"
+            &[67, 1, 0, 0, 0],
+            "MediaCapabilitiesV2 MUST be trailing discriminant 67 (v0.8.7 GA froze 64..=66)"
         );
         assert_eq!(decode_control(&client_wire[4..]).unwrap(), client_media);
 
@@ -4972,7 +5481,7 @@ mod tests {
         let host_full_wire = encode_control(&host_full).unwrap();
         assert_eq!(
             &host_full_wire[4..],
-            &[64, 0, 1, 4, b'f', b'u', b'l', b'l', 0]
+            &[67, 0, 1, 4, b'f', b'u', b'l', b'l', 0]
         );
         assert_eq!(decode_control(&host_full_wire[4..]).unwrap(), host_full);
 
@@ -4988,7 +5497,7 @@ mod tests {
             media_flags: all_flags,
         };
         let host_limited_wire = encode_control(&host_limited).unwrap();
-        assert_eq!(host_limited_wire[4], 64);
+        assert_eq!(host_limited_wire[4], 67);
         assert_eq!(
             decode_control(&host_limited_wire[4..]).unwrap(),
             host_limited
@@ -5246,6 +5755,183 @@ mod tests {
         assert!(matches!(
             encode_control(&huge),
             Err(ProtocolError::MessageTooLarge(n)) if n > MAX_CONTROL_MSG_BYTES
+        ));
+    }
+
+    #[test]
+    fn pointer_delta_cum_tracker_non_cumulative_reset_prevents_jump_on_next_cumulative() {
+        let mut tracker = PointerDeltaCumTracker::new();
+        let make_cum = |seq: u16, dx: f32, dy: f32, cx: f32, cy: f32| FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: POINTER_DELTA_FLAG_CUMULATIVE | POINTER_DELTA_FLAG_RAW_RELATIVE,
+            aux: seq,
+            f0: dx,
+            f1: dy,
+            f2: cx,
+            f3: cy,
+            f4: 0.0,
+        };
+
+        // Accumulate close to the 32_768.0 reset threshold.
+        assert_eq!(
+            tracker.resolve(&make_cum(10, 32_760.0, -100.0, 32_760.0, -100.0)),
+            Some((32_760.0, -100.0))
+        );
+        // Reliable 0x05 non-cumulative reset frame (0x02 absent, f2=0, f3=0, aux preserved).
+        let reset_pkt = FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: POINTER_DELTA_FLAG_RAW_RELATIVE,
+            aux: 11,
+            f0: 20.0,
+            f1: 5.0,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        assert_eq!(tracker.resolve(&reset_pkt), Some((20.0, 5.0)));
+        assert_eq!(tracker.last_seq(), None);
+
+        // Next cumulative packet restarts from 0.0 with zero negative jump.
+        assert_eq!(
+            tracker.resolve(&make_cum(12, 4.5, -2.5, 4.5, -2.5)),
+            Some((4.5, -2.5))
+        );
+        // Subsequent drop after reset recovers cleanly from the new baseline.
+        // Packet 13 (dx=3.0, dy=1.5 -> cum=(7.5, -1.0)) dropped; packet 14 arrives.
+        assert_eq!(
+            tracker.resolve(&make_cum(14, 2.5, 1.0, 10.0, 0.0)),
+            Some((5.5, 2.5))
+        );
+    }
+
+    #[test]
+    fn pointer_delta_cum_tracker_diff_one_uses_exact_inc_without_f32_drift() {
+        let mut tracker = PointerDeltaCumTracker::new();
+        let make = |seq: u16, dx: f32, dy: f32, cx: f32, cy: f32| FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: POINTER_DELTA_FLAG_CUMULATIVE | POINTER_DELTA_FLAG_RAW_RELATIVE,
+            aux: seq,
+            f0: dx,
+            f1: dy,
+            f2: cx,
+            f3: cy,
+            f4: 0.0,
+        };
+
+        // At 16_777_216.0 (2^24), f32 ULP is 2.0, so (16_777_216.0_f32 + 0.5_f32) rounds back to
+        // 16_777_216.0_f32! Previously (cum - last_cum) returned 0.0 and dropped all fine mouse motion.
+        let huge = 16_777_216.0_f32;
+        assert_eq!(
+            tracker.resolve(&make(10, 1.0, -1.0, huge, -huge)),
+            Some((1.0, -1.0))
+        );
+        // Zero-loss consecutive diff == 1 MUST return exact incremental (0.5, -0.25)!
+        assert_eq!(
+            tracker.resolve(&make(11, 0.5, -0.25, huge + 0.5, -huge - 0.25)),
+            Some((0.5, -0.25))
+        );
+        // Zero-loss consecutive wraparound 65535 -> 1 also returns exact incremental (f0, f1).
+        tracker.reset();
+        assert_eq!(
+            tracker.resolve(&make(u16::MAX, 2.0, -2.0, huge, -huge)),
+            Some((2.0, -2.0))
+        );
+        assert_eq!(
+            tracker.resolve(&make(1, 0.25, -0.75, huge + 0.25, -huge - 0.75)),
+            Some((0.25, -0.75))
+        );
+        // Packet loss (diff > 1) still recovers dropped displacement via cumulative difference.
+        tracker.reset();
+        assert_eq!(
+            tracker.resolve(&make(100, 3.0, 4.0, 100.0, 200.0)),
+            Some((3.0, 4.0))
+        );
+        assert_eq!(
+            tracker.resolve(&make(102, 5.0, 6.0, 112.0, 215.0)),
+            Some((12.0, 15.0))
+        );
+    }
+
+    #[test]
+    fn fast_input_pointer_button_and_key_v3_wire_roundtrip() {
+        assert_eq!(
+            FastInputOp::try_from(6).unwrap(),
+            FastInputOp::PointerButton
+        );
+        assert_eq!(FastInputOp::try_from(7).unwrap(), FastInputOp::Key);
+
+        let btn = FastInputPacket::pointer_button(0.25, 0.75, MouseButton::Right, true, true);
+        let mut wire = [0u8; FastInputPacket::WIRE_LEN];
+        btn.encode(&mut wire);
+        let decoded_btn = FastInputPacket::decode(&wire).unwrap();
+        assert_eq!(decoded_btn, btn);
+        assert_eq!(
+            decoded_btn.decode_pointer_button(),
+            Some(InputEvent::PointerButton {
+                x_norm: 0.25,
+                y_norm: 0.75,
+                button: MouseButton::Right,
+                down: true,
+                use_current_pos: true,
+            })
+        );
+
+        let full_mods = 0xDEAD_BEEF_u32;
+        let key = FastInputPacket::key(0x24, full_mods, false);
+        key.encode(&mut wire);
+        let decoded_key = FastInputPacket::decode(&wire).unwrap();
+        assert_eq!(decoded_key, key);
+        assert_eq!(
+            decoded_key.decode_key(),
+            Some(InputEvent::Key {
+                mac_keycode: 0x24,
+                modifiers: full_mods,
+                down: false,
+            })
+        );
+    }
+
+    #[test]
+    fn v3_client_media_telemetry_discriminant_66_roundtrip_and_version_gate() {
+        assert_eq!(PROTOCOL_EXTENSION_VERSION_V3, 3);
+        assert_eq!(PROTOCOL_EXTENSION_VERSION_V4, 4);
+        assert_eq!(PROTOCOL_EXTENSION_VERSION_V5, 5);
+        let msg = ControlMessage::ClientMediaTelemetry {
+            ndk_decoder_active: true,
+            ultra_low_latency_active: true,
+            feeder_queue_depth: 2,
+            playout_delay_ms_x10: 15,
+            decode_time_us_p95: 3200,
+            rendered_fps: 120,
+            aaudio_direct_bound: true,
+            aaudio_exclusive: true,
+            aaudio_ring_ms_x10: 95,
+            aaudio_underruns: 4,
+            pointer_delta_dgram_sent: 1024,
+            pointer_delta_stream_sent: 3,
+        };
+        let wire = encode_control(&msg).unwrap();
+        assert_eq!(
+            wire[4], 66,
+            "ClientMediaTelemetry MUST be trailing discriminant 66"
+        );
+        assert_eq!(decode_control(&wire[4..]).unwrap(), msg);
+        assert!(decode_control(&wire[4..wire.len() - 1]).is_err());
+        let mut trailing = wire[4..].to_vec();
+        trailing.push(0x00);
+        assert!(decode_control(&trailing).is_err());
+
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(serde_json::from_str::<ControlMessage>(&json).unwrap(), msg);
+        let empty_json: ControlMessage =
+            serde_json::from_str(r#"{"ClientMediaTelemetry":{}}"#).unwrap();
+        assert!(matches!(
+            empty_json,
+            ControlMessage::ClientMediaTelemetry {
+                ndk_decoder_active: false,
+                rendered_fps: 0,
+                ..
+            }
         ));
     }
 }

@@ -18,14 +18,16 @@ pub mod rtc;
 mod server;
 mod session_tasks;
 pub mod tls;
+mod unlock;
 pub mod usb_bridge;
 mod video_order;
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -33,24 +35,25 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, mpsc};
 use vela_protocol::{
-    AssetFrameHeader, AudioCodec, AudioDatagram, AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER,
-    ControlMessage, CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram,
-    FastInputOp, FastInputPacket, FileStreamHeader, GAMEPAD_FLAG_GEN_MASK,
-    GAMEPAD_FLAG_RELIABLE_EDGE, GAMEPAD_FLAG_SLOT_MASK, GAMEPAD_MAX_SLOTS, GamepadState,
-    InputAckDatagram, InputAckRumble, InputBundleEdge, InputBundleGamepadState,
-    InputBundlePointerState, InputEdgePayload, InputEvent, MEDIA_CAP_AUDIO_DATAGRAM_V1,
-    MEDIA_CAP_INPUT_BUNDLE_V1, POINTER_DELTA_FLAG_CUMULATIVE, PointerDeltaCumTracker,
-    RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES, RTC_PROTOCOL_VERSION,
-    RtcCapabilitiesHeader, StillFrameHeader, UniStreamKind, VideoFrameHeader, decode_gamepad_gen,
-    encode_control, encode_gamepad_gen, is_gamepad_gen_stale, unpack_gamepad_triggers,
+    AUDIO_DGRAM_FLAG_FRAME_10MS, AssetFrameHeader, AudioCodec, AudioDatagram, AudioFrameDatagram,
+    AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage, CursorPositionDatagram,
+    CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp, FastInputPacket,
+    FileStreamHeader, GAMEPAD_FLAG_GEN_MASK, GAMEPAD_FLAG_RELIABLE_EDGE, GAMEPAD_FLAG_SLOT_MASK,
+    GAMEPAD_MAX_SLOTS, GamepadState, InputAckDatagram, InputAckRumble, InputBundleEdge,
+    InputBundleGamepadState, InputBundlePointerState, InputEdgePayload, InputEvent,
+    MEDIA_CAP_AUDIO_DATAGRAM_V1, MEDIA_CAP_INPUT_BUNDLE_V1, POINTER_DELTA_FLAG_CUMULATIVE,
+    PROTOCOL_EXTENSION_VERSION_V3, PROTOCOL_EXTENSION_VERSION_V4, PROTOCOL_EXTENSION_VERSION_V5,
+    PointerDeltaCumTracker, RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES,
+    RTC_PROTOCOL_VERSION, RtcCapabilitiesHeader, StillFrameHeader, UniStreamKind, VideoFrameHeader,
+    decode_gamepad_gen, encode_control, encode_gamepad_gen, unpack_gamepad_triggers,
 };
 
 pub use abr::{
     ABR_DEFAULT_MAX_FPS, ABR_DEFAULT_MAX_KBPS, AbrAction, AbrController, TransportStatsSample,
 };
 pub use dial::{
-    UsbTransportPriority, connect_direct_with_identity, connect_race, connect_race_with_options,
-    connect_race_with_p2p, connect_race_with_p2p_and_usb,
+    UsbTransportPriority, connect_direct_with_identity, connect_race, connect_race_with_handoff,
+    connect_race_with_options, connect_race_with_p2p, connect_race_with_p2p_and_usb,
 };
 pub use framing::{
     DISPOSABLE_FRAME_STALL_MAX_MS, DISPOSABLE_FRAME_STALL_MS, FILE_PROGRESS_MIN_BYTES,
@@ -73,10 +76,12 @@ pub use playout_pacer::{
 pub use rate_control::{
     BPP_DRS_DOWNSCALE_HOLD, BPP_DRS_FPS_RUNGS, BPP_DRS_SPATIAL_RUNGS, BPP_DRS_TARGET_MILLIBITS,
     BPP_DRS_UPSCALE_HOLD, BPP_DRS_UPSCALE_MIN_MILLIBITS, BppDrsAdvice, BppDrsController,
-    InitialVideoCapabilities, InitialVideoPolicy, PathIdentity, STARTUP_AUDIO_RESERVE_KBPS,
-    STARTUP_GOOD_WAN_MAX_RTT, STARTUP_HIGH_RTT_THRESHOLD, STARTUP_LAN_KBPS,
-    STARTUP_RELAY_OR_UNKNOWN_KBPS, STARTUP_USB_KBPS, STARTUP_WAN_DEFAULT_KBPS,
-    STARTUP_WAN_GOOD_KBPS, TransportPathKind, UnifiedRateController, initial_video_policy,
+    DIRECT_MEASURED_LAN_MAX_RTT, InitialVideoCapabilities, InitialVideoPolicy, PathIdentity,
+    PathSwitchHysteresis, SAME_ENDPOINT_LAN_PROMOTE_POLLS, SAME_ENDPOINT_WAN_DEMOTE_MIN_RTT,
+    SAME_ENDPOINT_WAN_DEMOTE_POLLS, STARTUP_AUDIO_RESERVE_KBPS, STARTUP_GOOD_WAN_MAX_RTT,
+    STARTUP_HIGH_RTT_THRESHOLD, STARTUP_LAN_KBPS, STARTUP_RELAY_OR_UNKNOWN_KBPS, STARTUP_USB_KBPS,
+    STARTUP_WAN_DEFAULT_KBPS, STARTUP_WAN_GOOD_KBPS, TransportPathKind, UnifiedRateController,
+    initial_video_policy,
 };
 pub use server::{IncomingClient, VelaServer};
 pub use tls::{
@@ -100,7 +105,7 @@ pub(crate) use congestion::{
     compute_gated_rtc_cwnd_floor_bytes,
 };
 use datagram_media::{
-    AudioFreshReceiver, AudioRedSenderState, FastInputRxState, GAMEPAD_GEN_UNSET,
+    AudioFreshReceiver, AudioRedSenderState, FastInputRxState, GamepadRxGenState,
     InputBundleRxState, InputBundleTxState, LastGamepadWireState, audio_fresh_channel,
 };
 use framing::{
@@ -110,9 +115,29 @@ use framing::{
 use quic_types::{QuicConn, QuicRecvStream, QuicSendStream};
 use video_order::{InFlightStream, ResetOnDropStream, SendVideoState, VideoReorderBuffer};
 
+/// Decoder hints are optional. Keep two Android continuity windows even if never drained.
+const MAX_SKIPPED_DISPOSABLE_IDS: usize = 128;
+
 /// Authorization hook invoked inside `accept_file_stream` with `(transfer_id, size_bytes)`
 /// BEFORE any temporary file is created on disk.
 pub type FileTransferAuthorizer = Arc<dyn Fn(u64, u64) -> bool + Send + Sync>;
+
+/// Keep cleanup with the open file, including while a blocking task owns it.
+/// Field order closes the handle before deleting an abandoned part on Windows.
+struct IncomingPart {
+    file: std::fs::File,
+    path: StagedPath,
+}
+
+struct StagedPath(PathBuf);
+
+impl Drop for StagedPath {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -138,10 +163,36 @@ pub enum TransportError {
     P2p(String),
     #[error("all candidate endpoints failed: {0}")]
     AllEndpointsFailed(String),
+    #[error("unlock probe timeout")]
+    UnlockProbeTimeout,
     #[error("connection closed")]
     Closed,
+    #[error("closed by peer: {0} (code 0)")]
+    PeerShutdown(String),
 }
 
+/// Classifies authentication failures after a dial race or control read has
+/// flattened transport errors to text. Addresses and peer IDs may contain 401.
+pub fn is_auth_rejection(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower
+        .split_ascii_whitespace()
+        .any(|word| word.trim_matches(['(', ')', ':', ',', ';']) == "401")
+        || [
+            "unauthorized",
+            "unauthenticated",
+            "fingerprint mismatch",
+            "invalid peer certificate",
+            "pairing_token",
+            "pairing token",
+            "client_upgrade_required",
+            "auth_timeout",
+            "auth_read_failed",
+            "peer_id_mismatch",
+        ]
+        .iter()
+        .any(|term| lower.contains(term))
+}
 
 struct MediaReceivers {
     audio_rx: AudioFreshReceiver,
@@ -165,7 +216,6 @@ pub struct ConnectionStatsSnapshot {
     pub sent_bytes: u64,
 }
 
-
 pub struct VelaSession {
     pub(crate) conn: QuicConn,
     peer_auth_id: Option<String>,
@@ -173,11 +223,16 @@ pub struct VelaSession {
     pub(crate) ctrl_send: Mutex<QuicSendStream>,
     ctrl_recv: Mutex<ControlFrameReader>,
     injected_control_rx: Mutex<mpsc::Receiver<ControlMessage>>,
+    unlock_watch: Arc<std::sync::Mutex<unlock::UnlockWatch>>,
+    peer_ext_version: Arc<AtomicU16>,
     peer_media_flags: Arc<AtomicU32>,
     fast_input_send: Mutex<Option<QuicSendStream>>,
     cursor_send: Mutex<Option<QuicSendStream>>,
     pub(crate) fast_input_dgram_seq: std::sync::Mutex<u32>,
     cursor_dgram_seq: std::sync::Mutex<u32>,
+    last_audio_dgram_opus: std::sync::Mutex<Option<(u32, Bytes)>>,
+    pointer_delta_dgram_sent: AtomicU32,
+    pointer_delta_stream_sent: AtomicU32,
     last_stylus_flags: std::sync::Mutex<Option<u8>>,
     last_gamepad_state:
         std::sync::Mutex<[Option<LastGamepadWireState>; GAMEPAD_MAX_SLOTS as usize]>,
@@ -191,7 +246,7 @@ pub struct VelaSession {
     congestion_tracker: std::sync::Mutex<p2p::MonotonicCongestionAccumulator>,
     send_video_state: Mutex<SendVideoState>,
     recv_video_order: Mutex<VideoReorderBuffer>,
-    skipped_disposable_ids: std::sync::Mutex<Vec<(u32, u32)>>,
+    skipped_disposable_ids: std::sync::Mutex<VecDeque<(u32, u32)>>,
     latest_video_gop: Arc<AtomicU32>,
     media_rx: Mutex<MediaReceivers>,
     fast_input_rx: Mutex<FastInputRxState>,
@@ -202,6 +257,10 @@ pub struct VelaSession {
     file_authorizer: std::sync::Mutex<Option<FileTransferAuthorizer>>,
     rtc_peer_capable: Arc<AtomicBool>,
     rtc_sender: Arc<std::sync::Mutex<rtc::RtcSenderEngine>>,
+    rtc_send_serial: Mutex<()>,
+    rtc_fec_offload_sem: Arc<tokio::sync::Semaphore>,
+    rtc_active_mode: Arc<AtomicBool>,
+    rtc_pacer_rate_bps: Arc<AtomicU64>,
     rtc_receiver: Arc<std::sync::Mutex<rtc::RtcReceiverEngine>>,
     rtc_pacer_notify: Arc<Notify>,
     rtc_pacer_queue_delay_ms: Arc<AtomicU32>,
@@ -210,8 +269,8 @@ pub struct VelaSession {
     rtc_last_shard_at: Arc<std::sync::Mutex<Option<Instant>>>,
     rtc_quic_loss_state: std::sync::Mutex<(u64, u64, f64, Instant)>,
     path_epoch: Arc<AtomicU64>,
-    last_path_identity: std::sync::Mutex<PathIdentity>,
-    pending_stream_roam_idr: AtomicBool,
+    last_path_identity: std::sync::Mutex<(PathIdentity, PathSwitchHysteresis)>,
+    pending_stream_roam_idr: Arc<AtomicBool>,
     demux_task: tokio::task::AbortHandle,
     dgram_task: tokio::task::AbortHandle,
     rtc_rx_task: tokio::task::AbortHandle,
@@ -236,7 +295,7 @@ impl Drop for VelaSession {
         if let Some(h) = self.usb_eof_task.take() {
             h.abort();
         }
-        self.conn.close();
+        self.close();
     }
 }
 
@@ -258,12 +317,6 @@ impl VelaSession {
         let (disposable_skip_tx, disposable_skip_rx) = mpsc::channel(64);
         let (fast_input_tx, fast_input_rx) = mpsc::channel::<(FastInputPacket, bool)>(256);
         let (injected_control_tx, injected_control_rx) = mpsc::channel::<ControlMessage>(256);
-        let rx_gamepad_reliable_gen: Arc<[AtomicU8; GAMEPAD_MAX_SLOTS as usize]> = Arc::new([
-            AtomicU8::new(GAMEPAD_GEN_UNSET),
-            AtomicU8::new(GAMEPAD_GEN_UNSET),
-            AtomicU8::new(GAMEPAD_GEN_UNSET),
-            AtomicU8::new(GAMEPAD_GEN_UNSET),
-        ]);
         let (cursor_tx, cursor_rx) = mpsc::channel(64);
         let (asset_tx, asset_rx) = mpsc::channel(16);
         let (client_audio_tx, client_audio_rx) = audio_fresh_channel();
@@ -274,6 +327,7 @@ impl VelaSession {
         let input_bundle_rtx_notify = Arc::new(Notify::new());
         let latest_video_gop = Arc::new(AtomicU32::new(0));
         let rtc_peer_capable = Arc::new(AtomicBool::new(false));
+        let pending_stream_roam_idr = Arc::new(AtomicBool::new(false));
         let rtc_epoch = Instant::now();
         let initial_path_identity = conn.path_identity(false, None);
         let path_epoch = Arc::new(AtomicU64::new(0));
@@ -281,9 +335,16 @@ impl VelaSession {
             20_000,
             ABR_DEFAULT_MAX_KBPS,
             ABR_DEFAULT_MAX_FPS,
-            rtc::RtcRoutingPolicy::Auto,
+            rtc::RtcRoutingPolicy::AutoPreferRtcOnWan,
             rtc_epoch,
         )));
+        let rtc_active_mode = Arc::new(AtomicBool::new(false));
+        let rtc_pacer_rate_bps = Arc::new(AtomicU64::new(
+            rtc_sender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pacer_rate_bps(),
+        ));
         let rtc_receiver = Arc::new(std::sync::Mutex::new(rtc::RtcReceiverEngine::new(
             rtc_epoch,
         )));
@@ -301,7 +362,7 @@ impl VelaSession {
             disposable_skip_tx,
             fast_input_tx,
             injected_control_tx,
-            rx_gamepad_reliable_gen,
+            peer_media_flags: peer_media_flags.clone(),
             cursor_tx,
             asset_tx,
             client_audio_tx,
@@ -311,7 +372,10 @@ impl VelaSession {
             input_bundle_rtx_notify: input_bundle_rtx_notify.clone(),
             latest_video_gop: latest_video_gop.clone(),
             rtc_peer_capable: rtc_peer_capable.clone(),
+            pending_stream_roam_idr: pending_stream_roam_idr.clone(),
             rtc_sender: rtc_sender.clone(),
+            rtc_active_mode: rtc_active_mode.clone(),
+            rtc_pacer_rate_bps: rtc_pacer_rate_bps.clone(),
             rtc_receiver: rtc_receiver.clone(),
             rtc_pacer_notify: rtc_pacer_notify.clone(),
             rtc_pacer_queue_delay_ms: rtc_pacer_queue_delay_ms.clone(),
@@ -328,11 +392,16 @@ impl VelaSession {
             ctrl_send: Mutex::new(ctrl_send),
             ctrl_recv: Mutex::new(ControlFrameReader::new(ctrl_recv)),
             injected_control_rx: Mutex::new(injected_control_rx),
+            unlock_watch: Arc::default(),
+            peer_ext_version: Arc::new(AtomicU16::new(0)),
             peer_media_flags,
             fast_input_send: Mutex::new(None),
             cursor_send: Mutex::new(None),
             fast_input_dgram_seq: std::sync::Mutex::new(1),
             cursor_dgram_seq: std::sync::Mutex::new(1),
+            last_audio_dgram_opus: std::sync::Mutex::new(None),
+            pointer_delta_dgram_sent: AtomicU32::new(0),
+            pointer_delta_stream_sent: AtomicU32::new(0),
             last_stylus_flags: std::sync::Mutex::new(None),
             last_gamepad_state: std::sync::Mutex::new([None; GAMEPAD_MAX_SLOTS as usize]),
             last_cursor_state: std::sync::Mutex::new(None),
@@ -344,7 +413,7 @@ impl VelaSession {
             congestion_tracker: std::sync::Mutex::new(p2p::MonotonicCongestionAccumulator::new()),
             send_video_state: Mutex::new(SendVideoState::default()),
             recv_video_order: Mutex::new(VideoReorderBuffer::default()),
-            skipped_disposable_ids: std::sync::Mutex::new(Vec::new()),
+            skipped_disposable_ids: std::sync::Mutex::new(VecDeque::new()),
             latest_video_gop,
             media_rx: Mutex::new(MediaReceivers {
                 audio_rx,
@@ -358,7 +427,7 @@ impl VelaSession {
             }),
             fast_input_rx: Mutex::new(FastInputRxState {
                 rx: fast_input_rx,
-                gamepad_reliable_gen: [None; GAMEPAD_MAX_SLOTS as usize],
+                gamepad_gen_state: [GamepadRxGenState::default(); GAMEPAD_MAX_SLOTS as usize],
                 pointer_delta_tracker: PointerDeltaCumTracker::new(),
             }),
             cursor_rx: Mutex::new(cursor_rx),
@@ -368,6 +437,10 @@ impl VelaSession {
             file_authorizer: std::sync::Mutex::new(None),
             rtc_peer_capable,
             rtc_sender,
+            rtc_send_serial: Mutex::new(()),
+            rtc_fec_offload_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            rtc_active_mode,
+            rtc_pacer_rate_bps,
             rtc_receiver,
             rtc_pacer_notify,
             rtc_pacer_queue_delay_ms,
@@ -376,8 +449,11 @@ impl VelaSession {
             rtc_last_shard_at,
             rtc_quic_loss_state: std::sync::Mutex::new((0, 0, 0.0, Instant::now())),
             path_epoch,
-            last_path_identity: std::sync::Mutex::new(initial_path_identity),
-            pending_stream_roam_idr: AtomicBool::new(false),
+            last_path_identity: std::sync::Mutex::new((
+                initial_path_identity,
+                PathSwitchHysteresis::default(),
+            )),
+            pending_stream_roam_idr,
             demux_task: task_handles.demux_task,
             dgram_task: task_handles.dgram_task,
             rtc_rx_task: task_handles.rtc_rx_task,
@@ -391,17 +467,23 @@ impl VelaSession {
         }
     }
 
-
     pub(crate) fn attach_usb_bridge(&mut self, bridge: UsbBridgeClient) {
         let conn = self.conn.clone();
         let mut eof_fut = Box::pin(bridge.eof_notify().notified_owned());
         eof_fut.as_mut().enable();
+        // Quinn's explicit close overwrites a previously received ApplicationClosed
+        // with LocallyClosed. Keep the peer reason when EOF follows a graceful exit.
+        let close_if_open = move || {
+            if !conn.is_closed() {
+                conn.close_with_code(0, b"usb_bridge_eof");
+            }
+        };
         if bridge.is_eof() {
-            conn.close_with_code(0, b"usb_bridge_eof");
+            close_if_open();
         } else {
             let watcher = tokio::spawn(async move {
                 eof_fut.await;
-                conn.close_with_code(0, b"usb_bridge_eof");
+                close_if_open();
             });
             self.usb_eof_task = Some(watcher.abort_handle());
         }
@@ -531,11 +613,13 @@ impl VelaSession {
         *self
             .last_path_identity
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = identity;
-        self.rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .seed_cold_start(kbps, fps, now);
+            .unwrap_or_else(|e| e.into_inner()) = (identity, PathSwitchHysteresis::default());
+        let pacing_bps = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            sender.seed_cold_start(kbps, fps, now);
+            sender.pacer_rate_bps()
+        };
+        self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
     }
 
     /// Host-friendly path-change reset entry point that does **not** force a UDP socket rebind.
@@ -551,17 +635,23 @@ impl VelaSession {
         *self
             .last_path_identity
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = new_identity;
-        let reset = self
-            .rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_path_changed(
+            .unwrap_or_else(|e| e.into_inner()) = (new_identity, PathSwitchHysteresis::default());
+        let (reset, active_rtc, pacing_bps) = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            let reset = sender.on_path_changed(
                 new_epoch,
                 policy.initial_bitrate_kbps,
                 policy.initial_fps,
                 now,
             );
+            (
+                reset,
+                sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
+                sender.pacer_rate_bps(),
+            )
+        };
+        self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+        self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
         if !reset {
             return None;
         }
@@ -578,22 +668,29 @@ impl VelaSession {
         Some(new_epoch)
     }
 
-    /// Checks whether the live [`PathIdentity`] switched since the last observation (ignoring
-    /// single-tick RTT jitter spikes on the same path) and, if so, runs [`Self::on_path_changed`].
+    /// Checks whether the live [`PathIdentity`] switched since the last observation (with
+    /// same-endpoint `LanDirect <-> WanDirect` hysteresis so transient Wi-Fi RTT jitter on the
+    /// exact same IP never triggers fake roam resets) and, if so, runs [`Self::on_path_changed`].
     pub fn poll_path_change_and_reset(
         &self,
         capabilities: InitialVideoCapabilities,
     ) -> Option<(u64, PathIdentity, InitialVideoPolicy, AbrAction)> {
-        let current = self.path_identity();
-        let prev = *self
-            .last_path_identity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !current.is_path_switch_from(prev) {
-            return None;
-        }
         let raw_rtt = self.conn.rtt();
         let observed_rtt = (raw_rtt != QUIC_INITIAL_RTT && !raw_rtt.is_zero()).then_some(raw_rtt);
+        let current = self
+            .conn
+            .path_identity(self.is_via_usb_bridge(), observed_rtt);
+        let should_switch = {
+            let mut guard = self
+                .last_path_identity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = guard.0;
+            guard.1.evaluate(prev, current, observed_rtt)
+        };
+        if !should_switch {
+            return None;
+        }
         let policy = initial_video_policy(current.kind, observed_rtt, capabilities);
         let new_epoch = self.on_path_changed(current, policy)?;
         let action = self.current_abr_action();
@@ -663,6 +760,9 @@ impl VelaSession {
     ) {
         let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
         sender.set_peer_capabilities(version, max_datagram_bytes, fec_schemes, adaptive_enabled);
+        if sender.take_pending_stream_exit_idr() {
+            self.pending_stream_roam_idr.store(true, Ordering::Release);
+        }
         self.rtc_peer_capable
             .store(sender.router().is_peer_rtc_capable(), Ordering::Release);
     }
@@ -673,12 +773,14 @@ impl VelaSession {
         self.rtc_peer_capable.load(Ordering::Acquire)
     }
 
-    /// Overrides the `vela-rtc` path routing policy (`Auto`, `ForceStream`, `ForceRtcIfNegotiated`).
+    /// Overrides the `vela-rtc` path routing policy (`Auto`, `AutoPreferRtcOnWan`, `ForceStream`,
+    /// `ForceRtcIfNegotiated`).
     pub fn set_rtc_routing_policy(&self, policy: rtc::RtcRoutingPolicy) {
-        self.rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_routing_policy(policy);
+        let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+        sender.set_routing_policy(policy);
+        if sender.take_pending_stream_exit_idr() {
+            self.pending_stream_roam_idr.store(true, Ordering::Release);
+        }
     }
 
     /// Updates the unified maximum bitrate & frame-rate caps across BOTH `StreamPerFrame` and
@@ -728,11 +830,17 @@ impl VelaSession {
 
     /// Feeds a periodic QUIC stats sample into the unified rate controller.
     /// In `VelaRtc` mode this is a guaranteed no-op returning GCC's authoritative media action.
+    /// Synthetic `ref_stalled = true` calls while a clean mode-handoff / roam IDR fence is
+    /// already armed (`pending_stream_roam_idr`) also return the current action unchanged so
+    /// already-queued mid-GOP P-frames never cascade false `0.70^N` ABR collapses on clean LAN.
     pub fn on_stream_abr_sample(
         &self,
         sample: TransportStatsSample,
         ref_stalled: bool,
     ) -> AbrAction {
+        if ref_stalled && self.pending_stream_roam_idr.load(Ordering::Acquire) {
+            return self.current_abr_action();
+        }
         self.rtc_sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -746,6 +854,9 @@ impl VelaSession {
         sample: TransportStatsSample,
         ref_stalled: bool,
     ) -> AbrAction {
+        if ref_stalled && self.pending_stream_roam_idr.load(Ordering::Acquire) {
+            return self.current_abr_action();
+        }
         self.rtc_sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -762,10 +873,12 @@ impl VelaSession {
 
     /// Explicitly seeds the unified rate controller and pacer to `(kbps, fps)` immediately.
     pub fn seed_abr_rate(&self, kbps: u32, fps: u8) {
-        self.rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .seed_rate(kbps, fps, Instant::now());
+        let pacing_bps = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            sender.seed_rate(kbps, fps, Instant::now());
+            sender.pacer_rate_bps()
+        };
+        self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
     }
 
     /// Compatibility alias forwarding to [`Self::set_abr_caps`].
@@ -871,7 +984,7 @@ impl VelaSession {
         *self
             .last_path_identity
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = identity;
+            .unwrap_or_else(|e| e.into_inner()) = (identity, PathSwitchHysteresis::default());
         let (max_kbps, max_fps) = self.abr_caps();
         let raw_rtt = self.conn.rtt();
         let observed_rtt = (raw_rtt != QUIC_INITIAL_RTT && !raw_rtt.is_zero()).then_some(raw_rtt);
@@ -883,15 +996,21 @@ impl VelaSession {
                 max_fps,
             },
         );
-        self.rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_path_changed(
+        let (active_rtc, pacing_bps) = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            sender.on_path_changed(
                 new_epoch,
                 policy.initial_bitrate_kbps,
                 policy.initial_fps,
                 now,
             );
+            (
+                sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
+                sender.pacer_rate_bps(),
+            )
+        };
+        self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+        self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
         self.rtc_receiver
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -921,8 +1040,8 @@ impl VelaSession {
             .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(authorizer));
     }
 
-    /// Drains any confirmed disposable `(gop_id, frame_id)` drops observed by the stream demuxer
-    /// so downstream hardware decoders (e.g. `NdkVideoDecoder`) skip them without requesting IDRs.
+    /// Drains up to 128 recent confirmed disposable `(gop_id, frame_id)` drops in arrival order.
+    /// Missing hints must be treated as unconfirmed gaps by downstream decoders.
     pub fn take_skipped_disposable_frames(&self) -> Vec<(u32, u32)> {
         std::mem::take(
             &mut *self
@@ -930,6 +1049,7 @@ impl VelaSession {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         )
+        .into()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -937,14 +1057,43 @@ impl VelaSession {
     }
 
     pub fn close(&self) {
+        self.unlock_watch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
         self.conn.close();
     }
 
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), TransportError> {
+        // Defense-in-depth `ext_v3` gate: `v0.8.6` (`ext_version <= 2`) peers do not understand
+        // discriminant 66 (`ClientMediaTelemetry`) and drop Stream 0 with
+        // `UnknownControlDiscriminant(66)`. Drop silently when racing a reconnect to a legacy peer.
+        if matches!(msg, ControlMessage::ClientMediaTelemetry { .. })
+            && self.peer_ext_version() < PROTOCOL_EXTENSION_VERSION_V3
+        {
+            return Ok(());
+        }
+        // Defense-in-depth `ext_v5` gate: v0.8.0–v0.8.7 GA peers (`ext_version in 1..=4`) do not
+        // understand discriminant 67 (`MediaCapabilitiesV2`) and would reject Stream 0 with
+        // `UnknownControlDiscriminant(67)`. Drop silently when peer advertised `< V5`.
+        if matches!(msg, ControlMessage::MediaCapabilitiesV2 { .. }) {
+            let v = self.peer_ext_version();
+            if v > 0 && v < PROTOCOL_EXTENSION_VERSION_V5 {
+                return Ok(());
+            }
+        }
         let encoded = encode_control(msg)?;
         let mut send = self.ctrl_send.lock().await;
-        send.write_all(&encoded).await?;
-        Ok(())
+        if let ControlMessage::UnlockSessionRequest { request_id, .. } = msg {
+            self.unlock_watch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prepare(*request_id);
+            send.write_all(&encoded).await?;
+            unlock::UnlockWatch::start(&self.unlock_watch, &self.conn);
+            return Ok(());
+        }
+        send.write_all(&encoded).await
     }
 
     /// Receives the next Stream-0 control message (or urgent synthetic control translated from
@@ -952,8 +1101,8 @@ impl VelaSession {
     ///
     /// Natively cancel-safe: partial header/body bytes read from Stream 0 are preserved inside
     /// `ctrl_recv`, so dropping the returned future inside `tokio::select!` or `tokio::time::timeout`
-    /// never loses bytes or corrupts Stream-0 framing. Also auto-updates `peer_media_flags` when
-    /// `ControlMessage::MediaCapabilitiesV2` passes through.
+    /// never loses bytes or corrupts Stream-0 framing. Also auto-updates `peer_ext_version` on
+    /// `ProtocolExtensionCapabilities` and `peer_media_flags` on `MediaCapabilitiesV2`.
     pub async fn recv_control(&self) -> Result<ControlMessage, TransportError> {
         let msg = if let Some(prefetched) = self.prefetched_control.lock().await.take() {
             prefetched
@@ -983,11 +1132,27 @@ impl VelaSession {
                                                 "host rejected connection (401: {reason})"
                                             )));
                                         }
+                                        if code == 0
+                                            && matches!(
+                                                reason.as_str(),
+                                                "session handoff" | "server shutdown"
+                                            )
+                                        {
+                                            return Err(TransportError::PeerShutdown(reason));
+                                        }
                                         if code != 0 {
                                             return Err(TransportError::Tls(format!(
                                                 "peer closed connection ({code}: {reason})"
                                             )));
                                         }
+                                    }
+                                    if self
+                                        .unlock_watch
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .timed_out
+                                    {
+                                        return Err(TransportError::UnlockProbeTimeout);
                                     }
                                     return Err(err);
                                 }
@@ -997,9 +1162,13 @@ impl VelaSession {
                 }
             }
         };
+        if let ControlMessage::ProtocolExtensionCapabilities { version, .. } = &msg {
+            self.set_peer_ext_version(*version);
+        }
         if let ControlMessage::MediaCapabilitiesV2 { media_flags, .. } = msg {
             self.set_peer_media_flags(media_flags);
         }
+        unlock::UnlockWatch::observe(&self.unlock_watch, &msg);
         Ok(msg)
     }
 
@@ -1008,18 +1177,40 @@ impl VelaSession {
     /// zero-tax QUIC Stream-per-Frame path with GOP-epoch fencing. Returns `Ok(true)` when a PLI
     /// or reference-frame stall requests a fresh keyframe for the active GOP.
     ///
-    /// Uses the Wave 1A 2-phase lock-free encode pipeline (`snapshot_video_encode_params` under
-    /// brief lock -> `prepare_video_frame_shards` completely outside `rtc_sender` mutex ->
-    /// `enqueue_prepared_video_shards` under brief lock) so RS/SIMD encoding never blocks `0x18`
-    /// TWCC feedback ingestion or pacer polling.
+    /// Uses a 2-phase lock-free FEC encode pipeline (`prepare_frame_snapshot` under brief lock ->
+    /// `prepare_frame_shards` completely outside `rtc_sender` mutex with bounded `spawn_blocking`
+    /// offload for heavy FEC -> `commit_prepared_frame` under brief lock) so RS/SIMD encoding never
+    /// blocks `0x18` TWCC feedback ingestion or pacer polling.
     pub async fn send_video_frame(
         &self,
         header: VideoFrameHeader,
         payload: Bytes,
     ) -> Result<bool, TransportError> {
         if self.rtc_peer_capable.load(Ordering::Acquire) {
+            enum RtcSnapshotStep {
+                UseStream,
+                Skip {
+                    needs_idr: bool,
+                    pacer_delay_ms: u32,
+                    cwnd_floor: u64,
+                    entered_rtc: bool,
+                },
+                Prepare {
+                    snapshot: rtc::FramePrepareSnapshot,
+                    entered_rtc: bool,
+                },
+            }
+
+            // Serialize concurrent `VelaRtc` frame sends so an offloaded keyframe never commits
+            // after a newer P-frame from the same GOP and backpressure bounds in-flight work.
+            let serial_guard = self.rtc_send_serial.lock().await;
             let now = Instant::now();
-            let rtt = self.conn.rtt();
+            let raw_rtt = self.conn.rtt();
+            let rtt = if self.is_via_usb_bridge() && raw_rtt == QUIC_INITIAL_RTT {
+                Duration::from_millis(1)
+            } else {
+                raw_rtt
+            };
             let conn_max_dgram = self.conn.max_datagram_size();
             let quic_loss_rate = self.sample_quic_loss_rate(now);
             let srtt_jumped_2x = self
@@ -1029,81 +1220,177 @@ impl VelaSession {
                 .observe(now, rtt);
 
             // Phase 1 (brief lock): evaluate mode & snapshot FEC/ULP encode parameters.
-            let phase1 = {
+            let (step, active_rtc, pacing_bps, exited_rtc_needs_idr) = {
                 let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                 let prev_mode = sender.video_transport_mode();
                 let mode =
                     sender.evaluate_mode_with_seed(now, rtt, quic_loss_rate, conn_max_dgram, None);
-                let entered = prev_mode == rtc::VideoTransportMode::StreamPerFrame
+                let entered_rtc = prev_mode == rtc::VideoTransportMode::StreamPerFrame
                     && mode == rtc::VideoTransportMode::VelaRtc;
-                if mode == rtc::VideoTransportMode::VelaRtc {
-                    let params = sender.snapshot_video_encode_params(&header, payload.len(), now);
-                    Some((params, entered))
+                let active = mode == rtc::VideoTransportMode::VelaRtc;
+                let exited_needs_idr = !active && sender.take_pending_stream_exit_idr();
+                if entered_rtc && !header.is_keyframe() {
+                    // Abort of prior in-flight StreamPerFrame streams means a mid-GOP P-frame on
+                    // VelaRtc would trigger a receiver reference-frame gap; fence on a clean IDR.
+                    sender.arm_handoff_idr();
+                }
+                let bps = sender.pacer_rate_bps();
+                let step = if active {
+                    match sender.prepare_frame_snapshot(&header, payload.len(), now) {
+                        rtc::FramePrepareDecision::Skip { needs_idr } => {
+                            let tel = sender.telemetry();
+                            let cwnd_floor = compute_gated_rtc_cwnd_floor_bytes(
+                                true,
+                                bps,
+                                rtt,
+                                tel.bandwidth_usage,
+                                tel.observed_loss_rate,
+                                srtt_jumped_2x,
+                            );
+                            RtcSnapshotStep::Skip {
+                                needs_idr,
+                                pacer_delay_ms: sender.pacer_queue_delay_ms(),
+                                cwnd_floor,
+                                entered_rtc,
+                            }
+                        }
+                        rtc::FramePrepareDecision::Prepare(snapshot) => RtcSnapshotStep::Prepare {
+                            snapshot,
+                            entered_rtc,
+                        },
+                    }
                 } else {
-                    None
-                }
-            };
-
-            if let Some((params, entered_rtc)) = phase1 {
-                if entered_rtc {
-                    let mut state = self.send_video_state.lock().await;
-                    state.abort_all_for_rtc_handoff();
-                }
-                if params.immediate_needs_idr {
-                    return Ok(true);
-                }
-
-                // Phase 2 (LOCK-FREE): run SIMD RS FEC & shard packetization outside `rtc_sender`.
-                let shards = if params.skip_obsolete_frame {
-                    Vec::new()
-                } else {
-                    rtc::RtcSenderEngine::prepare_video_frame_shards(&header, &payload, params)?
+                    RtcSnapshotStep::UseStream
                 };
+                (step, active, bps, exited_needs_idr)
+            };
+            self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+            self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+            if exited_rtc_needs_idr {
+                self.pending_stream_roam_idr.store(true, Ordering::Release);
+            }
 
-                // Phase 3 (brief lock): commit pre-sharded datagrams to pacer & update CWND gate.
-                let commit_now = Instant::now();
-                let (rtc_result, pacer_delay_ms, cwnd_floor) = {
-                    let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-                    if sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc {
-                        let res = sender.enqueue_prepared_video_shards(
-                            &header,
-                            payload.len(),
-                            shards,
-                            commit_now,
-                        );
+            match step {
+                RtcSnapshotStep::UseStream => {
+                    self.rtc_pacer_queue_delay_ms.store(0, Ordering::Relaxed);
+                    self.rtc_cwnd_floor.store(0, Ordering::Relaxed);
+                    drop(serial_guard);
+                }
+                RtcSnapshotStep::Skip {
+                    mut needs_idr,
+                    pacer_delay_ms,
+                    cwnd_floor,
+                    entered_rtc,
+                } => {
+                    self.rtc_pacer_queue_delay_ms
+                        .store(pacer_delay_ms, Ordering::Relaxed);
+                    self.rtc_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
+                    if entered_rtc {
+                        let mut state = self.send_video_state.lock().await;
+                        state.abort_all_for_rtc_handoff();
+                        if !header.is_keyframe() {
+                            needs_idr = true;
+                        }
+                    }
+                    return Ok(needs_idr);
+                }
+                RtcSnapshotStep::Prepare {
+                    snapshot,
+                    entered_rtc,
+                } => {
+                    if entered_rtc {
+                        let mut state = self.send_video_state.lock().await;
+                        state.abort_all_for_rtc_handoff();
+                    }
+
+                    // Phase 2 (LOCK-FREE): run SIMD RS FEC & shard packetization outside
+                    // `self.rtc_sender`. Offload heavy FEC parity blocks to `spawn_blocking`
+                    // with a bounded per-session permit; keep zero-parity and small P-frames inline.
+                    let prepared = if rtc::should_offload_fec_sharding(
+                        &header,
+                        payload.len(),
+                        snapshot.fec_loss,
+                    ) {
+                        let permit = self
+                            .rtc_fec_offload_sem
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| TransportError::Closed)?;
+                        let payload_owned = payload.clone();
+                        let header_copy = header;
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            rtc::RtcSenderEngine::prepare_frame_shards(
+                                header_copy,
+                                &payload_owned,
+                                snapshot,
+                            )
+                        })
+                        .await
+                        .map_err(|_| TransportError::Closed)??
+                    } else {
+                        rtc::RtcSenderEngine::prepare_frame_shards(header, &payload, snapshot)?
+                    };
+
+                    // Phase 3 (brief lock): commit pre-sharded datagrams to pacer & update CWND gate.
+                    let commit_now = Instant::now();
+                    let commit_rtt = self.conn.rtt();
+                    let (
+                        outcome,
+                        pacer_delay_ms,
+                        cwnd_floor,
+                        active_rtc,
+                        pacing_bps,
+                        exited_needs_idr,
+                    ) = {
+                        let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+                        let outcome = sender.commit_prepared_frame(prepared, commit_now);
                         let tel = sender.telemetry();
+                        let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
+                        let exited_needs_idr = !active
+                            && (sender.take_pending_stream_exit_idr()
+                                || (!outcome.is_committed() && !header.is_disposable()));
+                        let bps = sender.pacer_rate_bps();
                         let floor = compute_gated_rtc_cwnd_floor_bytes(
-                            true,
-                            sender.pacer_rate_bps(),
-                            rtt,
+                            active,
+                            bps,
+                            commit_rtt,
                             tel.bandwidth_usage,
                             tel.observed_loss_rate,
                             srtt_jumped_2x,
                         );
-                        (Some(res), sender.pacer_queue_delay_ms(), floor)
-                    } else {
-                        (None, 0, 0)
+                        let delay_ms = if active {
+                            sender.pacer_queue_delay_ms()
+                        } else {
+                            0
+                        };
+                        (outcome, delay_ms, floor, active, bps, exited_needs_idr)
+                    };
+                    self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+                    self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+                    self.rtc_pacer_queue_delay_ms
+                        .store(pacer_delay_ms, Ordering::Relaxed);
+                    self.rtc_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
+                    if exited_needs_idr {
+                        self.pending_stream_roam_idr.store(true, Ordering::Release);
                     }
-                };
-                self.rtc_pacer_queue_delay_ms
-                    .store(pacer_delay_ms, Ordering::Relaxed);
-                self.rtc_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
-                if let Some(res) = rtc_result {
-                    let mut needs_idr = res?;
-                    if header.is_keyframe() {
-                        self.pending_stream_roam_idr.store(false, Ordering::Release);
+
+                    let mut needs_idr = outcome.needs_idr() || exited_needs_idr;
+                    if outcome.is_committed() {
+                        if header.is_keyframe() {
+                            self.pending_stream_roam_idr.store(false, Ordering::Release);
+                        }
+                        self.rtc_pacer_notify.notify_one();
                     }
                     if entered_rtc && !header.is_keyframe() {
                         needs_idr = true;
                     }
-                    self.rtc_pacer_notify.notify_one();
                     return Ok(needs_idr);
                 }
-            } else {
-                self.rtc_pacer_queue_delay_ms.store(0, Ordering::Relaxed);
-                self.rtc_cwnd_floor.store(0, Ordering::Relaxed);
             }
         } else {
+            self.rtc_active_mode.store(false, Ordering::Relaxed);
             self.rtc_pacer_queue_delay_ms.store(0, Ordering::Relaxed);
             self.rtc_cwnd_floor.store(0, Ordering::Relaxed);
         }
@@ -1226,6 +1513,46 @@ impl VelaSession {
         Ok(())
     }
 
+    /// Records the peer's negotiated `ProtocolExtensionCapabilities.version` (monotonic max).
+    pub fn set_peer_ext_version(&self, version: u16) {
+        self.peer_ext_version.fetch_max(version, Ordering::AcqRel);
+    }
+
+    /// Returns the peer's negotiated `ProtocolExtensionCapabilities.version` (`0` if unadvertised).
+    pub fn peer_ext_version(&self) -> u16 {
+        self.peer_ext_version.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when the peer negotiated v3 extensions (`peer_ext_version >= 3`) AND the
+    /// live QUIC connection supports `>= 1080` B unreliable datagrams for `0x19` redundant audio.
+    pub fn can_send_audio_datagram(&self) -> bool {
+        self.peer_ext_version() >= PROTOCOL_EXTENSION_VERSION_V3
+            && self
+                .conn
+                .max_datagram_size()
+                .is_some_and(|m| m >= RTC_MAX_DATAGRAM_BYTES)
+    }
+
+    /// Returns `true` when the peer negotiated v3 extensions (`peer_ext_version >= 3`), enabling
+    /// persistent `0x05` `FastInputOp::PointerButton (6)` and `FastInputOp::Key (7)`.
+    pub fn supports_fast_input_v3(&self) -> bool {
+        self.peer_ext_version() >= PROTOCOL_EXTENSION_VERSION_V3
+    }
+
+    /// Returns `true` when the peer negotiated v4 extensions (`peer_ext_version >= 4`), enabling
+    /// dual-path speculative `0x15` + reliable `0x05` gamepad edge delivery with receiver dedup.
+    pub fn supports_gamepad_dual_path_v4(&self) -> bool {
+        self.peer_ext_version() >= PROTOCOL_EXTENSION_VERSION_V4
+    }
+
+    /// Returns `(pointer_delta_dgram_sent, pointer_delta_stream_sent)` counts for this session.
+    pub fn pointer_delta_transport_counts(&self) -> (u32, u32) {
+        (
+            self.pointer_delta_dgram_sent.load(Ordering::Relaxed),
+            self.pointer_delta_stream_sent.load(Ordering::Relaxed),
+        )
+    }
+
     fn audio_red_loss_and_burst(&self, is_client_uplink: bool) -> (f64, f64) {
         let now = Instant::now();
         let quic_loss = self.sample_quic_loss_rate(now);
@@ -1248,7 +1575,9 @@ impl VelaSession {
         }
     }
 
-    fn try_send_audio_datagram(
+    /// Attempts to send a Wave 1A adaptive `0x`/`1x`/`2x` RED `AudioDatagram` (`0x19` / `0x1A`)
+    /// when `MEDIA_CAP_AUDIO_DATAGRAM_V1` is negotiated.
+    fn try_send_audio_red_datagram(
         &self,
         kind: DatagramKind,
         header: AudioFrameHeader,
@@ -1292,23 +1621,127 @@ impl VelaSession {
         }
     }
 
+    /// Attempts to send an Opus audio frame as a v0.8.7 GA redundant `0x19 AudioFrameDatagram`
+    /// (`<= 1080 B`). Returns `Ok(true)` if sent via datagram, or `Ok(false)` if ineligible
+    /// (legacy peer `ext_version < 3`, small datagram MTU, non-Opus codec, oversized payload, or
+    /// datagram buffer full) so caller falls back cleanly to the reliable `0x03` uni-stream.
+    pub fn try_send_audio_datagram(
+        &self,
+        header: AudioFrameHeader,
+        payload: &Bytes,
+        frame_10ms: bool,
+    ) -> Result<bool, TransportError> {
+        let clear_prev = || {
+            *self
+                .last_audio_dgram_opus
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        };
+        if header.codec != AudioCodec::Opus || !self.can_send_audio_datagram() {
+            clear_prev();
+            return Ok(false);
+        }
+        if payload.is_empty()
+            || !header.sample_rate.is_multiple_of(1_000)
+            || !(1..=2).contains(&header.channels)
+        {
+            clear_prev();
+            return Ok(false);
+        }
+        let Ok(sr_khz) = u8::try_from(header.sample_rate / 1_000) else {
+            clear_prev();
+            return Ok(false);
+        };
+        if !AudioFrameDatagram::is_valid_sample_rate_khz(sr_khz) {
+            clear_prev();
+            return Ok(false);
+        }
+        if AudioFrameDatagram::FIXED_HEADER_LEN + payload.len() > RTC_MAX_DATAGRAM_BYTES {
+            clear_prev();
+            return Ok(false);
+        }
+
+        let prev_opus = {
+            let prev_guard = self
+                .last_audio_dgram_opus
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            prev_guard
+                .as_ref()
+                .filter(|(prev_seq, prev_bytes)| {
+                    prev_seq.wrapping_add(1) == header.seq
+                        && AudioFrameDatagram::FIXED_HEADER_LEN + payload.len() + prev_bytes.len()
+                            <= RTC_MAX_DATAGRAM_BYTES
+                })
+                .map(|(_, b)| b.clone())
+                .unwrap_or_default()
+        };
+
+        let dg = AudioFrameDatagram {
+            seq: header.seq,
+            pts_us: header.pts_us,
+            sample_rate_khz: sr_khz,
+            channels: header.channels,
+            flags: if frame_10ms {
+                AUDIO_DGRAM_FLAG_FRAME_10MS
+            } else {
+                0
+            },
+            curr_opus: payload.clone(),
+            prev_opus,
+        };
+        let wire_len = dg.wire_len();
+        if self.conn.datagram_send_buffer_space() < wire_len {
+            clear_prev();
+            return Ok(false);
+        }
+        let mut wire = BytesMut::with_capacity(wire_len);
+        dg.encode(&mut wire)?;
+        if self.conn.send_datagram(wire.freeze()).is_ok() {
+            *self
+                .last_audio_dgram_opus
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((header.seq, payload.clone()));
+            Ok(true)
+        } else {
+            clear_prev();
+            Ok(false)
+        }
+    }
+
     /// Sends one encoded audio packet:
-    /// - When `MEDIA_CAP_AUDIO_DATAGRAM_V1` is negotiated and `header.codec == AudioCodec::Opus`
-    ///   with payload `<= 1058 B`, sends via `0x19 AudioDatagram` with adaptive `0x`/`1x`/`2x` RED
-    ///   strictly `<= 1080 B` (zero HOL blocking).
-    /// - Falls back cleanly to unidirectional QUIC stream `0x03` for PCM16, oversized payloads,
-    ///   transiently full datagram buffers, or legacy v0.8.x peers.
+    /// - When `MEDIA_CAP_AUDIO_DATAGRAM_V1` (V5) is negotiated and Opus payload `<= 1058 B`,
+    ///   sends via `0x19 AudioDatagram` with adaptive `0x`/`1x`/`2x` RED (`<= 1080 B`).
+    /// - Otherwise when `peer_ext_version >= 3` (v0.8.7 GA) and `max_datagram >= 1080`, sends via
+    ///   redundant `0x19 AudioFrameDatagram` (`<= 1080 B`).
+    /// - Falls back cleanly to unidirectional QUIC stream `0x03` otherwise.
     pub async fn send_audio_frame(
         &self,
         header: AudioFrameHeader,
         payload: Bytes,
+    ) -> Result<(), TransportError> {
+        self.send_audio_frame_with_cadence(header, payload, false)
+            .await
+    }
+
+    /// Like [`Self::send_audio_frame`], tagging `AUDIO_DGRAM_FLAG_FRAME_10MS` when `frame_10ms`
+    /// is `true` so v0.8.7 GA `0x19` redundancy recovery computes exact 10ms `prev_opus` timestamps.
+    pub async fn send_audio_frame_with_cadence(
+        &self,
+        header: AudioFrameHeader,
+        payload: Bytes,
+        frame_10ms: bool,
     ) -> Result<(), TransportError> {
         if payload.len() > MAX_AUDIO_FRAME_BYTES {
             return Err(TransportError::Protocol(
                 vela_protocol::ProtocolError::MessageTooLarge(payload.len()),
             ));
         }
-        if self.try_send_audio_datagram(DatagramKind::AudioFrame, header, &payload)? {
+        if (self.peer_media_flags() & MEDIA_CAP_AUDIO_DATAGRAM_V1) != 0 {
+            if self.try_send_audio_red_datagram(DatagramKind::AudioFrame, header, &payload)? {
+                return Ok(());
+            }
+        } else if self.try_send_audio_datagram(header, &payload, frame_10ms)? {
             return Ok(());
         }
         let mut head = BytesMut::with_capacity(1 + AudioFrameHeader::WIRE_LEN);
@@ -1335,7 +1768,7 @@ impl VelaSession {
                 vela_protocol::ProtocolError::MessageTooLarge(payload.len()),
             ));
         }
-        if self.try_send_audio_datagram(DatagramKind::ClientAudioFrame, header, &payload)? {
+        if self.try_send_audio_red_datagram(DatagramKind::ClientAudioFrame, header, &payload)? {
             return Ok(());
         }
         let mut head = BytesMut::with_capacity(1 + AudioFrameHeader::WIRE_LEN);
@@ -1348,7 +1781,7 @@ impl VelaSession {
         Ok(())
     }
 
-    /// Receives the next Client -> Host virtual-microphone audio packet (`0x08`).
+    /// Receives the next Client -> Host virtual-microphone audio packet (`0x08` or `0x1A`).
     pub async fn recv_client_audio_frame(
         &self,
     ) -> Result<(AudioFrameHeader, Bytes), TransportError> {
@@ -1583,7 +2016,10 @@ impl VelaSession {
                                 "refusing to write to symlink or reparse point",
                             ));
                         }
-                        return Ok::<_, std::io::Error>((f, candidate));
+                        return Ok::<_, std::io::Error>(IncomingPart {
+                            file: f,
+                            path: StagedPath(candidate),
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(e),
@@ -1595,8 +2031,8 @@ impl VelaSession {
             ))
         })
         .await;
-        let (mut file, temp_path) = match create_res {
-            Ok(Ok(pair)) => pair,
+        let mut part = match create_res {
+            Ok(Ok(part)) => part,
             Ok(Err(io_err)) => {
                 let _ = send.write_all(&[0x00]).await;
                 send.finish();
@@ -1622,8 +2058,6 @@ impl VelaSession {
             let n = match recv.read(&mut buf[..want]).await {
                 Ok(Some(n)) if n > 0 => n,
                 Ok(_) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
                     send.finish();
                     return Err(TransportError::FileTransfer(format!(
@@ -1632,8 +2066,6 @@ impl VelaSession {
                     )));
                 }
                 Err(e) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(&temp_path);
                     return Err(TransportError::FileTransfer(format!(
                         "file stream read error: {e}"
                     )));
@@ -1641,24 +2073,22 @@ impl VelaSession {
             };
             hasher.update(&buf[..n]);
             let write_res = tokio::task::spawn_blocking(move || {
-                file.write_all(&buf[..n])?;
-                Ok::<_, std::io::Error>((file, buf))
+                part.file.write_all(&buf[..n])?;
+                Ok::<_, std::io::Error>((part, buf))
             })
             .await;
             match write_res {
-                Ok(Ok((f, b))) => {
-                    file = f;
+                Ok(Ok((p, b))) => {
+                    part = p;
                     buf = b;
                     received += n as u64;
                 }
                 Ok(Err(io_err)) => {
-                    let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
                     send.finish();
                     return Err(TransportError::Io(io_err));
                 }
                 Err(join_err) => {
-                    let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
                     send.finish();
                     return Err(TransportError::FileTransfer(format!(
@@ -1673,8 +2103,6 @@ impl VelaSession {
         match recv.read(&mut extra).await {
             Ok(None) => {}
             Ok(Some(_)) => {
-                drop(file);
-                let _ = std::fs::remove_file(&temp_path);
                 let _ = send.write_all(&[0x00]).await;
                 send.finish();
                 return Err(TransportError::FileTransfer(
@@ -1682,17 +2110,19 @@ impl VelaSession {
                 ));
             }
             Err(e) => {
-                drop(file);
-                let _ = std::fs::remove_file(&temp_path);
                 return Err(TransportError::FileTransfer(format!(
                     "file stream EOF check error: {e}"
                 )));
             }
         }
 
-        tokio::task::spawn_blocking(move || file.flush())
-            .await
-            .map_err(|e| TransportError::FileTransfer(format!("file flush task failed: {e}")))??;
+        let mut temp_path = tokio::task::spawn_blocking(move || {
+            part.file.flush()?;
+            drop(part.file);
+            Ok::<_, std::io::Error>(part.path)
+        })
+        .await
+        .map_err(|e| TransportError::FileTransfer(format!("file flush task failed: {e}")))??;
 
         send.write_all(&[FILE_STREAM_ACK_OK]).await?;
         send.finish();
@@ -1703,7 +2133,8 @@ impl VelaSession {
         let digest: [u8; 32] = hasher.finalize().into();
         Ok((
             header.transfer_id,
-            temp_path,
+            // Transfer ownership only after the staging ACK was written.
+            std::mem::take(&mut temp_path.0),
             received,
             format_fingerprint_hex(&digest),
         ))
@@ -1734,6 +2165,7 @@ impl VelaSession {
         }
 
         let mut pending_gamepad_update: Option<(usize, LastGamepadWireState)> = None;
+        let is_pointer_delta = pkt.op == FastInputOp::PointerDelta as u8;
         let eligible = match pkt.op_kind() {
             Ok(FastInputOp::PointerMove) => true,
             Ok(FastInputOp::PointerDelta) => (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) != 0,
@@ -1819,6 +2251,10 @@ impl VelaSession {
             }
         };
         if sent {
+            if is_pointer_delta {
+                self.pointer_delta_dgram_sent
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             if let Some((slot, next_state)) = pending_gamepad_update {
                 let mut guard = self
                     .last_gamepad_state
@@ -1999,9 +2435,29 @@ impl VelaSession {
     ///   sequence-numbered QUIC unreliable datagrams (`0x15`) when supported by the peer, falling
     ///   back gracefully to the reliable `0x05` uni-stream when datagrams are disabled.
     /// - Legacy non-cumulative `PointerDelta`, stylus contact/button flag transitions, `Scroll`
-    ///   events, and `GamepadState` button-mask transitions or `GAMEPAD_FLAG_RELIABLE_EDGE`
-    ///   packets stay on the reliable `0x05` uni-stream.
+    ///   events, `PointerButton (6)` / `Key (7)` (v3+, Stream-0 fallback on v0.8.6), and
+    ///   `GamepadState` button-mask transitions or `GAMEPAD_FLAG_RELIABLE_EDGE` packets use the
+    ///   reliable `0x05` uni-stream (with dual-path speculative `0x15` on ext_v4+ for gamepad).
     pub async fn send_fast_input(&self, mut pkt: FastInputPacket) -> Result<(), TransportError> {
+        // Strict v3 gate: `v0.8.6` peers (`ext_version == 2`) do not understand `FastInputOp`
+        // `PointerButton (6)` or `Key (7)` and drop unknown opcodes on `0x05`. Fall back cleanly
+        // to Stream-0 `ControlMessage::Input` unless `peer_ext_version >= 3`.
+        if matches!(
+            pkt.op_kind(),
+            Ok(FastInputOp::PointerButton | FastInputOp::Key)
+        ) && !self.supports_fast_input_v3()
+        {
+            let ev = match pkt.op_kind() {
+                Ok(FastInputOp::PointerButton) => pkt.decode_pointer_button(),
+                Ok(FastInputOp::Key) => pkt.decode_key(),
+                _ => None,
+            };
+            if let Some(ev) = ev {
+                return self.send_control(&ControlMessage::Input(ev)).await;
+            }
+            return Ok(());
+        }
+
         let use_datagram = match pkt.op_kind() {
             Ok(FastInputOp::PointerMove) => true,
             Ok(FastInputOp::PointerDelta) => (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) != 0,
@@ -2059,41 +2515,64 @@ impl VelaSession {
                 pkt.flags = (pkt.flags & !GAMEPAD_FLAG_GEN_MASK) | encode_gamepad_gen(next_gen);
                 steady_analog
             }
+            Ok(FastInputOp::PointerButton | FastInputOp::Key) => false,
             _ => false,
         };
-
-        if use_datagram
-            && self
+        let is_gamepad = matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState));
+        let is_pointer_delta = pkt.op == FastInputOp::PointerDelta as u8;
+        let datagrams_supported = self
+            .conn
+            .max_datagram_size()
+            .is_some_and(|max| max >= FastInputDatagram::WIRE_LEN);
+        // Synchronously assign monotonic `0x15` seq + enqueue datagram so concurrent callers
+        // can never invert `0x15` wire sequence numbers or have newer motion rejected as stale.
+        let try_send_fast_dgram = |packet: FastInputPacket| -> bool {
+            if !datagrams_supported
+                || self.conn.datagram_send_buffer_space() < FastInputDatagram::WIRE_LEN
+            {
+                return false;
+            }
+            let mut seq_guard = self
+                .fast_input_dgram_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let seq = *seq_guard;
+            let dg = FastInputDatagram { seq, packet };
+            let mut wire = [0u8; FastInputDatagram::WIRE_LEN];
+            dg.encode(&mut wire);
+            if self
                 .conn
-                .max_datagram_size()
-                .is_some_and(|max| max >= FastInputDatagram::WIRE_LEN)
-            && self.conn.datagram_send_buffer_space() >= FastInputDatagram::WIRE_LEN
-        {
-            // Serialize sequence assignment + datagram enqueue synchronously so concurrent callers
-            // can never invert `0x15` wire sequence numbers or have newer motion rejected as stale.
-            let sent_via_dgram = {
-                let mut seq_guard = self
-                    .fast_input_dgram_seq
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let seq = *seq_guard;
-                let dg = FastInputDatagram { seq, packet: pkt };
-                let mut wire = [0u8; FastInputDatagram::WIRE_LEN];
-                dg.encode(&mut wire);
-                if self
-                    .conn
-                    .send_datagram(Bytes::copy_from_slice(&wire))
-                    .is_ok()
-                {
-                    *seq_guard = seq.wrapping_add(1);
-                    true
-                } else {
-                    false
+                .send_datagram(Bytes::copy_from_slice(&wire))
+                .is_ok()
+            {
+                *seq_guard = seq.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+
+        if use_datagram {
+            if try_send_fast_dgram(pkt) {
+                if is_pointer_delta {
+                    self.pointer_delta_dgram_sent
+                        .fetch_add(1, Ordering::Relaxed);
                 }
-            };
-            if sent_via_dgram {
                 return Ok(());
             }
+            // When QUIC datagrams ARE supported on this connection, never spill an obsolete
+            // steady-analog gamepad frame onto reliable `0x05` just because the datagram buffer
+            // is momentarily full (a fresh sample arrives in ~4-8ms; spilling into `0x05` adds HOL).
+            if is_gamepad && datagrams_supported {
+                return Ok(());
+            }
+        } else if is_gamepad && datagrams_supported && self.supports_gamepad_dual_path_v4() {
+            // Dual-path zero-HOL gamepad edge delivery (ext_v4+): fire a speculative `0x15`
+            // datagram BEFORE awaiting the reliable `0x05` stream lock so button presses, trigger
+            // pulls, and neutral releases arrive in 0.5 RTT even during 5G `0x05` stalls, while
+            // the reliable `0x05` backup guarantees eventual delivery and receiver dedup drops the
+            // duplicate without overwriting fresher analog stick motion.
+            let _ = try_send_fast_dgram(pkt);
         }
 
         let mut wire = [0u8; FastInputPacket::WIRE_LEN];
@@ -2111,15 +2590,19 @@ impl VelaSession {
             *guard = None;
             return Err(e);
         }
+        if is_pointer_delta {
+            self.pointer_delta_stream_sent
+                .fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
     /// Receives the next 24-byte `FastInputPacket` from the concurrent uni-stream/datagram demuxer.
     ///
-    /// Enforces cross-channel gamepad generation fencing so a delayed unreliable `0x15` non-zero
-    /// stick datagram arriving after a newer reliable `0x05` release-to-zero edge is strictly
-    /// dropped, and resolves lossless gap-recovered `(dx, dy)` for cumulative `PointerDelta`
-    /// datagrams (updating `f0, f1` while preserving `flags, aux, f2, f3` idempotently).
+    /// Enforces cross-channel gamepad generation fencing via [`GamepadRxGenState`] so a delayed
+    /// unreliable `0x15` non-zero stick datagram arriving after a newer reliable `0x05` release is
+    /// strictly dropped while ext_v4 dual-path edges deduplicate cleanly, and resolves lossless
+    /// gap-recovered `(dx, dy)` for cumulative `PointerDelta` datagrams.
     pub async fn recv_fast_input(&self) -> Result<FastInputPacket, TransportError> {
         let mut guard = self.fast_input_rx.lock().await;
         loop {
@@ -2129,11 +2612,7 @@ impl VelaSession {
                 && let Some(pkt_gen) = decode_gamepad_gen(pkt.flags)
             {
                 let slot = (pkt.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
-                if via_reliable_stream {
-                    guard.gamepad_reliable_gen[slot] = Some(pkt_gen);
-                } else if guard.gamepad_reliable_gen[slot]
-                    .is_some_and(|latest| is_gamepad_gen_stale(pkt_gen, latest))
-                {
+                if !guard.gamepad_gen_state[slot].accept(pkt_gen, via_reliable_stream) {
                     continue;
                 }
                 pkt.flags &= !GAMEPAD_FLAG_GEN_MASK;
@@ -2397,12 +2876,17 @@ impl VelaSession {
                 res = rx.disposable_skip_rx.recv(), if rx.disposable_skip_open => {
                     match res {
                         Some((gop_id, frame_id)) => {
-                            self.skipped_disposable_ids
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push((gop_id, frame_id));
                             let mut order = self.recv_video_order.lock().await;
-                            order.mark_disposable_dropped(gop_id, frame_id);
+                            if order.mark_disposable_dropped(gop_id, frame_id) {
+                                let mut ids = self
+                                    .skipped_disposable_ids
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if ids.len() == MAX_SKIPPED_DISPOSABLE_IDS {
+                                    ids.pop_front();
+                                }
+                                ids.push_back((gop_id, frame_id));
+                            }
                             if let Some((ready_hdr, ready_payload)) = order.pop_ready() {
                                 self.latest_video_gop
                                     .store(order.latest_gop, Ordering::Release);
@@ -2467,4 +2951,232 @@ impl VelaSession {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use vela_protocol::{VIDEO_FLAG_DISPOSABLE, VIDEO_FLAG_KEYFRAME, VideoCodec};
 
+    #[tokio::test]
+    async fn recv_media_bounds_unclaimed_disposable_resets_without_skipping_references() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let server = VelaServer::bind((Ipv4Addr::LOCALHOST, 0).into(), None).unwrap();
+            let connect = async {
+                let (client, _, _) = connect_race(
+                    &[server.local_addr().unwrap()],
+                    Some(&server.fingerprint_hex()),
+                    Duration::from_secs(3),
+                )
+                .await
+                .unwrap();
+                client
+                    .send_control(&ControlMessage::Ping { ts_us: 1 })
+                    .await
+                    .unwrap();
+                client
+            };
+            let (sender, client) = tokio::join!(server.accept(), connect);
+            let sender = sender.unwrap();
+            let header = |gop_id, frame_id, flags| VideoFrameHeader {
+                gop_id,
+                frame_id,
+                flags,
+                pts_us: u64::from(frame_id) * 8_333,
+                width: 1280,
+                height: 720,
+                codec: VideoCodec::Hevc,
+            };
+            let partial = async |gop, id| {
+                let mut stream = sender.conn.open_uni().await.unwrap();
+                let mut head = BytesMut::new();
+                header(gop, id, VIDEO_FLAG_DISPOSABLE).encode(&mut head);
+                stream.write_all(&head).await.unwrap();
+                stream
+            };
+            let receive = async |gop, id| {
+                let expected = header(gop, id, if id == 0 { VIDEO_FLAG_KEYFRAME } else { 0 });
+                sender
+                    .send_video_frame(expected, Bytes::from_static(b"video"))
+                    .await
+                    .unwrap();
+                let ReceivedMedia::Video { header, .. } = client.recv_media().await.unwrap() else {
+                    panic!("expected video");
+                };
+                assert_eq!(header, expected);
+            };
+
+            for id in (0..520).step_by(2) {
+                let mut stream = partial(1, id + 1).await;
+                receive(1, id).await;
+                if id == 2 {
+                    assert_eq!(client.take_skipped_disposable_frames(), [(1, 1)]);
+                    assert!(client.take_skipped_disposable_frames().is_empty());
+                }
+                stream.reset(1);
+            }
+            let mut stale = partial(1, 521).await;
+            receive(1, 520).await;
+            let skips = client.take_skipped_disposable_frames();
+            assert_eq!(skips.len(), 128);
+            assert!(
+                skips
+                    .into_iter()
+                    .eq((265..520).step_by(2).map(|id| (1, id)))
+            );
+
+            let mut next = partial(2, 1).await;
+            receive(2, 0).await;
+            stale.reset(1);
+            next.reset(1);
+            while client.media_rx.lock().await.disposable_skip_rx.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            receive(2, 2).await;
+            assert_eq!(client.take_skipped_disposable_frames(), [(2, 1)]);
+        })
+        .await
+        .expect("QUIC reset sequence must complete");
+    }
+
+    #[tokio::test]
+    async fn file_receiver_cancellation_removes_incomplete_part() {
+        check_interrupted_receive(true).await;
+    }
+
+    #[tokio::test]
+    async fn file_receiver_failed_ack_removes_complete_part() {
+        check_interrupted_receive(false).await;
+    }
+
+    async fn check_interrupted_receive(cancel: bool) {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let dst = std::env::temp_dir().join(format!(
+            "vela_part_cancel_{}_{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dst).unwrap();
+        let dest = dst.clone();
+        let receiver = tokio::spawn(async move {
+            let session = server.accept().await.unwrap();
+            session.recv_control().await.unwrap();
+            session.accept_file_stream(&dest).await
+        });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        let (mut send, mut ack) = client.conn.open_bi().await.unwrap();
+        if !cancel {
+            ack.stop(1);
+        }
+        let mut head = BytesMut::new();
+        FileStreamHeader {
+            transfer_id: 7,
+            size_bytes: 2,
+        }
+        .encode(&mut head);
+        head.extend_from_slice(b"x");
+        send.write_all(&head).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if std::fs::read_dir(&dst)
+                    .unwrap()
+                    .flatten()
+                    .any(|p| std::fs::read(p.path()).unwrap() == b"x")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if cancel {
+            receiver.abort();
+            assert!(receiver.await.unwrap_err().is_cancelled());
+        } else {
+            send.write_all(b"y").await.unwrap();
+            send.finish();
+            let failure = receiver.await.unwrap().unwrap_err();
+            assert!(matches!(failure, TransportError::Write(_)), "{failure}");
+        }
+        let remaining = std::fs::read_dir(&dst).unwrap().count();
+        std::fs::remove_dir_all(dst).unwrap();
+        assert_eq!(remaining, 0, "interrupted transfer left a staging file");
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn ipv4_loopback_client_owns_reply_port_across_rebind() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), addr.port()));
+
+        for target in [addr, mapped] {
+            let ((client, connected), peer) = tokio::join!(
+                async {
+                    let (client, connected, _) =
+                        connect_race(&[target], Some(&fp), Duration::from_secs(3))
+                            .await
+                            .unwrap();
+                    client
+                        .send_control(&ControlMessage::Ping { ts_us: 1 })
+                        .await
+                        .unwrap();
+                    (client, connected)
+                },
+                tokio::time::timeout(Duration::from_secs(5), server.accept())
+            );
+            assert_eq!(connected, target);
+            let peer = peer.unwrap().unwrap();
+            let QuicConn::Direct {
+                client_endpoint: Some(endpoint),
+                ..
+            } = &client.conn
+            else {
+                panic!("expected a direct QUIC client");
+            };
+            let original_port = endpoint.local_addr().unwrap().port();
+            for ts_us in [1, 2] {
+                let ping = ControlMessage::Ping { ts_us };
+                if ts_us == 2 {
+                    client.rebind_network().await.unwrap();
+                    assert_ne!(endpoint.local_addr().unwrap().port(), original_port);
+                    client.send_control(&ping).await.unwrap();
+                }
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), peer.recv_control())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    ping
+                );
+                let local = endpoint.local_addr().unwrap();
+                assert!(
+                    local.is_ipv4(),
+                    "{target} must reserve its IPv4 reply port, got {local}"
+                );
+                assert_eq!(peer.remote_address().port(), local.port());
+                peer.send_control(&ping).await.unwrap();
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    ping
+                );
+            }
+            client.close();
+            peer.close();
+        }
+        server.close();
+    }
+}

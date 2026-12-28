@@ -50,7 +50,10 @@ use crate::display::{
 use crate::gamepad::{
     ActiveGamepadSummary, GamepadRumbleEvent, GamepadStatusSnapshot, VIGEMBUS_MISSING_MESSAGE,
 };
-use crate::lock_screen::{DesktopCapabilities, DesktopCoordinator, LockStateSnapshot};
+use crate::lock_screen::{
+    DesktopCapabilities, DesktopCoordinator, DesktopState, DesktopSwitchPolicy,
+    DesktopTransitionAction, LockStateSnapshot,
+};
 use crate::windows_mgr::interaction::{ActiveAppInfo, EditableFocusResult, FocusDecision};
 use crate::windows_mgr::{
     DisplayPlacementBounds, MoveWindowOutcome, RawSpatialWindow, WindowSpatialTracker,
@@ -63,7 +66,9 @@ use crate::windows_mgr::{SavedWindowRect, resolve_strict_display_target};
 use anyhow::Result;
 use base64::Engine as _;
 use bytes::{BufMut, Bytes, BytesMut};
-use input_worker::{SessionInputState, elapsed_ms, spawn_fast_input_task};
+use input_worker::{
+    FastInputTaskHooks, SessionInputState, elapsed_ms, spawn_fast_input_task_with_hooks,
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -72,10 +77,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use vela_protocol::{
-    AppIconEntry, AssetFrameHeader, AssetKind, AudioCodec, AudioFrameHeader, ControlMessage,
-    CursorUpdateHeader, DisplayThumbnailEntry, FastInputPacket, GamepadKind, GuideAnnotation,
-    InputEvent, MEDIA_CAP_AUDIO_DATAGRAM_V1, MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1,
-    MEDIA_CAP_INPUT_BUNDLE_V1, Orientation, PROTOCOL_EXTENSION_VERSION_V2, PROTOCOL_VERSION,
+    AppIconEntry, AssetFrameHeader, AssetKind, AudioCodec, ControlMessage, CursorUpdateHeader,
+    DisplayThumbnailEntry, FastInputPacket, GamepadKind, GuideAnnotation, InputEvent,
+    MEDIA_CAP_AUDIO_DATAGRAM_V1, MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1, MEDIA_CAP_INPUT_BUNDLE_V1,
+    Orientation, PROTOCOL_EXTENSION_VERSION_V5, PROTOCOL_VERSION,
     StillFormat, VideoCodec, WindowInfo, WindowLocationEntry, WindowThumbnailEntry,
 };
 use vela_transport::abr::{ABR_HARD_MAX_KBPS, AbrAction, TransportStatsSample};
@@ -352,8 +357,17 @@ pub async fn send_clipboard_image_or_offload(
         .await?;
     Ok(())
 }
-/// Target frame cadence for the Winlogon GDI lock-screen still fallback (~6 FPS).
+/// Target active-change poll cadence for the Winlogon GDI lock-screen still pump (~6 FPS).
 pub const LOCK_GDI_FALLBACK_INTERVAL: Duration = Duration::from_millis(166);
+/// Faster active-change poll cadence (~10 FPS) during UAC `DesktopState::SecurePrompt` while
+/// pixels are changing or input is arriving (still 0 FPS when static via content-hash dedup).
+pub const UAC_GDI_ACTIVE_INTERVAL: Duration = Duration::from_millis(100);
+/// Reduced poll cadence once the Winlogon lock screen has stayed visually unchanged for >=2 ticks.
+pub const LOCK_GDI_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(350);
+/// Upper bound on WAN backpressure pacing between consecutive lock-screen still transmissions.
+pub const LOCK_GDI_MAX_PACED_INTERVAL: Duration = Duration::from_millis(1_000);
+/// Send-duration threshold above which `LockGdiPump` adds >=50% wire headroom for QUIC Stream 0.
+pub const LOCK_GDI_WAN_PACE_THRESHOLD: Duration = Duration::from_millis(80);
 /// Debounce delay after a remote click/key/shortcut before checking for newly opened windows.
 pub const AUTO_FOLLOW_INPUT_DELAY: Duration = Duration::from_millis(220);
 /// Grace window keeping WGC/DXGI + Media Foundation capture warm (`CaptureControl::set_paused(true)`)
@@ -487,8 +501,8 @@ pub const RESOLUTION_UPSCALE_MIN_BITRATE_KBPS: u32 = 6_000;
 /// Minimum server-side deduplication cooldown (`400ms`) for client `RequestKeyframe` bursts.
 pub const KEYFRAME_REQUEST_MIN_COOLDOWN_MS: u64 = 400;
 
-/// Returns the active wire audio bitrate in kbps (`96` for Opus, `1650` for PCM16, `0` when
-/// muted/disabled), ready to forward into `VelaSession::set_audio_bitrate_kbps(...)`.
+/// Returns the active wire audio bitrate in kbps (`128` for unified Opus, `1650` for PCM16
+/// fallback, `0` when muted/disabled), ready to forward into `VelaSession::set_audio_bitrate_kbps`.
 pub fn active_audio_bitrate_kbps(audio_enabled: bool, codec: AudioCodec) -> u32 {
     if !audio_enabled {
         0
@@ -501,20 +515,14 @@ pub fn active_audio_bitrate_kbps(audio_enabled: bool, codec: AudioCodec) -> u32 
 }
 
 /// Atomically reconciles the live session audio bitrate accounting on a LAN/USB <-> WAN path roam.
-/// When audio streaming is active (`active_audio_kbps > 0`), switches immediately between WAN Opus
-/// (`96` kbps) and LAN/USB PCM16 (`1650` kbps) and forwards the new bitrate to `VelaSession`;
-/// when audio is muted (`0`), preserves `0` without racing against concurrent mute transitions.
+/// All paths (LAN, USB, and WAN) use unified `128 kbps` `RestrictedLowDelay` Opus; when audio is
+/// muted (`0`), preserves `0` without racing against concurrent mute transitions.
 pub(crate) fn sync_session_audio_bitrate_on_path_change(
     session: &VelaSession,
     active_audio_kbps: &AtomicU32,
-    is_wan: bool,
+    _is_wan: bool,
 ) -> u32 {
-    let expected_codec = if is_wan {
-        AudioCodec::Opus
-    } else {
-        AudioCodec::Pcm16
-    };
-    let next_kbps = active_audio_bitrate_kbps(true, expected_codec);
+    let next_kbps = active_audio_bitrate_kbps(true, AudioCodec::Opus);
     let mut cur = active_audio_kbps.load(Ordering::Acquire);
     let applied = loop {
         if cur == 0 {
@@ -696,6 +704,9 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn display_status(&self) -> DisplayModeStatus;
     fn clipboard_sync_enabled(&self) -> bool;
     fn inject_input(&self, event: &InputEvent);
+    fn inject_input_with_policy(&self, event: &InputEvent, _policy: DesktopSwitchPolicy) {
+        self.inject_input(event);
+    }
     fn inject_winlogon_unlock_text(
         &self,
         text: &str,
@@ -711,6 +722,12 @@ pub trait HostPlatform: Send + Sync + 'static {
         );
     }
     fn inject_fast_input(&self, pkt: &FastInputPacket);
+    fn inject_fast_input_with_policy(&self, pkt: &FastInputPacket, _policy: DesktopSwitchPolicy) {
+        self.inject_fast_input(pkt);
+    }
+    /// Toggles v0.8.3+ logical-point `PointerDelta` DPI scaling (`true` ONLY when peer negotiated
+    /// `ProtocolExtensionCapabilities { supports_display_geometry_v2: true }`).
+    fn set_logical_delta_mode(&self, _enabled: bool) {}
     /// Releases all held remote keyboard keys, mouse buttons, synthetic pen contact/range, and
     /// zeroes all connected virtual gamepad slots to neutral without unplugging them.
     fn release_all_keys(&self) {}
@@ -758,7 +775,8 @@ pub trait HostPlatform: Send + Sync + 'static {
     ) -> Option<StartedVideoSession> {
         self.start_video_session(req, video_tx, still_tx)
     }
-    fn start_audio_stream(&self, _tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {}
+    fn start_audio_stream(&self, _tx: crate::audio::AudioRingSender, _frame_10ms: Arc<AtomicBool>) {
+    }
     fn stop_audio_stream(&self) {}
     fn start_cursor_tracker(&self, _tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {}
     fn stop_cursor_tracker(&self) {}
@@ -907,6 +925,14 @@ pub trait HostPlatform: Send + Sync + 'static {
     }
     fn start_lock_monitor(&self, _tx: mpsc::Sender<LockStateSnapshot>) {}
     fn stop_lock_monitor(&self) {}
+    /// Event-driven wakeup for the lock monitor (e.g. on `WTS_SESSION_UNLOCK`) so interactive
+    /// recovery does not wait for the next 350ms poll tick.
+    fn wake_lock_monitor(&self) {}
+    /// Dismisses Windows 10/11's UWP `LockApp.exe` curtain on `Default` ONLY when `WTS_SESSION_LOCK`
+    /// is active and `LockApp.exe` is verified foreground, revealing `WinSta0\Winlogon`.
+    fn dismiss_lock_app_curtain_if_needed(&self) -> bool {
+        false
+    }
     fn capture_lock_screen_frame(&self, _gop_id: u32, _frame_id: u32) -> Option<EncodedStillFrame> {
         None
     }
@@ -919,6 +945,16 @@ pub trait HostPlatform: Send + Sync + 'static {
     ) -> Result<EncodedStillFrame> {
         self.capture_lock_screen_frame(gop_id, frame_id)
             .ok_or_else(|| anyhow::anyhow!("lock-screen still capture unavailable"))
+    }
+    /// Strict lock-screen GDI capture with optional Win32 cursor compositing (`draw_cursor == true`
+    /// when `!client_cursor_enabled`).
+    fn capture_lock_screen_frame_with_cursor_checked(
+        &self,
+        gop_id: u32,
+        frame_id: u32,
+        _draw_cursor: bool,
+    ) -> Result<EncodedStillFrame> {
+        self.capture_lock_screen_frame_checked(gop_id, frame_id)
     }
 
     // --- Wave 2 Adaptive Workspace Profiles & Opt-in Telemetry ---
@@ -1012,6 +1048,8 @@ pub trait HostPlatform: Send + Sync + 'static {
         ("Unknown".into(), String::new(), String::new(), Vec::new())
     }
     fn reset_ax_tree_session(&self) {}
+    fn start_emergency_stop_monitor(&self, _tx: mpsc::Sender<()>) {}
+    fn stop_emergency_stop_monitor(&self) {}
 
     // --- v0.8 Spatial Window Orchestration & Mobile Live Integration ---
     fn list_display_bounds(&self) -> Vec<DisplayPlacementBounds> {
@@ -1124,15 +1162,21 @@ impl ClipboardDedup {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum AutoFollowTrigger {
+pub(crate) enum AutoFollowTrigger {
     Immediate,
     AfterInputDelay,
 }
 
-/// Converts a `LockStateSnapshot` into the wire `ControlMessage::ScreenLockState`.
+/// Converts a `LockStateSnapshot` into the wire `ControlMessage::ScreenLockState`
+/// (`locked: true` for `PreLogon | Locked`, `locked: false` for `SecurePrompt`).
 pub fn lock_snapshot_to_control_message(snap: &LockStateSnapshot) -> ControlMessage {
+    let locked = match snap.effective_state() {
+        DesktopState::PreLogon | DesktopState::Locked => true,
+        DesktopState::SecurePrompt => false,
+        _ => snap.locked,
+    };
     ControlMessage::ScreenLockState {
-        locked: snap.locked,
+        locked,
         screen_sharing_available: snap.service_unlock_available,
         suggested_username: snap.suggested_username.clone(),
     }
@@ -1148,39 +1192,177 @@ fn unpack_video_ids(packed: u64) -> (u32, u32) {
     ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
 }
 
-/// Dedicated ~6 FPS OS-thread GDI fallback pump for `WinSta0\Winlogon` lock-screen streaming.
+/// Fast 64-bit FNV-1a content fingerprint over lock-screen still dimensions, format, and payload.
+#[inline]
+pub fn lock_still_content_fingerprint(still: &EncodedStillFrame) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, b: u8| {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for b in still.header.width.to_le_bytes() {
+        mix(&mut h, b);
+    }
+    for b in still.header.height.to_le_bytes() {
+        mix(&mut h, b);
+    }
+    mix(&mut h, still.header.format as u8);
+    for b in (still.payload.len() as u64).to_le_bytes() {
+        mix(&mut h, b);
+    }
+    for &b in still.payload.as_ref() {
+        mix(&mut h, b);
+    }
+    h
+}
+
+/// Returns `true` when Windows 10/11 has locked the session (`WTS_SESSIONSTATE_LOCK`) while
+/// `OpenInputDesktop()` is still on `Default` (typically UWP `LockApp.exe` wallpaper curtain),
+/// so the `LocalSystem` host should safely dismiss `LockApp.exe` into `WinSta0\Winlogon`.
+fn should_auto_dismiss_lock_app_for_snapshot(
+    snap: &LockStateSnapshot,
+    can_switch_desktop: bool,
+) -> bool {
+    can_switch_desktop
+        && snap.locked
+        && crate::lock_screen::is_default_interactive_desktop_name(&snap.desktop_name)
+}
+
+/// Pure-Rust change detector and WAN rate/backpressure pacer for [`LockGdiPump`].
+///
+/// Guarantees a static Winlogon lock screen emits **1** frame (never blasting identical MB-scale
+/// stills at 6 FPS), emits immediately whenever pixels change, backs off capture polling when
+/// static, and paces consecutive transmissions so QUIC Stream 0 (`Ping`/`Pong` and
+/// `UnlockSessionRequest`) is never starved on constrained WAN links.
+#[derive(Clone, Debug, Default)]
+pub struct LockStillPumpGate {
+    last_emitted_fp: Option<u64>,
+    unchanged_streak: u32,
+}
+
+impl LockStillPumpGate {
+    pub const fn new() -> Self {
+        Self {
+            last_emitted_fp: None,
+            unchanged_streak: 0,
+        }
+    }
+
+    /// Returns `true` strictly for the initial frame or when `fingerprint` differs from the
+    /// last transmitted frame.
+    #[inline]
+    pub fn should_emit(&self, fingerprint: u64) -> bool {
+        self.last_emitted_fp != Some(fingerprint)
+    }
+
+    /// Records that a frame with `fingerprint` was queued for transmission.
+    #[inline]
+    pub fn record_emitted(&mut self, fingerprint: u64) {
+        self.last_emitted_fp = Some(fingerprint);
+        self.unchanged_streak = 0;
+    }
+
+    /// Records an unchanged capture tick (advancing idle poll backoff).
+    #[inline]
+    pub fn record_unchanged(&mut self) {
+        self.unchanged_streak = self.unchanged_streak.saturating_add(1);
+    }
+
+    /// Computes the next capture poll interval, combining active/idle cadence with WAN
+    /// backpressure pacing derived from `last_send_duration`.
+    pub fn next_poll_interval(&self, last_send_duration: Duration) -> Duration {
+        self.next_poll_interval_for_state(last_send_duration, false)
+    }
+
+    /// State-aware variant using [`UAC_GDI_ACTIVE_INTERVAL`] (`100ms`) during active UAC
+    /// `DesktopState::SecurePrompt` interaction while preserving `350ms` static idle backoff
+    /// and WAN send-time pacing.
+    pub fn next_poll_interval_for_state(
+        &self,
+        last_send_duration: Duration,
+        is_secure_prompt: bool,
+    ) -> Duration {
+        let base = if self.unchanged_streak >= 2 {
+            LOCK_GDI_IDLE_POLL_INTERVAL
+        } else if is_secure_prompt {
+            UAC_GDI_ACTIVE_INTERVAL
+        } else {
+            LOCK_GDI_FALLBACK_INTERVAL
+        };
+        if last_send_duration > LOCK_GDI_WAN_PACE_THRESHOLD {
+            let paced = last_send_duration
+                .saturating_mul(2)
+                .min(LOCK_GDI_MAX_PACED_INTERVAL);
+            base.max(paced)
+        } else {
+            base
+        }
+    }
+}
+
+struct ClearInFlightOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearInFlightOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Event-paced, change-deduplicated OS-thread GDI pump for `WinSta0\Winlogon` lock-screen
+/// and UAC `SecurePrompt` streaming with strict single-frame in-flight backpressure,
+/// input-driven wakeup, and `<1ms` Condvar teardown.
 struct LockGdiPump {
-    stop: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    force_refresh: Arc<AtomicBool>,
+    input_wake: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     pump_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl LockGdiPump {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         session: Arc<VelaSession>,
         platform: Arc<dyn HostPlatform>,
         latest_video_ids: Arc<AtomicU64>,
         video_paused_flag: Arc<AtomicBool>,
+        client_cursor_flag: Arc<AtomicBool>,
         desktop_coordinator: Arc<DesktopCoordinator>,
+        lock_still_unfrozen_tx: mpsc::Sender<u64>,
         capture_epoch: u64,
     ) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let (tx, mut rx) = mpsc::channel::<EncodedStillFrame>(2);
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop_signal);
+        let force_refresh = Arc::new(AtomicBool::new(false));
+        let force_refresh_bg = Arc::clone(&force_refresh);
+        let input_wake = Arc::new(AtomicBool::new(false));
+        let input_wake_bg = Arc::clone(&input_wake);
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let in_flight_bg = Arc::clone(&in_flight);
+        let last_send_ms = Arc::new(AtomicU64::new(0));
+        let last_send_ms_bg = Arc::clone(&last_send_ms);
+        let (tx, mut rx) = mpsc::channel::<EncodedStillFrame>(1);
         let coord_send = Arc::clone(&desktop_coordinator);
 
         let pump_task = tokio::spawn(async move {
             while let Some(still) = rx.recv().await {
+                let _clear_guard = ClearInFlightOnDrop(Arc::clone(&in_flight));
                 // Second pre-send epoch verification: discard stale-epoch lock frames immediately.
                 if !coord_send.can_publish_lock_still(capture_epoch) {
                     continue;
                 }
+                let send_start = Instant::now();
                 if session
                     .send_still_frame(still.header, still.payload)
                     .await
                     .is_err()
                 {
                     break;
+                }
+                let elapsed_ms = send_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                last_send_ms.store(elapsed_ms, Ordering::Relaxed);
+                if coord_send.mark_lock_still_delivered(capture_epoch) {
+                    let _ = lock_still_unfrozen_tx.try_send(capture_epoch);
                 }
             }
         });
@@ -1189,21 +1371,48 @@ impl LockGdiPump {
             .name("vela-win-lock-gdi".to_string())
             .spawn(move || {
                 let mut gdi_seq: u32 = 0;
-                let sleep_slice = Duration::from_millis(20);
-                while !stop_bg.load(Ordering::Relaxed) && !tx.is_closed() {
+                let mut gate = LockStillPumpGate::new();
+                loop {
+                    let (lock, cvar) = &*stop_bg;
+                    if lock.lock().map(|g| *g).unwrap_or(true) || tx.is_closed() {
+                        break;
+                    }
                     let tick_start = std::time::Instant::now();
+                    if input_wake_bg.swap(false, Ordering::AcqRel) {
+                        gate.unchanged_streak = 0;
+                    }
                     if !video_paused_flag.load(Ordering::Relaxed)
+                        && !in_flight_bg.load(Ordering::Acquire)
                         && desktop_coordinator.can_publish_lock_still(capture_epoch)
                     {
-                        gdi_seq = gdi_seq.wrapping_add(1).max(1);
                         let (last_gop, last_frame) =
                             unpack_video_ids(latest_video_ids.load(Ordering::Relaxed));
                         let gop_id = last_gop.max(1);
-                        let frame_id = last_frame.saturating_add(gdi_seq);
-                        match platform.capture_lock_screen_frame_checked(gop_id, frame_id) {
+                        let next_seq = gdi_seq.wrapping_add(1).max(1);
+                        let frame_id = last_frame.saturating_add(next_seq);
+                        let draw_cursor = !client_cursor_flag.load(Ordering::Acquire);
+                        match platform.capture_lock_screen_frame_with_cursor_checked(
+                            gop_id,
+                            frame_id,
+                            draw_cursor,
+                        ) {
                             Ok(frame) => {
-                                if desktop_coordinator.can_publish_lock_still(capture_epoch) {
-                                    let _ = tx.try_send(frame);
+                                let fp = lock_still_content_fingerprint(&frame);
+                                let forced = force_refresh_bg.load(Ordering::Acquire);
+                                if !forced && !gate.should_emit(fp) {
+                                    gate.record_unchanged();
+                                } else if desktop_coordinator.can_publish_lock_still(capture_epoch)
+                                {
+                                    in_flight_bg.store(true, Ordering::Release);
+                                    if tx.try_send(frame).is_ok() {
+                                        if forced {
+                                            force_refresh_bg.store(false, Ordering::Release);
+                                        }
+                                        gdi_seq = next_seq;
+                                        gate.record_emitted(fp);
+                                    } else {
+                                        in_flight_bg.store(false, Ordering::Release);
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -1214,28 +1423,68 @@ impl LockGdiPump {
                         }
                     }
 
-                    while tick_start.elapsed() < LOCK_GDI_FALLBACK_INTERVAL
-                        && !stop_bg.load(Ordering::Relaxed)
-                        && !tx.is_closed()
-                    {
-                        let remain = LOCK_GDI_FALLBACK_INTERVAL
-                            .saturating_sub(tick_start.elapsed())
-                            .min(sleep_slice);
-                        std::thread::sleep(remain);
+                    let is_secure_prompt =
+                        desktop_coordinator.state() == DesktopState::SecurePrompt;
+                    let target_interval = gate.next_poll_interval_for_state(
+                        Duration::from_millis(last_send_ms_bg.load(Ordering::Relaxed)),
+                        is_secure_prompt,
+                    );
+                    let remain = target_interval.saturating_sub(tick_start.elapsed());
+                    if !remain.is_zero() {
+                        let Ok(st) = lock.lock() else {
+                            break;
+                        };
+                        if *st || tx.is_closed() {
+                            break;
+                        }
+                        if (force_refresh_bg.load(Ordering::Acquire)
+                            || input_wake_bg.load(Ordering::Acquire))
+                            && !in_flight_bg.load(Ordering::Acquire)
+                            && !video_paused_flag.load(Ordering::Relaxed)
+                        {
+                            continue;
+                        }
+                        let _ = cvar.wait_timeout(st, remain);
                     }
                 }
             })
             .ok();
 
         Self {
-            stop,
+            stop_signal,
+            force_refresh,
+            input_wake,
             thread,
             pump_task: Some(pump_task),
         }
     }
 
+    /// Bypasses static-frame deduplication once and immediately wakes the pump thread to emit
+    /// a fresh lock-screen still (used on `RequestKeyframe` and `VideoStreamControl { paused: false }`).
+    fn force_refresh(&self) {
+        self.force_refresh.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.stop_signal;
+        if let Ok(_guard) = lock.lock() {
+            cvar.notify_all();
+        }
+    }
+
+    /// Wakes the pump thread immediately after UAC/Winlogon input (hover/click/key) so UI
+    /// feedback renders crisply while still suppressing unchanged static frames via dedup.
+    fn notify_input(&self) {
+        self.input_wake.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.stop_signal;
+        if let Ok(_guard) = lock.lock() {
+            cvar.notify_all();
+        }
+    }
+
     async fn stop_async(mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.stop_signal;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
         if let Some(task) = self.pump_task.take() {
             task.abort();
         }
@@ -1250,7 +1499,11 @@ impl LockGdiPump {
 
 impl Drop for LockGdiPump {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.stop_signal;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
         if let Some(task) = self.pump_task.take() {
             task.abort();
         }
@@ -1413,6 +1666,71 @@ fn build_session_displays_update(
         active_display_id: resolved_active_id,
         virtual_supported,
     }
+}
+
+/// Enforces the hard Primary-only `(0, 0)` display invariant whenever `!state.is_interactive()`
+/// (`PreLogon | Locked | SecurePrompt | Transitioning | AccessDenied`):
+/// - Never creates or configures a virtual display.
+/// - Binds session target & `SharedDisplayGeometry` strictly to the Primary physical monitor at `(0, 0)`.
+/// - Advertises `HostDisplaysUpdate { displays: [primary_only], active_display_id: "primary", virtual_supported: false }`.
+fn bind_non_interactive_primary_display(
+    platform: &Arc<dyn HostPlatform>,
+    desktop_epoch: u64,
+) -> (u16, u16, u8, Orientation, Option<String>, ControlMessage) {
+    let monitors = platform.enumerate_displays();
+    let disp = platform.display_status();
+    let mut primary_mon = monitors
+        .iter()
+        .find(|m| !m.is_virtual && m.is_primary)
+        .or_else(|| monitors.iter().find(|m| !m.is_virtual))
+        .cloned()
+        .unwrap_or_else(|| MonitorDescriptor {
+            device_name: String::new(),
+            adapter_string: disp.active_monitor_name.clone(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: disp.width.max(2),
+            height: disp.height.max(2),
+            scale: disp.scale.clamp(1, 3),
+            refresh_hz: 60,
+        });
+    primary_mon.is_primary = true;
+    primary_mon.is_virtual = false;
+    primary_mon.left = 0;
+    primary_mon.top = 0;
+    let (enc_w, enc_h) = compute_encode_dimensions(
+        primary_mon.width,
+        primary_mon.height,
+        primary_mon.width,
+        primary_mon.height,
+    );
+    let scale = primary_mon.scale.clamp(1, 3);
+    let orientation = if enc_w >= enc_h {
+        Orientation::Landscape
+    } else {
+        Orientation::Portrait
+    };
+    let dev_opt =
+        (!primary_mon.device_name.trim().is_empty()).then(|| primary_mon.device_name.clone());
+    platform.bind_session_display_target(dev_opt.clone(), false);
+    if let Some(geom_store) = platform.shared_display_geometry() {
+        let snaps = crate::display::build_display_geometry_snapshots(
+            std::slice::from_ref(&primary_mon),
+            desktop_epoch,
+            dev_opt.as_deref().map(|dev| (dev, enc_w, enc_h)),
+        );
+        let _ = geom_store.bind_and_refresh(snaps, None, dev_opt.as_deref());
+    }
+    let displays =
+        build_host_display_list_with_virtual_hint(std::slice::from_ref(&primary_mon), false, None);
+    let displays_msg = ControlMessage::HostDisplaysUpdate {
+        displays,
+        active_display_id: "primary".to_string(),
+        virtual_supported: false,
+    };
+    (enc_w, enc_h, scale, orientation, dev_opt, displays_msg)
 }
 
 fn restart_cursor_pump(
@@ -1627,9 +1945,10 @@ struct ActiveVideoHandles {
     display_scale: Arc<AtomicU8>,
     desktop_coordinator: Arc<DesktopCoordinator>,
     keyframe_unfrozen_tx: mpsc::Sender<u64>,
-    peer_ext_caps: Arc<Mutex<(bool, bool)>>,
+    peer_ext_caps: Arc<Mutex<(u16, bool, bool)>>,
     peer_supports_unlocked_still_overlay: Arc<AtomicBool>,
     is_wan_flag: Arc<AtomicBool>,
+    is_desktop_client_flag: Arc<AtomicBool>,
 }
 
 impl ActiveVideoHandles {
@@ -1637,9 +1956,10 @@ impl ActiveVideoHandles {
         video_paused_flag: Arc<AtomicBool>,
         desktop_coordinator: Arc<DesktopCoordinator>,
         keyframe_unfrozen_tx: mpsc::Sender<u64>,
-        peer_ext_caps: Arc<Mutex<(bool, bool)>>,
+        peer_ext_caps: Arc<Mutex<(u16, bool, bool)>>,
         peer_supports_unlocked_still_overlay: Arc<AtomicBool>,
         is_wan_flag: Arc<AtomicBool>,
+        is_desktop_client_flag: Arc<AtomicBool>,
     ) -> Self {
         Self {
             started: None,
@@ -1655,6 +1975,7 @@ impl ActiveVideoHandles {
             peer_ext_caps,
             peer_supports_unlocked_still_overlay,
             is_wan_flag,
+            is_desktop_client_flag,
         }
     }
 
@@ -1662,6 +1983,9 @@ impl ActiveVideoHandles {
         self.peer_supports_unlocked_still_overlay
             .store(enabled, Ordering::Release);
         if !enabled {
+            if let Some(ctrl) = self.control() {
+                ctrl.set_still_overlay_enabled(false);
+            }
             // Abort `still_pump` immediately so `s_rx` drops and `StillFrameWorker` sees
             // `still_tx.is_closed() == true`, skipping both CPU PNG encoding and QUIC upload.
             if let Some(task) = self.still_pump.take() {
@@ -1680,11 +2004,6 @@ impl ActiveVideoHandles {
             sig.fps = fps;
             sig.hide_cursor = hide_cursor;
         }
-    }
-
-    fn matches_request(&self, req: &VideoSessionRequest) -> bool {
-        self.started.is_some()
-            && self.active_sig.as_ref() == Some(&ActiveCaptureSignature::from_request(req))
     }
 
     async fn stop(&mut self) {
@@ -1713,23 +2032,25 @@ impl ActiveVideoHandles {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn restart(
         &mut self,
-        session: &Arc<VelaSession>,
-        platform: &Arc<dyn HostPlatform>,
+        ctx: &VideoRestartContext<'_>,
         req: VideoSessionRequest,
         display_scale: u8,
         color_profile: CaptureColorProfile,
-        telemetry: Option<Arc<SessionTelemetry>>,
-        latest_abr: Arc<Mutex<AbrAction>>,
-        target_event_tx: Option<mpsc::UnboundedSender<CaptureTargetEvent>>,
+        policy: RestartPolicy,
     ) {
+        let sig = ActiveCaptureSignature::from_request(&req);
+        if matches!(policy, RestartPolicy::IfChanged)
+            && self.started.is_some()
+            && self.active_sig.as_ref() == Some(&sig)
+        {
+            return;
+        }
         self.stop().await;
         self.set_display_scale(display_scale);
         let (base_gop, base_frame) =
             unpack_video_ids(self.latest_video_ids.load(Ordering::Acquire));
-        let sig = ActiveCaptureSignature::from_request(&req);
         let mut last_sent_dims = (req.width, req.height);
         let (color_primaries_v, color_transfer_v) =
             display_color_metadata_for_profile(color_profile);
@@ -1760,12 +2081,23 @@ impl ActiveVideoHandles {
             allow_unlocked_still,
             req.target_device_name
         );
-        if let Some(started) =
-            platform.start_video_session_with_events(req, v_tx, still_tx_opt, target_event_tx)
-        {
+        if let Some(started) = ctx.platform.start_video_session_with_events(
+            req,
+            v_tx,
+            still_tx_opt,
+            Some(ctx.capture_target_tx.clone()),
+        ) {
             started.control.set_is_wan(is_wan);
+            let still_overlay_enabled = allow_unlocked_still
+                && self.is_desktop_client_flag.load(Ordering::Acquire)
+                && !color_profile.is_hdr_pq()
+                && !self.video_paused_flag.load(Ordering::Acquire)
+                && self.desktop_coordinator.state().is_interactive();
+            started
+                .control
+                .set_still_overlay_enabled(still_overlay_enabled);
             {
-                let sess_pacer = Arc::clone(session);
+                let sess_pacer = Arc::clone(ctx.session);
                 started
                     .control
                     .set_pacer_queue_delay_provider(Arc::new(move || {
@@ -1778,8 +2110,10 @@ impl ActiveVideoHandles {
             if let Ok(mut guard) = self.shared_ctrl.lock() {
                 *guard = Some(Arc::clone(&started.control));
             }
-            let sess_v = Arc::clone(session);
-            let plat_v = Arc::clone(platform);
+            let telemetry = ctx.telemetry.clone();
+            let latest_abr = Arc::clone(ctx.latest_abr);
+            let sess_v = Arc::clone(ctx.session);
+            let plat_v = Arc::clone(ctx.platform);
             let ctrl_v = Arc::clone(&started.control);
             let ids_v = Arc::clone(&self.latest_video_ids);
             let paused_v = Arc::clone(&self.video_paused_flag);
@@ -1859,7 +2193,7 @@ impl ActiveVideoHandles {
                             );
                             break;
                         }
-                        if ext_caps_v.lock().map(|g| g.1).unwrap_or(false)
+                        if ext_caps_v.lock().map(|g| g.2).unwrap_or(false)
                             && let Some(geom_store) = plat_v.shared_display_geometry()
                             && let Err(err) =
                                 sess_v.send_control(&geom_store.to_wire_message()).await
@@ -1930,13 +2264,15 @@ impl ActiveVideoHandles {
             }));
 
             self.still_pump = still_rx_opt.map(|mut s_rx| {
-                let sess_s = Arc::clone(session);
+                let sess_s = Arc::clone(ctx.session);
                 let paused_s = Arc::clone(&self.video_paused_flag);
                 let coord_s = Arc::clone(&self.desktop_coordinator);
                 let allow_still_s = Arc::clone(&self.peer_supports_unlocked_still_overlay);
+                let profile_is_hdr = color_profile.is_hdr_pq();
                 tokio::spawn(async move {
                     while let Some(mut still) = s_rx.recv().await {
                         if paused_s.load(Ordering::Acquire)
+                            || profile_is_hdr
                             || !allow_still_s.load(Ordering::Acquire)
                             || !coord_s.can_publish_video(capture_epoch)
                         {
@@ -1965,6 +2301,29 @@ impl ActiveVideoHandles {
     fn control(&self) -> Option<&Arc<CaptureControl>> {
         self.started.as_ref().map(|v| &v.control)
     }
+}
+
+struct VideoRestartContext<'a> {
+    session: &'a Arc<VelaSession>,
+    platform: &'a Arc<dyn HostPlatform>,
+    telemetry: &'a Option<Arc<SessionTelemetry>>,
+    latest_abr: &'a Arc<Mutex<AbrAction>>,
+    capture_target_tx: &'a mpsc::UnboundedSender<CaptureTargetEvent>,
+}
+
+enum RestartPolicy {
+    /// Explicit reconfiguration and recovery must produce a fresh capture even at the same size.
+    Always,
+    /// Capability and quality resync may keep the running capture when its signature matches.
+    IfChanged,
+}
+
+fn clamped_latest_abr_bitrate_kbps(latest_abr: &Mutex<AbrAction>) -> u32 {
+    latest_abr
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .target_bitrate_kbps
+        .max(2_000)
 }
 
 /// Runs the QUIC accept loop for `server`, serving one active Android client session at a time.
@@ -1997,6 +2356,7 @@ pub async fn run_server_loop_with_control(
     status_tx: watch::Sender<SessionStatusSnapshot>,
     control: SessionControlHandle,
 ) {
+    let mut server = Some(server);
     let mut pending_next: Option<VelaSession> = None;
     let mut came_from_supersede = false;
     loop {
@@ -2006,11 +2366,22 @@ pub async fn run_server_loop_with_control(
                 came_from_supersede = false;
                 (s, prev)
             }
-            None => match server.accept().await {
-                Some(s) => (s, false),
-                None => break,
-            },
+            None => {
+                let Some(srv) = server.as_ref() else {
+                    break;
+                };
+                match srv.accept().await {
+                    Some(s) => (s, false),
+                    None => break,
+                }
+            }
         };
+        let host_auth = server.as_ref().map(|srv| Arc::clone(srv.auth()));
+        let host_port = server
+            .as_ref()
+            .and_then(|srv| srv.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or(0);
         let session = Arc::new(session);
         control.set_active(Some(Arc::clone(&session)));
         let _active_guard = ActiveSessionGuard {
@@ -2018,20 +2389,27 @@ pub async fn run_server_loop_with_control(
             status_tx: status_tx.clone(),
         };
         let superseded = Arc::new(AtomicBool::new(false));
-        let mut sess_fut = Box::pin(handle_session_with_options(
+        let mut sess_fut = Box::pin(handle_session_with_endpoints(
             Arc::clone(&session),
             Arc::clone(&platform),
             status_tx.clone(),
             WARM_PAUSE_GRACE_DURATION,
             Arc::clone(&superseded),
             from_supersede,
-            Some(Arc::clone(server.auth())),
+            host_auth,
+            host_port,
+            None,
         ));
         let res = loop {
             tokio::select! {
                 biased;
                 done = &mut sess_fut => break done,
-                next = server.accept(), if pending_next.is_none() => {
+                next = async {
+                    match server.as_ref() {
+                        Some(srv) => srv.accept().await,
+                        None => None,
+                    }
+                }, if pending_next.is_none() && server.is_some() => {
                     match next {
                         Some(new_sess) => {
                             info!(
@@ -2045,6 +2423,9 @@ pub async fn run_server_loop_with_control(
                             came_from_supersede = true;
                         }
                         None => {
+                            // Drop our `Arc<VelaServer>` immediately before awaiting slow capture/VDD
+                            // session teardown so UDP `:47890` unbinds in <100ms for session handoff.
+                            server = None;
                             break sess_fut.await;
                         }
                     }
@@ -2084,6 +2465,61 @@ async fn handle_session_with_grace(
     .await
 }
 
+type DirectEndpointsProvider = Arc<dyn Fn(u16) -> Option<ControlMessage> + Send + Sync>;
+
+fn build_local_host_direct_endpoints(port: u16) -> Option<ControlMessage> {
+    if port == 0 {
+        return None;
+    }
+    let (lan_ipv4, tailscale_ip) = crate::pairing::detect_local_ipv4s();
+    let global_ipv6s = crate::pairing::detect_local_global_ipv6s();
+    if lan_ipv4.is_empty() && tailscale_ip.is_empty() && global_ipv6s.is_empty() {
+        return None;
+    }
+    Some(ControlMessage::HostDirectEndpoints {
+        lan_ipv4,
+        tailscale_ip,
+        global_ipv6s,
+        port,
+    })
+}
+
+async fn push_initial_direct_endpoints_if_capable(
+    session: &Arc<VelaSession>,
+    host_port: u16,
+    pushed: &Arc<AtomicBool>,
+    provider: &Option<DirectEndpointsProvider>,
+) {
+    if host_port == 0 || !session.is_rtc_peer_capable() {
+        return;
+    }
+    if pushed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let msg_opt = if let Some(custom) = provider {
+        custom(host_port)
+    } else {
+        tokio::task::spawn_blocking(move || build_local_host_direct_endpoints(host_port))
+            .await
+            .ok()
+            .flatten()
+    };
+    if let Some(msg) = msg_opt {
+        if let ControlMessage::HostDirectEndpoints {
+            ref lan_ipv4,
+            ref tailscale_ip,
+            ref global_ipv6s,
+            port,
+        } = msg
+        {
+            info!(
+                "Pushing HostDirectEndpoints to RTC-capable peer: lan={lan_ipv4} ts={tailscale_ip} ipv6s={global_ipv6s:?} port={port}"
+            );
+        }
+        let _ = session.send_control(&msg).await;
+    }
+}
+
 /// Selects the initial ABR bitrate (kbps) based on the remote peer's network class:
 /// - Loopback / USB ADB tunnel (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.1`): `45_000` kbps
 /// - RFC 1918 / link-local private LAN (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`,
@@ -2107,10 +2543,11 @@ pub fn initial_bitrate_kbps_for_ip(ip: std::net::IpAddr) -> u32 {
             if v6.is_loopback() {
                 45_000
             } else {
-                let seg0 = v6.segments()[0];
-                let is_ula = (seg0 & 0xfe00) == 0xfc00;
-                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                if is_ula || is_link_local {
+                let segs = v6.segments();
+                let is_tailscale_v6 = segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0;
+                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                if !is_tailscale_v6 && (is_ula || is_link_local) {
                     35_000
                 } else {
                     20_000
@@ -2137,6 +2574,36 @@ async fn handle_session_with_options(
     came_from_supersede: bool,
     host_auth: Option<Arc<HostAuthManager>>,
 ) -> Result<()> {
+    handle_session_with_endpoints(
+        session,
+        platform,
+        status_tx,
+        warm_pause_grace,
+        superseded_by_next,
+        came_from_supersede,
+        host_auth,
+        0,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_session_with_endpoints(
+    session: Arc<VelaSession>,
+    platform: Arc<dyn HostPlatform>,
+    status_tx: watch::Sender<SessionStatusSnapshot>,
+    warm_pause_grace: Duration,
+    superseded_by_next: Arc<AtomicBool>,
+    came_from_supersede: bool,
+    host_auth: Option<Arc<HostAuthManager>>,
+    host_port: u16,
+    direct_endpoints_provider: Option<DirectEndpointsProvider>,
+) -> Result<()> {
+    // Keep Windows system timer resolution at 1ms for the entire connected streaming session so
+    // `tokio::time::sleep_until` and the `vela-rtc` pacer wake at 1ms instead of 15.625ms.
+    let _high_res_timer = crate::service::HighResolutionTimerGuard::acquire_1ms();
+    let audio_frame_10ms_flag = Arc::new(AtomicBool::new(session.can_send_audio_datagram()));
     let remote_addr = session.remote_label();
     let initial_caps = InitialVideoCapabilities {
         max_bitrate_kbps: ABR_HARD_MAX_KBPS,
@@ -2155,7 +2622,8 @@ async fn handle_session_with_options(
         1920, 1080,
     )));
     let (res_change_tx, mut res_change_rx) = mpsc::channel::<(u16, u16, &'static str)>(4);
-    let pending_offers = PendingFileOfferRegistry::new();
+    let pending_offers =
+        PendingFileOfferRegistry::for_host_peer(host_auth.clone(), session.peer_auth_id());
     let sent_icon_bundles = Arc::new(Mutex::new(HashSet::<String>::new()));
     let session_start = Instant::now();
     let session_lease_gen = platform.begin_vdd_lease_generation();
@@ -2169,18 +2637,25 @@ async fn handle_session_with_options(
     });
     let _ = desktop_coordinator.on_state_change(&initial_probe_lock);
     platform.set_desktop_epoch(desktop_coordinator.epoch());
-    let is_locked_flag = Arc::new(AtomicBool::new(initial_probe_lock.locked));
-    let peer_ext_caps = Arc::new(Mutex::new((false, false)));
+    platform.set_logical_delta_mode(false);
+    let is_locked_flag = Arc::new(AtomicBool::new(
+        !desktop_coordinator.state().is_interactive(),
+    ));
+    let peer_ext_caps = Arc::new(Mutex::new((0u16, false, false)));
     let peer_supports_unlocked_still_overlay = Arc::new(AtomicBool::new(true));
     let mut sent_ext_caps_ack = false;
     let mut sent_media_caps_v2 = false;
-    let (desktop_rebuild_tx, mut desktop_rebuild_rx) = mpsc::channel::<u64>(8);
+    let (desktop_transition_tx, mut desktop_transition_rx) =
+        mpsc::unbounded_channel::<(LockStateSnapshot, DesktopTransitionAction)>();
     let (keyframe_unfrozen_tx, mut keyframe_unfrozen_rx) = mpsc::channel::<u64>(8);
+    let (lock_still_unfrozen_tx, mut lock_still_unfrozen_rx) = mpsc::channel::<u64>(8);
+    let mut uac_guard_unfreeze_deadline: Option<tokio::time::Instant> = None;
     let last_remote_input_ms = Arc::new(AtomicU64::new(0));
     let known_window_ids = Arc::new(Mutex::new(HashSet::<u32>::new()));
     let suppressed_return_ids = Arc::new(Mutex::new(HashSet::<u32>::new()));
     let has_vdd_flag = Arc::new(AtomicBool::new(false));
     let video_paused_flag = Arc::new(AtomicBool::new(false));
+    let client_cursor_flag = Arc::new(AtomicBool::new(true));
     let profile_store = platform.workspace_profile_store();
     let telemetry = platform.telemetry();
     let client_mic = platform
@@ -2235,13 +2710,25 @@ async fn handle_session_with_options(
         })
     };
 
-    let fast_input_task = spawn_fast_input_task(
+    let (auto_follow_tx, mut auto_follow_rx) = mpsc::channel::<AutoFollowTrigger>(16);
+    let (gdi_input_tx, mut gdi_input_rx) = mpsc::channel::<()>(8);
+    let active_display_is_virtual = Arc::new(AtomicBool::new(true));
+    let input_state = Arc::new(tokio::sync::Mutex::new(SessionInputState::new(
+        session_start,
+    )));
+    let fast_input_task = spawn_fast_input_task_with_hooks(
         Arc::clone(&session),
         Arc::clone(&platform),
         session_start,
         Arc::clone(&desktop_coordinator),
         Arc::clone(&last_remote_input_ms),
         host_auth.clone(),
+        FastInputTaskHooks {
+            input_state: Arc::clone(&input_state),
+            auto_follow_tx: Some(auto_follow_tx.clone()),
+            gdi_input_tx: Some(gdi_input_tx),
+            active_display_is_virtual: Arc::clone(&active_display_is_virtual),
+        },
     );
     let file_accept_task = file_transfer::spawn_file_accept_task(
         Arc::clone(&session),
@@ -2251,7 +2738,6 @@ async fn handle_session_with_options(
     let client_mic_task =
         client_mic::spawn_client_mic_task(Arc::clone(&session), Arc::clone(&client_mic));
 
-    let (auto_follow_tx, mut auto_follow_rx) = mpsc::channel::<AutoFollowTrigger>(16);
     let auto_follow_task = {
         let sess_af = Arc::clone(&session);
         let plat_af = Arc::clone(&platform);
@@ -2428,6 +2914,7 @@ async fn handle_session_with_options(
     let is_wan_flag = Arc::new(AtomicBool::new(!crate::audio::is_lan_or_usb_path(
         initial_policy.path_kind,
     )));
+    let is_desktop_client_flag = Arc::new(AtomicBool::new(false));
     let active_audio_kbps = Arc::new(AtomicU32::new(0));
     let audio_stream_gen = Arc::new(AtomicU64::new(0));
     session.set_audio_bitrate_kbps(0);
@@ -2438,6 +2925,7 @@ async fn handle_session_with_options(
         Arc::clone(&peer_ext_caps),
         Arc::clone(&peer_supports_unlocked_still_overlay),
         Arc::clone(&is_wan_flag),
+        Arc::clone(&is_desktop_client_flag),
     );
     let abr_task = {
         let sess_abr = Arc::clone(&session);
@@ -2448,6 +2936,7 @@ async fn handle_session_with_options(
         let audio_kbps_abr = Arc::clone(&active_audio_kbps);
         let status_tx_abr = status_tx.clone();
         let ladder_ref = Arc::clone(&resolution_ladder);
+        let has_vdd_abr = Arc::clone(&has_vdd_flag);
         let res_tx = res_change_tx.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -2464,6 +2953,7 @@ async fn handle_session_with_options(
                 transport_mode_wire(sess_abr.video_transport_mode()).to_string();
             let mut last_adaptation_reason = "cold_start";
             let mut path_baseline_kbps = initial_policy.initial_bitrate_kbps;
+            let mut four_k_guard = crate::capture::FourKBitrateDownscaleGuard::new(1920, 1080);
             loop {
                 tick.tick().await;
                 if sess_abr.is_closed() {
@@ -2606,16 +3096,21 @@ async fn handle_session_with_options(
                 );
 
                 if !is_paused {
-                    let step = ladder_ref
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .on_sample(now, is_congested, bitrate_reduced, can_upscale);
-                    if let Some((new_w, new_h, stepped_down)) = step {
-                        let reason = if stepped_down {
-                            "congestion_resolution"
-                        } else {
-                            "recovery"
-                        };
+                    let step = {
+                        let mut guard = ladder_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::capture::coordinate_resolution_step(
+                            &mut guard,
+                            &mut four_k_guard,
+                            now,
+                            !has_vdd_abr.load(Ordering::Relaxed),
+                            is_congested,
+                            bitrate_reduced,
+                            can_upscale,
+                            action.target_bitrate_kbps,
+                            action.target_fps,
+                        )
+                    };
+                    if let Some((new_w, new_h, reason)) = step {
                         last_adaptation_reason = reason;
                         let _ = res_tx.try_send((new_w, new_h, reason));
                     } else if is_congested {
@@ -2708,9 +3203,10 @@ async fn handle_session_with_options(
     let mut cursor_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_app_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut lock_pump_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut gdi_pump: Option<LockGdiPump> = None;
+    let mut last_lock_app_dismiss: Option<Instant> = None;
     let display_thumb_flight = ThumbnailSingleFlight::new();
     let window_thumb_flight = ThumbnailSingleFlight::new();
-    let mut input_state = SessionInputState::new(session_start);
 
     // Default to `true` so frame 0 hides the host cursor consistently on handshake/reconnect when
     // modern clients render the remote cursor overlay; `ClientCapabilities { supports_client_cursor: false }`
@@ -2735,17 +3231,30 @@ async fn handle_session_with_options(
     let mut current_target_hz: u16 = 60;
     let mut active_vdd_hz: Option<u16> = None;
     let mut active_device_name: Option<String> = None;
-    let mut current_display_target: Option<String> = None;
+    let mut desired_display_target: Option<String> = None;
+    let mut vdd_attached_spec: Option<(VirtualDisplaySpec, Option<String>)> = None;
     let mut active_target_is_virtual = false;
     let mut active_display_id = "virtual".to_string();
     let mut video_paused = false;
     let mut is_agent_client = false;
+    let mut emergency_stop_mounted = false;
+    let (emergency_stop_tx, mut emergency_stop_rx) = mpsc::channel::<()>(1);
     let mut warm_pause_deadline: Option<tokio::time::Instant> = None;
 
     let (capture_target_tx, mut capture_target_rx) =
         mpsc::unbounded_channel::<CaptureTargetEvent>();
+    let video_restart_ctx = VideoRestartContext {
+        session: &session,
+        platform: &platform,
+        telemetry: &telemetry,
+        latest_abr: &latest_abr,
+        capture_target_tx: &capture_target_tx,
+    };
+    let direct_endpoints_pushed = Arc::new(AtomicBool::new(false));
     let rtc_caps_task = {
         let sess_rtc = Arc::clone(&session);
+        let ep_pushed = Arc::clone(&direct_endpoints_pushed);
+        let ep_provider = direct_endpoints_provider.clone();
         tokio::spawn(async move {
             let mut replied_stream = false;
             while let Ok(caps) = sess_rtc.recv_rtc_capabilities().await {
@@ -2755,6 +3264,13 @@ async fn handle_session_with_options(
                         .await;
                     replied_stream = true;
                 }
+                push_initial_direct_endpoints_if_capable(
+                    &sess_rtc,
+                    host_port,
+                    &ep_pushed,
+                    &ep_provider,
+                )
+                .await;
                 info!(
                     "Negotiated peer RtcCapabilities (0x09): v{}, max_dgram={}B, fec=0x{:02x}, adaptive={}",
                     caps.version, caps.max_datagram_bytes, caps.fec_schemes, caps.adaptive_enabled
@@ -2791,14 +3307,60 @@ async fn handle_session_with_options(
                 let recv_fut = session.recv_control();
                 tokio::pin!(recv_fut);
                 loop {
+                    active_display_is_virtual.store(
+                        active_display_id.eq_ignore_ascii_case("virtual"),
+                        Ordering::Release,
+                    );
                     tokio::select! {
                         biased;
+                        Some(()) = gdi_input_rx.recv() => {
+                            if !desktop_coordinator.state().is_interactive()
+                                && let Some(ref pump) = gdi_pump
+                            {
+                                pump.notify_input();
+                            }
+                        },
+                        Some(()) = emergency_stop_rx.recv() => {
+                            warn!("Double-Esc emergency stop triggered during active Agent session");
+                            // 1. Immediately clear local pending input/state (<5ms).
+                            platform.release_all_keys();
+                            platform.reset_ax_tree_session();
+                            platform.stop_emergency_stop_monitor();
+                            emergency_stop_mounted = false;
+                            // 2. Send AgentError(52, code="EMERGENCY_STOP") and flush Stream 0 first.
+                            let stop_msg = ControlMessage::AgentError {
+                                request_id: 0,
+                                code: crate::emergency_stop::EMERGENCY_STOP_ERROR_CODE.into(),
+                                message: crate::emergency_stop::EMERGENCY_STOP_ERROR_MESSAGE.into(),
+                                retryable: false,
+                            };
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(20),
+                                session.send_control(&stop_msg),
+                            )
+                            .await;
+                            // Let QUIC Stream 0 flush the packet before CONNECTION_CLOSE
+                            // (returns immediately if peer closes upon receiving EMERGENCY_STOP).
+                            tokio::task::yield_now().await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(15),
+                                &mut recv_fut,
+                            )
+                            .await;
+                            // 3. Close QUIC connection cleanly.
+                            session.close();
+                            break 'session_loop;
+                        },
                         recv_res = &mut recv_fut => match recv_res {
                             Ok(m) => break (m, false),
                             Err(_) => break 'session_loop,
                         },
                         Some((new_w, new_h, reason)) = res_change_rx.recv() => {
-                            if has_completed_hello && !video_paused && (new_w != current_enc_width || new_h != current_enc_height) {
+                            if has_completed_hello
+                                && !video_paused
+                                && desktop_coordinator.state().is_interactive()
+                                && (new_w != current_enc_width || new_h != current_enc_height)
+                            {
                                 current_enc_width = new_w;
                                 current_enc_height = new_h;
                                 let effective_color = effective_video_color_mode(
@@ -2837,14 +3399,11 @@ async fn handle_session_with_options(
                                 };
                                 video_handles
                                     .restart(
-                                        &session,
-                                        &platform,
+                                        &video_restart_ctx,
                                         req,
                                         current_enc_scale,
                                         profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
+                                        RestartPolicy::Always,
                                     )
                                     .await;
                                 status_tx.send_modify(|s| {
@@ -2854,8 +3413,294 @@ async fn handle_session_with_options(
                                 });
                             }
                         },
-                        Some(_rebuild_epoch) = desktop_rebuild_rx.recv() => {
-                            if has_completed_hello && !video_paused {
+                        Some((snap, action)) = desktop_transition_rx.recv() => {
+                            uac_guard_unfreeze_deadline = None;
+                            if action.changed {
+                                input_state.lock().await.reset_lock_wake_cooldown();
+                            }
+                            if should_auto_dismiss_lock_app_for_snapshot(
+                                &snap,
+                                desktop_coordinator.capabilities().can_switch_desktop,
+                            ) && last_lock_app_dismiss
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(1_500))
+                            {
+                                last_lock_app_dismiss = Some(Instant::now());
+                                let plat_d = Arc::clone(&platform);
+                                tokio::task::spawn_blocking(move || {
+                                    if plat_d.dismiss_lock_app_curtain_if_needed() {
+                                        plat_d.wake_lock_monitor();
+                                    }
+                                });
+                            }
+                            if session
+                                .send_control(&lock_snapshot_to_control_message(&snap))
+                                .await
+                                .is_err()
+                            {
+                                break 'session_loop;
+                            }
+                            let (ext_ver, send_v2, send_geom_v2) = peer_ext_caps
+                                .lock()
+                                .map(|g| *g)
+                                .unwrap_or((0, false, false));
+                            if send_v2
+                                && session
+                                    .send_control(
+                                        &desktop_coordinator.to_desktop_state_v2_for_version(ext_ver),
+                                    )
+                                    .await
+                                    .is_err()
+                            {
+                                break 'session_loop;
+                            }
+                            if !action.next_state.is_interactive() {
+                                // Non-interactive (`PreLogon | Locked | SecurePrompt | Transitioning | AccessDenied`):
+                                // 1. Pause/stop WGC/MF video pipeline WITHOUT detaching VDD so open
+                                //    windows stay put during UAC or short lock!
+                                warm_pause_deadline = None;
+                                video_handles.stop().await;
+                                if let Some(prev) = gdi_pump.take() {
+                                    prev.stop_async().await;
+                                }
+                                // 2. Rebind SharedDisplayGeometry & effective target strictly to Primary (0, 0).
+                                let plat_prim = Arc::clone(&platform);
+                                let epoch_prim = action.desktop_epoch;
+                                let (prim_w, prim_h, prim_scale, prim_orient, prim_dev, displays_msg) =
+                                    tokio::task::spawn_blocking(move || {
+                                        bind_non_interactive_primary_display(&plat_prim, epoch_prim)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        bind_non_interactive_primary_display(&platform, epoch_prim)
+                                    });
+                                active_target_is_virtual = false;
+                                active_display_id = "primary".to_string();
+                                active_display_is_virtual.store(false, Ordering::Release);
+                                active_device_name = prim_dev;
+                                has_vdd_flag.store(false, Ordering::Relaxed);
+                                current_enc_width = prim_w;
+                                current_enc_height = prim_h;
+                                current_enc_scale = prim_scale;
+                                current_enc_orientation = prim_orient;
+                                status_tx.send_modify(|s| {
+                                    s.encode_width = Some(prim_w);
+                                    s.encode_height = Some(prim_h);
+                                });
+                                if has_completed_hello {
+                                    let _ = session
+                                        .send_control(&ControlMessage::DisplayChanged {
+                                            width: prim_w,
+                                            height: prim_h,
+                                            scale: prim_scale,
+                                            orientation: prim_orient,
+                                            color_primaries: Some("bt709".to_string()),
+                                            color_transfer: Some("sdr".to_string()),
+                                        })
+                                        .await;
+                                    let _ = session.send_control(&displays_msg).await;
+                                    if send_geom_v2
+                                        && let Some(geom_store) = platform.shared_display_geometry()
+                                    {
+                                        let _ =
+                                            session.send_control(&geom_store.to_wire_message()).await;
+                                    }
+                                }
+                                // 3. Start ~6 FPS GDI lock still pump on PreLogon | Locked | SecurePrompt.
+                                if desktop_coordinator.can_publish_lock_still(action.desktop_epoch) {
+                                    gdi_pump = Some(LockGdiPump::start(
+                                        Arc::clone(&session),
+                                        Arc::clone(&platform),
+                                        Arc::clone(&video_handles.latest_video_ids),
+                                        Arc::clone(&video_paused_flag),
+                                        Arc::clone(&client_cursor_flag),
+                                        Arc::clone(&desktop_coordinator),
+                                        lock_still_unfrozen_tx.clone(),
+                                        action.desktop_epoch,
+                                    ));
+                                }
+                            } else if action.rebuild_interactive_capture {
+                                // Transition `-> Interactive`: stop LockGdiPump, restore
+                                // `desired_display_target` (calling `ensure_virtual_display` if
+                                // `"virtual"` isn't already live at the desired spec), rebind
+                                // SharedDisplayGeometry, emit DisplayChanged + HostDisplaysUpdate +
+                                // DisplayGeometryV2, and start WgcMfPipeline!
+                                if let Some(prev) = gdi_pump.take() {
+                                    prev.stop_async().await;
+                                }
+                                let effective_desired = match desired_display_target.as_deref() {
+                                    Some(t) => t,
+                                    None if platform.prefers_virtual_display() => "virtual",
+                                    None => "primary",
+                                };
+                                let wants_physical = matches!(
+                                    parse_display_target(effective_desired),
+                                    Some(
+                                        DisplayTargetRequest::Primary
+                                            | DisplayTargetRequest::Physical(_)
+                                    )
+                                );
+                                let req_w = if current_req_width == 0 {
+                                    1920
+                                } else {
+                                    current_req_width
+                                };
+                                let req_h = if current_req_height == 0 {
+                                    1080
+                                } else {
+                                    current_req_height
+                                };
+                                let (enc_w, enc_h, resolved_scale, resolved_orientation, resolved_dev) =
+                                    if wants_physical {
+                                        let target_owned = effective_desired.to_string();
+                                        let plat_enum = Arc::clone(&platform);
+                                        let monitors = tokio::task::spawn_blocking(move || {
+                                            plat_enum.enumerate_displays()
+                                        })
+                                        .await
+                                        .unwrap_or_default();
+                                        let disp = platform.display_status();
+                                        let (ew, eh, escale, eorient, edev, eid) =
+                                            resolve_physical_target_geometry(
+                                                &target_owned,
+                                                &monitors,
+                                                &disp,
+                                            );
+                                        active_target_is_virtual = false;
+                                        active_vdd_hz = None;
+                                        active_display_id = eid;
+                                        active_display_is_virtual.store(
+                                            active_display_id.eq_ignore_ascii_case("virtual"),
+                                            Ordering::Release,
+                                        );
+                                        has_vdd_flag.store(false, Ordering::Relaxed);
+                                        platform.bind_session_display_target(edev.clone(), false);
+                                        (ew, eh, escale, eorient, edev)
+                                    } else {
+                                        let spec = VirtualDisplaySpec {
+                                            width: req_w,
+                                            height: req_h,
+                                            refresh_hz: current_target_hz,
+                                            scale: current_req_scale,
+                                            orientation: current_req_orientation,
+                                            placement: current_placement,
+                                        };
+                                        let plat_check = Arc::clone(&platform);
+                                        let live_monitors = tokio::task::spawn_blocking(move || {
+                                            plat_check.enumerate_displays()
+                                        })
+                                        .await
+                                        .unwrap_or_default();
+                                        let reusable_vdd_mon =
+                                            vdd_attached_spec.as_ref().and_then(|(prev_spec, prev_dev)| {
+                                                if *prev_spec != spec {
+                                                    return None;
+                                                }
+                                                live_monitors
+                                                    .iter()
+                                                    .find(|m| {
+                                                        m.is_virtual
+                                                            && prev_dev.as_deref().is_none_or(|d| {
+                                                                m.device_name.eq_ignore_ascii_case(d)
+                                                            })
+                                                    })
+                                                    .cloned()
+                                            });
+                                        if let Some(existing_vdd) = reusable_vdd_mon {
+                                            let (ew, eh) = compute_encode_dimensions(
+                                                existing_vdd.width,
+                                                existing_vdd.height,
+                                                req_w,
+                                                req_h,
+                                            );
+                                            let escale = spec.scale.clamp(1, 3);
+                                            let eorient = if ew >= eh {
+                                                Orientation::Landscape
+                                            } else {
+                                                Orientation::Portrait
+                                            };
+                                            let edev = (!existing_vdd.device_name.trim().is_empty())
+                                                .then(|| existing_vdd.device_name.clone());
+                                            active_target_is_virtual = true;
+                                            active_vdd_hz = Some(current_target_hz);
+                                            active_display_id = "virtual".to_string();
+                                            active_display_is_virtual.store(true, Ordering::Release);
+                                            has_vdd_flag.store(edev.is_some(), Ordering::Relaxed);
+                                            platform.bind_session_display_target(edev.clone(), true);
+                                            (ew, eh, escale, eorient, edev)
+                                        } else {
+                                            platform.bind_session_display_target(None, true);
+                                            let plat_vdd = Arc::clone(&platform);
+                                            let vdd_res = tokio::task::spawn_blocking(move || {
+                                                plat_vdd.ensure_virtual_display(spec)
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                            let disp = platform.display_status();
+                                            let fallback_dev = platform.active_display_device_name();
+                                            let (ew, eh, escale, eorient, edev) =
+                                                resolve_display_geometry(
+                                                    vdd_res.as_ref(),
+                                                    &disp,
+                                                    fallback_dev,
+                                                    req_w,
+                                                    req_h,
+                                                );
+                                            let is_actually_virtual = match vdd_res.as_ref() {
+                                                Some(res) => res.is_virtual(),
+                                                None => disp.has_virtual_display && edev.is_some(),
+                                            };
+                                            if is_actually_virtual {
+                                                vdd_attached_spec = Some((spec, edev.clone()));
+                                            } else {
+                                                vdd_attached_spec = None;
+                                            }
+                                            active_target_is_virtual = is_actually_virtual;
+                                            active_vdd_hz =
+                                                is_actually_virtual.then_some(current_target_hz);
+                                            has_vdd_flag.store(
+                                                edev.is_some() && is_actually_virtual,
+                                                Ordering::Relaxed,
+                                            );
+                                            platform.bind_session_display_target(
+                                                edev.clone(),
+                                                is_actually_virtual,
+                                            );
+                                            active_display_id = if is_actually_virtual {
+                                                "virtual".to_string()
+                                            } else {
+                                                let monitors = platform.enumerate_displays();
+                                                display_id_for_device(&monitors, edev.as_deref())
+                                            };
+                                            active_display_is_virtual.store(
+                                                active_display_id.eq_ignore_ascii_case("virtual"),
+                                                Ordering::Release,
+                                            );
+                                            (ew, eh, escale, eorient, edev)
+                                        }
+                                    };
+                                current_enc_width = enc_w;
+                                current_enc_height = enc_h;
+                                current_enc_scale = resolved_scale;
+                                current_enc_orientation = resolved_orientation;
+                                active_device_name = resolved_dev;
+                                resolution_ladder
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .reset_base(enc_w, enc_h);
+                                keyframe_req_dedup.reset();
+                                {
+                                    let plat_geo = Arc::clone(&platform);
+                                    let dev_geo = active_device_name.clone();
+                                    let epoch_geo = action.desktop_epoch;
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        plat_geo.refresh_shared_geometry(
+                                            epoch_geo,
+                                            dev_geo.as_deref().map(|d| (d, enc_w, enc_h)),
+                                        );
+                                    })
+                                    .await;
+                                }
                                 let effective_color = effective_video_color_mode(
                                     current_color_mode,
                                     client_supports_hevc_10bit,
@@ -2867,44 +3712,154 @@ async fn handle_session_with_options(
                                     effective_color,
                                     desktop_is_hdr,
                                 );
-                                let abr_max_fps = session.abr_caps().1;
-                                let target_kbps = latest_abr
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .target_bitrate_kbps
-                                    .max(2_000);
-                                let req = VideoSessionRequest {
-                                    width: current_enc_width,
-                                    height: current_enc_height,
-                                    fps: abr_max_fps,
-                                    bitrate_kbps: target_kbps,
-                                    codec: current_codec,
-                                    hide_cursor: client_cursor_enabled,
-                                    color_mode: effective_color,
-                                    target_device_name: active_device_name.clone(),
-                                };
-                                video_handles
-                                    .restart(
-                                        &session,
+                                let (color_primaries, color_transfer) =
+                                    display_color_metadata_for_profile(profile);
+                                status_tx.send_modify(|s| {
+                                    s.encode_width = Some(enc_w);
+                                    s.encode_height = Some(enc_h);
+                                });
+                                if has_completed_hello {
+                                    let _ = session
+                                        .send_control(&ControlMessage::DisplayChanged {
+                                            width: enc_w,
+                                            height: enc_h,
+                                            scale: resolved_scale,
+                                            orientation: resolved_orientation,
+                                            color_primaries,
+                                            color_transfer,
+                                        })
+                                        .await;
+                                    let displays_msg = build_session_displays_update(
                                         &platform,
-                                        req,
+                                        &active_display_id,
+                                        active_target_is_virtual,
+                                        current_req_width,
+                                        current_req_height,
+                                        current_req_scale,
+                                        current_req_orientation,
+                                        current_enc_width,
+                                        current_enc_height,
                                         current_enc_scale,
-                                        profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
-                                    )
-                                    .await;
+                                    );
+                                    let _ = session.send_control(&displays_msg).await;
+                                    if send_geom_v2
+                                        && let Some(geom_store) = platform.shared_display_geometry()
+                                    {
+                                        let _ =
+                                            session.send_control(&geom_store.to_wire_message()).await;
+                                    }
+                                    if !video_paused {
+                                        let abr_max_fps = session.abr_caps().1;
+                                        let req = VideoSessionRequest {
+                                            width: current_enc_width,
+                                            height: current_enc_height,
+                                            fps: abr_max_fps,
+                                            bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
+                                            codec: current_codec,
+                                            hide_cursor: client_cursor_enabled,
+                                            color_mode: effective_color,
+                                            target_device_name: active_device_name.clone(),
+                                        };
+                                        video_handles
+                                            .restart(
+                                                &video_restart_ctx,
+                                                req,
+                                                current_enc_scale,
+                                                profile,
+                                                RestartPolicy::Always,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Some(unfrozen_lock_epoch) = lock_still_unfrozen_rx.recv() => {
+                            if has_completed_hello
+                                && desktop_coordinator.epoch() == unfrozen_lock_epoch
+                                && !desktop_coordinator.state().is_interactive()
+                            {
+                                if client_cursor_enabled && !video_paused {
+                                    restart_cursor_pump(
+                                        &mut cursor_pump_task,
+                                        &platform,
+                                        &session,
+                                        &desktop_coordinator,
+                                    );
+                                }
+                                if desktop_coordinator.state() == DesktopState::SecurePrompt {
+                                    let remaining_guard =
+                                        desktop_coordinator.remaining_secure_prompt_guard();
+                                    if remaining_guard.is_zero() {
+                                        let (ext_ver, send_v2, _) = peer_ext_caps
+                                            .lock()
+                                            .map(|g| *g)
+                                            .unwrap_or((0, false, false));
+                                        if send_v2 {
+                                            let _ = session
+                                                .send_control(
+                                                    &desktop_coordinator
+                                                        .to_desktop_state_v2_for_version(ext_ver),
+                                                )
+                                                .await;
+                                        }
+                                    } else {
+                                        uac_guard_unfreeze_deadline = Some(
+                                            tokio::time::Instant::now() + remaining_guard,
+                                        );
+                                    }
+                                } else {
+                                    let (ext_ver, send_v2, _) = peer_ext_caps
+                                        .lock()
+                                        .map(|g| *g)
+                                        .unwrap_or((0, false, false));
+                                    if send_v2 {
+                                        let _ = session
+                                            .send_control(
+                                                &desktop_coordinator
+                                                    .to_desktop_state_v2_for_version(ext_ver),
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        _ = async {
+                            match uac_guard_unfreeze_deadline {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            uac_guard_unfreeze_deadline = None;
+                            if has_completed_hello
+                                && desktop_coordinator.state() == DesktopState::SecurePrompt
+                            {
+                                let (ext_ver, send_v2, _) = peer_ext_caps
+                                    .lock()
+                                    .map(|g| *g)
+                                    .unwrap_or((0, false, false));
+                                if send_v2 {
+                                    let _ = session
+                                        .send_control(
+                                            &desktop_coordinator
+                                                .to_desktop_state_v2_for_version(ext_ver),
+                                        )
+                                        .await;
+                                }
                             }
                             continue;
                         }
                         Some(_unfrozen_epoch) = keyframe_unfrozen_rx.recv() => {
                             if has_completed_hello && desktop_coordinator.allows_normal_input() {
                                 if !platform.is_display_target_missing() {
-                                    platform.inject_input(&InputEvent::PointerMove {
-                                        x_norm: 0.5,
-                                        y_norm: 0.5,
-                                    });
+                                    platform.inject_input_with_policy(
+                                        &InputEvent::PointerMove {
+                                            x_norm: 0.5,
+                                            y_norm: 0.5,
+                                        },
+                                        DesktopSwitchPolicy::DefaultOnly,
+                                    );
                                 }
                                 if client_cursor_enabled && !video_paused {
                                     restart_cursor_pump(
@@ -2914,10 +3869,16 @@ async fn handle_session_with_options(
                                         &desktop_coordinator,
                                     );
                                 }
-                                let send_v2 = peer_ext_caps.lock().map(|g| g.0).unwrap_or(false);
+                                let (ext_ver, send_v2, _) = peer_ext_caps
+                                    .lock()
+                                    .map(|g| *g)
+                                    .unwrap_or((0, false, false));
                                 if send_v2 {
                                     let _ = session
-                                        .send_control(&desktop_coordinator.to_desktop_state_v2())
+                                        .send_control(
+                                            &desktop_coordinator
+                                                .to_desktop_state_v2_for_version(ext_ver),
+                                        )
                                         .await;
                                 }
                             }
@@ -2942,6 +3903,7 @@ async fn handle_session_with_options(
                                     active_device_name = Some(device_name.clone());
                                     active_target_is_virtual = true;
                                     active_display_id = "virtual".to_string();
+                                    active_display_is_virtual.store(true, Ordering::Release);
                                     has_vdd_flag.store(true, Ordering::Relaxed);
                                     platform.bind_session_display_target(Some(device_name), true);
                                     if dims_changed && width >= 2 && height >= 2 {
@@ -3028,6 +3990,10 @@ async fn handle_session_with_options(
                                     active_target_is_virtual = false;
                                     active_vdd_hz = None;
                                     active_display_id = resolved_id;
+                                    active_display_is_virtual.store(
+                                        active_display_id.eq_ignore_ascii_case("virtual"),
+                                        Ordering::Release,
+                                    );
                                     has_vdd_flag.store(false, Ordering::Relaxed);
                                     platform.bind_session_display_target(device_name, false);
                                     if width >= 2 && height >= 2 {
@@ -3125,14 +4091,29 @@ async fn handle_session_with_options(
                     live_tier.as_str(),
                     denial
                 );
-                session
-                    .send_control(&ControlMessage::AgentError {
-                        request_id: req_id,
-                        code: "TIER_DENIED".into(),
-                        message: denial.into(),
-                        retryable: false,
-                    })
-                    .await?;
+                if let ControlMessage::FileOffer { transfer_id, .. } = msg {
+                    session.send_control(&ControlMessage::FileResponse {
+                        transfer_id, accepted: false, reason: denial.into(),
+                    }).await?;
+                } else if matches!(msg, ControlMessage::UnlockSessionRequest { .. }) {
+                    session
+                        .send_control(&ControlMessage::UnlockSessionResponse {
+                            request_id: req_id,
+                            accepted: false,
+                            error_code: Some("TIER_DENIED".into()),
+                            message: denial.into(),
+                        })
+                        .await?;
+                } else {
+                    session
+                        .send_control(&ControlMessage::AgentError {
+                            request_id: req_id,
+                            code: "TIER_DENIED".into(),
+                            message: denial.into(),
+                            retryable: false,
+                        })
+                        .await?;
+                }
                 continue;
             }
 
@@ -3171,13 +4152,27 @@ async fn handle_session_with_options(
                     client_id,
                 } => {
                     warm_pause_deadline = None;
+                    uac_guard_unfreeze_deadline = None;
                     video_paused = false;
                     is_agent_client = false;
+                    is_desktop_client_flag.store(false, Ordering::Release);
+                    if emergency_stop_mounted {
+                        platform.stop_emergency_stop_monitor();
+                        emergency_stop_mounted = false;
+                    }
                     keyframe_req_dedup.reset();
                     platform.reset_ax_tree_session();
+                    platform.set_logical_delta_mode(false);
+                    if let Ok(mut caps) = peer_ext_caps.lock() {
+                        *caps = (0, false, false);
+                    }
+                    sent_ext_caps_ack = false;
                     video_paused_flag.store(false, Ordering::Release);
                     if has_completed_hello {
                         video_handles.stop().await;
+                        if let Some(prev) = gdi_pump.take() {
+                            prev.stop_async().await;
+                        }
                     }
                     active_profile_key = client_id
                         .as_deref()
@@ -3194,7 +4189,7 @@ async fn handle_session_with_options(
                     current_color_mode = VideoColorMode::Auto;
                     current_target_hz = 60;
                     active_vdd_hz = None;
-                    current_display_target = None;
+                    desired_display_target = None;
 
                     if let Some(saved) = profile_store
                         .as_ref()
@@ -3204,7 +4199,7 @@ async fn handle_session_with_options(
                         current_target_hz = saved.target_refresh_hz.clamp(30, 120);
                         current_color_mode = saved.color_mode_enum();
                         current_req_scale = saved.preferred_scale.clamp(1, 3);
-                        current_display_target = saved
+                        desired_display_target = saved
                             .preferred_display_target
                             .as_deref()
                             .and_then(sanitize_display_target);
@@ -3216,11 +4211,22 @@ async fn handle_session_with_options(
                             current_target_hz,
                             current_color_mode.as_wire(),
                             current_req_scale,
-                            current_display_target
+                            desired_display_target
                         );
                     }
 
-                    let initial_target = match current_display_target.as_deref() {
+                    // Probe authoritative desktop state BEFORE touching VDD or starting capture:
+                    // while `!state.is_interactive()` (`PreLogon | Locked | SecurePrompt |
+                    // Transitioning | AccessDenied`), NEVER call `ensure_virtual_display` and
+                    // NEVER start wasted `WgcMfPipeline` — save `desired_display_target` & VDD
+                    // parameters in memory and bind strictly to Primary `(0, 0)`.
+                    let initial_lock = platform.probe_lock_state();
+                    let _ = desktop_coordinator.on_state_change(&initial_lock);
+                    platform.set_desktop_epoch(desktop_coordinator.epoch());
+                    let hello_is_interactive = desktop_coordinator.state().is_interactive();
+                    is_locked_flag.store(!hello_is_interactive, Ordering::Relaxed);
+
+                    let initial_target = match desired_display_target.as_deref() {
                         Some(t) => t,
                         None if platform.prefers_virtual_display() => "virtual",
                         None => "primary",
@@ -3230,90 +4236,151 @@ async fn handle_session_with_options(
                         Some(DisplayTargetRequest::Primary | DisplayTargetRequest::Physical(_))
                     );
 
-                    let (enc_w, enc_h, resolved_scale, resolved_orientation, resolved_dev) =
-                        if wants_physical {
-                            // If this session immediately superseded a previous virtual session
-                            // whose VDD was kept attached for fast handover, release/detach it now
-                            // because this client explicitly targets a physical monitor.
-                            if came_from_supersede {
-                                let plat_rel = Arc::clone(&platform);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    plat_rel.restore_virtual_display();
-                                })
-                                .await;
-                            }
-                            // Open directly on the saved/configured physical display WITHOUT
-                            // creating or flashing a virtual display.
-                            let plat_enum = Arc::clone(&platform);
-                            let monitors = tokio::task::spawn_blocking(move || {
-                                plat_enum.enumerate_displays()
+                    let (
+                        enc_w,
+                        enc_h,
+                        resolved_scale,
+                        resolved_orientation,
+                        resolved_dev,
+                        hello_displays_msg,
+                    ) = if !hello_is_interactive {
+                        let plat_prim = Arc::clone(&platform);
+                        let epoch_prim = desktop_coordinator.epoch();
+                        let (ew, eh, escale, eorient, edev, dmsg) =
+                            tokio::task::spawn_blocking(move || {
+                                bind_non_interactive_primary_display(&plat_prim, epoch_prim)
                             })
                             .await
-                            .unwrap_or_default();
-                            let disp = platform.display_status();
-                            let (ew, eh, escale, eorient, edev, eid) =
-                                resolve_physical_target_geometry(initial_target, &monitors, &disp);
+                            .unwrap_or_else(|_| {
+                                bind_non_interactive_primary_display(&platform, epoch_prim)
+                            });
+                        active_target_is_virtual = false;
+                        active_vdd_hz = None;
+                        active_display_id = "primary".to_string();
+                        active_display_is_virtual.store(false, Ordering::Release);
+                        has_vdd_flag.store(false, Ordering::Relaxed);
+                        (ew, eh, escale, eorient, edev, dmsg)
+                    } else if wants_physical {
+                        // If this session immediately superseded a previous virtual session
+                        // whose VDD was kept attached for fast handover, release/detach it now
+                        // because this client explicitly targets a physical monitor.
+                        if came_from_supersede {
+                            vdd_attached_spec = None;
+                            let plat_rel = Arc::clone(&platform);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                plat_rel.restore_virtual_display();
+                            })
+                            .await;
+                        }
+                        // Open directly on the saved/configured physical display WITHOUT
+                        // creating or flashing a virtual display.
+                        let plat_enum = Arc::clone(&platform);
+                        let monitors = tokio::task::spawn_blocking(move || {
+                            plat_enum.enumerate_displays()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let disp = platform.display_status();
+                        let (ew, eh, escale, eorient, edev, eid) =
+                            resolve_physical_target_geometry(initial_target, &monitors, &disp);
+                        if let Some(msg) =
+                            physical_low_refresh_warning(&monitors, edev.as_deref(), false)
+                        {
+                            warn!("[vela-win-display] {msg}");
+                        }
+                        active_target_is_virtual = false;
+                        active_display_id = eid;
+                        active_display_is_virtual.store(
+                            active_display_id.eq_ignore_ascii_case("virtual"),
+                            Ordering::Release,
+                        );
+                        has_vdd_flag.store(false, Ordering::Relaxed);
+                        platform.bind_session_display_target(edev.clone(), false);
+                        let dmsg = build_session_displays_update(
+                            &platform,
+                            &active_display_id,
+                            false,
+                            current_req_width,
+                            current_req_height,
+                            current_req_scale,
+                            current_req_orientation,
+                            ew,
+                            eh,
+                            escale,
+                        );
+                        (ew, eh, escale, eorient, edev, dmsg)
+                    } else {
+                        platform.bind_session_display_target(None, true);
+                        let spec = VirtualDisplaySpec {
+                            width,
+                            height,
+                            refresh_hz: current_target_hz,
+                            scale: current_req_scale,
+                            orientation,
+                            placement: current_placement,
+                        };
+                        let plat_vdd = Arc::clone(&platform);
+                        let vdd_res = tokio::task::spawn_blocking(move || {
+                            plat_vdd.ensure_virtual_display(spec)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                        let disp = platform.display_status();
+                        let fallback_dev = platform.active_display_device_name();
+                        let (ew, eh, escale, eorient, edev) = resolve_display_geometry(
+                            vdd_res.as_ref(),
+                            &disp,
+                            fallback_dev,
+                            width,
+                            height,
+                        );
+                        let is_actually_virtual = match vdd_res.as_ref() {
+                            Some(res) => res.is_virtual(),
+                            None => disp.has_virtual_display && edev.is_some(),
+                        };
+                        if is_actually_virtual {
+                            vdd_attached_spec = Some((spec, edev.clone()));
+                        } else {
+                            vdd_attached_spec = None;
+                        }
+                        active_target_is_virtual = is_actually_virtual;
+                        active_vdd_hz = is_actually_virtual.then_some(current_target_hz);
+                        has_vdd_flag.store(
+                            edev.is_some() && is_actually_virtual,
+                            Ordering::Relaxed,
+                        );
+                        platform.bind_session_display_target(edev.clone(), is_actually_virtual);
+                        active_display_id = if is_actually_virtual {
+                            "virtual".to_string()
+                        } else {
+                            let monitors = platform.enumerate_displays();
                             if let Some(msg) =
                                 physical_low_refresh_warning(&monitors, edev.as_deref(), false)
                             {
                                 warn!("[vela-win-display] {msg}");
                             }
-                            active_target_is_virtual = false;
-                            active_display_id = eid;
-                            has_vdd_flag.store(false, Ordering::Relaxed);
-                            platform.bind_session_display_target(edev.clone(), false);
-                            (ew, eh, escale, eorient, edev)
-                        } else {
-                            platform.bind_session_display_target(None, true);
-                            let spec = VirtualDisplaySpec {
-                                width,
-                                height,
-                                refresh_hz: current_target_hz,
-                                scale: current_req_scale,
-                                orientation,
-                                placement: current_placement,
-                            };
-                            let plat_vdd = Arc::clone(&platform);
-                            let vdd_res = tokio::task::spawn_blocking(move || {
-                                plat_vdd.ensure_virtual_display(spec)
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-
-                            let disp = platform.display_status();
-                            let fallback_dev = platform.active_display_device_name();
-                            let (ew, eh, escale, eorient, edev) = resolve_display_geometry(
-                                vdd_res.as_ref(),
-                                &disp,
-                                fallback_dev,
-                                width,
-                                height,
-                            );
-                            let is_actually_virtual = match vdd_res.as_ref() {
-                                Some(res) => res.is_virtual(),
-                                None => disp.has_virtual_display && edev.is_some(),
-                            };
-                            active_target_is_virtual = is_actually_virtual;
-                            active_vdd_hz = is_actually_virtual.then_some(current_target_hz);
-                            has_vdd_flag.store(
-                                edev.is_some() && is_actually_virtual,
-                                Ordering::Relaxed,
-                            );
-                            platform.bind_session_display_target(edev.clone(), is_actually_virtual);
-                            active_display_id = if is_actually_virtual {
-                                "virtual".to_string()
-                            } else {
-                                let monitors = platform.enumerate_displays();
-                                if let Some(msg) =
-                                    physical_low_refresh_warning(&monitors, edev.as_deref(), false)
-                                {
-                                    warn!("[vela-win-display] {msg}");
-                                }
-                                display_id_for_device(&monitors, edev.as_deref())
-                            };
-                            (ew, eh, escale, eorient, edev)
+                            display_id_for_device(&monitors, edev.as_deref())
                         };
+                        active_display_is_virtual.store(
+                            active_display_id.eq_ignore_ascii_case("virtual"),
+                            Ordering::Release,
+                        );
+                        let dmsg = build_session_displays_update(
+                            &platform,
+                            &active_display_id,
+                            active_target_is_virtual,
+                            current_req_width,
+                            current_req_height,
+                            current_req_scale,
+                            current_req_orientation,
+                            ew,
+                            eh,
+                            escale,
+                        );
+                        (ew, eh, escale, eorient, edev, dmsg)
+                    };
 
                     current_enc_width = enc_w;
                     current_enc_height = enc_h;
@@ -3324,6 +4391,18 @@ async fn handle_session_with_options(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .reset_base(enc_w, enc_h);
+                    if hello_is_interactive {
+                        let plat_geo = Arc::clone(&platform);
+                        let dev_geo = active_device_name.clone();
+                        let epoch_geo = desktop_coordinator.epoch();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            plat_geo.refresh_shared_geometry(
+                                epoch_geo,
+                                dev_geo.as_deref().map(|d| (d, enc_w, enc_h)),
+                            );
+                        })
+                        .await;
+                    }
 
                     let live_path = session.path_identity();
                     status.client_name = client_name.clone();
@@ -3364,24 +4443,8 @@ async fn handle_session_with_options(
                         })
                         .await?;
 
-                    let displays_msg = build_session_displays_update(
-                        &platform,
-                        &active_display_id,
-                        active_target_is_virtual,
-                        current_req_width,
-                        current_req_height,
-                        current_req_scale,
-                        current_req_orientation,
-                        current_enc_width,
-                        current_enc_height,
-                        current_enc_scale,
-                    );
-                    session.send_control(&displays_msg).await?;
+                    session.send_control(&hello_displays_msg).await?;
 
-                    let initial_lock = platform.probe_lock_state();
-                    let _ = desktop_coordinator.on_state_change(&initial_lock);
-                    platform.set_desktop_epoch(desktop_coordinator.epoch());
-                    is_locked_flag.store(initial_lock.locked, Ordering::Relaxed);
                     session
                         .send_control(&lock_snapshot_to_control_message(&initial_lock))
                         .await?;
@@ -3389,13 +4452,16 @@ async fn handle_session_with_options(
                     if desktop_coordinator.allows_normal_input()
                         && !platform.is_display_target_missing()
                     {
-                        platform.inject_input(&InputEvent::PointerMove {
-                            x_norm: 0.5,
-                            y_norm: 0.5,
-                        });
+                        platform.inject_input_with_policy(
+                            &InputEvent::PointerMove {
+                                x_norm: 0.5,
+                                y_norm: 0.5,
+                            },
+                            DesktopSwitchPolicy::DefaultOnly,
+                        );
                     }
 
-                    {
+                    if hello_is_interactive {
                         let plat_seed = Arc::clone(&platform);
                         let known_seed = Arc::clone(&known_window_ids);
                         let _ = tokio::task::spawn_blocking(move || {
@@ -3409,42 +4475,49 @@ async fn handle_session_with_options(
                         .await;
                     }
 
+                    let initial_epoch = desktop_coordinator.epoch();
+                    if desktop_coordinator.can_publish_lock_still(initial_epoch) {
+                        gdi_pump = Some(LockGdiPump::start(
+                            Arc::clone(&session),
+                            Arc::clone(&platform),
+                            Arc::clone(&video_handles.latest_video_ids),
+                            Arc::clone(&video_paused_flag),
+                            Arc::clone(&client_cursor_flag),
+                            Arc::clone(&desktop_coordinator),
+                            lock_still_unfrozen_tx.clone(),
+                            initial_epoch,
+                        ));
+                    } else if should_auto_dismiss_lock_app_for_snapshot(
+                        &initial_lock,
+                        desktop_coordinator.capabilities().can_switch_desktop,
+                    ) {
+                        last_lock_app_dismiss = Some(Instant::now());
+                        let plat_d = Arc::clone(&platform);
+                        tokio::task::spawn_blocking(move || {
+                            if plat_d.dismiss_lock_app_curtain_if_needed() {
+                                plat_d.wake_lock_monitor();
+                            }
+                        });
+                    }
+
                     if lock_pump_task.is_none() {
                         let (l_tx, mut l_rx) = mpsc::channel::<LockStateSnapshot>(16);
                         platform.start_lock_monitor(l_tx);
-                        let sess_l = Arc::clone(&session);
                         let plat_l = Arc::clone(&platform);
-                        let ctrl_l = Arc::clone(&video_handles.shared_ctrl);
-                        let ids_l = Arc::clone(&video_handles.latest_video_ids);
                         let locked_l = Arc::clone(&is_locked_flag);
-                        let paused_l = Arc::clone(&video_paused_flag);
                         let coord_l = Arc::clone(&desktop_coordinator);
-                        let ext_caps_l = Arc::clone(&peer_ext_caps);
-                        let rebuild_tx_l = desktop_rebuild_tx.clone();
-                        let unlock_canceller_l = input_state.unlock_canceller();
+                        let trans_tx = desktop_transition_tx.clone();
+                        let unlock_canceller_l = input_state.lock().await.unlock_canceller();
                         let seed_lock = initial_lock;
                         lock_pump_task = Some(tokio::spawn(async move {
                             let mut last_lock = seed_lock;
-                            let initial_epoch = coord_l.epoch();
-                            let mut gdi_pump: Option<LockGdiPump> =
-                                if coord_l.can_publish_lock_still(initial_epoch) {
-                                    Some(LockGdiPump::start(
-                                        Arc::clone(&sess_l),
-                                        Arc::clone(&plat_l),
-                                        Arc::clone(&ids_l),
-                                        Arc::clone(&paused_l),
-                                        Arc::clone(&coord_l),
-                                        initial_epoch,
-                                    ))
-                                } else {
-                                    None
-                                };
-
                             while let Some(snap) = l_rx.recv().await {
-                                locked_l.store(snap.locked, Ordering::SeqCst);
                                 let action = coord_l.on_state_change(&snap);
+                                locked_l.store(!action.next_state.is_interactive(), Ordering::SeqCst);
                                 plat_l.set_desktop_epoch(action.desktop_epoch);
-                                if action.cancel_unlock_typing || !snap.locked {
+                                if action.cancel_unlock_typing
+                                    || !action.next_state.is_legacy_screen_locked()
+                                {
                                     // Immediately abort any in-flight Winlogon unlock typing before
                                     // keystrokes can spill onto the unlocked Default desktop.
                                     unlock_canceller_l.cancel_active();
@@ -3459,59 +4532,18 @@ async fn handle_session_with_options(
                                     // state on ANY desktop state transition!
                                     plat_l.release_all_keys();
                                 }
-                                if sess_l
-                                    .send_control(&lock_snapshot_to_control_message(&snap))
-                                    .await
-                                    .is_err()
-                                {
+                                if trans_tx.send((snap, action)).is_err() {
                                     break;
                                 }
-                                let send_v2 = ext_caps_l.lock().map(|g| g.0).unwrap_or(false);
-                                if send_v2
-                                    && sess_l
-                                        .send_control(&coord_l.to_desktop_state_v2())
-                                        .await
-                                        .is_err()
-                                {
-                                    break;
-                                }
-                                if coord_l.can_publish_lock_still(action.desktop_epoch) {
-                                    if let Some(prev) = gdi_pump.take() {
-                                        prev.stop_async().await;
-                                    }
-                                    gdi_pump = Some(LockGdiPump::start(
-                                        Arc::clone(&sess_l),
-                                        Arc::clone(&plat_l),
-                                        Arc::clone(&ids_l),
-                                        Arc::clone(&paused_l),
-                                        Arc::clone(&coord_l),
-                                        action.desktop_epoch,
-                                    ));
-                                } else {
-                                    if let Some(pump) = gdi_pump.take() {
-                                        pump.stop_async().await;
-                                    }
-                                    if action.rebuild_interactive_capture {
-                                        // Returning to Interactive: rebuild normal capture on the
-                                        // new desktop epoch and wait for a REAL new keyframe before
-                                        // unfreezing input (handled by video_pump + keyframe_unfrozen_rx).
-                                        let _ = rebuild_tx_l.try_send(action.desktop_epoch);
-                                        if let Ok(guard) = ctrl_l.lock()
-                                            && let Some(ctrl) = guard.as_ref()
-                                        {
-                                            ctrl.request_keyframe();
-                                        }
-                                    }
-                                }
-                            }
-
-                            if let Some(pump) = gdi_pump.take() {
-                                pump.stop_async().await;
                             }
                         }));
                     }
 
-                    let initial_app = platform.query_foreground_app();
+                    let initial_app = if hello_is_interactive {
+                        platform.query_foreground_app()
+                    } else {
+                        None
+                    };
                     if let Some(ref app) = initial_app {
                         session.send_control(&app.to_control_message()).await?;
                     }
@@ -3520,9 +4552,13 @@ async fn handle_session_with_options(
                         platform.start_active_app_watcher(app_tx);
                         let sess_app = Arc::clone(&session);
                         let af_tx_app = auto_follow_tx.clone();
+                        let coord_app = Arc::clone(&desktop_coordinator);
                         let mut last_app = initial_app;
                         active_app_pump_task = Some(tokio::spawn(async move {
                             while let Some(info) = app_rx.recv().await {
+                                if !coord_app.state().is_interactive() {
+                                    continue;
+                                }
                                 if last_app.as_ref() == Some(&info) {
                                     continue;
                                 }
@@ -3541,14 +4577,17 @@ async fn handle_session_with_options(
 
                     let effective_color =
                         effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
-                    let desktop_is_hdr =
-                        platform.is_active_display_hdr(active_device_name.as_deref());
+                    let desktop_is_hdr = if hello_is_interactive {
+                        platform.is_active_display_hdr(active_device_name.as_deref())
+                    } else {
+                        false
+                    };
                     let resolved_profile = resolve_capture_color_profile(
                         prefer_codec,
                         effective_color,
                         desktop_is_hdr,
                     );
-                    if resolved_profile.is_hdr_pq() {
+                    if hello_is_interactive && resolved_profile.is_hdr_pq() {
                         let (color_primaries, color_transfer) =
                             display_color_metadata_for_profile(resolved_profile);
                         session
@@ -3563,7 +4602,8 @@ async fn handle_session_with_options(
                             .await?;
                     }
 
-                    if !video_paused {
+                    // Do NOT start wasted WgcMfPipeline while `!hello_is_interactive`!
+                    if !video_paused && hello_is_interactive {
                         let abr_max_fps = session.abr_caps().1;
                         let auth_action = session.current_abr_action();
                         let req = VideoSessionRequest {
@@ -3578,14 +4618,11 @@ async fn handle_session_with_options(
                         };
                         video_handles
                             .restart(
-                                &session,
-                                &platform,
+                                &video_restart_ctx,
                                 req,
                                 resolved_scale,
                                 resolved_profile,
-                                telemetry.clone(),
-                                Arc::clone(&latest_abr),
-                                Some(capture_target_tx.clone()),
+                                RestartPolicy::Always,
                             )
                             .await;
                     }
@@ -3638,6 +4675,15 @@ async fn handle_session_with_options(
                         form_factor.eq_ignore_ascii_case("desktop-windows"),
                     );
                     is_agent_client = form_factor.trim().eq_ignore_ascii_case("agent");
+                    let is_desktop_client = crate::capture::is_desktop_form_factor(&form_factor);
+                    is_desktop_client_flag.store(is_desktop_client, Ordering::Release);
+                    if is_agent_client && !emergency_stop_mounted {
+                        platform.start_emergency_stop_monitor(emergency_stop_tx.clone());
+                        emergency_stop_mounted = true;
+                    } else if !is_agent_client && emergency_stop_mounted {
+                        platform.stop_emergency_stop_monitor();
+                        emergency_stop_mounted = false;
+                    }
                     if is_agent_client && video_paused {
                         warm_pause_deadline = None;
                         video_handles.stop().await;
@@ -3662,14 +4708,19 @@ async fn handle_session_with_options(
                         *slot = synced_action;
                     }
                     client_cursor_enabled = supports_client_cursor;
+                    client_cursor_flag.store(supports_client_cursor, Ordering::Release);
                     if let Some(ctrl) = video_handles.control() {
                         ctrl.set_target_fps(synced_action.target_fps);
                         ctrl.set_hide_cursor(supports_client_cursor);
                         video_handles
                             .sync_live_control(synced_action.target_fps, supports_client_cursor);
                     }
-                    let desktop_is_hdr =
-                        platform.is_active_display_hdr(active_device_name.as_deref());
+                    let is_interactive_now = desktop_coordinator.state().is_interactive();
+                    let desktop_is_hdr = if is_interactive_now {
+                        platform.is_active_display_hdr(active_device_name.as_deref())
+                    } else {
+                        false
+                    };
                     let prev_profile = resolve_capture_color_profile(
                         current_codec,
                         prev_effective_color,
@@ -3680,7 +4731,19 @@ async fn handle_session_with_options(
                         new_effective_color,
                         desktop_is_hdr,
                     );
+                    if let Some(ctrl) = video_handles.control() {
+                        ctrl.set_still_overlay_enabled(
+                            peer_supports_unlocked_still_overlay.load(Ordering::Acquire)
+                                && crate::capture::should_enable_still_overlay(
+                                    &form_factor,
+                                    new_profile.is_hdr_pq(),
+                                    video_paused,
+                                    is_interactive_now,
+                                ),
+                        );
+                    }
                     if has_completed_hello
+                        && is_interactive_now
                         && new_effective_color != prev_effective_color
                         && new_profile != prev_profile
                     {
@@ -3698,35 +4761,25 @@ async fn handle_session_with_options(
                             })
                             .await?;
                         if !video_paused {
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
                             let req = VideoSessionRequest {
                                 width: current_enc_width,
                                 height: current_enc_height,
                                 fps: effective_fps,
-                                bitrate_kbps: target_kbps,
+                                bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                 codec: current_codec,
                                 hide_cursor: client_cursor_enabled,
                                 color_mode: new_effective_color,
                                 target_device_name: active_device_name.clone(),
                             };
-                            if !video_handles.matches_request(&req) {
-                                video_handles
-                                    .restart(
-                                        &session,
-                                        &platform,
-                                        req,
-                                        current_enc_scale,
-                                        new_profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
-                                    )
-                                    .await;
-                            }
+                            video_handles
+                                .restart(
+                                    &video_restart_ctx,
+                                    req,
+                                    current_enc_scale,
+                                    new_profile,
+                                    RestartPolicy::IfChanged,
+                                )
+                                .await;
                         } else {
                             video_handles.stop().await;
                         }
@@ -3737,7 +4790,7 @@ async fn handle_session_with_options(
                         if parsed != current_placement {
                             current_placement = parsed;
                             profile_dirty = true;
-                            if active_target_is_virtual {
+                            if is_interactive_now && active_target_is_virtual {
                                 let plat_pl = Arc::clone(&platform);
                                 if let Ok(Some(res)) = tokio::task::spawn_blocking(move || {
                                     plat_pl.set_display_placement(parsed)
@@ -3747,6 +4800,10 @@ async fn handle_session_with_options(
                                     && !dev.trim().is_empty()
                                 {
                                     active_device_name = Some(dev.to_string());
+                                    if let Some((ref mut sp, ref mut d)) = vdd_attached_spec {
+                                        sp.placement = parsed;
+                                        *d = active_device_name.clone();
+                                    }
                                     platform.bind_session_display_target(
                                         active_device_name.clone(),
                                         true,
@@ -3763,12 +4820,15 @@ async fn handle_session_with_options(
                             current_target_hz,
                             current_color_mode,
                             current_req_scale,
-                            current_display_target.as_deref(),
+                            desired_display_target.as_deref(),
                         );
                     }
 
                     if supports_client_cursor {
-                        if !video_paused && cursor_pump_task.is_none() {
+                        if !video_paused
+                            && cursor_pump_task.is_none()
+                            && desktop_coordinator.allows_cursor()
+                        {
                             restart_cursor_pump(
                                 &mut cursor_pump_task,
                                 &platform,
@@ -3785,20 +4845,35 @@ async fn handle_session_with_options(
                     supports_desktop_state_v2,
                     supports_display_geometry_v2,
                 } => {
+                    let negotiated_ver = version.max(1);
+                    session.set_peer_ext_version(negotiated_ver);
+                    audio_frame_10ms_flag.store(
+                        crate::audio::select_audio_opus_cadence(
+                            negotiated_ver,
+                            session.can_send_audio_datagram(),
+                        )
+                        .is_10ms(),
+                        Ordering::Release,
+                    );
                     if let Ok(mut caps) = peer_ext_caps.lock() {
-                        *caps = (supports_desktop_state_v2, supports_display_geometry_v2);
+                        *caps = (
+                            negotiated_ver,
+                            supports_desktop_state_v2,
+                            supports_display_geometry_v2,
+                        );
                     }
+                    platform.set_logical_delta_mode(supports_display_geometry_v2);
                     if !sent_ext_caps_ack {
                         session
                             .send_control(&ControlMessage::ProtocolExtensionCapabilities {
-                                version: PROTOCOL_EXTENSION_VERSION_V2,
+                                version: PROTOCOL_EXTENSION_VERSION_V5,
                                 supports_desktop_state_v2: true,
                                 supports_display_geometry_v2: true,
                             })
                             .await?;
                         sent_ext_caps_ack = true;
                     }
-                    if version >= PROTOCOL_EXTENSION_VERSION_V2 && !sent_media_caps_v2 {
+                    if version >= PROTOCOL_EXTENSION_VERSION_V5 && !sent_media_caps_v2 {
                         session
                             .send_control(&ControlMessage::MediaCapabilitiesV2 {
                                 supports_unlocked_still_overlay: None,
@@ -3810,7 +4885,9 @@ async fn handle_session_with_options(
                     }
                     if supports_desktop_state_v2 {
                         session
-                            .send_control(&desktop_coordinator.to_desktop_state_v2())
+                            .send_control(
+                                &desktop_coordinator.to_desktop_state_v2_for_version(negotiated_ver),
+                            )
                             .await?;
                     }
                     if supports_display_geometry_v2
@@ -3819,7 +4896,9 @@ async fn handle_session_with_options(
                         session.send_control(&geom_store.to_wire_message()).await?;
                     }
                     info!(
-                        "Negotiated ProtocolExtensionCapabilities: v{version}, desktop_v2={supports_desktop_state_v2}, geometry_v2={supports_display_geometry_v2}"
+                        "Negotiated ProtocolExtensionCapabilities: peer_v{version} (ack=v{}), desktop_v2={supports_desktop_state_v2}, geometry_v2={supports_display_geometry_v2}, audio_10ms={}",
+                        PROTOCOL_EXTENSION_VERSION_V5,
+                        audio_frame_10ms_flag.load(Ordering::Acquire),
                     );
                 }
                 ControlMessage::MediaCapabilitiesV2 {
@@ -3855,6 +4934,13 @@ async fn handle_session_with_options(
                             .await?;
                         sent_rtc_caps = true;
                     }
+                    push_initial_direct_endpoints_if_capable(
+                        &session,
+                        host_port,
+                        &direct_endpoints_pushed,
+                        &direct_endpoints_provider,
+                    )
+                    .await;
                     info!(
                         "Negotiated peer RtcMediaCapabilities: v{}, max_dgram={}B, fec=0x{:02x}, adaptive={}",
                         version, max_datagram_bytes, fec_schemes, adaptive_enabled
@@ -3871,9 +4957,12 @@ async fn handle_session_with_options(
                         current_target_hz,
                         current_color_mode,
                         current_req_scale,
-                        current_display_target.as_deref(),
+                        desired_display_target.as_deref(),
                     );
-                    if placement_changed && active_target_is_virtual {
+                    if placement_changed
+                        && desktop_coordinator.state().is_interactive()
+                        && active_target_is_virtual
+                    {
                         let plat_pl = Arc::clone(&platform);
                         if let Ok(Some(res)) = tokio::task::spawn_blocking(move || {
                             plat_pl.set_display_placement(parsed)
@@ -3883,6 +4972,10 @@ async fn handle_session_with_options(
                             && !dev.trim().is_empty()
                         {
                             active_device_name = Some(dev.to_string());
+                            if let Some((ref mut sp, ref mut d)) = vdd_attached_spec {
+                                sp.placement = parsed;
+                                *d = active_device_name.clone();
+                            }
                             platform.bind_session_display_target(active_device_name.clone(), true);
                         }
                     }
@@ -3902,8 +4995,11 @@ async fn handle_session_with_options(
                         current_target_hz,
                         current_color_mode,
                         current_req_scale,
-                        current_display_target.as_deref(),
+                        desired_display_target.as_deref(),
                     );
+                    if !desktop_coordinator.state().is_interactive() {
+                        continue;
+                    }
 
                     let vdd_needs_higher_hz =
                         should_reconfigure_vdd_refresh(active_vdd_hz, current_target_hz);
@@ -3944,6 +5040,11 @@ async fn handle_session_with_options(
                                     current_req_height,
                                 );
                             let is_actually_virtual = res.is_virtual();
+                            if is_actually_virtual {
+                                vdd_attached_spec = Some((spec, resolved_dev.clone()));
+                            } else {
+                                vdd_attached_spec = None;
+                            }
                             active_device_name = resolved_dev;
                             active_target_is_virtual = is_actually_virtual;
                             active_vdd_hz = is_actually_virtual.then_some(current_target_hz);
@@ -3993,11 +5094,7 @@ async fn handle_session_with_options(
                         }
 
                         if !video_paused {
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
+                            let target_kbps = clamped_latest_abr_bitrate_kbps(&latest_abr);
                             let eff_color = effective_video_color_mode(
                                 current_color_mode,
                                 client_supports_hevc_10bit,
@@ -4021,14 +5118,11 @@ async fn handle_session_with_options(
                             };
                             video_handles
                                 .restart(
-                                    &session,
-                                    &platform,
+                                    &video_restart_ctx,
                                     req,
                                     current_enc_scale,
                                     profile,
-                                    telemetry.clone(),
-                                    Arc::clone(&latest_abr),
-                                    Some(capture_target_tx.clone()),
+                                    RestartPolicy::Always,
                                 )
                                 .await;
                         }
@@ -4056,8 +5150,11 @@ async fn handle_session_with_options(
                         current_target_hz,
                         current_color_mode,
                         current_req_scale,
-                        current_display_target.as_deref(),
+                        desired_display_target.as_deref(),
                     );
+                    if !desktop_coordinator.state().is_interactive() {
+                        continue;
+                    }
                     let desktop_is_hdr =
                         platform.is_active_display_hdr(active_device_name.as_deref());
                     let prev_profile = resolve_capture_color_profile(
@@ -4087,35 +5184,25 @@ async fn handle_session_with_options(
                             })
                             .await?;
                         if !video_paused {
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
                             let req = VideoSessionRequest {
                                 width: current_enc_width,
                                 height: current_enc_height,
                                 fps: abr_max_fps,
-                                bitrate_kbps: target_kbps,
+                                bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                 codec: current_codec,
                                 hide_cursor: client_cursor_enabled,
                                 color_mode: effective_color,
                                 target_device_name: active_device_name.clone(),
                             };
-                            if !video_handles.matches_request(&req) {
-                                video_handles
-                                    .restart(
-                                        &session,
-                                        &platform,
-                                        req,
-                                        current_enc_scale,
-                                        profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
-                                    )
-                                    .await;
-                            }
+                            video_handles
+                                .restart(
+                                    &video_restart_ctx,
+                                    req,
+                                    current_enc_scale,
+                                    profile,
+                                    RestartPolicy::IfChanged,
+                                )
+                                .await;
                         } else {
                             video_handles.stop().await;
                         }
@@ -4123,6 +5210,8 @@ async fn handle_session_with_options(
                 }
                 ControlMessage::Input(event) => {
                     if input_state
+                        .lock()
+                        .await
                         .handle_input_event(
                             event,
                             &session,
@@ -4133,6 +5222,11 @@ async fn handle_session_with_options(
                         .await?
                     {
                         let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
+                    }
+                    if !desktop_coordinator.state().is_interactive()
+                        && let Some(ref pump) = gdi_pump
+                    {
+                        pump.notify_input();
                     }
                 }
                 ControlMessage::SwitchSpace { direction } => {
@@ -4343,32 +5437,41 @@ async fn handle_session_with_options(
                             task.abort();
                         }
                         platform.stop_audio_stream();
-                        let (a_tx, mut a_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(32);
-                        platform.start_audio_stream(a_tx);
+                        let use_10ms = crate::audio::select_audio_opus_cadence(
+                            session.peer_ext_version(),
+                            session.can_send_audio_datagram(),
+                        )
+                        .is_10ms();
+                        audio_frame_10ms_flag.store(use_10ms, Ordering::Release);
+                        let (a_tx, mut a_rx) =
+                            crate::audio::audio_ring_channel(crate::audio::AUDIO_RING_CAPACITY);
+                        platform.start_audio_stream(a_tx, Arc::clone(&audio_frame_10ms_flag));
                         let sess_a = Arc::clone(&session);
-                        let is_wan_a = Arc::clone(&is_wan_flag);
                         let audio_kbps_a = Arc::clone(&active_audio_kbps);
                         let audio_gen_a = Arc::clone(&audio_stream_gen);
-                        let initial_codec = if is_wan_a.load(Ordering::Acquire) {
-                            AudioCodec::Opus
-                        } else {
-                            AudioCodec::Pcm16
-                        };
-                        let initial_audio_kbps = active_audio_bitrate_kbps(true, initial_codec);
+                        let initial_audio_kbps = active_audio_bitrate_kbps(true, AudioCodec::Opus);
                         audio_kbps_a.store(initial_audio_kbps, Ordering::Release);
                         sess_a.set_audio_bitrate_kbps(initial_audio_kbps);
                         audio_pump_task = Some(tokio::spawn(async move {
                             let mut transcoder = crate::audio::WanAudioTranscoder::default();
-                            while let Some((hdr, payload)) = a_rx.recv().await {
-                                let prefer_opus = is_wan_a.load(Ordering::Acquire);
-                                let (wire_hdr, wire_payload) =
-                                    transcoder.process_packet(hdr, payload, prefer_opus);
+                            while let Some(pkt) = a_rx.recv().await {
+                                let (wire_hdr, wire_payload) = transcoder
+                                    .process_packet_with_cadence(
+                                        pkt.header,
+                                        pkt.payload,
+                                        true,
+                                        pkt.frame_10ms,
+                                    );
                                 let live_kbps = active_audio_bitrate_kbps(true, wire_hdr.codec);
                                 if audio_kbps_a.swap(live_kbps, Ordering::AcqRel) != live_kbps {
                                     sess_a.set_audio_bitrate_kbps(live_kbps);
                                 }
                                 if sess_a
-                                    .send_audio_frame(wire_hdr, wire_payload)
+                                    .send_audio_frame_with_cadence(
+                                        wire_hdr,
+                                        wire_payload,
+                                        pkt.frame_10ms,
+                                    )
                                     .await
                                     .is_err()
                                 {
@@ -4698,17 +5801,137 @@ async fn handle_session_with_options(
                 }
                 ControlMessage::LiveSessionEvent { .. }
                 | ControlMessage::WindowLocationsResponse { .. } => {}
+                ControlMessage::ClientMediaTelemetry {
+                    ndk_decoder_active,
+                    ultra_low_latency_active,
+                    feeder_queue_depth,
+                    playout_delay_ms_x10,
+                    decode_time_us_p95,
+                    rendered_fps,
+                    aaudio_direct_bound,
+                    aaudio_exclusive,
+                    aaudio_ring_ms_x10,
+                    aaudio_underruns,
+                    pointer_delta_dgram_sent,
+                    pointer_delta_stream_sent,
+                } => {
+                    info!(
+                        "[client-telemetry] ndk={ndk_decoder_active} ull={ultra_low_latency_active} feeder_q={feeder_queue_depth} playout={:.1}ms dec_p95={decode_time_us_p95}us fps={rendered_fps} aaudio_direct={aaudio_direct_bound} aaudio_excl={aaudio_exclusive} aaudio_ring={:.1}ms aaudio_underruns={aaudio_underruns} ptr_dgram={pointer_delta_dgram_sent} ptr_stream={pointer_delta_stream_sent}",
+                        f64::from(playout_delay_ms_x10) / 10.0,
+                        f64::from(aaudio_ring_ms_x10) / 10.0,
+                    );
+                }
                 ControlMessage::RequestKeyframe => {
                     let rtt = session.rtt();
                     if keyframe_req_dedup.should_accept(Instant::now(), rtt) {
                         if let Some(ctrl) = video_handles.control() {
                             ctrl.request_keyframe();
                         }
+                        if !desktop_coordinator.state().is_interactive()
+                            && let Some(ref pump) = gdi_pump
+                        {
+                            pump.force_refresh();
+                        }
                     } else {
                         tracing::debug!(
                             "Suppressed duplicate RequestKeyframe within {}ms cooldown",
                             compute_keyframe_request_cooldown(rtt).as_millis()
                         );
+                    }
+                }
+                ControlMessage::UnlockSessionRequest {
+                    request_id,
+                    username,
+                    secret,
+                    auto_submit,
+                } => {
+                    // CRITICAL: Wrap secret in Zeroizing immediately and NEVER log it!
+                    let secret = zeroize::Zeroizing::new(secret);
+                    info!(
+                        "UnlockSessionRequest #{request_id} received (has_username={}, auto_submit={auto_submit}, state={:?})",
+                        !username.trim().is_empty(),
+                        desktop_coordinator.state()
+                    );
+                    if !desktop_coordinator.allows_winlogon_unlock_input() {
+                        let (code, message) =
+                            if !desktop_coordinator.capabilities().can_switch_desktop {
+                                (
+                                    "UNSUPPORTED_NO_SERVICE",
+                                    "Windows host requires VelaHostService (LocalSystem) privileges to unlock Winlogon",
+                                )
+                            } else if desktop_coordinator.state().is_legacy_screen_locked() {
+                                let plat_d = Arc::clone(&platform);
+                                tokio::task::spawn_blocking(move || {
+                                    if plat_d.dismiss_lock_app_curtain_if_needed() {
+                                        plat_d.wake_lock_monitor();
+                                    }
+                                });
+                                (
+                                    "WINLOGON_NOT_READY",
+                                    "Windows is locked. Use Ctrl+Alt+Del to open the sign-in screen.",
+                                )
+                            } else {
+                                (
+                                    "HOST_NOT_LOCKED",
+                                    "Windows host desktop is not in PreLogon or Locked state",
+                                )
+                            };
+                        session
+                            .send_control(&ControlMessage::UnlockSessionResponse {
+                                request_id,
+                                accepted: false,
+                                error_code: Some(code.to_string()),
+                                message: message.to_string(),
+                            })
+                            .await?;
+                        continue;
+                    }
+                    if secret.is_empty() && !auto_submit {
+                        session
+                            .send_control(&ControlMessage::UnlockSessionResponse {
+                                request_id,
+                                accepted: false,
+                                error_code: Some("EMPTY_SECRET".to_string()),
+                                message: "Unlock password or PIN must not be empty".to_string(),
+                            })
+                            .await?;
+                        continue;
+                    }
+                    let (wake_curtain_first, unlock_res) = {
+                        let st = input_state.lock().await;
+                        let wake = st.should_wake_lock_curtain_now();
+                        let res = st.spawn_winlogon_unlock_attempt(
+                            secret,
+                            wake,
+                            auto_submit,
+                            true,
+                            &platform,
+                            &last_remote_input_ms,
+                        );
+                        (wake, res)
+                    };
+                    let _ = wake_curtain_first;
+                    match unlock_res {
+                        Ok(()) => {
+                            session
+                                .send_control(&ControlMessage::UnlockSessionResponse {
+                                    request_id,
+                                    accepted: true,
+                                    error_code: None,
+                                    message: String::new(),
+                                })
+                                .await?;
+                        }
+                        Err(code) => {
+                            session
+                                .send_control(&ControlMessage::UnlockSessionResponse {
+                                    request_id,
+                                    accepted: false,
+                                    error_code: Some(code.to_string()),
+                                    message: "Failed to launch Winlogon unlock worker".to_string(),
+                                })
+                                .await?;
+                        }
                     }
                 }
                 ControlMessage::SetOrientation {
@@ -4724,7 +5947,7 @@ async fn handle_session_with_options(
                         height,
                         scale,
                         active_target_is_virtual,
-                        current_display_target,
+                        desired_display_target,
                         video_paused
                     );
                     current_req_width = width;
@@ -4738,14 +5961,29 @@ async fn handle_session_with_options(
                         current_target_hz,
                         current_color_mode,
                         current_req_scale,
-                        current_display_target.as_deref(),
+                        desired_display_target.as_deref(),
                     );
+                    if !desktop_coordinator.state().is_interactive() {
+                        // Save desired VDD dimensions/orientation for auto-restore on `-> Interactive`,
+                        // keep display strictly on Primary `(0, 0)`, and acknowledge Primary geometry.
+                        session
+                            .send_control(&ControlMessage::DisplayChanged {
+                                width: current_enc_width,
+                                height: current_enc_height,
+                                scale: current_enc_scale,
+                                orientation: current_enc_orientation,
+                                color_primaries: Some("bt709".to_string()),
+                                color_transfer: Some("sdr".to_string()),
+                            })
+                            .await?;
+                        continue;
+                    }
 
                     if !active_target_is_virtual {
                         // Physical display mode: NEVER spawn a virtual display or mutate physical
                         // resolution/DPI. Refresh native physical monitor geometry and report its
                         // actual DisplayChanged.
-                        let target_key = current_display_target
+                        let target_key = desired_display_target
                             .as_deref()
                             .unwrap_or(active_display_id.as_str())
                             .to_string();
@@ -4773,6 +6011,10 @@ async fn handle_session_with_options(
                         current_enc_orientation = resolved_orientation;
                         active_device_name = resolved_dev;
                         active_display_id = eid;
+                        active_display_is_virtual.store(
+                            active_display_id.eq_ignore_ascii_case("virtual"),
+                            Ordering::Release,
+                        );
                         has_vdd_flag.store(false, Ordering::Relaxed);
                         platform.bind_session_display_target(active_device_name.clone(), false);
 
@@ -4808,16 +6050,11 @@ async fn handle_session_with_options(
                             if !video_paused {
                                 if geom_changed || video_handles.control().is_none() {
                                     let abr_max_fps = session.abr_caps().1;
-                                    let target_kbps = latest_abr
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .target_bitrate_kbps
-                                        .max(2_000);
                                     let req = VideoSessionRequest {
                                         width: enc_w,
                                         height: enc_h,
                                         fps: abr_max_fps,
-                                        bitrate_kbps: target_kbps,
+                                        bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                         codec: current_codec,
                                         hide_cursor: client_cursor_enabled,
                                         color_mode: effective_color,
@@ -4825,14 +6062,11 @@ async fn handle_session_with_options(
                                     };
                                     video_handles
                                         .restart(
-                                            &session,
-                                            &platform,
+                                            &video_restart_ctx,
                                             req,
                                             resolved_scale,
                                             profile,
-                                            telemetry.clone(),
-                                            Arc::clone(&latest_abr),
-                                            Some(capture_target_tx.clone()),
+                                            RestartPolicy::Always,
                                         )
                                         .await;
                                 } else if let Some(ctrl) = video_handles.control() {
@@ -4876,6 +6110,11 @@ async fn handle_session_with_options(
                             Some(res) => res.is_virtual(),
                             None => disp.has_virtual_display && resolved_dev.is_some(),
                         };
+                        if is_actually_virtual {
+                            vdd_attached_spec = Some((spec, resolved_dev.clone()));
+                        } else {
+                            vdd_attached_spec = None;
+                        }
                         match vdd_res.as_ref() {
                             Some(VirtualDisplayResult::FallbackPhysical {
                                 driver_detected,
@@ -4921,6 +6160,12 @@ async fn handle_session_with_options(
                             active_device_name.clone(),
                             is_actually_virtual,
                         );
+                        platform.refresh_shared_geometry(
+                            desktop_coordinator.epoch(),
+                            active_device_name
+                                .as_deref()
+                                .map(|dev| (dev, current_enc_width, current_enc_height)),
+                        );
                         if is_actually_virtual != was_virtual_before {
                             active_display_id = if is_actually_virtual {
                                 "virtual".to_string()
@@ -4928,6 +6173,10 @@ async fn handle_session_with_options(
                                 let monitors = platform.enumerate_displays();
                                 display_id_for_device(&monitors, active_device_name.as_deref())
                             };
+                            active_display_is_virtual.store(
+                                active_display_id.eq_ignore_ascii_case("virtual"),
+                                Ordering::Release,
+                            );
                         }
 
                         let effective_color = effective_video_color_mode(
@@ -4968,19 +6217,19 @@ async fn handle_session_with_options(
                             );
                             session.send_control(&displays_msg).await?;
                         }
+                        if peer_ext_caps.lock().map(|g| g.2).unwrap_or(false)
+                            && let Some(geom_store) = platform.shared_display_geometry()
+                        {
+                            session.send_control(&geom_store.to_wire_message()).await?;
+                        }
 
                         if has_completed_hello && !video_paused {
                             let abr_max_fps = session.abr_caps().1;
-                            let target_kbps = latest_abr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .target_bitrate_kbps
-                                .max(2_000);
                             let req = VideoSessionRequest {
                                 width: enc_w,
                                 height: enc_h,
                                 fps: abr_max_fps,
-                                bitrate_kbps: target_kbps,
+                                bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                 codec: current_codec,
                                 hide_cursor: client_cursor_enabled,
                                 color_mode: effective_color,
@@ -4988,23 +6237,23 @@ async fn handle_session_with_options(
                             };
                             video_handles
                                 .restart(
-                                    &session,
-                                    &platform,
+                                    &video_restart_ctx,
                                     req,
                                     resolved_scale,
                                     profile,
-                                    telemetry.clone(),
-                                    Arc::clone(&latest_abr),
-                                    Some(capture_target_tx.clone()),
+                                    RestartPolicy::Always,
                                 )
                                 .await;
                         }
 
-                        if !is_locked_flag.load(Ordering::Relaxed) {
-                            platform.inject_input(&InputEvent::PointerMove {
-                                x_norm: 0.5,
-                                y_norm: 0.5,
-                            });
+                        if desktop_coordinator.allows_normal_input() {
+                            platform.inject_input_with_policy(
+                                &InputEvent::PointerMove {
+                                    x_norm: 0.5,
+                                    y_norm: 0.5,
+                                },
+                                DesktopSwitchPolicy::DefaultOnly,
+                            );
                         }
                     }
                 }
@@ -5017,7 +6266,7 @@ async fn handle_session_with_options(
                         continue;
                     };
 
-                    current_display_target = Some(sanitized_target.clone());
+                    desired_display_target = Some(sanitized_target.clone());
                     if !from_agent_follow {
                         persist_profile(
                             &profile_store,
@@ -5026,10 +6275,25 @@ async fn handle_session_with_options(
                             current_target_hz,
                             current_color_mode,
                             current_req_scale,
-                            current_display_target.as_deref(),
+                            desired_display_target.as_deref(),
                         );
                     }
                     if !has_completed_hello {
+                        continue;
+                    }
+                    if !desktop_coordinator.state().is_interactive() {
+                        // Save desired target for auto-restore on `-> Interactive`; keep live
+                        // non-interactive capture & geometry strictly on Primary `(0, 0)`.
+                        let plat_prim = Arc::clone(&platform);
+                        let epoch_prim = desktop_coordinator.epoch();
+                        let (_, _, _, _, _, displays_msg) = tokio::task::spawn_blocking(move || {
+                            bind_non_interactive_primary_display(&plat_prim, epoch_prim)
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            bind_non_interactive_primary_display(&platform, epoch_prim)
+                        });
+                        session.send_control(&displays_msg).await?;
                         continue;
                     }
 
@@ -5044,6 +6308,7 @@ async fn handle_session_with_options(
                                 sanitized_target, active_target_is_virtual
                             );
                             if active_target_is_virtual || has_vdd_flag.load(Ordering::Relaxed) {
+                                vdd_attached_spec = None;
                                 let plat_teardown = Arc::clone(&platform);
                                 let _ = tokio::task::spawn_blocking(move || {
                                     // Evacuate stranded windows off the virtual display asynchronously
@@ -5097,6 +6362,10 @@ async fn handle_session_with_options(
                             active_target_is_virtual = false;
                             active_vdd_hz = None;
                             active_display_id = eid;
+                            active_display_is_virtual.store(
+                                active_display_id.eq_ignore_ascii_case("virtual"),
+                                Ordering::Release,
+                            );
                             has_vdd_flag.store(false, Ordering::Relaxed);
                             platform.bind_session_display_target(active_device_name.clone(), false);
                         }
@@ -5142,6 +6411,11 @@ async fn handle_session_with_options(
                                 Some(res) => res.is_virtual(),
                                 None => disp.has_virtual_display && resolved_dev.is_some(),
                             };
+                            if is_actually_virtual {
+                                vdd_attached_spec = Some((spec, resolved_dev.clone()));
+                            } else {
+                                vdd_attached_spec = None;
+                            }
                             current_enc_width = enc_w;
                             current_enc_height = enc_h;
                             resolution_ladder
@@ -5168,8 +6442,19 @@ async fn handle_session_with_options(
                                 let monitors = platform.enumerate_displays();
                                 display_id_for_device(&monitors, active_device_name.as_deref())
                             };
+                            active_display_is_virtual.store(
+                                active_display_id.eq_ignore_ascii_case("virtual"),
+                                Ordering::Release,
+                            );
                         }
                     }
+
+                    platform.refresh_shared_geometry(
+                        desktop_coordinator.epoch(),
+                        active_device_name
+                            .as_deref()
+                            .map(|dev| (dev, current_enc_width, current_enc_height)),
+                    );
 
                     let effective_color =
                         effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
@@ -5206,6 +6491,11 @@ async fn handle_session_with_options(
                         current_enc_scale,
                     );
                     session.send_control(&displays_msg).await?;
+                    if peer_ext_caps.lock().map(|g| g.2).unwrap_or(false)
+                        && let Some(geom_store) = platform.shared_display_geometry()
+                    {
+                        session.send_control(&geom_store.to_wire_message()).await?;
+                    }
 
                     if client_cursor_enabled && !video_paused {
                         restart_cursor_pump(
@@ -5218,16 +6508,11 @@ async fn handle_session_with_options(
 
                     if !video_paused {
                         let abr_max_fps = session.abr_caps().1;
-                        let target_kbps = latest_abr
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .target_bitrate_kbps
-                            .max(2_000);
                         let req = VideoSessionRequest {
                             width: current_enc_width,
                             height: current_enc_height,
                             fps: abr_max_fps,
-                            bitrate_kbps: target_kbps,
+                            bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                             codec: current_codec,
                             hide_cursor: client_cursor_enabled,
                             color_mode: effective_color,
@@ -5235,26 +6520,23 @@ async fn handle_session_with_options(
                         };
                         video_handles
                             .restart(
-                                &session,
-                                &platform,
+                                &video_restart_ctx,
                                 req,
                                 current_enc_scale,
                                 profile,
-                                telemetry.clone(),
-                                Arc::clone(&latest_abr),
-                                Some(capture_target_tx.clone()),
+                                RestartPolicy::Always,
                             )
                             .await;
                     }
 
-                    // Nudge the newly targeted monitor's cursor AFTER capture restart when unlocked
-                    // so an idle display immediately presents a fresh frame to clear the client's
-                    // switch overlay.
-                    if !is_locked_flag.load(Ordering::Relaxed) {
-                        platform.inject_input(&InputEvent::PointerMove {
-                            x_norm: 0.5,
-                            y_norm: 0.5,
-                        });
+                    if desktop_coordinator.allows_normal_input() {
+                        platform.inject_input_with_policy(
+                            &InputEvent::PointerMove {
+                                x_norm: 0.5,
+                                y_norm: 0.5,
+                            },
+                            DesktopSwitchPolicy::DefaultOnly,
+                        );
                     }
                 }
                 ControlMessage::VideoStreamControl { paused } => {
@@ -5266,6 +6548,7 @@ async fn handle_session_with_options(
                             warm_pause_deadline = None;
                             video_handles.stop().await;
                         } else if let Some(ctrl) = video_handles.control() {
+                            ctrl.set_still_overlay_enabled(false);
                             ctrl.set_paused(true);
                             warm_pause_deadline =
                                 Some(tokio::time::Instant::now() + warm_pause_grace);
@@ -5289,7 +6572,10 @@ async fn handle_session_with_options(
                         });
 
                         if has_completed_hello {
-                            if client_cursor_enabled && cursor_pump_task.is_none() {
+                            if client_cursor_enabled
+                                && cursor_pump_task.is_none()
+                                && desktop_coordinator.allows_cursor()
+                            {
                                 restart_cursor_pump(
                                     &mut cursor_pump_task,
                                     &platform,
@@ -5297,47 +6583,64 @@ async fn handle_session_with_options(
                                     &desktop_coordinator,
                                 );
                             }
-                            let abr_max_fps = session.abr_caps().1;
-                            if let Some(ctrl) = video_handles.control() {
-                                ctrl.set_target_fps(abr_max_fps);
-                                ctrl.set_target_bitrate_kbps(resume_kbps);
-                                ctrl.set_hide_cursor(client_cursor_enabled);
-                                ctrl.request_keyframe();
-                                ctrl.set_paused(false);
-                            } else {
-                                let effective_color = effective_video_color_mode(
-                                    current_color_mode,
-                                    client_supports_hevc_10bit,
-                                );
-                                let desktop_is_hdr =
-                                    platform.is_active_display_hdr(active_device_name.as_deref());
-                                let profile = resolve_capture_color_profile(
-                                    current_codec,
-                                    effective_color,
-                                    desktop_is_hdr,
-                                );
-                                let req = VideoSessionRequest {
-                                    width: current_enc_width,
-                                    height: current_enc_height,
-                                    fps: abr_max_fps,
-                                    bitrate_kbps: resume_kbps,
-                                    codec: current_codec,
-                                    hide_cursor: client_cursor_enabled,
-                                    color_mode: effective_color,
-                                    target_device_name: active_device_name.clone(),
-                                };
-                                video_handles
-                                    .restart(
-                                        &session,
-                                        &platform,
-                                        req,
-                                        current_enc_scale,
-                                        profile,
-                                        telemetry.clone(),
-                                        Arc::clone(&latest_abr),
-                                        Some(capture_target_tx.clone()),
-                                    )
-                                    .await;
+                            if desktop_coordinator.state().is_interactive() {
+                                let abr_max_fps = session.abr_caps().1;
+                                if let Some(ctrl) = video_handles.control() {
+                                    let effective_color = effective_video_color_mode(
+                                        current_color_mode,
+                                        client_supports_hevc_10bit,
+                                    );
+                                    let desktop_is_hdr = platform
+                                        .is_active_display_hdr(active_device_name.as_deref());
+                                    let profile = resolve_capture_color_profile(
+                                        current_codec,
+                                        effective_color,
+                                        desktop_is_hdr,
+                                    );
+                                    ctrl.set_still_overlay_enabled(
+                                        peer_supports_unlocked_still_overlay.load(Ordering::Acquire)
+                                            && is_desktop_client_flag.load(Ordering::Acquire)
+                                            && !profile.is_hdr_pq(),
+                                    );
+                                    ctrl.set_target_fps(abr_max_fps);
+                                    ctrl.set_target_bitrate_kbps(resume_kbps);
+                                    ctrl.set_hide_cursor(client_cursor_enabled);
+                                    ctrl.request_keyframe();
+                                    ctrl.set_paused(false);
+                                } else {
+                                    let effective_color = effective_video_color_mode(
+                                        current_color_mode,
+                                        client_supports_hevc_10bit,
+                                    );
+                                    let desktop_is_hdr = platform
+                                        .is_active_display_hdr(active_device_name.as_deref());
+                                    let profile = resolve_capture_color_profile(
+                                        current_codec,
+                                        effective_color,
+                                        desktop_is_hdr,
+                                    );
+                                    let req = VideoSessionRequest {
+                                        width: current_enc_width,
+                                        height: current_enc_height,
+                                        fps: abr_max_fps,
+                                        bitrate_kbps: resume_kbps,
+                                        codec: current_codec,
+                                        hide_cursor: client_cursor_enabled,
+                                        color_mode: effective_color,
+                                        target_device_name: active_device_name.clone(),
+                                    };
+                                    video_handles
+                                        .restart(
+                                            &video_restart_ctx,
+                                            req,
+                                            current_enc_scale,
+                                            profile,
+                                            RestartPolicy::Always,
+                                        )
+                                        .await;
+                                }
+                            } else if let Some(ref pump) = gdi_pump {
+                                pump.force_refresh();
                             }
                         }
                     }
@@ -5368,33 +6671,18 @@ async fn handle_session_with_options(
                             .await?;
                         continue;
                     }
-                    let registered = pending_offers.register(
+                    let response = pending_offers.response_for_offer(
                         transfer_id,
                         PendingFileOffer {
                             filename: safe_name,
                             size_bytes,
                             expected_sha256: sha256_hex.trim().to_ascii_lowercase(),
                         },
+                        &platform.downloads_dir(),
                     );
-                    if !registered {
-                        session
-                            .send_control(&ControlMessage::FileResponse {
-                                transfer_id,
-                                accepted: false,
-                                reason: "too many pending file transfers".to_string(),
-                            })
-                            .await?;
-                        continue;
-                    }
-                    session
-                        .send_control(&ControlMessage::FileResponse {
-                            transfer_id,
-                            accepted: true,
-                            reason: String::new(),
-                        })
-                        .await?;
+                    session.send_control(&response).await?;
                 }
-                ControlMessage::FileResponse { transfer_id, .. } => {
+                ControlMessage::FileProgress { transfer_id, error, .. } if !error.is_empty() => {
                     pending_offers.remove(transfer_id);
                 }
                 ControlMessage::Ping { ts_us } => {
@@ -5472,7 +6760,7 @@ async fn handle_session_with_options(
 
     // Guaranteed structured session teardown (always runs on disconnect OR control error):
     // Immediately cancel any in-flight Winlogon unlock typing thread bound to this session.
-    input_state.cancel_session_unlock();
+    input_state.lock().await.cancel_session_unlock();
     client_mic.set_live_sink(None);
     rtc_caps_task.abort();
     display_thumb_flight.abort();
@@ -5504,6 +6792,9 @@ async fn handle_session_with_options(
             abort_handle.abort();
         }
     }
+    if let Some(pump) = gdi_pump.take() {
+        pump.stop_async().await;
+    }
     audio_stream_gen.fetch_add(1, Ordering::AcqRel);
     platform.stop_audio_stream();
     if let Some(task) = audio_pump_task {
@@ -5533,8 +6824,12 @@ async fn handle_session_with_options(
         info!("[vela-diagnostics] {}", t.export_diagnostic_json());
     }
 
+    if emergency_stop_mounted {
+        platform.stop_emergency_stop_monitor();
+    }
     platform.release_all_keys();
     platform.set_windows_native_keys(false);
+    platform.set_logical_delta_mode(false);
     platform.clear_session_display_target();
     let plat_cleanup = Arc::clone(&platform);
     let superseded_cleanup = Arc::clone(&superseded_by_next);
@@ -5588,6 +6883,7 @@ mod tests {
     use crate::updater::sha256_hex_bytes;
     use input_worker::MAC_KEYCODE_RETURN;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use vela_protocol::AudioFrameHeader;
     use vela_protocol::{
         AudioCodec, FastInputOp, GAMEPAD_BTN_SOUTH, GAMEPAD_BTN_TOUCHPAD, GamepadState,
         MouseButton, StillFormat, StillFrameHeader, VIDEO_FLAG_KEYFRAME, VideoFrameHeader,
@@ -5666,6 +6962,10 @@ mod tests {
         spatial: Mutex<WindowSpatialTracker>,
         guides: Mutex<Vec<(Vec<GuideAnnotation>, bool)>>,
         shared_geometry: Mutex<Option<Arc<SharedDisplayGeometry>>>,
+        emergency_stop_tx: Mutex<Option<mpsc::Sender<()>>>,
+        emergency_stop_starts: AtomicUsize,
+        emergency_stop_stops: AtomicUsize,
+        lock_screen_payload_override: Mutex<Option<(StillFormat, Bytes)>>,
     }
 
     impl MockPlatform {
@@ -5767,6 +7067,10 @@ mod tests {
                 spatial: Mutex::new(WindowSpatialTracker::new()),
                 guides: Mutex::new(Vec::new()),
                 shared_geometry: Mutex::new(None),
+                emergency_stop_tx: Mutex::new(None),
+                emergency_stop_starts: AtomicUsize::new(0),
+                emergency_stop_stops: AtomicUsize::new(0),
+                lock_screen_payload_override: Mutex::new(None),
             }
         }
     }
@@ -6241,9 +7545,13 @@ mod tests {
             };
             Some(StartedVideoSession::new(ctrl, join_handle))
         }
-        fn start_audio_stream(&self, tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {
+        fn start_audio_stream(
+            &self,
+            tx: crate::audio::AudioRingSender,
+            _frame_10ms: Arc<AtomicBool>,
+        ) {
             self.audio_on.store(true, Ordering::SeqCst);
-            let _ = tx.try_send((
+            let _ = tx.push(
                 AudioFrameHeader {
                     seq: 1,
                     pts_us: 20_000,
@@ -6252,7 +7560,8 @@ mod tests {
                     codec: AudioCodec::Pcm16,
                 },
                 Bytes::from(vec![0u8; 64]),
-            ));
+                false,
+            );
         }
         fn stop_audio_stream(&self) {
             self.audio_on.store(false, Ordering::SeqCst);
@@ -6493,15 +7802,21 @@ mod tests {
             frame_id: u32,
         ) -> Option<EncodedStillFrame> {
             self.gdi_lock_captures.fetch_add(1, Ordering::SeqCst);
+            let (format, payload) = self
+                .lock_screen_payload_override
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or((StillFormat::Png, Bytes::from_static(b"\x89PNGwinlogon")));
             Some(EncodedStillFrame {
                 header: StillFrameHeader {
                     gop_id,
                     frame_id,
                     width: 1920,
                     height: 1080,
-                    format: StillFormat::Png,
+                    format,
                 },
-                payload: Bytes::from_static(b"\x89PNGwinlogon"),
+                payload,
             })
         }
         fn workspace_profile_store(&self) -> Option<Arc<WorkspaceProfileStore>> {
@@ -6636,6 +7951,20 @@ mod tests {
                 vec!["AXPress".into()],
             )
         }
+        fn reset_ax_tree_session(&self) {
+            self.call_trace
+                .lock()
+                .unwrap()
+                .push("reset_ax_tree_session".into());
+        }
+        fn start_emergency_stop_monitor(&self, tx: mpsc::Sender<()>) {
+            self.emergency_stop_starts.fetch_add(1, Ordering::SeqCst);
+            *self.emergency_stop_tx.lock().unwrap() = Some(tx);
+        }
+        fn stop_emergency_stop_monitor(&self) {
+            self.emergency_stop_stops.fetch_add(1, Ordering::SeqCst);
+            *self.emergency_stop_tx.lock().unwrap() = None;
+        }
     }
 
     #[test]
@@ -6714,6 +8043,27 @@ mod tests {
                 ..
             }
         ));
+        // A second offer must not replace a previously accepted file.
+        client
+            .send_control(&ControlMessage::FileOffer {
+                transfer_id: 1,
+                filename: "other.txt".into(),
+                size_bytes: 11,
+                sha256_hex: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                client.recv_control().await.unwrap(),
+                ControlMessage::FileResponse {
+                    transfer_id: 1,
+                    accepted: false,
+                    ..
+                }
+            ),
+            "duplicate offer must not replace the accepted metadata"
+        );
         client.send_file_stream(1, &f1).await.unwrap();
         assert!(matches!(
             client.recv_control().await.unwrap(),
@@ -6791,6 +8141,64 @@ mod tests {
             b"version-two-longer"
         );
         assert!(!dl_dir.join("bad.txt").exists());
+
+        // The directory can disappear between consent and the start of a stream.
+        let offer = |transfer_id| ControlMessage::FileOffer {
+            transfer_id,
+            filename: "recovered.txt".into(),
+            size_bytes: 11,
+            sha256_hex: sha256_hex_bytes(b"version-one"),
+        };
+        client.send_control(&offer(5)).await.unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileResponse { accepted: true, .. }
+        ));
+        let offline = dl_dir.with_extension("offline");
+        std::fs::rename(&dl_dir, &offline).unwrap();
+        std::fs::write(&dl_dir, b"blocked").unwrap();
+        let result = client
+            .send_file_stream(5, &offline.join("src/notes.txt"))
+            .await;
+        std::fs::remove_file(&dl_dir).unwrap();
+        std::fs::rename(&offline, &dl_dir).unwrap();
+        assert!(result.is_err());
+        client.send_control(&offer(6)).await.unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileResponse { accepted: true, .. }
+        ));
+        tokio::time::timeout(Duration::from_secs(3), client.send_file_stream(6, &f1))
+            .await
+            .expect("receiver must survive an IO error")
+            .unwrap();
+        assert!(
+            matches!(client.recv_control().await.unwrap(), ControlMessage::FileProgress { transfer_id: 6, done: true, ref error, .. } if error.is_empty())
+        );
+
+        std::fs::remove_dir_all(&dl_dir).unwrap();
+        std::fs::write(&dl_dir, b"not a downloads directory").unwrap();
+        client
+            .send_control(&ControlMessage::FileOffer {
+                transfer_id: 4,
+                filename: "blocked.txt".into(),
+                size_bytes: 11,
+                sha256_hex: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                client.recv_control().await.unwrap(),
+                ControlMessage::FileResponse {
+                    transfer_id: 4,
+                    accepted: false,
+                    ..
+                }
+            ),
+            "an unusable destination cannot accept an upload"
+        );
+        std::fs::remove_file(&dl_dir).unwrap();
 
         client
             .send_control(&ControlMessage::Disconnect)
@@ -7371,6 +8779,20 @@ mod tests {
                 suggested_username: "DemoUser".into(),
             }
         );
+        // Mid-session Interactive -> Locked pauses WGC/MF (keeping VDD attached!) and pushes
+        // honest Primary-only DisplayChanged + HostDisplaysUpdate(virtual_supported=false).
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged { .. }
+        ));
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::HostDisplaysUpdate {
+                ref active_display_id,
+                virtual_supported: false,
+                ..
+            } if active_display_id == "primary"
+        ));
         let gdi_still = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
             .expect("winlogon GDI still timeout")
@@ -7400,6 +8822,14 @@ mod tests {
                 suggested_username: String::new(),
             }
         );
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged { .. }
+        ));
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::HostDisplaysUpdate { .. }
+        ));
         tokio::time::sleep(Duration::from_millis(40)).await;
         let kf_after_unlock = platform
             .video_control
@@ -10596,6 +12026,8 @@ mod tests {
 
     #[tokio::test]
     async fn win_l_lock_transition_zeroes_active_gamepads_without_unplugging() {
+        use vela_protocol::DesktopStateKind::{Interactive, Locked};
+
         let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
         let addr = server.local_addr().unwrap();
         let fp = server.fingerprint_hex();
@@ -10630,20 +12062,23 @@ mod tests {
             let _ = client.recv_control().await.unwrap();
         }
 
-        // Wait deterministically for handle_session to start lock monitor.
-        let lock_tx = {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if let Some(tx) = platform.lock_tx.lock().unwrap().clone() {
-                    break tx;
+        // Consume the initial IDR now. Control and media travel independently, so an
+        // unread pre-lock IDR could otherwise satisfy a wait after ScreenLockState(false).
+        let next_video = async || {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let ReceivedMedia::Video { header, .. } = client.recv_media().await.unwrap()
+                    {
+                        assert!(header.is_keyframe(), "capture must start with an IDR");
+                        break header;
+                    }
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for handle_session to start lock monitor"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            })
+            .await
+            .expect("missing interactive IDR")
         };
+        let initial = next_video().await;
+        let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
 
         // 1. Attach slot 0 (Xbox360) and slot 1 (DualShock4) and hold active buttons/sticks.
         client
@@ -10711,7 +12146,7 @@ mod tests {
         while platform.gamepad_backend.applied_states().len() < 2 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(platform.gamepad_backend.applied_states().len(), 2);
+        assert_eq!(platform.gamepad_backend.applied_states(), [held_0, held_1]);
 
         // 2. Simulate Win+L transition -> MUST zero both connected gamepads WITHOUT unplugging!
         lock_tx
@@ -10731,70 +12166,73 @@ mod tests {
         ));
         assert_eq!(platform.release_all_keys_count.load(Ordering::SeqCst), 1);
 
-        let applied_after_lock = platform.gamepad_backend.applied_states();
-        assert_eq!(applied_after_lock.len(), 4);
-        assert_eq!(
-            applied_after_lock[2],
-            GamepadState {
-                slot: 0,
-                ..Default::default()
-            }
-        );
-        assert_eq!(
-            applied_after_lock[3],
-            GamepadState {
-                slot: 1,
-                ..Default::default()
-            }
-        );
-        assert_eq!(
-            platform.gamepad_backend.connected_slots(),
-            vec![(0, GamepadKind::Xbox360), (1, GamepadKind::DualShock4)]
-        );
+        let neutral_0 = GamepadState::default();
+        let neutral_1 = GamepadState {
+            slot: 1,
+            ..neutral_0
+        };
+        let mut expected = vec![held_0, held_1, neutral_0, neutral_1];
+        let slots = [(0, GamepadKind::Xbox360), (1, GamepadKind::DualShock4)];
+        assert_eq!(platform.gamepad_backend.applied_states(), expected);
+        assert_eq!(platform.gamepad_backend.connected_slots(), slots);
         assert!(platform.gamepad_backend.zeroed_disconnects().is_empty());
 
-        // 3. Gamepad packets sent while locked remain blocked by FastInputStylusGate.
+        // 3. Locked input must not reach the backend. The gamepad edges all share
+        // the ordered fast-input stream, so check the complete history again after resume.
         client
             .send_fast_input(held_0.to_fast_packet(true))
             .await
             .unwrap();
         client
-            .send_control(&ControlMessage::Ping { ts_us: 1234 })
-            .await
-            .unwrap();
-        assert!(matches!(
-            client.recv_control().await.unwrap(),
-            ControlMessage::Pong { ts_us: 1234, .. }
-        ));
-        assert_eq!(platform.gamepad_backend.applied_states().len(), 4);
-
-        // 4. After unlock, still-attached virtual controllers resume receiving input seamlessly.
-        lock_tx
-            .send(LockStateSnapshot {
-                state: crate::lock_screen::DesktopState::Interactive,
-                locked: false,
-                secure_desktop: false,
-                desktop_name: "Default".into(),
-                service_unlock_available: false,
-                suggested_username: String::new(),
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: 2,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: false,
             })
             .await
             .unwrap();
-        assert!(matches!(
-            client.recv_control().await.unwrap(),
-            ControlMessage::ScreenLockState { locked: false, .. }
-        ));
-        // Wait for the rebuilt interactive capture pipeline to deliver a fresh keyframe
-        // before expecting normal/gamepad input to unfreeze.
-        let kf_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < kf_deadline {
-            if let Ok(Ok(ReceivedMedia::Video { header, .. })) =
-                tokio::time::timeout(Duration::from_millis(200), client.recv_media()).await
-                && header.is_keyframe()
-            {
-                break;
-            }
-        }
+        let wait_for_desktop = async |expected_state, frozen| {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let ControlMessage::DesktopStateV2 {
+                        state,
+                        input_frozen,
+                        desktop_epoch,
+                        ..
+                    } = client.recv_control().await.unwrap()
+                        && state == expected_state
+                        && input_frozen == frozen
+                    {
+                        break desktop_epoch;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing {expected_state:?} with input_frozen={frozen}"))
+        };
+        let locked_epoch = wait_for_desktop(Locked, true).await;
+        assert_eq!(platform.gamepad_backend.applied_states(), expected);
+
+        // 4. ScreenLockState(false) precedes capture rebuild. Require both the new
+        // capture's IDR and input unfreeze for this specific interactive desktop.
+        lock_tx.send(LockStateSnapshot::default()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(
+                client.recv_control().await.unwrap(),
+                ControlMessage::ScreenLockState { locked: false, .. }
+            ) {}
+        })
+        .await
+        .expect("missing unlock notification");
+        let interactive_epoch = wait_for_desktop(Interactive, true).await;
+        assert!(interactive_epoch > locked_epoch);
+        let fresh = next_video().await;
+        assert!(fresh.gop_id > initial.gop_id && fresh.frame_id > initial.frame_id);
+        assert_eq!(
+            wait_for_desktop(Interactive, false).await,
+            interactive_epoch
+        );
+
         let resumed = GamepadState {
             slot: 0,
             buttons: GAMEPAD_BTN_SOUTH,
@@ -10804,11 +12242,20 @@ mod tests {
             .send_fast_input(resumed.to_fast_packet(true))
             .await
             .unwrap();
+        client
+            .send_fast_input(held_1.to_fast_packet(true))
+            .await
+            .unwrap();
+        expected.extend([resumed, held_1]);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while platform.gamepad_backend.applied_states().len() < 5 && Instant::now() < deadline {
+        while platform.gamepad_backend.applied_states().len() < expected.len()
+            && Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(platform.gamepad_backend.applied_states()[4], resumed);
+        assert_eq!(platform.gamepad_backend.applied_states(), expected);
+        assert_eq!(platform.gamepad_backend.connected_slots(), slots);
+        assert!(platform.gamepad_backend.zeroed_disconnects().is_empty());
 
         client
             .send_control(&ControlMessage::Disconnect)
@@ -10862,6 +12309,8 @@ mod tests {
             "8.8.8.8",
             "1.1.1.1",
             "2001:db8::1",
+            "240e:390::42",
+            "fd7a:115c:a1e0::1",
             "::ffff:8.8.8.8",
         ] {
             assert_eq!(
@@ -10891,7 +12340,9 @@ mod tests {
         let fp = server.fingerprint_hex();
         let token = server.pairing_token();
 
-        let platform = Arc::new(MockPlatform::new());
+        let mut platform = MockPlatform::new();
+        platform.downloads = cert_dir.join("downloads");
+        let platform = Arc::new(platform);
         let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
         let srv_bg = Arc::clone(&server);
         let plat_bg = Arc::clone(&platform);
@@ -11049,8 +12500,49 @@ mod tests {
         };
         assert!(act_ok);
 
+        let upload = cert_dir.join("upload.txt");
+        std::fs::write(&upload, b"secret").unwrap();
+        let offer = |transfer_id| ControlMessage::FileOffer {
+            transfer_id,
+            filename: "upload.txt".into(),
+            size_bytes: 6,
+            sha256_hex: sha256_hex_bytes(b"secret"),
+        };
+        client.send_control(&offer(71)).await.unwrap();
+        loop {
+            if let ControlMessage::FileResponse {
+                transfer_id: 71,
+                accepted,
+                ..
+            } = tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                assert!(accepted);
+                break;
+            }
+        }
+
         // 4. Live-downgrade peer permission tier to ObserveOnly -> AxActionRequest MUST return TIER_DENIED.
         let enrolled_peer_id = format!("tls:{}", client_id.fingerprint_hex());
+        // A stream that already reached staging must still be denied at final commit.
+        let staged_offers = PendingFileOfferRegistry::for_host_peer(
+            Some(server.auth().clone()),
+            Some(&enrolled_peer_id),
+        );
+        let part = cert_dir.join("staged.part");
+        std::fs::write(&part, b"secret").unwrap();
+        let digest = sha256_hex_bytes(b"secret");
+        assert!(staged_offers.register(
+            73,
+            PendingFileOffer {
+                filename: "revoked.txt".into(),
+                size_bytes: 6,
+                expected_sha256: digest.clone()
+            }
+        ));
+        assert!(staged_offers.is_authorized(73, 6));
         server
             .auth()
             .set_permission_tier(
@@ -11083,6 +12575,45 @@ mod tests {
             }
         };
         assert_eq!(denied_code, "TIER_DENIED");
+
+        assert!(
+            client.send_file_stream(71, &upload).await.is_err(),
+            "downgrade must revoke pending offers"
+        );
+        let receipt = file_transfer::finalize_received_file_progress(
+            73,
+            &part,
+            6,
+            &digest,
+            &cert_dir,
+            &staged_offers,
+        );
+        assert!(
+            matches!(receipt, ControlMessage::FileProgress { transfer_id:73, done: true, ref error, .. } if !error.is_empty())
+        );
+        assert!(!part.exists() && !cert_dir.join("revoked.txt").exists());
+        client.send_control(&offer(72)).await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ControlMessage::FileResponse {
+                    transfer_id: 72,
+                    accepted: false,
+                    reason,
+                } => {
+                    assert!(!reason.is_empty());
+                    break;
+                }
+                ControlMessage::AgentError { request_id: 0, .. } => {
+                    panic!("file refusal requires transfer ID")
+                }
+                _ => {}
+            }
+        }
+        assert!(!cert_dir.join("downloads/upload.txt").exists());
 
         // SnapshotRequest remains allowed under ObserveOnly.
         client
@@ -11303,6 +12834,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn windows_host_pushes_host_direct_endpoints_only_after_rtc_capability_negotiation() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let provider: DirectEndpointsProvider = Arc::new(|port| {
+            Some(ControlMessage::HostDirectEndpoints {
+                lan_ipv4: "192.168.1.42".into(),
+                tailscale_ip: "100.88.1.2".into(),
+                global_ipv6s: vec!["240e:390::42".into()],
+                port,
+            })
+        });
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session_with_endpoints(
+                sess,
+                plat_ref,
+                status_tx,
+                WARM_PAUSE_GRACE_DURATION,
+                Arc::new(AtomicBool::new(false)),
+                false,
+                None,
+                addr.port(),
+                Some(provider),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Vela-IPv6-Client".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Drain 4-message greeting: legacy client receives ZERO unsolicited HostDirectEndpoints.
+        for _ in 0..4 {
+            let msg = tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!matches!(msg, ControlMessage::HostDirectEndpoints { .. }));
+        }
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 101 })
+            .await
+            .unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(pong, ControlMessage::Pong { ts_us: 101, .. }),
+            "legacy client before RTC negotiation must not receive HostDirectEndpoints; got {pong:?}"
+        );
+
+        // Now advertise 0x09 RtcCapabilities -> host replies on 0x09 AND pushes HostDirectEndpoints!
+        let local_hdr = VelaSession::local_rtc_capabilities_header();
+        client
+            .send_rtc_capabilities_stream(local_hdr)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), client.recv_rtc_capabilities())
+            .await
+            .expect("host 0x09 reply timeout")
+            .expect("host 0x09 reply");
+
+        let pushed = tokio::time::timeout(Duration::from_secs(3), client.recv_control())
+            .await
+            .expect("HostDirectEndpoints timeout")
+            .expect("HostDirectEndpoints");
+        assert_eq!(
+            pushed,
+            ControlMessage::HostDirectEndpoints {
+                lan_ipv4: "192.168.1.42".into(),
+                tailscale_ip: "100.88.1.2".into(),
+                global_ipv6s: vec!["240e:390::42".into()],
+                port: addr.port(),
+            }
+        );
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        server.close();
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv_task).await;
+    }
+
+    #[tokio::test]
     async fn windows_host_negotiates_rtc_capabilities_over_0x09_without_stream0_59() {
         use vela_protocol::VIDEO_FLAG_KEYFRAME;
         use vela_transport::rtc::{RtcRoutingPolicy, VideoTransportMode};
@@ -11502,7 +13141,7 @@ mod tests {
             .await
             .expect("post-switch IDR timeout")
             .expect("post-switch IDR");
-        match post_switch_media {
+        let switched_gop = match post_switch_media {
             ReceivedMedia::Video { header, .. } => {
                 assert!(
                     header.is_keyframe(),
@@ -11515,9 +13154,41 @@ mod tests {
                     first_gop
                 );
                 assert_eq!((header.width, header.height), (2560, 1440));
+                header.gop_id
             }
             other => panic!("expected post-switch video IDR, got {other:?}"),
-        }
+        };
+
+        // Explicitly selecting the same monitor still tears down the old capture. The
+        // real session must deliver another fresh IDR even though its geometry is unchanged.
+        let previous = platform.video_control.lock().unwrap().clone().unwrap();
+        let starts = platform.video_requests.lock().unwrap().len();
+        client
+            .send_control(&ControlMessage::DisplayTargetControl {
+                target: "primary".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                width: 2560,
+                height: 1440,
+                ..
+            }
+        ));
+        assert!(
+            matches!(client.recv_control().await.unwrap(), ControlMessage::HostDisplaysUpdate { active_display_id, .. } if active_display_id == "primary")
+        );
+        let repeated = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("same-target IDR")
+            .unwrap();
+        assert!(
+            matches!(repeated, ReceivedMedia::Video {header, ..} if header.is_keyframe() && header.gop_id > switched_gop)
+        );
+        assert!(previous.is_stopped());
+        assert_eq!(platform.video_requests.lock().unwrap().len(), starts + 1);
 
         // 2. Switch back to `virtual`, then simulate capture discovering a renumbered VDD
         //    (`\\.\DISPLAY3`) followed by total VDD disappearance falling back to `\\.\DISPLAY1`:
@@ -12364,7 +14035,7 @@ mod tests {
 
     #[test]
     fn active_audio_bitrate_kbps_reports_opus_pcm16_and_muted_truthfully() {
-        assert_eq!(active_audio_bitrate_kbps(true, AudioCodec::Opus), 96);
+        assert_eq!(active_audio_bitrate_kbps(true, AudioCodec::Opus), 128);
         assert_eq!(active_audio_bitrate_kbps(true, AudioCodec::Pcm16), 1_650);
         assert_eq!(active_audio_bitrate_kbps(false, AudioCodec::Opus), 0);
         assert_eq!(active_audio_bitrate_kbps(false, AudioCodec::Pcm16), 0);
@@ -12682,9 +14353,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_audio_bitrate_tracks_enable_mute_and_wan_opus_lan_pcm16_transitions() {
+    async fn session_audio_bitrate_tracks_enable_mute_and_unified_opus_transitions() {
         struct AudioBitratePlatform {
-            audio_tx: Mutex<Option<mpsc::Sender<(AudioFrameHeader, Bytes)>>>,
+            audio_tx: Mutex<Option<crate::audio::AudioRingSender>>,
         }
 
         impl HostPlatform for AudioBitratePlatform {
@@ -12716,7 +14387,11 @@ mod tests {
             fn focus_window(&self, _window_id: u32) {}
             fn set_clipboard_text(&self, _text: &str) {}
             fn set_clipboard_image(&self, _mime: &str, _bytes: &[u8]) {}
-            fn start_audio_stream(&self, tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {
+            fn start_audio_stream(
+                &self,
+                tx: crate::audio::AudioRingSender,
+                _frame_10ms: Arc<AtomicBool>,
+            ) {
                 *self.audio_tx.lock().unwrap() = Some(tx);
             }
             fn stop_audio_stream(&self) {
@@ -12767,7 +14442,8 @@ mod tests {
         // 1. Freshly connected session with audio disabled must account 0 kbps (not 96 kbps default).
         assert_eq!(server_session.audio_bitrate_kbps(), 0);
 
-        // 2. Enabling audio on LAN/loopback accounts 1650 kbps (PCM16) immediately and on PCM16 packet.
+        // 2. Enabling audio on LAN/loopback accounts 128 kbps (unified RestrictedLowDelay Opus)
+        //    immediately and transcodes 48kHz stereo PCM16 into Opus on the wire.
         client
             .send_control(&ControlMessage::AudioControl { enabled: true })
             .await
@@ -12781,7 +14457,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(pong, ControlMessage::Pong { ts_us: 102, .. }));
-        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
+        assert_eq!(server_session.audio_bitrate_kbps(), 128);
 
         let a_tx = platform
             .audio_tx
@@ -12789,7 +14465,7 @@ mod tests {
             .unwrap()
             .clone()
             .expect("audio_tx must be active");
-        a_tx.send((
+        assert!(a_tx.push(
             AudioFrameHeader {
                 seq: 1,
                 pts_us: 20_000,
@@ -12798,33 +14474,8 @@ mod tests {
                 codec: AudioCodec::Pcm16,
             },
             Bytes::from(vec![0u8; 3_840]),
-        ))
-        .await
-        .unwrap();
-        let media_pcm = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            media_pcm,
-            ReceivedMedia::Audio { header, .. } if header.codec == AudioCodec::Pcm16
+            false,
         ));
-        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
-
-        // 3. Switching to WAN Opus packet updates VelaSession audio bitrate accounting to 96 kbps,
-        //    and switching back to LAN PCM16 updates it back to 1650 kbps.
-        a_tx.send((
-            AudioFrameHeader {
-                seq: 2,
-                pts_us: 40_000,
-                sample_rate: 48_000,
-                channels: 2,
-                codec: AudioCodec::Opus,
-            },
-            Bytes::from_static(&[0xFC, 0x10, 0x20, 0x30]),
-        ))
-        .await
-        .unwrap();
         let media_opus = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
             .unwrap()
@@ -12833,43 +14484,43 @@ mod tests {
             media_opus,
             ReceivedMedia::Audio { header, .. } if header.codec == AudioCodec::Opus
         ));
-        assert_eq!(server_session.audio_bitrate_kbps(), 96);
+        assert_eq!(server_session.audio_bitrate_kbps(), 128);
 
-        a_tx.send((
+        // 3. Pre-encoded Opus packet stays 128 kbps on wire.
+        assert!(a_tx.push(
             AudioFrameHeader {
-                seq: 3,
-                pts_us: 60_000,
+                seq: 2,
+                pts_us: 40_000,
                 sample_rate: 48_000,
                 channels: 2,
-                codec: AudioCodec::Pcm16,
+                codec: AudioCodec::Opus,
             },
-            Bytes::from(vec![0u8; 3_840]),
-        ))
-        .await
-        .unwrap();
-        let media_pcm2 = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            Bytes::from_static(&[0xFC, 0x10, 0x20, 0x30]),
+            false,
+        ));
+        let media_opus2 = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
             .unwrap()
             .unwrap();
         assert!(matches!(
-            media_pcm2,
-            ReceivedMedia::Audio { header, .. } if header.codec == AudioCodec::Pcm16
+            media_opus2,
+            ReceivedMedia::Audio { header, .. } if header.codec == AudioCodec::Opus
         ));
-        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
+        assert_eq!(server_session.audio_bitrate_kbps(), 128);
 
-        // 4. Path-roam helper reconciles WAN Opus (96) <-> LAN PCM16 (1650) atomically on active audio,
+        // 4. Path-roam helper reconciles unified Opus (128) across WAN & LAN on active audio,
         //    and preserves 0 when muted.
         let tracked_kbps = AtomicU32::new(1_650);
         assert_eq!(
             sync_session_audio_bitrate_on_path_change(&server_session, &tracked_kbps, true),
-            96
+            128
         );
-        assert_eq!(server_session.audio_bitrate_kbps(), 96);
+        assert_eq!(server_session.audio_bitrate_kbps(), 128);
         assert_eq!(
             sync_session_audio_bitrate_on_path_change(&server_session, &tracked_kbps, false),
-            1_650
+            128
         );
-        assert_eq!(server_session.audio_bitrate_kbps(), 1_650);
+        assert_eq!(server_session.audio_bitrate_kbps(), 128);
         let muted_kbps = AtomicU32::new(0);
         assert_eq!(
             sync_session_audio_bitrate_on_path_change(&server_session, &muted_kbps, true),
@@ -12877,9 +14528,10 @@ mod tests {
         );
         assert_eq!(server_session.audio_bitrate_kbps(), 0);
         // Restore active state before testing AudioControl mute end-to-end.
-        server_session.set_audio_bitrate_kbps(1_650);
+        server_session.set_audio_bitrate_kbps(128);
 
         // 5. Disabling audio (mute) drops VelaSession audio bitrate accounting back to 0 kbps.
+        a_tx.close();
         drop(a_tx);
         client
             .send_control(&ControlMessage::AudioControl { enabled: false })
@@ -12948,28 +14600,28 @@ mod tests {
             "legacy default before MediaCapabilitiesV2 must still emit unlocked still frames"
         );
 
-        // Negotiate ProtocolExtensionCapabilities v2 -> host advertises MediaCapabilitiesV2(color_range="limited").
+        // Negotiate ProtocolExtensionCapabilities v5 -> host advertises MediaCapabilitiesV2(color_range="limited").
         client
             .send_control(&ControlMessage::ProtocolExtensionCapabilities {
-                version: PROTOCOL_EXTENSION_VERSION_V2,
+                version: PROTOCOL_EXTENSION_VERSION_V5,
                 supports_desktop_state_v2: false,
                 supports_display_geometry_v2: false,
             })
             .await
             .unwrap();
-        let mut saw_ext_v2 = false;
+        let mut saw_ext_v5 = false;
         let mut saw_limited_range = false;
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !(saw_ext_v2 && saw_limited_range) && Instant::now() < deadline {
+        while !(saw_ext_v5 && saw_limited_range) && Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(500), client.recv_control())
                 .await
                 .unwrap()
                 .unwrap()
             {
                 ControlMessage::ProtocolExtensionCapabilities { version, .. }
-                    if version >= PROTOCOL_EXTENSION_VERSION_V2 =>
+                    if version >= PROTOCOL_EXTENSION_VERSION_V5 =>
                 {
-                    saw_ext_v2 = true;
+                    saw_ext_v5 = true;
                 }
                 ControlMessage::MediaCapabilitiesV2 {
                     color_range: Some(ref r),
@@ -12980,7 +14632,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(saw_ext_v2 && saw_limited_range);
+        assert!(saw_ext_v5 && saw_limited_range);
 
         // Client advertises NDK active -> supports_unlocked_still_overlay = false.
         client
@@ -13027,6 +14679,960 @@ mod tests {
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[tokio::test]
+    async fn prelogon_enforces_primary_only_invariant_handles_unlock_session_request_and_restores_vdd_on_interactive()
+     {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        let geo = Arc::new(SharedDisplayGeometry::new());
+        *platform.shared_geometry.lock().unwrap() = Some(Arc::clone(&geo));
+        *platform.initial_lock.lock().unwrap() = crate::lock_screen::resolve_lock_state_v3(
+            Some("Winlogon"),
+            false,
+            false,
+            None,
+            None,
+            None,
+            true,
+            "alice".into(),
+        );
+
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let srv_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(srv_ref.accept().await.unwrap());
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "AndroidTablet".into(),
+                width: 1600,
+                height: 2560,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: Some("tab-prelogon".into()),
+            })
+            .await
+            .unwrap();
+
+        // 1. On PreLogon Hello: ZERO `ensure_virtual_display` calls, ZERO `WgcMfPipeline` starts,
+        //    HelloAck uses Primary (2560x1440), and HostDisplaysUpdate advertises primary-only (`virtual_supported=false`)!
+        let ack = client.recv_control().await.unwrap();
+        assert!(matches!(
+            ack,
+            ControlMessage::HelloAck {
+                display_width: 2560,
+                display_height: 1440,
+                ..
+            }
+        ));
+        let _ = client.recv_control().await.unwrap(); // HostCapabilities
+        let displays = client.recv_control().await.unwrap();
+        assert!(matches!(
+            displays,
+            ControlMessage::HostDisplaysUpdate {
+                ref displays,
+                ref active_display_id,
+                virtual_supported: false,
+            } if displays.len() == 1 && active_display_id == "primary"
+        ));
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ScreenLockState {
+                locked: true,
+                screen_sharing_available: true,
+                ref suggested_username,
+            } if suggested_username == "alice"
+        ));
+        assert!(
+            platform.vdd_specs.lock().unwrap().is_empty(),
+            "PreLogon must NEVER invoke ensure_virtual_display"
+        );
+        assert!(
+            platform.video_requests.lock().unwrap().is_empty(),
+            "PreLogon must NEVER start wasted WgcMfPipeline"
+        );
+
+        // 2. Negotiate ProtocolExtensionCapabilities v3 -> ack is v5, DesktopStateV2 reports PreLogon,
+        //    and host MUST NOT send MediaCapabilitiesV2 (disc 67) to a v3 peer!
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .unwrap();
+        let mut saw_ext_ack = false;
+        let mut saw_prelogon = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(saw_ext_ack && saw_prelogon) && Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ControlMessage::ProtocolExtensionCapabilities {
+                    version: PROTOCOL_EXTENSION_VERSION_V5,
+                    ..
+                } => {
+                    saw_ext_ack = true;
+                }
+                ControlMessage::MediaCapabilitiesV2 { .. } => {
+                    panic!("host must never send MediaCapabilitiesV2 (V5) to a V3 peer");
+                }
+                ControlMessage::DesktopStateV2 {
+                    state: vela_protocol::DesktopStateKind::PreLogon,
+                    ref suggested_username,
+                    ..
+                } if suggested_username == "alice" => {
+                    saw_prelogon = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_ext_ack && saw_prelogon);
+
+        // 3. SetOrientation & DisplayTargetControl("virtual") while PreLogon save desired spec
+        //    WITHOUT calling ensure_virtual_display or starting WgcMfPipeline.
+        client
+            .send_control(&ControlMessage::SetOrientation {
+                orientation: Orientation::Portrait,
+                width: 1200,
+                height: 2600,
+                scale: 2,
+            })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::DisplayTargetControl {
+                target: "virtual".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::UnlockSessionRequest {
+                request_id: 91,
+                username: "alice".into(),
+                secret: "Pin8899".into(),
+                auto_submit: true,
+            })
+            .await
+            .unwrap();
+        loop {
+            if let ControlMessage::UnlockSessionResponse {
+                request_id: 91,
+                accepted: true,
+                error_code: None,
+                ..
+            } = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                break;
+            }
+        }
+        assert!(platform.vdd_specs.lock().unwrap().is_empty());
+        assert!(platform.video_requests.lock().unwrap().is_empty());
+        let unlock_deadline = Instant::now() + Duration::from_secs(1);
+        while platform.unlock_texts.lock().unwrap().is_empty() && Instant::now() < unlock_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *platform.unlock_texts.lock().unwrap(),
+            vec![("Pin8899".to_string(), true, true)]
+        );
+
+        // 4. Transition PreLogon -> Interactive: stops LockGdiPump, materializes desired Portrait VDD
+        //    (1200x2600) via ensure_virtual_display, starts WgcMfPipeline, and rejects further UnlockSessionRequest!
+        let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
+        lock_tx.send(LockStateSnapshot::default()).await.unwrap();
+
+        let vdd_deadline = Instant::now() + Duration::from_secs(2);
+        while (platform.vdd_specs.lock().unwrap().is_empty()
+            || platform.video_requests.lock().unwrap().is_empty())
+            && Instant::now() < vdd_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(platform.vdd_specs.lock().unwrap().len(), 1);
+        assert_eq!(platform.vdd_specs.lock().unwrap()[0].width, 1200);
+        assert_eq!(platform.vdd_specs.lock().unwrap()[0].height, 2600);
+        assert_eq!(platform.video_requests.lock().unwrap().len(), 1);
+
+        client
+            .send_control(&ControlMessage::UnlockSessionRequest {
+                request_id: 92,
+                username: String::new(),
+                secret: "LatePin".into(),
+                auto_submit: true,
+            })
+            .await
+            .unwrap();
+        loop {
+            if let ControlMessage::UnlockSessionResponse {
+                request_id: 92,
+                accepted: false,
+                error_code: Some(ref code),
+                ..
+            } = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+                && code == "HOST_NOT_LOCKED"
+            {
+                break;
+            }
+        }
+
+        // Win+L can leave the lock curtain on Default. Offer SAS, never accept
+        // credentials there, even after the stable lock notification.
+        let curtain = LockStateSnapshot {
+            state: crate::lock_screen::DesktopState::Locked,
+            locked: true,
+            desktop_name: "Default".into(),
+            service_unlock_available: true,
+            ..Default::default()
+        };
+        lock_tx.send(curtain).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let ControlMessage::DesktopStateV2 {
+                    state: vela_protocol::DesktopStateKind::Locked,
+                    desktop_name,
+                    can_send_sas,
+                    input_frozen,
+                    ..
+                } = client.recv_control().await.unwrap()
+                {
+                    assert_eq!(desktop_name, "Default");
+                    assert!(can_send_sas && input_frozen);
+                    break;
+                }
+            }
+            let sas = InputEvent::Key {
+                mac_keycode: crate::lock_screen::MAC_KEYCODE_FORWARD_DELETE,
+                modifiers: crate::keymap::mac_modifiers::CONTROL
+                    | crate::keymap::mac_modifiers::OPTION,
+                down: true,
+            };
+            client
+                .send_control(&ControlMessage::Input(sas.clone()))
+                .await
+                .unwrap();
+            client
+                .send_control(&ControlMessage::UnlockSessionRequest {
+                    request_id: 93,
+                    username: String::new(),
+                    secret: "MustNotType".into(),
+                    auto_submit: true,
+                })
+                .await
+                .unwrap();
+            loop {
+                if let ControlMessage::UnlockSessionResponse {
+                    request_id: 93,
+                    accepted,
+                    error_code,
+                    ..
+                } = client.recv_control().await.unwrap()
+                {
+                    assert!(!accepted);
+                    assert_eq!(error_code.as_deref(), Some("WINLOGON_NOT_READY"));
+                    break;
+                }
+            }
+            assert!(platform.inputs.lock().unwrap().contains(&sas));
+            assert_eq!(platform.unlock_texts.lock().unwrap().len(), 1);
+        })
+        .await
+        .expect("lock curtain and SAS response");
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn double_esc_emergency_stop_mounts_only_for_agent_flushes_agent_error_then_closes() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let token = server.active_pairing_token();
+
+        let platform = Arc::new(MockPlatform::new());
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let srv = Arc::clone(&server);
+        let plat = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(srv.accept().await.unwrap());
+            let _ = handle_session(sess, plat, status_tx).await;
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Vela Agent CLI".into(),
+                width: 1440,
+                height: 900,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: token,
+                client_id: Some("agent-emergency-test".into()),
+            })
+            .await
+            .unwrap();
+
+        // Wait for HelloAck before capabilities; non-agent phase has 0 hooks mounted.
+        loop {
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ControlMessage::HelloAck { .. }
+            ) {
+                break;
+            }
+        }
+        assert_eq!(platform.emergency_stop_starts.load(Ordering::SeqCst), 0);
+
+        // Announce form_factor="agent" -> mounts session-scoped Double-Esc monitor.
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 60,
+                form_factor: "agent".into(),
+                display_placement: "right".into(),
+                supports_hevc_10bit: false,
+                supports_hevc_444: false,
+                supports_client_cursor: false,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: None,
+                color_transfer: None,
+            })
+            .await
+            .unwrap();
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while platform.emergency_stop_starts.load(Ordering::SeqCst) == 0
+            && Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(platform.emergency_stop_starts.load(Ordering::SeqCst), 1);
+
+        // Trigger Double-Esc emergency stop -> must clear input, flush AgentError("EMERGENCY_STOP")
+        // over Stream 0 BEFORE closing QUIC, and complete cleanly within <200ms.
+        let trigger_tx = platform
+            .emergency_stop_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("agent session must have emergency stop channel mounted");
+        let t_trigger = Instant::now();
+        trigger_tx.send(()).await.unwrap();
+
+        let err_msg = loop {
+            match tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .expect("client must receive EMERGENCY_STOP AgentError before QUIC close")
+            {
+                ControlMessage::AgentError {
+                    request_id,
+                    code,
+                    message,
+                    retryable,
+                } => break (request_id, code, message, retryable),
+                _ => continue,
+            }
+        };
+        assert_eq!(err_msg.0, 0);
+        assert_eq!(err_msg.1, "EMERGENCY_STOP");
+        assert_eq!(err_msg.2, "Double-Esc emergency stop");
+        assert!(!err_msg.3);
+        assert!(
+            t_trigger.elapsed() < Duration::from_millis(200),
+            "emergency stop delivery exceeded budget: {:?}",
+            t_trigger.elapsed()
+        );
+
+        // Next recv must observe clean connection close from host.
+        let close_res = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap();
+        assert!(
+            close_res.is_err(),
+            "host must close QUIC session after flushing EMERGENCY_STOP"
+        );
+
+        srv_task.await.unwrap();
+        assert!(platform.release_all_keys_count.load(Ordering::SeqCst) >= 1);
+        assert!(platform.emergency_stop_stops.load(Ordering::SeqCst) >= 1);
+        server.close();
+    }
+
+    #[test]
+    fn clamped_latest_abr_bitrate_kbps_clamps_floor_and_recovers_poisoned_lock() {
+        let low = Mutex::new(AbrAction {
+            target_bitrate_kbps: 750,
+            target_fps: 60,
+        });
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&low), 2_000);
+
+        let high = Mutex::new(AbrAction {
+            target_bitrate_kbps: 14_500,
+            target_fps: 120,
+        });
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&high), 14_500);
+
+        let poisoned = Arc::new(Mutex::new(AbrAction {
+            target_bitrate_kbps: 1_200,
+            target_fps: 60,
+        }));
+        let poisoned_clone = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_clone.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(poisoned.is_poisoned());
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&poisoned), 2_000);
+    }
+
+    #[tokio::test]
+    async fn capture_resync_keeps_live_bitrate_changes_but_explicit_restart_replaces_the_worker() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let token = server.active_pairing_token();
+
+        let srv = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move { Arc::new(srv.accept().await.unwrap()) });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "RestartHelperTest".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: token,
+                client_id: Some("restart-helper-test".into()),
+            })
+            .await
+            .unwrap();
+        let session = accept_task.await.unwrap();
+
+        let mock_platform = Arc::new(MockPlatform::new());
+        let platform: Arc<dyn HostPlatform> = mock_platform.clone();
+        let telemetry: Option<Arc<SessionTelemetry>> = None;
+        let latest_abr = Arc::new(Mutex::new(AbrAction {
+            target_bitrate_kbps: 12_000,
+            target_fps: 60,
+        }));
+        let (capture_target_tx, _capture_target_rx) =
+            mpsc::unbounded_channel::<CaptureTargetEvent>();
+        let (keyframe_unfrozen_tx, _keyframe_unfrozen_rx) = mpsc::channel::<u64>(4);
+
+        let initial_lock = platform.probe_lock_state();
+        let mut video_handles = ActiveVideoHandles::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(DesktopCoordinator::new(
+                1,
+                &initial_lock,
+                DesktopCapabilities::from_system_privilege(initial_lock.service_unlock_available),
+            )),
+            keyframe_unfrozen_tx,
+            Arc::new(Mutex::new((0, false, false))),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let ctx = VideoRestartContext {
+            session: &session,
+            platform: &platform,
+            telemetry: &telemetry,
+            latest_abr: &latest_abr,
+            capture_target_tx: &capture_target_tx,
+        };
+
+        let request = |fps| VideoSessionRequest {
+            width: 1920,
+            height: 1080,
+            fps,
+            bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
+            codec: VideoCodec::Hevc,
+            hide_cursor: true,
+            color_mode: VideoColorMode::Sdr8Bit420,
+            target_device_name: Some(r"\\.\DISPLAY1".to_string()),
+        };
+        let profile = CaptureColorProfile::Sdr8Bit420Bt709;
+        video_handles
+            .restart(&ctx, request(60), 2, profile, RestartPolicy::IfChanged)
+            .await;
+        let original = Arc::clone(video_handles.control().unwrap());
+
+        // ABR changes the live bitrate without replacing the capture worker.
+        latest_abr.lock().unwrap().target_bitrate_kbps = 9_000;
+        original.set_target_bitrate_kbps(9_000);
+        video_handles
+            .restart(&ctx, request(60), 2, profile, RestartPolicy::IfChanged)
+            .await;
+        assert!(Arc::ptr_eq(&original, video_handles.control().unwrap()));
+        assert!(!original.is_stopped());
+
+        video_handles
+            .restart(&ctx, request(60), 2, profile, RestartPolicy::Always)
+            .await;
+        assert!(original.is_stopped());
+        let replacement = Arc::clone(video_handles.control().unwrap());
+        video_handles
+            .restart(&ctx, request(120), 2, profile, RestartPolicy::IfChanged)
+            .await;
+        assert!(replacement.is_stopped());
+        assert_eq!(mock_platform.video_requests.lock().unwrap().len(), 3);
+        assert_eq!(video_handles.control().unwrap().target_fps(), 120);
+
+        video_handles.stop().await;
+        server.close();
+    }
+
+    #[test]
+    fn lock_still_pump_gate_deduplicates_static_frames_backs_off_and_paces_wan() {
+        let mut gate = LockStillPumpGate::new();
+        let frame_a = EncodedStillFrame {
+            header: StillFrameHeader {
+                gop_id: 1,
+                frame_id: 1,
+                width: 1920,
+                height: 1080,
+                format: StillFormat::Jpeg,
+            },
+            payload: Bytes::from_static(b"\xFF\xD8frame-a\xFF\xD9"),
+        };
+        let frame_a_next_id = EncodedStillFrame {
+            header: StillFrameHeader {
+                gop_id: 1,
+                frame_id: 2,
+                width: 1920,
+                height: 1080,
+                format: StillFormat::Jpeg,
+            },
+            payload: Bytes::from_static(b"\xFF\xD8frame-a\xFF\xD9"),
+        };
+        let frame_b = EncodedStillFrame {
+            header: StillFrameHeader {
+                gop_id: 1,
+                frame_id: 3,
+                width: 1920,
+                height: 1080,
+                format: StillFormat::Jpeg,
+            },
+            payload: Bytes::from_static(b"\xFF\xD8frame-b-changed\xFF\xD9"),
+        };
+
+        let fp_a1 = lock_still_content_fingerprint(&frame_a);
+        let fp_a2 = lock_still_content_fingerprint(&frame_a_next_id);
+        let fp_b = lock_still_content_fingerprint(&frame_b);
+        assert_eq!(
+            fp_a1, fp_a2,
+            "identical pixels with incremented frame_id must hash identically"
+        );
+        assert_ne!(fp_a1, fp_b);
+
+        // First frame emits immediately at active cadence.
+        assert!(gate.should_emit(fp_a1));
+        gate.record_emitted(fp_a1);
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(10)),
+            LOCK_GDI_FALLBACK_INTERVAL
+        );
+
+        // Identical static frames are suppressed and back off polling to idle cadence after 2 ticks.
+        assert!(!gate.should_emit(fp_a2));
+        gate.record_unchanged();
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(10)),
+            LOCK_GDI_FALLBACK_INTERVAL
+        );
+        assert!(!gate.should_emit(fp_a2));
+        gate.record_unchanged();
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(10)),
+            LOCK_GDI_IDLE_POLL_INTERVAL
+        );
+
+        // Slow WAN send (250ms) paces next poll to 500ms (>=50% Stream-0 headroom), capped at 1000ms.
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(250)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(900)),
+            LOCK_GDI_MAX_PACED_INTERVAL
+        );
+
+        // Pixel change emits immediately and resets back to active cadence.
+        assert!(gate.should_emit(fp_b));
+        gate.record_emitted(fp_b);
+        assert_eq!(
+            gate.next_poll_interval(Duration::from_millis(15)),
+            LOCK_GDI_FALLBACK_INTERVAL
+        );
+        // During UAC SecurePrompt, active cadence speeds up to 100ms while preserving WAN pacing.
+        assert_eq!(
+            gate.next_poll_interval_for_state(Duration::from_millis(15), true),
+            UAC_GDI_ACTIVE_INTERVAL
+        );
+        assert_eq!(
+            gate.next_poll_interval_for_state(Duration::from_millis(250), true),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_gdi_pump_emits_once_on_static_screen_and_immediately_on_change() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let token = server.active_pairing_token();
+
+        let srv = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move { Arc::new(srv.accept().await.unwrap()) });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "LockGdiDedupTest".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: token,
+                client_id: Some("lock-gdi-dedup-test".into()),
+            })
+            .await
+            .unwrap();
+        let session = accept_task.await.unwrap();
+
+        let platform = Arc::new(MockPlatform::new());
+        *platform.lock_screen_payload_override.lock().unwrap() = Some((
+            StillFormat::Jpeg,
+            Bytes::from_static(b"\xFF\xD8static-lock-screen\xFF\xD9"),
+        ));
+        let locked_snap = LockStateSnapshot {
+            locked: true,
+            state: DesktopState::Locked,
+            desktop_name: "Winlogon".into(),
+            service_unlock_available: true,
+            ..LockStateSnapshot::default()
+        };
+        let coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &locked_snap,
+            DesktopCapabilities::from_system_privilege(true),
+        ));
+        let (unfrozen_tx, _unfrozen_rx) = mpsc::channel::<u64>(4);
+        let pump = LockGdiPump::start(
+            Arc::clone(&session),
+            Arc::clone(&platform) as Arc<dyn HostPlatform>,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&coord),
+            unfrozen_tx,
+            coord.epoch(),
+        );
+
+        // 1. Initial frame arrives promptly.
+        let first = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("first lock still timeout")
+            .expect("first lock still");
+        assert!(matches!(
+            first,
+            ReceivedMedia::Still { header, payload }
+                if header.format == StillFormat::Jpeg
+                    && payload.as_ref() == b"\xFF\xD8static-lock-screen\xFF\xD9"
+        ));
+
+        // 2. Static lock screen over 600ms (~3-4 poll cycles): ZERO duplicate frames emitted!
+        let dup = tokio::time::timeout(Duration::from_millis(600), client.recv_media()).await;
+        assert!(
+            dup.is_err(),
+            "static lock screen must NOT emit duplicate frames (got {dup:?})"
+        );
+        assert!(
+            platform.gdi_lock_captures.load(Ordering::SeqCst) >= 2,
+            "pump must still be polling for changes"
+        );
+
+        // 3. Explicit force_refresh() (e.g. RequestKeyframe / resume from background while locked)
+        //    emits 1 fresh identical frame promptly and then resumes static suppression!
+        let refresh_start = Instant::now();
+        pump.force_refresh();
+        let refreshed = tokio::time::timeout(Duration::from_millis(500), client.recv_media())
+            .await
+            .expect("force_refresh lock still timeout")
+            .expect("force_refresh lock still");
+        assert!(matches!(
+            refreshed,
+            ReceivedMedia::Still { header, payload }
+                if header.format == StillFormat::Jpeg
+                    && payload.as_ref() == b"\xFF\xD8static-lock-screen\xFF\xD9"
+        ));
+        assert!(
+            refresh_start.elapsed() < Duration::from_millis(300),
+            "force_refresh must wake Condvar promptly (took {:?})",
+            refresh_start.elapsed()
+        );
+        let dup_after_refresh =
+            tokio::time::timeout(Duration::from_millis(500), client.recv_media()).await;
+        assert!(
+            dup_after_refresh.is_err(),
+            "static suppression must resume after force_refresh (got {dup_after_refresh:?})"
+        );
+
+        // 4. Mutate pixels (e.g. user pressed Space / clicked UAC Yes) + notify_input(): emits promptly!
+        *platform.lock_screen_payload_override.lock().unwrap() = Some((
+            StillFormat::Jpeg,
+            Bytes::from_static(b"\xFF\xD8updated-pin-bullet\xFF\xD9"),
+        ));
+        let wake_start = Instant::now();
+        pump.notify_input();
+        let second = tokio::time::timeout(Duration::from_millis(500), client.recv_media())
+            .await
+            .expect("changed lock still timeout")
+            .expect("changed lock still");
+        assert!(matches!(
+            second,
+            ReceivedMedia::Still { header, payload }
+                if header.format == StillFormat::Jpeg
+                    && payload.as_ref() == b"\xFF\xD8updated-pin-bullet\xFF\xD9"
+        ));
+        assert!(
+            wake_start.elapsed() < Duration::from_millis(250),
+            "notify_input must wake idle pump promptly on pixel change (took {:?})",
+            wake_start.elapsed()
+        );
+
+        let stop_start = Instant::now();
+        pump.stop_async().await;
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(150),
+            "LockGdiPump::stop_async must wake via Condvar promptly (took {:?})",
+            stop_start.elapsed()
+        );
+        server.close();
+    }
+
+    #[test]
+    fn auto_dismiss_lock_app_gate_triggers_only_when_locked_on_default_with_system_privilege() {
+        let locked_default = LockStateSnapshot {
+            locked: true,
+            state: DesktopState::Locked,
+            desktop_name: "Default".into(),
+            service_unlock_available: true,
+            ..LockStateSnapshot::default()
+        };
+        assert!(should_auto_dismiss_lock_app_for_snapshot(
+            &locked_default,
+            true
+        ));
+        assert!(
+            !should_auto_dismiss_lock_app_for_snapshot(&locked_default, false),
+            "unprivileged user mode must never auto-dismiss"
+        );
+
+        let locked_winlogon = LockStateSnapshot {
+            locked: true,
+            state: DesktopState::Locked,
+            desktop_name: "Winlogon".into(),
+            service_unlock_available: true,
+            ..LockStateSnapshot::default()
+        };
+        assert!(!should_auto_dismiss_lock_app_for_snapshot(
+            &locked_winlogon,
+            true
+        ));
+
+        let unlocked_default = LockStateSnapshot::default();
+        assert!(!should_auto_dismiss_lock_app_for_snapshot(
+            &unlocked_default,
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn still_overlay_gate_tracks_desktop_vs_mobile_and_pause_transitions() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "MacBook Pro Retina".into(),
+                width: 2880,
+                height: 1800,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let latest_ctrl = || platform.video_control.lock().unwrap().clone();
+
+        // Default before ClientCapabilities: still overlay MUST stay OFF.
+        let ctrl = latest_ctrl().expect("active capture control after Hello");
+        assert!(
+            !ctrl.is_still_overlay_enabled(),
+            "still overlay must default to OFF before Desktop ClientCapabilities"
+        );
+
+        // Desktop viewer (macOS sends form_factor="desktop") in SDR -> enables still overlay!
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 120,
+                form_factor: "desktop".into(),
+                display_placement: "right".into(),
+                supports_hevc_10bit: false,
+                supports_hevc_444: false,
+                supports_client_cursor: true,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: None,
+                color_transfer: None,
+            })
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !latest_ctrl().is_some_and(|c| c.is_still_overlay_enabled())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            latest_ctrl().is_some_and(|c| c.is_still_overlay_enabled()),
+            "desktop SDR ClientCapabilities must enable still_overlay_enabled"
+        );
+
+        // VideoStreamControl(paused=true) -> disables still overlay; paused=false -> re-enables.
+        client
+            .send_control(&ControlMessage::VideoStreamControl { paused: true })
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while latest_ctrl().is_some_and(|c| c.is_still_overlay_enabled())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !latest_ctrl().unwrap().is_still_overlay_enabled(),
+            "paused video must disable still_overlay_enabled"
+        );
+
+        client
+            .send_control(&ControlMessage::VideoStreamControl { paused: false })
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !latest_ctrl().is_some_and(|c| c.is_still_overlay_enabled())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            latest_ctrl().unwrap().is_still_overlay_enabled(),
+            "resuming desktop SDR video must re-enable still_overlay_enabled"
+        );
+
+        // Phone / Agent ClientCapabilities -> MUST turn still overlay strictly OFF.
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 120,
+                form_factor: "phone".into(),
+                display_placement: "corner".into(),
+                supports_hevc_10bit: false,
+                supports_hevc_444: false,
+                supports_client_cursor: true,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: None,
+                color_transfer: None,
+            })
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while latest_ctrl().is_some_and(|c| c.is_still_overlay_enabled())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !latest_ctrl().unwrap().is_still_overlay_enabled(),
+            "phone ClientCapabilities must disable still_overlay_enabled"
+        );
+
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        server.close();
     }
 
     #[tokio::test]
@@ -13095,11 +15701,11 @@ mod tests {
             ControlMessage::DisplayThumbnailsResponse { thumbnails } if !thumbnails.is_empty()
         ));
 
-        // Phase 2: negotiate ProtocolExtensionCapabilities v2 and verify host advertises
+        // Phase 2: negotiate ProtocolExtensionCapabilities v5 and verify host advertises
         // MediaCapabilitiesV2 with HOST_MEDIA_CAPABILITIES_V2_FLAGS (0x07).
         client
             .send_control(&ControlMessage::ProtocolExtensionCapabilities {
-                version: PROTOCOL_EXTENSION_VERSION_V2,
+                version: PROTOCOL_EXTENSION_VERSION_V5,
                 supports_desktop_state_v2: false,
                 supports_display_geometry_v2: false,
             })

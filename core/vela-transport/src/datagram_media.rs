@@ -4,14 +4,15 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::sync::{Notify, mpsc};
 use vela_protocol::{
     AUDIO_DATAGRAM_MAX_RED_FRAMES, AudioDatagram, AudioFrameHeader, AudioRedFrame, ControlMessage,
-    DatagramKind, FastInputOp, FastInputPacket, GAMEPAD_MAX_SLOTS, GamepadState,
-    INPUT_BUNDLE_MAX_EDGES, InputAckDatagram, InputAckRumble, InputBundleDatagram,
+    CursorUpdateHeader, DatagramKind, FastInputOp, FastInputPacket, GAMEPAD_MAX_SLOTS,
+    GamepadState, INPUT_BUNDLE_MAX_EDGES, InputAckDatagram, InputAckRumble, InputBundleDatagram,
     InputBundleEdge, InputBundleGamepadState, InputBundlePointerState, InputEdgePayload,
     InputEvent, MouseButton, POINTER_DELTA_FLAG_CUMULATIVE, POINTER_DELTA_FLAG_RAW_RELATIVE,
     PointerDeltaCumTracker, RTC_MAX_DATAGRAM_BYTES,
@@ -38,22 +39,94 @@ pub(crate) fn is_newer_u16_seq(candidate: u16, current: u16) -> bool {
     diff != 0 && diff < 32_768
 }
 
-/// Bounded capacity for real-time audio receive queues (`audio_rx` & `client_audio_rx`).
-/// 12 × 20ms = 240ms max (12 × 10ms = 120ms max) with head-drop freshness so stale audio never builds.
-pub(crate) const AUDIO_FRESH_CHANNEL_CAP: usize = 12;
+/// Reconciles a reliable `0x06` `CursorUpdate` header against the freshest received `0x16`
+/// `CursorPosition` datagram `(ts, dx, dy, decho)` so neither a retransmitted PNG sprite packet
+/// nor a delayed `0x06` settle anchor can pull the cursor backward over a fresher `0x16` update:
+/// - `!hdr.visible`: strictly authoritative and clears `pos_guard`.
+/// - `elapsed > 1,500ms`: `pos_guard` expired; accept `hdr` and clear `pos_guard`.
+/// - `has_png`: if the sprite carries a strictly newer `input_echo_seq` trailer than live `0x16`,
+///   trust the sprite directly; otherwise preserve live `0x16` coords without downgrading echo.
+/// - `!has_png && is_settle`: explicit `META_FLAG_SETTLE` anchors (e.g. 25ms settle) are accepted
+///   cleanly unless live `0x16` carries a strictly newer `input_echo_seq`.
+/// - `!has_png && !is_settle` (legacy v0.8.x peers): preserve live `0x16` whenever `decho` is
+///   monotonically newer than `hdr.input_echo_seq` OR `< 45ms` has elapsed.
+pub(crate) fn reconcile_reliable_cursor_with_datagram(
+    hdr: &mut CursorUpdateHeader,
+    has_png: bool,
+    is_settle: bool,
+    pos_guard: &mut Option<(Instant, f32, f32, u16)>,
+    now: Instant,
+) {
+    if !hdr.visible {
+        *pos_guard = None;
+        return;
+    }
+    let Some((ts, dx, dy, decho)) = *pos_guard else {
+        return;
+    };
+    let elapsed = now.saturating_duration_since(ts);
+    if elapsed > Duration::from_millis(1_500) {
+        *pos_guard = None;
+        return;
+    }
+    if has_png {
+        let sprite_is_newer = hdr.input_echo_seq != 0
+            && decho != 0
+            && is_newer_u16_seq(hdr.input_echo_seq, decho);
+        if sprite_is_newer {
+            *pos_guard = None;
+        } else {
+            hdr.x_norm = dx;
+            hdr.y_norm = dy;
+            if decho != 0
+                && (hdr.input_echo_seq == 0 || is_newer_u16_seq(decho, hdr.input_echo_seq))
+            {
+                hdr.input_echo_seq = decho;
+            }
+        }
+    } else if is_settle {
+        if decho != 0 && hdr.input_echo_seq != 0 && is_newer_u16_seq(decho, hdr.input_echo_seq) {
+            hdr.x_norm = dx;
+            hdr.y_norm = dy;
+            hdr.input_echo_seq = decho;
+        } else {
+            *pos_guard = None;
+        }
+    } else if is_newer_u16_seq(decho, hdr.input_echo_seq) || elapsed < Duration::from_millis(45) {
+        hdr.x_norm = dx;
+        hdr.y_norm = dy;
+        if is_newer_u16_seq(decho, hdr.input_echo_seq) {
+            hdr.input_echo_seq = decho;
+        }
+    } else {
+        *pos_guard = None;
+    }
+}
+
+/// Steady-state bounded Host -> Client audio queue depth (`8 * 20ms = 160ms`).
+/// Whenever a stalled consumer lets queued packets age past `AUDIO_RX_STALE_DROP_AGE`, oldest
+/// stale packets are evicted so playback never accumulates >160ms of transport backlog.
+pub(crate) const MAX_AUDIO_RX_QUEUE_PACKETS: usize = 8;
+/// Short-burst headroom (`12` packets) for instantaneous loopback/QUIC bursts (`< 40ms` old)
+/// before hard-capping by dropping oldest packets.
+pub(crate) const MAX_AUDIO_RX_BURST_PACKETS: usize = 12;
+const AUDIO_RX_STALE_DROP_AGE: Duration = Duration::from_millis(40);
 
 /// Decorrelated retransmit delay (`5ms`) for unacked `0x1B InputBundle` discrete edges.
 pub(crate) const INPUT_BUNDLE_DECORRELATED_DELAY: Duration = Duration::from_millis(5);
 
 struct AudioFreshQueueInner {
-    queue: VecDeque<(AudioFrameHeader, Bytes)>,
-    sender_count: usize,
+    queue: VecDeque<(Instant, AudioFrameHeader, Bytes)>,
     closed: bool,
+    dropped_stale: u64,
 }
 
 struct AudioFreshShared {
     inner: std::sync::Mutex<AudioFreshQueueInner>,
     notify: Notify,
+    sender_count: AtomicUsize,
+    steady_capacity: usize,
+    burst_capacity: usize,
 }
 
 pub(crate) struct AudioFreshSender {
@@ -62,9 +135,7 @@ pub(crate) struct AudioFreshSender {
 
 impl Clone for AudioFreshSender {
     fn clone(&self) -> Self {
-        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.sender_count = inner.sender_count.saturating_add(1);
-        drop(inner);
+        self.shared.sender_count.fetch_add(1, Ordering::Relaxed);
         Self {
             shared: self.shared.clone(),
         }
@@ -73,17 +144,11 @@ impl Clone for AudioFreshSender {
 
 impl Drop for AudioFreshSender {
     fn drop(&mut self) {
-        let should_notify = {
-            let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.sender_count = inner.sender_count.saturating_sub(1);
-            if inner.sender_count == 0 {
+        if self.shared.sender_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            {
+                let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner.closed = true;
-                true
-            } else {
-                false
             }
-        };
-        if should_notify {
             self.shared.notify.notify_waiters();
         }
     }
@@ -99,15 +164,34 @@ impl AudioFreshSender {
     }
 
     pub(crate) fn send_fresh(&self, item: (AudioFrameHeader, Bytes)) -> Result<(), ()> {
+        self.send_fresh_at(item, Instant::now())
+    }
+
+    pub(crate) fn send_fresh_at(
+        &self,
+        item: (AudioFrameHeader, Bytes),
+        now: Instant,
+    ) -> Result<(), ()> {
         {
             let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.closed {
                 return Err(());
             }
-            while inner.queue.len() >= AUDIO_FRESH_CHANNEL_CAP {
+            while inner.queue.len() >= self.shared.burst_capacity {
                 inner.queue.pop_front();
+                inner.dropped_stale = inner.dropped_stale.saturating_add(1);
             }
-            inner.queue.push_back(item);
+            while inner.queue.len() >= self.shared.steady_capacity {
+                let oldest_stale = inner.queue.front().is_some_and(|(enqueued_at, _, _)| {
+                    now.saturating_duration_since(*enqueued_at) >= AUDIO_RX_STALE_DROP_AGE
+                });
+                if !oldest_stale {
+                    break;
+                }
+                inner.queue.pop_front();
+                inner.dropped_stale = inner.dropped_stale.saturating_add(1);
+            }
+            inner.queue.push_back((now, item.0, item.1));
         }
         self.shared.notify.notify_one();
         Ok(())
@@ -127,10 +211,10 @@ impl Drop for AudioFreshReceiver {
 }
 
 impl AudioFreshReceiver {
-    pub(crate) fn try_recv(&mut self) -> Result<(AudioFrameHeader, Bytes), mpsc::error::TryRecvError> {
+    pub(crate) fn try_recv(&self) -> Result<(AudioFrameHeader, Bytes), mpsc::error::TryRecvError> {
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(item) = inner.queue.pop_front() {
-            Ok(item)
+        if let Some((_, header, payload)) = inner.queue.pop_front() {
+            Ok((header, payload))
         } else if inner.closed {
             Err(mpsc::error::TryRecvError::Disconnected)
         } else {
@@ -139,15 +223,15 @@ impl AudioFreshReceiver {
     }
 
     /// Cancel-safe & lost-wakeup-free async receive (`enable()` before lock).
-    pub(crate) async fn recv(&mut self) -> Option<(AudioFrameHeader, Bytes)> {
+    pub(crate) async fn recv(&self) -> Option<(AudioFrameHeader, Bytes)> {
         loop {
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
                 let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(item) = inner.queue.pop_front() {
-                    return Some(item);
+                if let Some((_, header, payload)) = inner.queue.pop_front() {
+                    return Some((header, payload));
                 }
                 if inner.closed {
                     return None;
@@ -156,16 +240,30 @@ impl AudioFreshReceiver {
             notified.await;
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn dropped_stale(&self) -> u64 {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_stale
+    }
 }
 
 pub(crate) fn audio_fresh_channel() -> (AudioFreshSender, AudioFreshReceiver) {
+    let steady = MAX_AUDIO_RX_QUEUE_PACKETS.max(1);
+    let burst = MAX_AUDIO_RX_BURST_PACKETS.max(steady);
     let shared = Arc::new(AudioFreshShared {
         inner: std::sync::Mutex::new(AudioFreshQueueInner {
-            queue: VecDeque::with_capacity(AUDIO_FRESH_CHANNEL_CAP),
-            sender_count: 1,
+            queue: VecDeque::with_capacity(burst),
             closed: false,
+            dropped_stale: 0,
         }),
         notify: Notify::new(),
+        sender_count: AtomicUsize::new(1),
+        steady_capacity: steady,
+        burst_capacity: burst,
     });
     (
         AudioFreshSender {
@@ -714,7 +812,51 @@ impl InputBundleRxState {
 }
 
 
-pub(crate) const GAMEPAD_GEN_UNSET: u8 = 0xFF;
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct GamepadRxGenState {
+    /// Unwrapped monotonic generation of the latest reliable `0x05` packet received (`0` before any).
+    reliable_gen: u64,
+    /// Unwrapped monotonic generation of the latest emitted gamepad packet (`0` before any).
+    applied_gen: u64,
+}
+
+impl GamepadRxGenState {
+    /// Evaluates cross-channel generation fencing for a `FastInputOp::GamepadState` packet.
+    ///
+    /// - Reliable `0x05`: advances unwrapped `reliable_gen`; drops if already applied speculatively
+    ///   via `0x15` (`reliable_gen <= applied_gen`) so a delayed retransmission can never duplicate
+    ///   an edge or overwrite fresher `0x15` analog stick motion; preserves `step == 0` fallback
+    ///   analog packets when datagrams are unavailable (`reliable_gen == applied_gen`).
+    /// - Unreliable `0x15`: accepts steady analog updates at the currently applied generation
+    ///   (`diff == 0 && applied_gen > 0`) OR a contiguous single-step speculative edge (`diff == 1`
+    ///   with lead `< 14`) so 5G `0x05` HOL stalls cannot delay button presses/releases while
+    ///   non-contiguous jumps (e.g. dropped `A Down` followed by `A Up`) wait for reliable `0x05`
+    ///   and 4-bit wraparound aliasing is structurally impossible.
+    pub(crate) fn accept(&mut self, pkt_gen: u8, via_reliable_stream: bool) -> bool {
+        if via_reliable_stream {
+            let step = pkt_gen.wrapping_sub((self.reliable_gen & 0x0F) as u8) & 0x0F;
+            if step == 0 {
+                return self.reliable_gen >= self.applied_gen;
+            }
+            self.reliable_gen = self.reliable_gen.saturating_add(u64::from(step));
+            if self.reliable_gen <= self.applied_gen {
+                return false;
+            }
+            self.applied_gen = self.reliable_gen;
+            true
+        } else {
+            let diff = pkt_gen.wrapping_sub((self.applied_gen & 0x0F) as u8) & 0x0F;
+            if diff == 0 && self.applied_gen > 0 {
+                true
+            } else if diff == 1 && self.applied_gen.saturating_sub(self.reliable_gen) < 14 {
+                self.applied_gen = self.applied_gen.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LastGamepadWireState {
@@ -741,7 +883,7 @@ impl LastGamepadWireState {
 
 pub(crate) struct FastInputRxState {
     pub(crate) rx: mpsc::Receiver<(FastInputPacket, bool)>,
-    pub(crate) gamepad_reliable_gen: [Option<u8>; GAMEPAD_MAX_SLOTS as usize],
+    pub(crate) gamepad_gen_state: [GamepadRxGenState; GAMEPAD_MAX_SLOTS as usize],
     pub(crate) pointer_delta_tracker: PointerDeltaCumTracker,
 }
 
@@ -868,7 +1010,7 @@ mod tests {
         assert_eq!(dg12.red_frames[0].seq_offset, 1);
 
         // Bounded capacity-12 audio freshness channel head-drops oldest frames cleanly.
-        let (fresh_tx, mut fresh_rx) = audio_fresh_channel();
+        let (fresh_tx, fresh_rx) = audio_fresh_channel();
         for seq in 1..=20u32 {
             fresh_tx
                 .send_fresh((hdr(seq), Bytes::from_static(b"opus")))
@@ -1694,5 +1836,666 @@ mod tests {
 
         client.close();
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn reconcile_reliable_cursor_fences_delayed_settle_by_monotonic_echo_seq() {
+        let make_hdr = |visible: bool, x: f32, y: f32, echo: u16| CursorUpdateHeader {
+            visible,
+            in_bounds: true,
+            hot_x: 0,
+            hot_y: 0,
+            width: 0,
+            height: 0,
+            x_norm: x,
+            y_norm: y,
+            shape_hash: 1,
+            img_len: 0,
+            input_echo_seq: echo,
+        };
+
+        let t0 = Instant::now();
+
+        // 1. Delayed 0x06 settle (seq=50, png empty) arriving 80ms after fresher 0x16 (seq=55)
+        //    MUST preserve 0x16's (dx, dy, 55) and MUST NOT snap backward or clear pos_guard.
+        let mut pos_guard = Some((t0, 0.75_f32, 0.60_f32, 55_u16));
+        let mut stale_settle = make_hdr(true, 0.25, 0.20, 50);
+        reconcile_reliable_cursor_with_datagram(
+            &mut stale_settle,
+            false,
+            false,
+            &mut pos_guard,
+            t0 + Duration::from_millis(80),
+        );
+        assert_eq!(stale_settle.x_norm, 0.75);
+        assert_eq!(stale_settle.y_norm, 0.60);
+        assert_eq!(stale_settle.input_echo_seq, 55);
+        assert!(
+            pos_guard.is_some(),
+            "stale 0x06 settle must keep pos_guard active until caught up"
+        );
+
+        // 2. Caught-up 0x06 settle anchor (seq=55) arriving 50ms after 0x16 (seq=55)
+        //    IS accepted and clears pos_guard.
+        let mut caught_up_settle = make_hdr(true, 0.78, 0.62, 55);
+        reconcile_reliable_cursor_with_datagram(
+            &mut caught_up_settle,
+            false,
+            false,
+            &mut pos_guard,
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(caught_up_settle.x_norm, 0.78);
+        assert_eq!(caught_up_settle.y_norm, 0.62);
+        assert_eq!(caught_up_settle.input_echo_seq, 55);
+        assert!(
+            pos_guard.is_none(),
+            "caught-up 0x06 settle >=45ms must clear pos_guard"
+        );
+
+        // 2b. Even a caught-up legacy 0x06 settle (seq=55) arriving <45ms after 0x16 preserves 0x16.
+        let mut pos_guard_recent = Some((t0, 0.80_f32, 0.65_f32, 55_u16));
+        let mut early_settle = make_hdr(true, 0.79, 0.64, 55);
+        reconcile_reliable_cursor_with_datagram(
+            &mut early_settle,
+            false,
+            false,
+            &mut pos_guard_recent,
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(early_settle.x_norm, 0.80);
+        assert_eq!(early_settle.y_norm, 0.65);
+        assert!(pos_guard_recent.is_some());
+
+        // 3. 0x06 with visible=false clears pos_guard immediately and is accepted untouched.
+        let mut pos_guard_hide = Some((t0, 0.80_f32, 0.65_f32, 55_u16));
+        let mut hidden = make_hdr(false, 0.10, 0.10, 40);
+        reconcile_reliable_cursor_with_datagram(
+            &mut hidden,
+            false,
+            false,
+            &mut pos_guard_hide,
+            t0 + Duration::from_millis(5),
+        );
+        assert!(!hidden.visible);
+        assert_eq!(hidden.x_norm, 0.10);
+        assert_eq!(hidden.input_echo_seq, 40);
+        assert!(pos_guard_hide.is_none());
+
+        // 4. u16 sequence wraparound (65535 -> 1):
+        let mut pos_guard_wrap = Some((t0, 0.90_f32, 0.85_f32, 1_u16));
+        let mut pre_wrap_settle = make_hdr(true, 0.30, 0.35, 65_535);
+        reconcile_reliable_cursor_with_datagram(
+            &mut pre_wrap_settle,
+            false,
+            false,
+            &mut pos_guard_wrap,
+            t0 + Duration::from_millis(120),
+        );
+        assert_eq!(pre_wrap_settle.x_norm, 0.90);
+        assert_eq!(pre_wrap_settle.y_norm, 0.85);
+        assert_eq!(pre_wrap_settle.input_echo_seq, 1);
+        assert!(pos_guard_wrap.is_some());
+
+        let mut pos_guard_wrap2 = Some((t0, 0.30_f32, 0.35_f32, 65_535_u16));
+        let mut post_wrap_settle = make_hdr(true, 0.92, 0.88, 1);
+        reconcile_reliable_cursor_with_datagram(
+            &mut post_wrap_settle,
+            false,
+            false,
+            &mut pos_guard_wrap2,
+            t0 + Duration::from_millis(60),
+        );
+        assert_eq!(post_wrap_settle.x_norm, 0.92);
+        assert_eq!(post_wrap_settle.y_norm, 0.88);
+        assert_eq!(post_wrap_settle.input_echo_seq, 1);
+        assert!(pos_guard_wrap2.is_none());
+
+        // 5. After >1,500ms staleness cap, pos_guard expires and 0x06 is accepted.
+        let mut pos_guard_expired = Some((t0, 0.90_f32, 0.85_f32, 100_u16));
+        let mut late_settle = make_hdr(true, 0.40, 0.45, 50);
+        reconcile_reliable_cursor_with_datagram(
+            &mut late_settle,
+            false,
+            false,
+            &mut pos_guard_expired,
+            t0 + Duration::from_millis(1_501),
+        );
+        assert_eq!(late_settle.x_norm, 0.40);
+        assert_eq!(late_settle.y_norm, 0.45);
+        assert_eq!(late_settle.input_echo_seq, 50);
+        assert!(pos_guard_expired.is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_audio_rx_queue_drops_oldest_stale_packets_beyond_8_packets() {
+        assert_eq!(MAX_AUDIO_RX_QUEUE_PACKETS, 8);
+        let (tx, rx) = audio_fresh_channel();
+        let t0 = Instant::now();
+
+        for seq in 1..=20u32 {
+            let hdr = AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 20_000,
+                codec: AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+            };
+            let _ = tx.send_fresh_at(
+                (hdr, Bytes::from(vec![seq as u8; 4])),
+                t0 + Duration::from_millis(u64::from(seq) * 20),
+            );
+        }
+        assert_eq!(
+            rx.dropped_stale(),
+            12,
+            "12 oldest stale audio packets must be dropped to bound backlog to 8 packets (160ms)"
+        );
+
+        let mut received_seqs = Vec::new();
+        while let Ok((hdr, payload)) = rx.try_recv() {
+            assert_eq!(payload[0], hdr.seq as u8);
+            received_seqs.push(hdr.seq);
+        }
+        assert_eq!(received_seqs, (13..=20).collect::<Vec<u32>>());
+
+        let tx_clone = tx.clone();
+        let waiter = tokio::spawn(async move {
+            let first = rx.recv().await.map(|(h, _)| h.seq);
+            let closed = rx.recv().await;
+            (first, closed)
+        });
+        tokio::task::yield_now().await;
+        let _ = tx_clone.send_fresh((
+            AudioFrameHeader {
+                seq: 21,
+                pts_us: 420_000,
+                codec: AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            Bytes::from_static(b"fresh"),
+        ));
+        drop(tx_clone);
+        drop(tx);
+        let (first, closed) = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("recv must not hang")
+            .expect("task join");
+        assert_eq!(first, Some(21));
+        assert!(closed.is_none());
+    }
+
+    #[test]
+    fn gamepad_rx_gen_state_dedups_dual_path_preserves_quick_taps_and_survives_wraparound() {
+        let mut st = GamepadRxGenState::default();
+
+        assert!(st.accept(1, false), "first speculative 0x15 edge accepted");
+        assert!(st.accept(1, false), "steady 0x15 analog at gen=1 accepted");
+        assert!(
+            !st.accept(1, true),
+            "delayed 0x05 backup for already-applied gen=1 must be dropped"
+        );
+
+        assert!(
+            !st.accept(3, false),
+            "non-contiguous 0x15 (gen=3 while applied=1) must not swallow dropped A Down"
+        );
+        assert!(st.accept(2, true), "reliable 0x05 delivers A Down (gen=2)");
+        assert!(st.accept(3, true), "reliable 0x05 delivers A Up (gen=3)");
+        assert!(
+            !st.accept(2, false),
+            "stale delayed 0x15 (gen=2) after gen=3 must be dropped"
+        );
+
+        for i in 1u8..=14 {
+            let g = (3u8.wrapping_add(i)) & 0x0F;
+            assert!(
+                st.accept(g, false),
+                "speculative lead {i}/14 (gen={g}) must be accepted"
+            );
+        }
+        let blocked_g = (3u8.wrapping_add(15)) & 0x0F;
+        assert!(
+            !st.accept(blocked_g, false),
+            "15th speculative lead must hold off to prevent 4-bit wraparound aliasing"
+        );
+        for i in 1u8..=14 {
+            let g = (3u8.wrapping_add(i)) & 0x0F;
+            assert!(
+                !st.accept(g, true),
+                "caught-up 0x05 duplicate {i}/14 (gen={g}) must be dropped"
+            );
+        }
+        assert!(
+            st.accept(blocked_g, true),
+            "15th edge arrives reliably on 0x05 once caught up"
+        );
+        let mut cur = blocked_g;
+        for _ in 0..24 {
+            cur = cur.wrapping_add(1) & 0x0F;
+            assert!(st.accept(cur, false));
+            assert!(!st.accept(cur, true));
+        }
+
+        assert!(
+            st.accept(cur, true),
+            "step=0 0x05 fallback accepted when caught up"
+        );
+        let next = cur.wrapping_add(1) & 0x0F;
+        assert!(st.accept(next, false));
+        assert!(
+            !st.accept(cur, true),
+            "step=0 0x05 fallback dropped when speculative 0x15 edge is already ahead"
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_0x19_v3_gating_redundancy_1loss_recovery_and_v3_fast_input_loopback() {
+        use bytes::BytesMut;
+        use vela_protocol::{
+            AUDIO_DGRAM_FLAG_FRAME_10MS, AudioFrameDatagram, PROTOCOL_EXTENSION_VERSION_V3,
+            PROTOCOL_EXTENSION_VERSION_V4, PROTOCOL_EXTENSION_VERSION_V5,
+        };
+        use crate::ReceivedMedia;
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).expect("bind server");
+        let addr = server.local_addr().expect("local_addr");
+        let fp = server.fingerprint_hex().to_string();
+
+        let accept_task = tokio::spawn(async move { server.accept().await.expect("accept") });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        // Open stream-0 with v0.8.6 version=2 capabilities first: MUST NOT enable 0x19 datagram!
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: 2,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .unwrap();
+        let host = accept_task.await.unwrap();
+        let _ = host.recv_control().await.unwrap();
+        assert_eq!(host.peer_ext_version(), 2);
+        assert!(
+            !host.can_send_audio_datagram(),
+            "v0.8.6 peer (ext_version=2) MUST NOT receive 0x19 audio datagrams"
+        );
+
+        // Upgrade peer to v3: enables 0x19 audio datagrams!
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: PROTOCOL_EXTENSION_VERSION_V3,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .unwrap();
+        let _ = host.recv_control().await.unwrap();
+        assert_eq!(host.peer_ext_version(), 3);
+        assert!(host.can_send_audio_datagram());
+
+        let h1 = AudioFrameHeader {
+            seq: 1,
+            pts_us: 10_000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+        };
+        assert!(
+            host.try_send_audio_datagram(h1, &Bytes::from_static(b"pkt1"), true)
+                .unwrap()
+        );
+        let dg3 = AudioFrameDatagram {
+            seq: 3,
+            pts_us: 30_000,
+            sample_rate_khz: 48,
+            channels: 2,
+            flags: AUDIO_DGRAM_FLAG_FRAME_10MS,
+            curr_opus: Bytes::from_static(b"pkt3"),
+            prev_opus: Bytes::from_static(b"pkt2"),
+        };
+        let mut wire3 = BytesMut::new();
+        dg3.encode(&mut wire3).unwrap();
+        host.conn.send_datagram(wire3.freeze()).unwrap();
+
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+                .await
+                .expect("recv audio timeout")
+                .expect("recv audio")
+            {
+                ReceivedMedia::Audio { header, payload } => {
+                    got.push((header.seq, header.pts_us, payload));
+                }
+                other => panic!("expected Audio, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            got,
+            vec![
+                (1, 10_000, Bytes::from_static(b"pkt1")),
+                (2, 20_000, Bytes::from_static(b"pkt2")),
+                (3, 30_000, Bytes::from_static(b"pkt3")),
+            ],
+            "0x19 redundancy must recover 1-packet drop in exact sequence and 10ms PTS order"
+        );
+
+        let btn_pkt = FastInputPacket::pointer_button(
+            0.4,
+            0.6,
+            vela_protocol::MouseButton::Left,
+            true,
+            false,
+        );
+        let key_pkt = FastInputPacket::key(0x31, 0x0012_0004, true);
+        host.send_control(&ControlMessage::ProtocolExtensionCapabilities {
+            version: 2,
+            supports_desktop_state_v2: true,
+            supports_display_geometry_v2: true,
+        })
+        .await
+        .unwrap();
+        let _ = client.recv_control().await.unwrap();
+        assert!(!client.supports_fast_input_v3());
+        client.send_fast_input(btn_pkt).await.unwrap();
+        client.send_fast_input(key_pkt).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), host.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::Input(btn_pkt.decode_pointer_button().unwrap())
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), host.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::Input(key_pkt.decode_key().unwrap())
+        );
+
+        let telemetry = ControlMessage::ClientMediaTelemetry {
+            ndk_decoder_active: true,
+            ultra_low_latency_active: true,
+            feeder_queue_depth: 1,
+            playout_delay_ms_x10: 12,
+            decode_time_us_p95: 2500,
+            rendered_fps: 120,
+            aaudio_direct_bound: true,
+            aaudio_exclusive: true,
+            aaudio_ring_ms_x10: 90,
+            aaudio_underruns: 0,
+            pointer_delta_dgram_sent: 64,
+            pointer_delta_stream_sent: 1,
+        };
+        client.send_control(&telemetry).await.unwrap();
+        let sentinel_ping = ControlMessage::Ping { ts_us: 42_424 };
+        client.send_control(&sentinel_ping).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), host.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            sentinel_ping,
+            "v2 peer must never receive ClientMediaTelemetry over Stream 0"
+        );
+
+        host.send_control(&ControlMessage::ProtocolExtensionCapabilities {
+            version: PROTOCOL_EXTENSION_VERSION_V3,
+            supports_desktop_state_v2: true,
+            supports_display_geometry_v2: true,
+        })
+        .await
+        .unwrap();
+        let _ = client.recv_control().await.unwrap();
+        assert!(client.supports_fast_input_v3());
+        client.send_control(&telemetry).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), host.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            telemetry,
+            "v3 peer must receive ClientMediaTelemetry cleanly"
+        );
+        client.send_fast_input(btn_pkt).await.unwrap();
+        client.send_fast_input(key_pkt).await.unwrap();
+        let rx_btn = tokio::time::timeout(Duration::from_secs(2), host.recv_fast_input())
+            .await
+            .unwrap()
+            .unwrap();
+        let rx_key = tokio::time::timeout(Duration::from_secs(2), host.recv_fast_input())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rx_btn.decode_pointer_button(),
+            btn_pkt.decode_pointer_button()
+        );
+        assert_eq!(rx_key.decode_key(), key_pkt.decode_key());
+
+        // Defense-in-depth v5 gate: v0.8.7 GA (`ext_version == 4`) MUST NOT receive
+        // `MediaCapabilitiesV2` (discriminant 67); v5 peers MUST receive it cleanly!
+        host.send_control(&ControlMessage::ProtocolExtensionCapabilities {
+            version: PROTOCOL_EXTENSION_VERSION_V4,
+            supports_desktop_state_v2: true,
+            supports_display_geometry_v2: true,
+        })
+        .await
+        .unwrap();
+        let _ = client.recv_control().await.unwrap();
+        let v5_caps = ControlMessage::MediaCapabilitiesV2 {
+            supports_unlocked_still_overlay: Some(true),
+            color_range: Some("full".into()),
+            media_flags: 0x07,
+        };
+        client.send_control(&v5_caps).await.unwrap();
+        let sentinel_v4 = ControlMessage::Ping { ts_us: 99_999 };
+        client.send_control(&sentinel_v4).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), host.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            sentinel_v4,
+            "v0.8.7 GA peer (ext_version=4) must never receive discriminant 67 MediaCapabilitiesV2"
+        );
+
+        host.send_control(&ControlMessage::ProtocolExtensionCapabilities {
+            version: PROTOCOL_EXTENSION_VERSION_V5,
+            supports_desktop_state_v2: true,
+            supports_display_geometry_v2: true,
+        })
+        .await
+        .unwrap();
+        let _ = client.recv_control().await.unwrap();
+        client.send_control(&v5_caps).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), host.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            v5_caps,
+            "v5 peer must receive MediaCapabilitiesV2 cleanly"
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_0x19_burst_loss_recovers_prev_opus_and_v4_gamepad_dual_path_dedups_loopback() {
+        use bytes::BytesMut;
+        use vela_protocol::{
+            AUDIO_DGRAM_FLAG_FRAME_10MS, AudioFrameDatagram, GAMEPAD_BTN_EAST, GAMEPAD_BTN_SOUTH,
+            GamepadState, PROTOCOL_EXTENSION_VERSION_V4,
+        };
+        use crate::ReceivedMedia;
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).expect("bind server");
+        let addr = server.local_addr().expect("local_addr");
+        let fp = server.fingerprint_hex().to_string();
+
+        let accept_task = tokio::spawn(async move { server.accept().await.expect("accept") });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: PROTOCOL_EXTENSION_VERSION_V4,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .unwrap();
+        let host = accept_task.await.unwrap();
+        let _ = host.recv_control().await.unwrap();
+        host.send_control(&ControlMessage::ProtocolExtensionCapabilities {
+            version: PROTOCOL_EXTENSION_VERSION_V4,
+            supports_desktop_state_v2: true,
+            supports_display_geometry_v2: true,
+        })
+        .await
+        .unwrap();
+        let _ = client.recv_control().await.unwrap();
+        assert!(client.supports_gamepad_dual_path_v4());
+        assert!(host.supports_gamepad_dual_path_v4());
+
+        let h1 = AudioFrameHeader {
+            seq: 1,
+            pts_us: 10_000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+        };
+        assert!(
+            host.try_send_audio_datagram(h1, &Bytes::from_static(b"pkt1"), true)
+                .unwrap()
+        );
+        let dg4 = AudioFrameDatagram {
+            seq: 4,
+            pts_us: 40_000,
+            sample_rate_khz: 48,
+            channels: 2,
+            flags: AUDIO_DGRAM_FLAG_FRAME_10MS,
+            curr_opus: Bytes::from_static(b"pkt4"),
+            prev_opus: Bytes::from_static(b"pkt3"),
+        };
+        let mut wire4 = BytesMut::new();
+        dg4.encode(&mut wire4).unwrap();
+        host.conn.send_datagram(wire4.freeze()).unwrap();
+
+        let mut got_audio = Vec::new();
+        for _ in 0..3 {
+            match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+                .await
+                .expect("recv audio timeout")
+                .expect("recv audio")
+            {
+                ReceivedMedia::Audio { header, payload } => {
+                    got_audio.push((header.seq, header.pts_us, payload));
+                }
+                other => panic!("expected Audio, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            got_audio,
+            vec![
+                (1, 10_000, Bytes::from_static(b"pkt1")),
+                (3, 30_000, Bytes::from_static(b"pkt3")),
+                (4, 40_000, Bytes::from_static(b"pkt4")),
+            ],
+            "0x19 burst loss (gap=3) must still recover seq-1 (prev_opus) ahead of curr_opus"
+        );
+
+        let dgram_seq_before = *client
+            .fast_input_dgram_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let press_a = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH,
+            lx: 0.25,
+            ly: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 255,
+        };
+        let drag_a = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH,
+            lx: 0.85,
+            ly: -0.25,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 255,
+        };
+        let press_b = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH | GAMEPAD_BTN_EAST,
+            lx: 0.85,
+            ly: -0.25,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 255,
+        };
+        client
+            .send_fast_input(press_a.to_fast_packet(true))
+            .await
+            .unwrap();
+        client
+            .send_fast_input(drag_a.to_fast_packet(false))
+            .await
+            .unwrap();
+        client
+            .send_fast_input(press_b.to_fast_packet(false))
+            .await
+            .unwrap();
+        let dgram_seq_after = *client
+            .fast_input_dgram_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            dgram_seq_after - dgram_seq_before,
+            3,
+            "ext_v4 must send speculative 0x15 datagrams for both reliable edges + steady analog"
+        );
+
+        let r1 = GamepadState::from_fast_packet(
+            &tokio::time::timeout(Duration::from_secs(2), host.recv_fast_input())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let r2 = GamepadState::from_fast_packet(
+            &tokio::time::timeout(Duration::from_secs(2), host.recv_fast_input())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let r3 = GamepadState::from_fast_packet(
+            &tokio::time::timeout(Duration::from_secs(2), host.recv_fast_input())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r1, press_a);
+        assert_eq!(r2, drag_a);
+        assert_eq!(r3, press_b);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), host.recv_fast_input())
+                .await
+                .is_err(),
+            "reliable 0x05 backups must be deduplicated cleanly on receiver"
+        );
     }
 }

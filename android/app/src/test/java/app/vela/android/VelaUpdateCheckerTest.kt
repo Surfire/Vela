@@ -394,7 +394,7 @@ class VelaUpdateCheckerTest {
             VelaUpdateChecker.applyGitHubMirrorPrefix("https://ghfast.top/", officialApk)
         )
         assertEquals(
-            VelaUpdateChecker.STABLE_MANIFEST_URL,
+            VelaUpdateChecker.STABLE_FEED_RAW_URL,
             VelaUpdateChecker.mirrorManifestUrlForChannel(VelaUpdateChannel.STABLE)
         )
         assertEquals(
@@ -1410,6 +1410,54 @@ class VelaUpdateCheckerTest {
         )
         assertTrue(mirrorRescuesStaleCdn.isSuccess)
         assertEquals("0.7.0-rc.5", mirrorRescuesStaleCdn.getOrNull()?.version)
+
+        // 4. Direct fails + ALL CDN nodes stale on STABLE -> MUST rescue via single-hop mirrored raw android-stable.json!
+        val stableOldManifest = """
+            {
+              "version": "0.8.3",
+              "version_code": 45,
+              "url": "https://github.com/Surfire/Vela/releases/download/v0.8.3/Vela-android-arm64.apk",
+              "sha256": "${"a".repeat(64)}",
+              "notes": "Stale CDN stable",
+              "min_sdk": 29
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val stableNewManifest = """
+            {
+              "version": "0.8.4",
+              "version_code": 46,
+              "url": "https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-android-arm64.apk",
+              "sha256": "${"b".repeat(64)}",
+              "notes": "Fresh mirror stable",
+              "min_sdk": 29
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val mirroredStableUrl = "$firstMirror${VelaUpdateChecker.STABLE_FEED_RAW_URL}"
+        val mirrorRescuesStaleStableCdn = VelaUpdateChecker.checkForUpdateInternal(
+            channel = VelaUpdateChannel.STABLE,
+            currentVersion = "0.8.3",
+            currentVersionCode = 45,
+            deviceSdk = 34,
+            fetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, validator ->
+                assertTrue(validator(url))
+                when (url) {
+                    VelaUpdateChecker.STABLE_MANIFEST_URL -> throw java.io.IOException("direct unreachable")
+                    "${fastlyBase}android-stable.json",
+                    "${cdnBase}android-stable.json" -> stableOldManifest
+                    "${fastlyBase}android-stable.json.sig",
+                    "${cdnBase}android-stable.json.sig" -> "valid-sig".toByteArray(Charsets.UTF_8)
+                    mirroredStableUrl -> stableNewManifest
+                    "$mirroredStableUrl.sig" -> "valid-sig".toByteArray(Charsets.UTF_8)
+                    else -> null
+                }
+            },
+            nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "valid-sig" },
+            preferCdnRace = true,
+            cdnFreshnessGraceMs = 200L,
+            staleDirectWaitMs = 500L
+        )
+        assertTrue(mirrorRescuesStaleStableCdn.isSuccess)
+        assertEquals("0.8.4", mirrorRescuesStaleStableCdn.getOrNull()?.version)
     }
 
     @Test

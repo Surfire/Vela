@@ -7,6 +7,7 @@ import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.ReconnectBackoff
 import app.vela.android.transport.VelaNativeClient
 import app.vela.android.video.RemoteDisplayGeometryState
+import app.vela.android.video.StillFrameGuard
 
 /**
  * Immutable snapshot of the client's desired virtual-display orientation and pixel dimensions.
@@ -171,7 +172,15 @@ class HostSessionSlot<S : Any>(
     @Volatile
     var supportsV06Controls: Boolean = false
     @Volatile
+    var protocolExtensionVersion: Int = 0
+    @Volatile
+    var supportsDesktopStateV2: Boolean = false
+    @Volatile
     var supportsDisplayGeometryV2: Boolean = false
+    @Volatile
+    var desktopStateV2: DesktopStateV2Payload? = null
+    @Volatile
+    var lastDisconnectWasSessionHandoff: Boolean = false
     @Volatile
     var virtualDisplaySupported: Boolean = true
     var displays: List<HostDisplayOption> = emptyList()
@@ -198,6 +207,18 @@ class HostSessionSlot<S : Any>(
     var lastPongAtMs: Long = 0L
     @Volatile
     var lastInboundTrafficAtMs: Long = 0L
+
+    /**
+     * Records verified inbound wire traffic (control JSON, video, still, cursor, audio) ONLY when
+     * [generation] matches this slot's active [connectGeneration] and disconnect is not intentional.
+     */
+    fun recordInboundTraffic(generation: Int, nowMs: Long): Boolean {
+        if (intentionalDisconnect || connectGeneration != generation) return false
+        if (nowMs > lastInboundTrafficAtMs) {
+            lastInboundTrafficAtMs = nowMs
+        }
+        return true
+    }
     @Volatile
     var connectedAtMs: Long = 0L
     @Volatile
@@ -217,8 +238,19 @@ class HostSessionSlot<S : Any>(
     var windowsList: List<MacWindowItem> = emptyList()
     @Volatile
     var audioEnabled: Boolean = initialAudioEnabled
+    // GOP/frame IDs belong to one transport connection, including while it is on standby.
+    // Late callbacks retain the old guard and cannot advance the next connection's IDs.
+    internal class Connection(val generation: Int) {
+        val stillFrameGuard = StillFrameGuard()
+    }
     @Volatile
-    var connectGeneration: Int = 0
+    internal var connection = Connection(0)
+        private set
+    var connectGeneration: Int
+        get() = connection.generation
+        set(value) {
+            if (value != connectGeneration) connection = Connection(value)
+        }
     val reconnectBackoff: ReconnectBackoff = ReconnectBackoff(
         jitterFraction = ReconnectBackoff.DEFAULT_JITTER_FRACTION
     )
@@ -250,6 +282,42 @@ class HostSessionSlot<S : Any>(
 
     val isConnected: Boolean
         get() = helloAcked && (status == HostSlotStatus.ACTIVE || status == HostSlotStatus.WARM_STANDBY)
+
+    // Keep only timing and connection identity. Never retain the unlock credentials.
+    private var unlockSentAtMs: Long? = null
+    private var unlockGeneration: Int = 0
+
+    fun onUnlockSubmission(sent: Boolean, nowMs: Long) {
+        val locked = when (desktopStateV2?.state) {
+            DesktopStateKind.PRE_LOGON, DesktopStateKind.LOCKED -> true
+            null -> remoteLocked
+            else -> false
+        }
+        unlockSentAtMs = if (sent && locked && WindowsLockUnlockPolicy.isWindowsHost(spec.hostOs)) {
+            nowMs
+        } else null
+        unlockGeneration = connectGeneration
+    }
+
+    fun clearUnlockHandoff() {
+        unlockSentAtMs = null
+    }
+
+    fun consumeDisconnectKind(reason: String, nowMs: Long): SessionDisconnectClassifier.DisconnectReasonKind {
+        val sentAt = unlockSentAtMs
+        clearUnlockHandoff()
+        val kind = SessionDisconnectClassifier.classify(reason)
+        if (kind == SessionDisconnectClassifier.DisconnectReasonKind.AUTH_REJECTED) return kind
+        if (intentionalDisconnect || !helloAcked || status != HostSlotStatus.ACTIVE) {
+            return SessionDisconnectClassifier.DisconnectReasonKind.STANDARD
+        }
+        // An old Windows agent may exit before sending its close reason. The usual 20s
+        // QUIC idle timeout must still fall inside this one-shot window.
+        if (sentAt != null && unlockGeneration == connectGeneration && nowMs - sentAt in 0L..30_000L &&
+            SessionDisconnectClassifier.isUnexpectedDisconnect(reason)
+        ) return SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF
+        return kind
+    }
 
     val canAttachSurface: Boolean
         get() = isTransportConnected && (status == HostSlotStatus.ACTIVE || status == HostSlotStatus.HANDSHAKING)
@@ -479,7 +547,10 @@ class MultiHostSessionHub<S : Any>(
             slot.hasFirstFrame = false
             slot.remoteLocked = false
             slot.supportsV06Controls = false
+            slot.protocolExtensionVersion = 0
+            slot.supportsDesktopStateV2 = false
             slot.supportsDisplayGeometryV2 = false
+            slot.desktopStateV2 = null
             slot.displays = emptyList()
             slot.displayGeometryV2 = null
             slot.remoteDisplayGeometry.reset()
@@ -689,6 +760,10 @@ class MultiHostSessionHub<S : Any>(
             slot = slots[hostId] ?: return null
             if (hostOs.isNotBlank()) {
                 slot.spec = slot.spec.copy(hostOs = hostOs.trim().lowercase())
+                slot.remoteDisplayGeometry.onHostOsUpdated(
+                    hostOs = slot.spec.hostOs,
+                    supportsDisplayGeometryV2 = slot.supportsDisplayGeometryV2
+                )
             }
             slot.hostAudioSupported = audioSupported
             if (p2pEndpointId.isNotBlank()) {
@@ -739,7 +814,12 @@ class MultiHostSessionHub<S : Any>(
             slot.displays = payload.displays
             slot.activeDisplayId = payload.activeDisplayId
             slot.virtualDisplaySupported = payload.virtualSupported
-            slot.remoteDisplayGeometry.onHostDisplaysUpdate(payload, slot.displayGeometryV2)
+            slot.remoteDisplayGeometry.onHostDisplaysUpdate(
+                payload = payload,
+                cachedGeometryV2 = slot.displayGeometryV2,
+                hostOs = slot.spec.hostOs,
+                supportsDisplayGeometryV2 = slot.supportsDisplayGeometryV2
+            )
 
             targetToAutoSwitch = if (slot.helloAcked && !slot.preferredDisplayTargetApplied) {
                 slot.preferredDisplayTargetApplied = true
@@ -1465,6 +1545,7 @@ class MultiHostSessionHub<S : Any>(
             hadSurface = slot.hasAnySurfaceAttached
             slot.surfaceAttachedGeneration = null
             wasConnected = slot.isConnected
+            slot.clearUnlockHandoff()
             if (wasConnected) {
                 slot.status = HostSlotStatus.WARM_STANDBY
                 shouldPauseVideo = slot.supportsV06Controls

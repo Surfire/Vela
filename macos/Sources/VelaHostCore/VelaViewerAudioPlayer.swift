@@ -702,7 +702,8 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
             mFormatID: kAudioFormatOpus,
             mFormatFlags: 0,
             mBytesPerPacket: 0,
-            mFramesPerPacket: 960,
+            // 0 = variable frames per Opus packet (decodes both 10ms/480-frame ext_v4 and 20ms/960-frame packets).
+            mFramesPerPacket: 0,
             mBytesPerFrame: 0,
             mChannelsPerFrame: UInt32(channels),
             mBitsPerChannel: 0,

@@ -24,7 +24,17 @@ pub(crate) const HOST_VIDEO_QUEUE_CAPACITY: usize = 8;
 
 /// Tight per-session host audio freshness queue ceiling (8 × 20ms = 160ms max queued latency)
 /// with head-drop semantics so stale audio can never accumulate multi-second lip-sync drift.
+#[cfg(test)]
 pub(crate) const HOST_AUDIO_QUEUE_CAPACITY: usize = 8;
+
+/// Depth-3 drop-oldest outbound host audio queue cap for real-time 10ms/20ms host streaming so
+/// transient network stalls never accumulate multi-second stale audio backlog.
+pub(crate) const HOST_AUDIO_QUEUE_DEPTH: usize = 3;
+
+/// Maximum absolute cumulative pointer delta before emitting a reliable non-cumulative `0x05`
+/// reset frame (`f2=0, f3=0`, `POINTER_DELTA_FLAG_CUMULATIVE` cleared) and zeroing the sender
+/// accumulator. Keeps `f32` cumulative coordinates in high-precision range (`<= 32_768.0`).
+const POINTER_DELTA_CUM_RESET_LIMIT: f64 = 32_768.0;
 
 /// Returns `true` when `pkt` is continuous coalescable motion that may safely shed under severe
 /// queue saturation to preserve [`FAST_INPUT_RELIABLE_RESERVE`] slots for reliable edges.
@@ -60,61 +70,17 @@ struct FastInputQueueInner {
     pointer_delta_cum_x: f64,
     pointer_delta_cum_y: f64,
     pointer_delta_seq: u16,
-    last_pointer_delta_seq: Option<u16>,
-    /// Monotonic logical index of `queue.front()`, incremented on every `pop_front()`.
-    head_seq: u64,
-    /// O(1) logical index of the most recent queued `PointerDelta` for each
-    /// `POINTER_DELTA_FLAG_RAW_RELATIVE` mode (`0 = desktop`, `1 = raw relative`).
-    last_pointer_delta_idx: [Option<u64>; 2],
 }
 
 impl FastInputQueueInner {
     #[inline]
-    fn pointer_delta_mode(flags: u8) -> usize {
-        usize::from((flags & POINTER_DELTA_FLAG_RAW_RELATIVE) != 0)
-    }
-
-    #[inline]
     fn push_queue_back(&mut self, pkt: FastInputPacket) {
-        let logical_idx = self.head_seq.wrapping_add(self.queue.len() as u64);
-        if pkt.op == FastInputOp::PointerDelta as u8 {
-            self.last_pointer_delta_idx[Self::pointer_delta_mode(pkt.flags)] = Some(logical_idx);
-        }
         self.queue.push_back(pkt);
     }
 
     #[inline]
     fn pop_queue_front(&mut self) -> Option<FastInputPacket> {
-        let pkt = self.queue.pop_front()?;
-        let popped_idx = self.head_seq;
-        self.head_seq = self.head_seq.wrapping_add(1);
-        for slot in &mut self.last_pointer_delta_idx {
-            if *slot == Some(popped_idx) {
-                *slot = None;
-            }
-        }
-        Some(pkt)
-    }
-
-    #[inline]
-    fn last_pointer_delta_mut(&mut self, flags: u8) -> Option<&mut FastInputPacket> {
-        let mode = Self::pointer_delta_mode(flags);
-        let logical_idx = self.last_pointer_delta_idx[mode]?;
-        let offset = logical_idx.wrapping_sub(self.head_seq) as usize;
-        if offset >= self.queue.len() {
-            self.last_pointer_delta_idx[mode] = None;
-            return None;
-        }
-        let slot = &mut self.queue[offset];
-        if slot.op == FastInputOp::PointerDelta as u8
-            && (slot.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
-                == (flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
-        {
-            Some(slot)
-        } else {
-            self.last_pointer_delta_idx[mode] = None;
-            None
-        }
+        self.queue.pop_front()
     }
 }
 
@@ -150,9 +116,6 @@ pub(crate) fn fast_input_channel(capacity: usize) -> (FastInputSender, FastInput
             pointer_delta_cum_x: 0.0,
             pointer_delta_cum_y: 0.0,
             pointer_delta_seq: 0,
-            last_pointer_delta_seq: None,
-            head_seq: 0,
-            last_pointer_delta_idx: [None, None],
         }),
         notify: Notify::new(),
     });
@@ -166,7 +129,7 @@ pub(crate) fn fast_input_channel(capacity: usize) -> (FastInputSender, FastInput
 
 impl FastInputSender {
     fn next_pointer_delta_seq(inner: &mut FastInputQueueInner, caller_aux: u16) -> u16 {
-        let seq = if caller_aux != 0 && inner.last_pointer_delta_seq != Some(caller_aux) {
+        if caller_aux != 0 {
             inner.pointer_delta_seq = caller_aux;
             caller_aux
         } else {
@@ -176,9 +139,7 @@ impl FastInputSender {
             }
             inner.pointer_delta_seq = next;
             next
-        };
-        inner.last_pointer_delta_seq = Some(seq);
-        seq
+        }
     }
 
     fn coalesce_pointer_delta(dst: &mut FastInputPacket, incoming: &FastInputPacket) {
@@ -190,26 +151,41 @@ impl FastInputSender {
         dst.flags = incoming.flags;
     }
 
-    fn stamp_pointer_delta_locked(inner: &mut FastInputQueueInner, pkt: &mut FastInputPacket) {
+    fn stamp_pointer_delta_locked(inner: &mut FastInputQueueInner, pkt: &mut FastInputPacket) -> bool {
         if pkt.op != FastInputOp::PointerDelta as u8 {
-            return;
+            return false;
         }
         let dx = if pkt.f0.is_finite() { pkt.f0 } else { 0.0 };
         let dy = if pkt.f1.is_finite() { pkt.f1 } else { 0.0 };
-        inner.pointer_delta_cum_x += f64::from(dx);
-        inner.pointer_delta_cum_y += f64::from(dy);
+        let next_cum_x = inner.pointer_delta_cum_x + f64::from(dx);
+        let next_cum_y = inner.pointer_delta_cum_y + f64::from(dy);
+        let reset_cum = next_cum_x.abs() > POINTER_DELTA_CUM_RESET_LIMIT
+            || next_cum_y.abs() > POINTER_DELTA_CUM_RESET_LIMIT;
         let seq = Self::next_pointer_delta_seq(inner, pkt.aux);
-        pkt.flags = (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
-            | POINTER_DELTA_FLAG_CUMULATIVE
-            | (pkt.flags & !(POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE));
         pkt.aux = seq;
         pkt.f0 = dx;
         pkt.f1 = dy;
-        pkt.f2 = inner.pointer_delta_cum_x as f32;
-        pkt.f3 = inner.pointer_delta_cum_y as f32;
+        if reset_cum {
+            inner.pointer_delta_cum_x = 0.0;
+            inner.pointer_delta_cum_y = 0.0;
+            pkt.flags &= !POINTER_DELTA_FLAG_CUMULATIVE;
+            pkt.f2 = 0.0;
+            pkt.f3 = 0.0;
+        } else {
+            inner.pointer_delta_cum_x = next_cum_x;
+            inner.pointer_delta_cum_y = next_cum_y;
+            pkt.flags |= POINTER_DELTA_FLAG_CUMULATIVE;
+            pkt.f2 = next_cum_x as f32;
+            pkt.f3 = next_cum_y as f32;
+        }
+        reset_cum
     }
 
-    fn enqueue_stamped_locked(inner: &mut FastInputQueueInner, pkt: FastInputPacket) -> bool {
+    fn enqueue_stamped_locked(
+        inner: &mut FastInputQueueInner,
+        pkt: FastInputPacket,
+        reset_cum: bool,
+    ) -> bool {
         let coalescable_limit = inner.capacity.saturating_sub(FAST_INPUT_RELIABLE_RESERVE);
 
         // Flush any previously overflow-coalesced PointerDelta into FIFO order as soon as space opens.
@@ -223,18 +199,54 @@ impl FastInputSender {
             // If an overflow PointerDelta is still pending, coalesce directly into it so
             // PointerDelta sequence numbers stay strictly monotonic.
             if let Some(ref mut pending) = inner.overflow_pointer_delta {
-                Self::coalesce_pointer_delta(pending, &pkt);
+                if (pending.flags & POINTER_DELTA_FLAG_CUMULATIVE) == 0 && !reset_cum {
+                    // Keep an already-pending non-cumulative reset boundary intact so the host
+                    // tracker always resets reliably on `0x05` without stale cumulative totals.
+                    pending.f0 += pkt.f0;
+                    pending.f1 += pkt.f1;
+                    pending.f2 = 0.0;
+                    pending.f3 = 0.0;
+                    pending.aux = pkt.aux;
+                    pending.flags = pkt.flags & !POINTER_DELTA_FLAG_CUMULATIVE;
+                    inner.pointer_delta_cum_x = 0.0;
+                    inner.pointer_delta_cum_y = 0.0;
+                } else {
+                    Self::coalesce_pointer_delta(pending, &pkt);
+                }
                 return true;
             }
 
             if inner.queue.len() < coalescable_limit {
                 inner.push_queue_back(pkt);
-            } else if let Some(last_pd) = inner.last_pointer_delta_mut(pkt.flags) {
+            } else if let Some(last_pd) = inner.queue.back_mut().filter(|q| {
+                q.op == FastInputOp::PointerDelta as u8
+                    && (q.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
+                        == (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
+                    && (reset_cum || (q.flags & POINTER_DELTA_FLAG_CUMULATIVE) != 0)
+            }) {
                 Self::coalesce_pointer_delta(last_pd, &pkt);
             } else {
                 inner.overflow_pointer_delta = Some(pkt);
             }
             return true;
+        }
+
+        if pkt.op == FastInputOp::GamepadState as u8 && is_coalescable_fast_input(&pkt) {
+            let slot = pkt.flags & vela_protocol::GAMEPAD_FLAG_SLOT_MASK;
+            // Eagerly coalesce consecutive steady-analog updates for the same slot & button mask
+            // in-place so high-rate (120-240Hz) stick/trigger drags always send the freshest angle
+            // with zero FIFO backlog, while never crossing a reliable edge or button change.
+            for queued in inner.queue.iter_mut().rev() {
+                if queued.op == FastInputOp::GamepadState as u8
+                    && (queued.flags & vela_protocol::GAMEPAD_FLAG_SLOT_MASK) == slot
+                {
+                    if is_coalescable_fast_input(queued) && queued.aux == pkt.aux {
+                        *queued = pkt;
+                        return true;
+                    }
+                    break;
+                }
+            }
         }
 
         if is_coalescable_fast_input(&pkt) && inner.queue.len() >= coalescable_limit {
@@ -253,8 +265,8 @@ impl FastInputSender {
         if inner.receiver_closed {
             return false;
         }
-        Self::stamp_pointer_delta_locked(&mut inner, &mut pkt);
-        let ok = Self::enqueue_stamped_locked(&mut inner, pkt);
+        let reset_cum = Self::stamp_pointer_delta_locked(&mut inner, &mut pkt);
+        let ok = Self::enqueue_stamped_locked(&mut inner, pkt, reset_cum);
         drop(inner);
         if ok {
             self.shared.notify.notify_one();
@@ -275,7 +287,7 @@ impl FastInputSender {
         if inner.receiver_closed {
             return false;
         }
-        Self::stamp_pointer_delta_locked(&mut inner, &mut pkt);
+        let reset_cum = Self::stamp_pointer_delta_locked(&mut inner, &mut pkt);
         if inner.queue.is_empty() && inner.overflow_pointer_delta.is_none() {
             match try_direct(pkt) {
                 Ok(true) => return true,
@@ -283,7 +295,7 @@ impl FastInputSender {
                 Err(_) => return false,
             }
         }
-        let ok = Self::enqueue_stamped_locked(&mut inner, pkt);
+        let ok = Self::enqueue_stamped_locked(&mut inner, pkt, reset_cum);
         drop(inner);
         if ok {
             self.shared.notify.notify_one();
@@ -359,7 +371,7 @@ pub(crate) fn enqueue_fast_input(tx: &FastInputSender, pkt: FastInputPacket) -> 
 // ============================================================================
 
 struct AudioFreshQueueInner {
-    queue: VecDeque<(AudioFrameHeader, Bytes)>,
+    queue: VecDeque<(AudioFrameHeader, Bytes, bool)>,
     capacity: usize,
     sender_closed: bool,
     receiver_closed: bool,
@@ -411,6 +423,28 @@ impl AudioFreshSender {
         Ok(AudioFreshPermit { sender: self })
     }
 
+    /// Non-blocking drop-oldest enqueue carrying the `frame_10ms` cadence hint.
+    pub(crate) fn push_latest(
+        &self,
+        header: AudioFrameHeader,
+        payload: Bytes,
+        frame_10ms: bool,
+    ) -> bool {
+        let Ok(permit) = self.try_reserve() else {
+            return false;
+        };
+        permit.send_with_cadence(header, payload, frame_10ms)
+    }
+
+    /// Explicitly marks the sender closed and wakes the audio receiver loop immediately
+    /// (e.g., when a new session replaces a previous active session slot).
+    pub(crate) fn close_sender(&self) {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sender_closed = true;
+        drop(inner);
+        self.shared.notify.notify_waiters();
+    }
+
     #[cfg(test)]
     pub(crate) fn dropped_stale_count(&self) -> u64 {
         self.shared
@@ -423,6 +457,15 @@ impl AudioFreshSender {
 
 impl AudioFreshPermit<'_> {
     pub(crate) fn send(self, item: (AudioFrameHeader, Bytes)) -> bool {
+        self.send_with_cadence(item.0, item.1, false)
+    }
+
+    pub(crate) fn send_with_cadence(
+        self,
+        header: AudioFrameHeader,
+        payload: Bytes,
+        frame_10ms: bool,
+    ) -> bool {
         let mut inner = self
             .sender
             .shared
@@ -436,7 +479,7 @@ impl AudioFreshPermit<'_> {
             inner.queue.pop_front();
             inner.dropped_stale = inner.dropped_stale.saturating_add(1);
         }
-        inner.queue.push_back(item);
+        inner.queue.push_back((header, payload, frame_10ms));
         drop(inner);
         self.sender.shared.notify.notify_one();
         true
@@ -448,7 +491,7 @@ pub(crate) struct AudioFreshReceiver {
 }
 
 impl AudioFreshReceiver {
-    pub(crate) async fn recv(&mut self) -> Option<(AudioFrameHeader, Bytes)> {
+    pub(crate) async fn recv(&mut self) -> Option<(AudioFrameHeader, Bytes, bool)> {
         loop {
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
@@ -469,7 +512,7 @@ impl AudioFreshReceiver {
     }
 
     #[cfg(test)]
-    pub(crate) fn try_recv(&mut self) -> Option<(AudioFrameHeader, Bytes)> {
+    pub(crate) fn try_recv(&mut self) -> Option<(AudioFrameHeader, Bytes, bool)> {
         self.shared
             .inner
             .lock()
@@ -526,29 +569,22 @@ mod tests {
     #[test]
     fn enqueue_fast_input_reserves_capacity_for_reliable_stick_release_under_drag_flood() {
         let (tx, mut rx) = fast_input_channel(256);
-        let drag = vela_protocol::GamepadState {
-            slot: 0,
-            buttons: 0,
-            lx: 0.85,
-            ly: 0.0,
-            rx: 0.0,
-            ry: 0.0,
-            lt: 0,
-            rt: 0,
-        }
-        .to_fast_packet(false);
-
-        let mut accepted_drags = 0usize;
-        for _ in 0..300 {
-            if enqueue_fast_input(&tx, drag) {
-                accepted_drags += 1;
+        // 1. High-rate GamepadState drags eagerly coalesce in-place to the latest sample per slot
+        //    (zero FIFO backlog!), never blocking reliable edges or crossing button transitions.
+        for i in 1..=300u32 {
+            let drag = vela_protocol::GamepadState {
+                slot: 0,
+                buttons: 0,
+                lx: (i as f32) / 300.0,
+                ly: -0.25,
+                rx: 0.0,
+                ry: 0.0,
+                lt: 0,
+                rt: 0,
             }
+            .to_fast_packet(false);
+            assert!(enqueue_fast_input(&tx, drag));
         }
-        assert_eq!(
-            accepted_drags,
-            256 - FAST_INPUT_RELIABLE_RESERVE,
-            "continuous drag motion must stop before exhausting the reliable-edge reserve"
-        );
 
         let reliable_release = vela_protocol::GamepadState {
             slot: 0,
@@ -563,22 +599,74 @@ mod tests {
         .to_fast_packet(true);
         assert!(
             enqueue_fast_input(&tx, reliable_release),
-            "reliable stick release must succeed even when continuous drag saturated the non-reserved queue"
+            "reliable stick release must succeed after continuous drag flood"
         );
+
+        let post_edge_drag = vela_protocol::GamepadState {
+            slot: 0,
+            buttons: 0,
+            lx: -0.5,
+            ly: 0.5,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 255,
+        }
+        .to_fast_packet(false);
+        assert!(enqueue_fast_input(&tx, post_edge_drag));
 
         let neutral_without_flag = vela_protocol::GamepadState::default().to_fast_packet(false);
         assert!(
             enqueue_fast_input(&tx, neutral_without_flag),
-            "neutral reset snapshot must succeed using the reliable-edge reserve"
+            "neutral reset snapshot must succeed"
         );
 
         let mut drained = Vec::new();
         while let Some(p) = rx.try_recv() {
             drained.push(p);
         }
-        assert_eq!(drained.len(), accepted_drags + 2);
-        assert_eq!(drained[drained.len() - 2], reliable_release);
-        assert_eq!(drained[drained.len() - 1], neutral_without_flag);
+        assert_eq!(
+            drained.len(),
+            4,
+            "300 continuous drags must coalesce to 1 latest packet ahead of reliable edges"
+        );
+        assert!((drained[0].f0 - 1.0).abs() < 1e-6);
+        assert_eq!(drained[1], reliable_release);
+        assert_eq!(drained[2], post_edge_drag);
+        assert_eq!(drained[3], neutral_without_flag);
+
+        // 2. Non-coalescing PointerMove floods still shed at `256 - FAST_INPUT_RELIABLE_RESERVE`
+        //    so reliable gamepad releases ALWAYS succeed using the reserved tail slots.
+        let pm = FastInputPacket {
+            op: FastInputOp::PointerMove as u8,
+            flags: 0,
+            aux: 0,
+            f0: 0.5,
+            f1: 0.5,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        let mut accepted_pm = 0usize;
+        for _ in 0..300 {
+            if enqueue_fast_input(&tx, pm) {
+                accepted_pm += 1;
+            }
+        }
+        assert_eq!(
+            accepted_pm,
+            256 - FAST_INPUT_RELIABLE_RESERVE,
+            "PointerMove flood must stop before exhausting the reliable-edge reserve"
+        );
+        assert!(enqueue_fast_input(&tx, reliable_release));
+        assert!(enqueue_fast_input(&tx, neutral_without_flag));
+        let mut drained2 = Vec::new();
+        while let Some(p) = rx.try_recv() {
+            drained2.push(p);
+        }
+        assert_eq!(drained2.len(), accepted_pm + 2);
+        assert_eq!(drained2[drained2.len() - 2], reliable_release);
+        assert_eq!(drained2[drained2.len() - 1], neutral_without_flag);
     }
 
     #[test]
@@ -677,7 +765,7 @@ mod tests {
         );
 
         let mut received = Vec::new();
-        while let Some((hdr, _)) = rx.try_recv() {
+        while let Some((hdr, _, _)) = rx.try_recv() {
             received.push(hdr.seq);
         }
         assert_eq!(
@@ -731,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_input_o1_last_pointer_delta_idx_tracks_modes_and_pop_invalidation() {
+    fn fast_input_pointer_delta_coalescing_preserves_order_around_clicks_and_scrolls() {
         // Capacity 36 -> coalescable_limit = 36 - 32 = 4 slots before reliable reserve.
         let (tx, mut rx) = fast_input_channel(36);
         let mk_pd = |dx: f32, dy: f32, raw: bool| FastInputPacket {
@@ -758,54 +846,71 @@ mod tests {
             f3: -1.0,
             f4: 0.0,
         };
+        let gamepad = |lx: f32| FastInputPacket {
+            op: FastInputOp::GamepadState as u8,
+            flags: 0,
+            aux: 0,
+            f0: lx,
+            f1: 0.0,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
 
-        // Fill all 4 coalescable slots: [desktop_pd(1), scroll, raw_pd(2), scroll]
+        // 1. Fill all 4 coalescable slots: [desk_pd(1,2), scroll, gamepad(0.75), raw_pd(10,20)].
+        //    (Consecutive GamepadState drags eagerly coalesce in-place into slot 2!)
         assert!(tx.enqueue(mk_pd(1.0, 2.0, false)));
         assert!(tx.enqueue(scroll));
+        assert!(tx.enqueue(gamepad(0.25)));
+        assert!(tx.enqueue(gamepad(0.75)));
         assert!(tx.enqueue(mk_pd(10.0, 20.0, true)));
-        assert!(tx.enqueue(scroll));
 
-        // Now queue.len() == coalescable_limit (4):
-        // Desktop PD must O(1)-coalesce into slot 0; Raw PD must O(1)-coalesce into slot 2!
-        assert!(tx.enqueue(mk_pd(3.0, 4.0, false)));
+        // Queue is now at coalescable_limit (4), with raw_pd at the tail:
+        // - Incoming same-mode raw_pd coalesces into queue.back_mut() in O(1)!
         assert!(tx.enqueue(mk_pd(5.0, 6.0, true)));
+        // - Incoming desktop_pd MUST NOT cross scroll/gamepad/raw_pd to coalesce into slot 0;
+        //   instead it lands in overflow_pointer_delta and accumulates subsequent deltas!
+        assert!(tx.enqueue(mk_pd(7.0, 8.0, false)));
+        assert!(tx.enqueue(mk_pd(2.0, 1.0, false)));
 
-        // Pop slot 0 (desktop PD) -> desktop PD index invalidated!
         let p0 = rx.try_recv().unwrap();
         assert_eq!(p0.op, FastInputOp::PointerDelta as u8);
         assert_eq!(p0.flags & POINTER_DELTA_FLAG_RAW_RELATIVE, 0);
-        assert!((p0.f0 - 4.0).abs() < 1e-5 && (p0.f1 - 6.0).abs() < 1e-5);
+        assert!((p0.f0 - 1.0).abs() < 1e-5 && (p0.f1 - 2.0).abs() < 1e-5);
 
-        // Refill slot 4 with scroll so queue is back at limit 4 with NO desktop PD inside.
-        assert!(tx.enqueue(scroll));
-        // Incoming desktop PD has no queued desktop PD -> lands in overflow_pointer_delta!
-        assert!(tx.enqueue(mk_pd(7.0, 8.0, false)));
-        // Follow-up desktop PD coalesces into overflow_pointer_delta!
-        assert!(tx.enqueue(mk_pd(2.0, 1.0, false)));
+        let p1 = rx.try_recv().unwrap();
+        assert_eq!(p1.op, FastInputOp::Scroll as u8);
 
-        let mut remaining = Vec::new();
-        while let Some(p) = rx.try_recv() {
-            remaining.push(p);
-        }
-        // Raw PD (slot 2 originally) accumulated 10+5=15, 20+6=26; overflow desktop PD accumulated 7+2=9, 8+1=9.
-        let raw_pds: Vec<_> = remaining
-            .iter()
-            .filter(|p| {
-                p.op == FastInputOp::PointerDelta as u8
-                    && (p.flags & POINTER_DELTA_FLAG_RAW_RELATIVE) != 0
-            })
-            .collect();
-        let desk_pds: Vec<_> = remaining
-            .iter()
-            .filter(|p| {
-                p.op == FastInputOp::PointerDelta as u8
-                    && (p.flags & POINTER_DELTA_FLAG_RAW_RELATIVE) == 0
-            })
-            .collect();
-        assert_eq!(raw_pds.len(), 1);
-        assert!((raw_pds[0].f0 - 15.0).abs() < 1e-5 && (raw_pds[0].f1 - 26.0).abs() < 1e-5);
-        assert_eq!(desk_pds.len(), 1);
-        assert!((desk_pds[0].f0 - 9.0).abs() < 1e-5 && (desk_pds[0].f1 - 9.0).abs() < 1e-5);
+        let p2 = rx.try_recv().unwrap();
+        assert_eq!(p2.op, FastInputOp::GamepadState as u8);
+        assert!((p2.f0 - 0.75).abs() < 1e-5);
+
+        let p3 = rx.try_recv().unwrap();
+        assert_eq!(p3.op, FastInputOp::PointerDelta as u8);
+        assert_ne!(p3.flags & POINTER_DELTA_FLAG_RAW_RELATIVE, 0);
+        assert!((p3.f0 - 15.0).abs() < 1e-5 && (p3.f1 - 26.0).abs() < 1e-5);
+
+        let p4 = rx.try_recv().unwrap();
+        assert_eq!(p4.op, FastInputOp::PointerDelta as u8);
+        assert_eq!(p4.flags & POINTER_DELTA_FLAG_RAW_RELATIVE, 0);
+        assert!((p4.f0 - 9.0).abs() < 1e-5 && (p4.f1 - 9.0).abs() < 1e-5);
+        assert!(rx.try_recv().is_none());
+
+        // 2. Cumulative pointer delta resets cleanly across POINTER_DELTA_CUM_RESET_LIMIT so
+        //    f32 ULP precision never degrades over multi-hour sessions.
+        let mut big = mk_pd(32_700.0, 0.0, false);
+        assert!(tx.enqueue(big));
+        let first_big = rx.try_recv().unwrap();
+        assert_ne!(first_big.flags & POINTER_DELTA_FLAG_CUMULATIVE, 0);
+        big.f0 = 100.0;
+        assert!(tx.enqueue(big));
+        let reset_pkt = rx.try_recv().unwrap();
+        assert_eq!(
+            reset_pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE,
+            0,
+            "crossing POINTER_DELTA_CUM_RESET_LIMIT ({}) must emit a clean reliable 0x05 boundary reset",
+            super::POINTER_DELTA_CUM_RESET_LIMIT
+        );
     }
 
     #[test]

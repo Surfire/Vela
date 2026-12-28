@@ -18,6 +18,44 @@ private struct VelaViewerCanvasRepresentable: NSViewRepresentable {
     func updateNSView(_ nsView: VelaViewerCanvasNSView, context: Context) {}
 }
 
+// MARK: - Viewer File Transfer Models
+
+struct ViewerIncomingFileOffer: Identifiable, Equatable, Sendable {
+    let id: UInt64
+    let filename: String
+    let sizeBytes: UInt64
+    let sha256Hex: String
+}
+
+enum ViewerFileTransferDirection: Equatable, Sendable {
+    case sending
+    case receiving
+}
+
+struct ViewerActiveFileTransfer: Equatable, Sendable {
+    let transferId: UInt64
+    let direction: ViewerFileTransferDirection
+    let filename: String
+    var bytesDone: UInt64
+    var totalBytes: UInt64
+}
+
+struct ViewerFileTransferBanner: Equatable, Sendable {
+    let message: String
+    let isError: Bool
+    let savedURL: URL?
+    var awaitingReceipt = false
+}
+
+private struct SlotFileTransferState {
+    var deliveries = FileDeliveryTracker()
+    var pendingIncoming: [ViewerIncomingFileOffer] = []
+    var acceptedIncoming: [UInt64: ViewerIncomingFileOffer] = [:]
+    var pendingOutgoing: [UInt64: (url: URL, filename: String, sizeBytes: UInt64)] = [:]
+    var activeTransfer: ViewerActiveFileTransfer?
+    var banner: ViewerFileTransferBanner?
+}
+
 // MARK: - Viewer View Model
 
 @MainActor
@@ -55,6 +93,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @Published var remoteScreenLocked: Bool = false
     @Published var remoteScreenSharingAvailable: Bool = false
     @Published var remoteLockSuggestedUsername: String = ""
+    @Published var remoteDesktopState: VelaDesktopStateKind = .interactive
+    @Published var remoteCanCaptureSecureDesktop: Bool = false
+    @Published var remoteCanSendSas: Bool = false
+    @Published var remoteDesktopName: String = ""
+    @Published var unlockForm = VelaViewerUnlockFormState()
     @Published var activeColorPrimaries: String?
     @Published var activeColorTransfer: String?
 
@@ -78,6 +121,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @Published var gamepadSummary = MacGamepadSummaryState()
     @Published var activeGamepadDriverReady: Bool = true
     @Published var activeGamepadWarningMessage: String?
+
+    // Bidirectional file transfer state (active slot projection)
+    @Published var pendingIncomingFileOffer: ViewerIncomingFileOffer?
+    @Published var activeFileTransfer: ViewerActiveFileTransfer?
+    @Published var fileTransferBanner: ViewerFileTransferBanner?
+    @Published var isDragHoveringFiles: Bool = false
 
     let canvasView = VelaViewerCanvasNSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760))
     let hostsStore: VelaSavedHostsStore
@@ -107,12 +156,25 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private var slotScreenLockInfo: [String: (locked: Bool, screenSharingAvailable: Bool, suggestedUsername: String)] = [:]
     private var slotColorMetadata: [String: (primaries: String?, transfer: String?)] = [:]
     private var slotGamepadStatus: [String: (driverReady: Bool, warningMessage: String?)] = [:]
+    private var slotFileTransfers: [String: SlotFileTransferState] = [:]
+    private var nextFileTransferId: UInt64 = 1 << 40
+    private static let maxFileTransferBytes: UInt64 = 512 * 1024 * 1024
+    private static let maxPendingFileOffers: Int = 16
+    private let fileTransferQueue = DispatchQueue(label: "com.vela.viewer.filetransfer", qos: .utility)
+    private lazy var downloadsDirectoryURL: URL = {
+        let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+                .appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
     private var announcedGamepadSlotsByHost: [String: Set<UInt8>] = [:]
     private var lastLoggedViewerVideoKeyBySlot: [String: String] = [:]
     private var lastLoggedViewerStatsAtBySlot: [String: TimeInterval] = [:]
     private var autoReconnectAttemptBySlot: [String: Int] = [:]
     private var autoReconnectTasksBySlot: [String: DispatchWorkItem] = [:]
-    private static let autoReconnectDelaysSec: [Double] = [0.35, 0.70, 1.20, 2.00]
+    private static let autoReconnectDelaysSec: [Double] = VelaViewerSessionPool.autoReconnectDelaysSec
+    private var nextUnlockRequestId: UInt32 = 1
     private var gamepadRetryAttemptBySlot: [String: Int] = [:]
     private var gamepadRetryTasksBySlot: [String: DispatchWorkItem] = [:]
     private var gamepadBridge: MacGamepadSessionBridge?
@@ -142,25 +204,30 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         connectedSlots.count < VelaViewerSessionPool.maxConcurrentHosts
     }
 
+    var unlockBarState: VelaViewerUnlockBarState {
+        VelaViewerUnlockBarState.resolve(
+            hostOs: activeHostOs,
+            desktopState: remoteDesktopState,
+            legacyScreenLocked: remoteScreenLocked,
+            screenSharingAvailable: remoteScreenSharingAvailable,
+            canCaptureSecureDesktop: remoteCanCaptureSecureDesktop,
+            canSendSas: remoteCanSendSas,
+            suggestedUsername: remoteLockSuggestedUsername,
+            desktopName: remoteDesktopName
+        )
+    }
+
     /// True ONLY when connected to a locked Windows Host whose Winlogon LockGdiPump/unlock path
-    /// is available; locked macOS Hosts stop ScreenCaptureKit and cannot unlock via unprivileged CGEvents.
+    /// is available; kept for compatibility alongside `unlockBarState`.
     var canTypePasswordToUnlockRemote: Bool {
-        remoteScreenLocked
-            && activeHostOs.lowercased() == "windows"
-            && remoteScreenSharingAvailable
+        unlockBarState.mode == .unlockForm
     }
 
     var remoteScreenLockBannerText: String {
-        if canTypePasswordToUnlockRemote {
-            return "远程 Windows 已锁屏 · 可直接键入密码解锁"
+        if let hint = unlockBarState.actionHintText, !hint.isEmpty {
+            return "\(unlockBarState.titleText) · \(hint)"
         }
-        if activeHostOs.lowercased() == "macos" {
-            if remoteScreenSharingAvailable {
-                return "远程 Mac 已锁屏 · 画面已暂停，请使用「屏幕共享」或在本机解锁"
-            }
-            return "远程 Mac 已锁屏 · 画面已暂停，请先在 Mac 本机解锁"
-        }
-        return "远程电脑已锁屏 · 当前无法远程解锁，请先在远程主机本机解锁"
+        return unlockBarState.titleText
     }
 
     private var activeBridge: VelaClientBridge? {
@@ -264,11 +331,21 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         videoPipeline.onPresentSdrPixelBuffer = { [weak self] pixelBuffer in
             self?.canvasView.presentSdrPixelBuffer(pixelBuffer)
         }
+        videoPipeline.onPresentSdrPixelBufferAndClearStill = { [weak self] pixelBuffer in
+            self?.canvasView.presentSdrPixelBuffer(pixelBuffer, clearingStillOverlay: true)
+        }
         videoPipeline.onHdrModeChanged = { [weak self] enabled in
             self?.canvasView.setHdrMode(enabled)
         }
         videoPipeline.onStillImageReady = { [weak self] cgImage in
-            self?.canvasView.setStillOverlayImage(cgImage)
+            guard let self else { return }
+            if let cgImage,
+               cgImage.width > 0,
+               cgImage.height > 0,
+               (self.canvasView.remoteVideoSize == .zero || self.remoteScreenLocked) {
+                self.canvasView.remoteVideoSize = CGSize(width: cgImage.width, height: cgImage.height)
+            }
+            self.canvasView.setStillOverlayImage(cgImage)
         }
     }
 
@@ -312,6 +389,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         canvasView.onCycleHostTabShortcut = { [weak self] forward in
             self?.cycleSlot(forward: forward) ?? false
         }
+        canvasView.onFileUrlsDropped = { [weak self] urls in
+            self?.sendLocalFiles(urls)
+        }
+        canvasView.onDragHoverChanged = { [weak self] hovering in
+            self?.isDragHoveringFiles = hovering
+        }
     }
 
     // MARK: - Saved & Discovered Host Actions
@@ -321,15 +404,19 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     func connectToSavedHost(_ host: VelaSavedHost) {
-        hostNameInput = host.name
-        hostAddress = host.candidatesCSV ?? ""
-        pinnedFingerprint = host.fingerprint
-        p2pEndpointId = host.p2pEndpointId
-        pairingToken = host.pairingToken
-        displayMode = host.displayMode
-        preferredRefreshHz = host.preferredRefreshHz
-        audioEnabled = host.audioEnabled
-        startSlotConnection(for: host)
+        let dialHost = VelaViewerSessionPool.ephemeralDialHost(
+            for: host,
+            mergingDiscovered: discoveredHosts
+        )
+        hostNameInput = dialHost.name
+        hostAddress = dialHost.candidatesCSV ?? ""
+        pinnedFingerprint = dialHost.fingerprint
+        p2pEndpointId = dialHost.p2pEndpointId
+        pairingToken = dialHost.pairingToken
+        displayMode = dialHost.displayMode
+        preferredRefreshHz = dialHost.preferredRefreshHz
+        audioEnabled = dialHost.audioEnabled
+        startSlotConnection(for: dialHost)
     }
 
     func connectToDiscoveredHost(_ host: VelaDiscoveredHost) {
@@ -432,6 +519,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             hostOs: existing?.hostOs ?? "unknown",
             lanIp: info.lanIp,
             tailscaleIp: info.tailscaleIp,
+            globalIpv6s: info.ipv6.map { [$0] } ?? (existing?.globalIpv6s ?? []),
             port: info.port,
             fingerprint: info.fingerprint,
             p2pEndpointId: info.p2pEndpointId ?? "",
@@ -469,14 +557,18 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     private func startSlotConnection(for host: VelaSavedHost) {
-        let candidatesCSV = host.candidatesCSV
-        let trimmedP2P = host.p2pEndpointId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dialHost = VelaViewerSessionPool.ephemeralDialHost(
+            for: host,
+            mergingDiscovered: discoveredHosts
+        )
+        let candidatesCSV = dialHost.candidatesCSV
+        let trimmedP2P = dialHost.p2pEndpointId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard candidatesCSV != nil || !trimmedP2P.isEmpty else {
             statusText = "请输入目标电脑 IP:端口 或粘贴配对码"
             return
         }
 
-        let openRes = inputLifecycleCoordinator.openSlot(for: host) { [weak self] outgoingId, release in
+        let openRes = inputLifecycleCoordinator.openSlot(for: dialHost) { [weak self] outgoingId, release in
             self?.sendReleasedInput(release, toSlotId: outgoingId)
         }
         if openRes.atCapacity {
@@ -494,7 +586,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         executeSlotCommands(openRes.commands)
         resetSharedDecoderAndCanvas(removingDisplayedImage: true)
 
-        launchBridgeDial(slotId: openRes.slotId, epoch: openRes.connectionEpoch, host: host)
+        launchBridgeDial(slotId: openRes.slotId, epoch: openRes.connectionEpoch, host: dialHost)
     }
 
     /// Immediately cancels an in-flight connecting tab: cancels the underlying bridge, bumps the
@@ -503,6 +595,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
         slotScreenLockInfo.removeValue(forKey: slotId)
         slotColorMetadata.removeValue(forKey: slotId)
+        slotFileTransfers.removeValue(forKey: slotId)
         lastLoggedViewerVideoKeyBySlot.removeValue(forKey: slotId)
         if let bridge = bridges.removeValue(forKey: slotId) {
             bridge.cancel()
@@ -537,11 +630,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         autoReconnectAttemptBySlot.removeAll()
     }
 
-    private func scheduleAutoReconnectAttempt(slotId: String, attempt: Int) {
+    private func scheduleAutoReconnectAttempt(slotId: String, attempt: Int, firstDelay: TimeInterval? = nil) {
         guard attempt >= 1, attempt <= Self.autoReconnectDelaysSec.count else { return }
         autoReconnectTasksBySlot.removeValue(forKey: slotId)?.cancel()
         autoReconnectAttemptBySlot[slotId] = attempt
-        let delay = Self.autoReconnectDelaysSec[attempt - 1]
+        let delay = firstDelay ?? Self.autoReconnectDelaysSec[attempt - 1]
         let total = Self.autoReconnectDelaysSec.count
         let status = attempt == 1
             ? "正在切换远程桌面会话…"
@@ -566,7 +659,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 "viewer",
                 "Auto-reconnect dial host=\(dialRes.slot.hostName) attempt=\(attempt)/\(total) epoch=\(dialRes.connectionEpoch)"
             )
-            self.launchBridgeDial(slotId: dialRes.slotId, epoch: dialRes.connectionEpoch, host: dialRes.slot.savedHost)
+            let dialHost = VelaViewerSessionPool.ephemeralDialHost(
+                for: dialRes.slot.savedHost,
+                mergingDiscovered: self.discoveredHosts
+            )
+            self.launchBridgeDial(slotId: dialRes.slotId, epoch: dialRes.connectionEpoch, host: dialHost)
         }
         autoReconnectTasksBySlot[slotId] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -581,7 +678,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         guard let retryRes = sessionPool.retrySlot(slotId) else { return }
         executeSlotCommands(retryRes.commands)
         resetSharedDecoderAndCanvas(removingDisplayedImage: true)
-        launchBridgeDial(slotId: retryRes.slotId, epoch: retryRes.connectionEpoch, host: retryRes.slot.savedHost)
+        let dialHost = VelaViewerSessionPool.ephemeralDialHost(
+            for: retryRes.slot.savedHost,
+            mergingDiscovered: discoveredHosts
+        )
+        launchBridgeDial(slotId: retryRes.slotId, epoch: retryRes.connectionEpoch, host: dialHost)
         restoreCanvasFocusIfNeeded()
     }
 
@@ -599,6 +700,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             slot.lastRequestedTarget = initialTarget
             slot.lastAppliedRefreshHz = targetHz
             slot.didAutoCorrectDpiForSession = false
+            slot.remoteSuggestedUsername = ""
         }
 
         // Route hot-path media frames strictly through both connection epoch and mutable `SlotRouteHandle`
@@ -620,7 +722,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 case let .cursorUpdate(data):
                     guard self.sessionPool.isEpochActiveAndConnected(epoch) else { return }
                     self.handleCursorUpdateBackground(data, route: route, epoch: epoch)
-                case .connected, .disconnected, .controlJSON, .binaryAsset:
+                case .connected, .disconnected, .controlJSON, .binaryAsset, .fileReceived:
                     let senderBridge = bridgeBox.bridge
                     DispatchQueue.main.async { [weak self] in
                         guard let self, let senderBridge else { return }
@@ -653,6 +755,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             "Dial start host=\(host.name) epoch=\(epoch) target=\(initialTarget.width)x\(initialTarget.height)@\(targetHz)Hz hasDirect=\(candidatesCSV != nil) hasP2P=\(!trimmedP2P.isEmpty)"
         )
 
+        let downloadDirPath = downloadsDirectoryURL.path
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             guard route.isValid, !bridge.isCancelled, self.sessionPool.slotId(forEpoch: epoch) != nil else {
@@ -669,6 +772,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                     bridge.cancel()
                     return
                 }
+                _ = bridge.setFileDownloadDir(downloadDirPath)
                 if let hello = ProtocolCodec.hello(
                     clientName: localHostName,
                     width: initialTarget.width,
@@ -694,40 +798,6 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                     colorTransfer: advertisedColorTransfer
                 ) {
                     _ = bridge.sendControlJSON(caps)
-                }
-            } else {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    let currentSlotId = route.slotId
-                    guard route.isValid, self.bridges[currentSlotId] === bridge else { return }
-                    route.invalidate()
-                    self.slotRoutes.removeValue(forKey: currentSlotId)
-                    self.bridges.removeValue(forKey: currentSlotId)?.cancel()
-                    if let attempt = self.autoReconnectAttemptBySlot[currentSlotId],
-                       attempt < Self.autoReconnectDelaysSec.count
-                    {
-                        VelaDiagnosticLog.log(
-                            "viewer",
-                            level: "INFO",
-                            "Auto-reconnect attempt \(attempt)/\(Self.autoReconnectDelaysSec.count) dial failed host=\(host.name) epoch=\(epoch); scheduling retry"
-                        )
-                        self.scheduleAutoReconnectAttempt(slotId: currentSlotId, attempt: attempt + 1)
-                        return
-                    }
-                    self.cancelAutoReconnect(forSlotId: currentSlotId)
-                    let msg = "连接「\(host.name)」失败：请确认网络可达、端口放行及首次配对码"
-                    VelaDiagnosticLog.log("viewer", level: "WARN", "Dial failed host=\(host.name) epoch=\(epoch)")
-                    guard let failed = self.sessionPool.markSlotFailed(forEpoch: epoch, message: msg) else { return }
-                    if failed.wasActive {
-                        self.resetSharedDecoderAndCanvas(removingDisplayedImage: true)
-                        self.syncPublishedFromPool()
-                        self.restoreCanvasFocusIfNeeded()
-                    } else {
-                        self.connectedSlots = self.sessionPool.orderedSlots
-                    }
-                    if !self.sessionPool.hasAnyConnectedSlot {
-                        self.stopSessionSidecars()
-                    }
                 }
             }
         }
@@ -816,6 +886,46 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         activeGamepadWarningMessage = nil
     }
 
+    /// Submits `UnlockSessionRequest (64)` over mTLS 1.3 QUIC Stream 0 for both Windows and macOS hosts.
+    /// Never logs the form password.
+    func submitRemoteUnlock() {
+        guard let slot = sessionPool.activeSlot, unlockForm.canSubmit(to: slot),
+              let bridge = bridges[slot.id] else { return }
+        let password = unlockForm.password
+        guard !password.isEmpty else {
+            unlockForm.setStatus("请输入解锁密码", isError: true)
+            return
+        }
+        let username = unlockForm.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reqId = nextUnlockRequestId
+        nextUnlockRequestId &+= 1
+        guard let payload = ProtocolCodec.unlockSessionRequestJSON(
+            requestId: reqId,
+            username: username.isEmpty ? remoteLockSuggestedUsername : username,
+            secret: password,
+            autoSubmit: true
+        ) else { return }
+        guard bridge.sendControlJSON(payload) else {
+            unlockForm.setStatus("连接已断开，解锁请求未发送", isError: true)
+            return
+        }
+        sessionPool.updateSlot(slot.id) { $0.recordUnlockSubmission(requestId: reqId) }
+        unlockForm.recordQueuedSubmission(reqId)
+    }
+
+    /// Sends Windows Secure Attention Sequence (`Ctrl + Alt + ForwardDelete (117)`) to trigger `SendSAS`.
+    func sendRemoteCtrlAltDel() {
+        guard let bridge = activeBridge else { return }
+        let mods: UInt32 = 0x02 | 0x04 // CONTROL | OPTION
+        if let down = ProtocolCodec.keyInput(macKeycode: 117, modifiers: mods, down: true) {
+            _ = bridge.sendControlJSON(down)
+        }
+        if let up = ProtocolCodec.keyInput(macKeycode: 117, modifiers: mods, down: false) {
+            _ = bridge.sendControlJSON(up)
+        }
+        unlockForm.setStatus("已发送 Ctrl+Alt+Del")
+    }
+
     private func sendReleasedInput(_ release: VelaViewerReleasedInput, toSlotId slotId: String) {
         guard let bridge = bridges[slotId] else { return }
         switch release.kind {
@@ -867,6 +977,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
         slotScreenLockInfo.removeValue(forKey: slotId)
         slotColorMetadata.removeValue(forKey: slotId)
+        slotFileTransfers.removeValue(forKey: slotId)
         lastLoggedViewerVideoKeyBySlot.removeValue(forKey: slotId)
         slotGamepadStatus.removeValue(forKey: slotId)
         if let bridge = bridges.removeValue(forKey: slotId) {
@@ -908,6 +1019,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotScreenLockInfo.removeAll()
         slotColorMetadata.removeAll()
         slotGamepadStatus.removeAll()
+        slotFileTransfers.removeAll()
+        isDragHoveringFiles = false
         lastLoggedViewerVideoKeyBySlot.removeAll()
         let allIds = sessionPool.clearAll()
         for id in allIds {
@@ -992,8 +1105,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         cursorCache.reset()
         lastCursorShapeLock.withLock { $0 = (0, true) }
         canvasView.isRemoteConnected = false
-        canvasView.remoteVideoSize = .zero
-        canvasView.setStillOverlayImage(nil)
+        if removingDisplayedImage {
+            canvasView.remoteVideoSize = .zero
+            canvasView.setStillOverlayImage(nil)
+        }
     }
 
     private func executeSlotCommands(_ commands: [VelaViewerSlotCommand]) {
@@ -1048,9 +1163,19 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             remoteBitrateKbps = active.remoteBitrateKbps
             focusNoticeText = active.focusNoticeText
             remoteScreenLocked = active.remoteScreenLocked
+            remoteDesktopState = active.remoteDesktopState
+            remoteCanCaptureSecureDesktop = active.remoteCanCaptureSecureDesktop
+            remoteCanSendSas = active.remoteCanSendSas
+            remoteDesktopName = active.remoteDesktopName
             let lockInfo = slotScreenLockInfo[active.id]
-            remoteScreenSharingAvailable = lockInfo?.screenSharingAvailable ?? false
-            remoteLockSuggestedUsername = lockInfo?.suggestedUsername ?? ""
+            remoteScreenSharingAvailable = lockInfo?.screenSharingAvailable ?? active.remoteCanCaptureSecureDesktop
+            let connectionHint = lockInfo?.suggestedUsername ?? ""
+            let lastSuggestedUser = active.remoteSuggestedUsername.isEmpty ? connectionHint : active.remoteSuggestedUsername
+            let suggestedUser = active.isConnected ? lastSuggestedUser : ""
+            remoteLockSuggestedUsername = suggestedUser
+            var scopedForm = unlockForm
+            scopedForm.synchronize(activeSlot: active, suggestedUsername: suggestedUser)
+            if scopedForm != unlockForm { unlockForm = scopedForm }
             let colorInfo = slotColorMetadata[active.id]
             activeColorPrimaries = colorInfo?.primaries
             activeColorTransfer = colorInfo?.transfer
@@ -1061,6 +1186,13 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             let gpStatus = slotGamepadStatus[active.id]
             activeGamepadDriverReady = gpStatus?.driverReady ?? true
             activeGamepadWarningMessage = gpStatus?.warningMessage
+            let fileState = slotFileTransfers[active.id]
+            pendingIncomingFileOffer = fileState?.pendingIncoming.first
+            activeFileTransfer = fileState?.activeTransfer
+            fileTransferBanner = fileState?.banner
+            if !active.isConnected {
+                isDragHoveringFiles = false
+            }
         } else {
             activeHostId = nil
             activeHostName = ""
@@ -1076,6 +1208,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             remoteScreenLocked = false
             remoteScreenSharingAvailable = false
             remoteLockSuggestedUsername = ""
+            remoteDesktopState = .interactive
+            remoteCanCaptureSecureDesktop = false
+            remoteCanSendSas = false
+            remoteDesktopName = ""
+            unlockForm = VelaViewerUnlockFormState()
             activeColorPrimaries = nil
             activeColorTransfer = nil
             activeHostDisplays = []
@@ -1084,6 +1221,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             activeSlotSupportsDisplayTarget = false
             activeGamepadDriverReady = true
             activeGamepadWarningMessage = nil
+            pendingIncomingFileOffer = nil
+            activeFileTransfer = nil
+            fileTransferBanner = nil
+            isDragHoveringFiles = false
         }
         syncActiveGamepadBridgeTarget()
         syncDisplaySleepAssertion()
@@ -1311,6 +1452,21 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
         let resolvedOs = hostOsOverride ?? host?.hostOs ?? activeHostOs
         let resolvedMode = modeOverride ?? host?.displayMode ?? displayMode
+        let preferLowBandwidth: Bool = {
+            if let slotId = host?.id ?? activeHostId, let slot = sessionPool.slot(for: slotId) {
+                return slot.isLikelyWanRoute
+            }
+            if let host {
+                let addr = !host.lanIp.isEmpty
+                    ? host.lanIp
+                    : (host.globalIpv6s.first ?? host.tailscaleIp)
+                if !addr.isEmpty {
+                    return Self.isWanRemoteAddress(addr)
+                }
+                return !host.p2pEndpointId.isEmpty
+            }
+            return false
+        }()
         return VelaViewerDisplayPlanner.plan(
             mode: resolvedMode,
             logicalSize: logicalSize,
@@ -1318,26 +1474,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             isFullScreen: isFullScreen,
             hostOs: resolvedOs,
             screenLogicalSize: screen?.frame.size,
-            preferLowBandwidth: false
+            preferLowBandwidth: preferLowBandwidth
         )
     }
 
     private static func isWanRemoteAddress(_ remote: String) -> Bool {
-        let trimmed = remote.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if trimmed.isEmpty { return false }
-        if trimmed.contains("p2p") { return true }
-        let ip = trimmed.split(separator: ":", maxSplits: 1).first.map(String.init) ?? trimmed
-        if ip.hasPrefix("127.") || ip.hasPrefix("192.168.") || ip.hasPrefix("10.") {
-            return false
-        }
-        if ip.hasPrefix("172.") {
-            let parts = ip.split(separator: ".")
-            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
-                return false
-            }
-        }
-        // Tailscale CGNAT (100.64.0.0/10) or public WAN IP -> treat as WAN route.
-        return true
+        VelaSavedHost.isWanRemoteAddress(remote)
     }
 
     // MARK: - Event Handling
@@ -1405,14 +1547,22 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             slotScreenLockInfo.removeValue(forKey: rawSlotId)
             slotColorMetadata.removeValue(forKey: rawSlotId)
             slotGamepadStatus.removeValue(forKey: rawSlotId)
+            if let files = slotFileTransfers.removeValue(forKey: rawSlotId) {
+                if files.banner?.isError == true {
+                    slotFileTransfers[rawSlotId] = SlotFileTransferState(banner: files.banner)
+                } else if files.deliveries.count > 0 || !files.pendingOutgoing.isEmpty || !files.acceptedIncoming.isEmpty {
+                    slotFileTransfers[rawSlotId] = SlotFileTransferState(banner: ViewerFileTransferBanner(
+                        message: "连接中断，文件保存未确认", isError: true, savedURL: nil
+                    ))
+                }
+                syncFileTransferPublishedIfActive(slotId: rawSlotId)
+            }
             announcedGamepadSlotsByHost.removeValue(forKey: rawSlotId)
             cancelGamepadDriverRetry(forSlotId: rawSlotId)
             lastLoggedViewerVideoKeyBySlot.removeValue(forKey: rawSlotId)
             lastLoggedViewerStatsAtBySlot.removeValue(forKey: rawSlotId)
-            if VelaViewerSessionPool.shouldAutoReconnectOnDisconnect(
-                reason: reason,
-                wasConnected: liveSlot.isConnected
-            ), let reconnect = sessionPool.beginAutoReconnect(
+            if let firstDelay = liveSlot.reconnectFirstDelay(afterDisconnect: reason),
+               let reconnect = sessionPool.beginAutoReconnect(
                 forEpoch: epoch,
                 statusMessage: "正在切换远程桌面会话…"
             ) {
@@ -1427,12 +1577,13 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 }
                 VelaDiagnosticLog.log(
                     "viewer",
-                    "Session handoff detected host=\(reconnect.hostName) epoch=\(epoch); starting silent auto-reconnect"
+                    "Starting silent auto-reconnect host=\(reconnect.hostName) epoch=\(epoch) firstDelayMs=\(Int(firstDelay * 1_000))"
                 )
-                scheduleAutoReconnectAttempt(slotId: reconnect.slotId, attempt: 1)
+                scheduleAutoReconnectAttempt(slotId: reconnect.slotId, attempt: 1, firstDelay: firstDelay)
                 return
             }
             if let attempt = autoReconnectAttemptBySlot[rawSlotId],
+               !VelaViewerSessionPool.isTerminalDisconnect(reason),
                attempt < Self.autoReconnectDelaysSec.count
             {
                 bridges.removeValue(forKey: rawSlotId)?.cancel()
@@ -1468,6 +1619,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         case let .controlJSON(data):
             guard let msg = ProtocolCodec.decodeHostControl(data) else { return }
             handleHostControlMessage(msg, epoch: epoch)
+
+        case let .fileReceived(transferId, path, sizeBytes, sha256Hex):
+            handleFileReceivedEvent(
+                slotId: rawSlotId,
+                transferId: transferId,
+                rawPath: path,
+                sizeBytes: sizeBytes,
+                actualSha256: sha256Hex
+            )
 
         case .videoFrame, .stillFrame, .audioFrame, .cursorUpdate, .binaryAsset:
             break
@@ -1505,6 +1665,20 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             let stillActive = sessionPool.isSlotActive(finalSlotId)
             ensureSessionSidecarsRunning()
 
+            // Negotiate v0.9+ ext_v5 capabilities (DesktopStateV2 / DisplayGeometryV2 / 10ms audio
+            // datagram / binary input / dual-path gamepad / MediaCapabilitiesV2) BEFORE sending
+            // AudioControl so the host starts directly in 10ms audio mode without a redundant restart.
+            if let extCaps = ProtocolCodec.protocolExtensionCapabilitiesJSON(
+                version: ProtocolCodec.protocolExtensionVersionV5,
+                supportsDesktopStateV2: true,
+                supportsDisplayGeometryV2: true
+            ) {
+                _ = bridges[finalSlotId]?.sendControlJSON(extCaps)
+            }
+            if let hzMsg = ProtocolCodec.refreshRateControl(targetHz: outcome.targetRefreshHz) {
+                _ = bridges[finalSlotId]?.sendControlJSON(hzMsg)
+            }
+
             if stillActive {
                 if displayWidth > 0 && displayHeight > 0 {
                     canvasView.remoteVideoSize = CGSize(width: Int(displayWidth), height: Int(displayHeight))
@@ -1523,9 +1697,6 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 executeSlotCommands(rekeyedCmds)
             }
 
-            if let hzMsg = ProtocolCodec.refreshRateControl(targetHz: outcome.targetRefreshHz) {
-                _ = bridges[finalSlotId]?.sendControlJSON(hzMsg)
-            }
             maybeAutoCorrectOversizedDpi(slotId: finalSlotId, width: displayWidth, height: displayHeight, scale: scale)
             if stillActive {
                 syncPublishedFromPool()
@@ -1567,6 +1738,28 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                     _ = bridges[slotId]?.sendControlJSON(muteMsg)
                 }
                 connectedSlots = sessionPool.orderedSlots
+            }
+
+        case let .hostDirectEndpoints(lanIpv4, tailscaleIp, globalIpv6s, port):
+            let slotId = initialSlotId
+            var savedUpdate: VelaSavedHost?
+            sessionPool.updateSlot(slotId) { slot in
+                if slot.savedHost.applyDirectEndpoints(
+                    lanIpv4: lanIpv4,
+                    tailscaleIp: tailscaleIp,
+                    globalIpv6s: globalIpv6s,
+                    port: port
+                ), slot.isConnected {
+                    savedUpdate = slot.savedHost
+                }
+            }
+            if let savedUpdate {
+                _ = hostsStore.upsert(savedUpdate)
+                reloadSavedHosts()
+                VelaDiagnosticLog.log(
+                    "viewer",
+                    "Persisted HostDirectEndpoints host=\(savedUpdate.name) lan=\(savedUpdate.lanIp) ts=\(savedUpdate.tailscaleIp) ipv6=\(savedUpdate.globalIpv6s.joined(separator: ",")) port=\(savedUpdate.port)"
+                )
             }
 
         case let .hostDisplaysUpdate(displays, activeDisplayId, virtualSupported):
@@ -1636,6 +1829,16 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 )
                 _ = bridges[outcome.slotId]?.sendControlJSON(hzMsg)
             }
+            if outcome.didChangeWanRoute {
+                let hostName = sessionPool.slot(for: outcome.slotId)?.hostName ?? outcome.slotId
+                VelaDiagnosticLog.log(
+                    "viewer",
+                    "Route class updated host=\(hostName) wan=\(outcome.isLikelyWanRoute) rtt=\(measuredRtt ?? 0)ms"
+                )
+                if outcome.isActive && displayMode.adaptsToWindowResize {
+                    applyCurrentDisplayTargetToRemote(force: false)
+                }
+            }
             if outcome.isActive {
                 if let measuredRtt { liveRttMs = measuredRtt }
                 remoteBitrateKbps = bitrateKbps
@@ -1697,27 +1900,97 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 screenSharingAvailable: screenSharingAvailable,
                 suggestedUsername: suggestedUsername
             )
-            sessionPool.updateSlot(slotId) { $0.remoteScreenLocked = locked }
+            sessionPool.updateSlot(slotId) { slot in
+                slot.remoteScreenLocked = locked
+                if !suggestedUsername.isEmpty {
+                    slot.remoteSuggestedUsername = suggestedUsername
+                }
+                if !locked {
+                    if slot.remoteDesktopState == .locked || slot.remoteDesktopState == .preLogon || slot.remoteDesktopState == .accessDenied || slot.remoteDesktopState == .transitioning {
+                        slot.remoteDesktopState = .interactive
+                    }
+                    slot.remoteInputFrozen = false
+                } else if slot.remoteDesktopState == .interactive {
+                    slot.remoteDesktopState = (slot.hostOs.lowercased() == "macos" && !screenSharingAvailable)
+                        ? .accessDenied
+                        : .locked
+                }
+            }
             if isActive {
-                remoteScreenLocked = locked
-                remoteScreenSharingAvailable = screenSharingAvailable
-                remoteLockSuggestedUsername = suggestedUsername
-                syncActiveGamepadBridgeTarget()
+                syncPublishedFromPool()
             }
 
-        case let .fileOffer(transferId, filename, _, _):
+        case let .desktopStateV2(v2):
             let slotId = initialSlotId
-            if let reject = ProtocolCodec.fileResponse(
-                transferId: transferId,
-                accepted: false,
-                reason: "desktop_viewer_file_transfer_unsupported"
-            ) {
-                _ = bridges[slotId]?.sendControlJSON(reject)
+            let hostName = sessionPool.slot(for: slotId)?.hostName ?? slotId
+            let isLockedState = (v2.state == .locked || v2.state == .preLogon || v2.state == .accessDenied || v2.state == .transitioning)
+            VelaDiagnosticLog.log(
+                "viewer",
+                "DesktopStateV2 host=\(hostName) state=\(v2.state.rawValue) epoch=\(v2.desktopEpoch) captureSecure=\(v2.canCaptureSecureDesktop) sas=\(v2.canSendSas) frozen=\(v2.inputFrozen)"
+            )
+            slotScreenLockInfo[slotId] = (
+                locked: isLockedState,
+                screenSharingAvailable: v2.canCaptureSecureDesktop,
+                suggestedUsername: v2.suggestedUsername
+            )
+            sessionPool.updateSlot(slotId) { slot in
+                slot.remoteScreenLocked = isLockedState
+                slot.remoteDesktopState = v2.state
+                slot.remoteCanCaptureSecureDesktop = v2.canCaptureSecureDesktop
+                slot.remoteCanSendSas = v2.canSendSas
+                slot.remoteInputFrozen = v2.inputFrozen
+                slot.remoteDesktopName = v2.desktopName
+                if !v2.suggestedUsername.isEmpty {
+                    slot.remoteSuggestedUsername = v2.suggestedUsername
+                }
             }
             if isActive {
-                let safeName = ProtocolCodec.sanitizeFilename(filename)
-                statusText = "桌面端暂不支持接收文件（已自动拒收「\(safeName)」）"
+                syncPublishedFromPool()
+                if v2.state == .interactive {
+                    restoreCanvasFocusIfNeeded()
+                }
             }
+
+        case let .unlockSessionResponse(requestId, accepted, errorCode, message):
+            if !accepted {
+                sessionPool.updateSlot(initialSlotId) { $0.rejectUnlock(requestId: requestId) }
+            }
+            if isActive {
+                unlockForm.receiveResponse(
+                    slotId: initialSlotId, epoch: epoch, requestId: requestId,
+                    accepted: accepted, errorCode: errorCode, message: message
+                )
+            }
+
+        case .displayGeometryV2, .protocolExtensionCapabilities, .mediaCapabilitiesV2:
+            break
+
+        case let .fileOffer(transferId, filename, sizeBytes, sha256Hex):
+            handleIncomingFileOffer(
+                slotId: initialSlotId,
+                transferId: transferId,
+                rawFilename: filename,
+                sizeBytes: sizeBytes,
+                sha256Hex: sha256Hex
+            )
+
+        case let .fileResponse(transferId, accepted, reason):
+            handleFileResponseControl(
+                slotId: initialSlotId,
+                transferId: transferId,
+                accepted: accepted,
+                reason: reason
+            )
+
+        case let .fileProgress(transferId, bytesDone, totalBytes, done, error):
+            handleFileProgressControl(
+                slotId: initialSlotId,
+                transferId: transferId,
+                bytesDone: bytesDone,
+                totalBytes: totalBytes,
+                done: done,
+                error: error
+            )
 
         case let .gamepadStatus(gpSlot, _, driverReady, _, message):
             let slotId = initialSlotId
@@ -1750,8 +2023,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 )
             }
 
-        case .fileResponse, .fileProgress,
-             .activeAppChanged, .windowListResponse, .axInspectResponse,
+        case .activeAppChanged, .windowListResponse, .axInspectResponse,
              .appIconsResponse, .textInputFocus, .windowThumbnailsResponse,
              .displayThumbnailsResponse, .axTreeResponse, .axActionResponse,
              .agentError, .liveSessionEvent, .windowLocationsResponse,
@@ -2051,24 +2323,31 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     private func buildDraftHostFromForm() -> VelaSavedHost {
         let trimmedAddr = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        let firstPart = trimmedAddr.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
-        let secondPart = trimmedAddr.split(separator: ",").dropFirst().first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
-
-        func splitHostPort(_ raw: String) -> (ip: String, port: UInt16) {
-            guard !raw.isEmpty else { return ("", 47890) }
-            let parts = raw.split(separator: ":", maxSplits: 1)
-            let ip = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let port = parts.count > 1 ? (UInt16(parts[1]) ?? 47890) : 47890
-            return (ip, port)
-        }
-
-        let primary = splitHostPort(firstPart)
-        let secondary = splitHostPort(secondPart)
+        let rawParts = trimmedAddr
+            .split(separator: ",")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
 
         var lanIp = ""
         var tsIp = ""
-        for ip in [primary.ip, secondary.ip] where !ip.isEmpty {
-            if ip.hasPrefix("100.") && tsIp.isEmpty {
+        var globalIpv6s: [String] = []
+        var chosenPort: UInt16 = 47890
+        var sawExplicitPort = false
+
+        for part in rawParts {
+            let parsed = VelaSavedHost.splitHostPort(part, defaultPort: chosenPort)
+            if !sawExplicitPort && parsed.hasExplicitPort {
+                chosenPort = parsed.port
+                sawExplicitPort = true
+            }
+            let ip = parsed.host
+            guard !ip.isEmpty else { continue }
+            if VelaPairingInfo.isGlobalUnicastIPv6(ip) {
+                let lowered = ip.lowercased()
+                if !globalIpv6s.contains(lowered) && globalIpv6s.count < 8 {
+                    globalIpv6s.append(lowered)
+                }
+            } else if (ip.hasPrefix("100.") || ip.lowercased().hasPrefix("fd7a:115c:a1e0:")) && tsIp.isEmpty {
                 tsIp = ip
             } else if lanIp.isEmpty {
                 lanIp = ip
@@ -2081,6 +2360,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             let explicit = hostNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
             if !explicit.isEmpty { return explicit }
             if !lanIp.isEmpty { return lanIp }
+            if let firstV6 = globalIpv6s.first { return firstV6 }
             if !tsIp.isEmpty { return tsIp }
             return "远程电脑"
         }()
@@ -2092,7 +2372,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             hostOs: existing?.hostOs ?? "unknown",
             lanIp: lanIp,
             tailscaleIp: tsIp,
-            port: primary.port,
+            globalIpv6s: globalIpv6s.isEmpty ? (existing?.globalIpv6s ?? []) : globalIpv6s,
+            port: chosenPort,
             fingerprint: pinnedFingerprint,
             p2pEndpointId: p2pEndpointId,
             pairingToken: pairingToken,
@@ -2119,20 +2400,24 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
         // Persist verified remote IP:port ONLY after mTLS handshake has succeeded.
         if !remoteAddr.isEmpty && !remoteAddr.contains("p2p") {
-            let trimmed = remoteAddr.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let lastColon = trimmed.lastIndex(of: ":") {
-                let rawIp = String(trimmed[..<lastColon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-                let rawPort = String(trimmed[trimmed.index(after: lastColon)...])
-                if !rawIp.isEmpty {
-                    if rawIp.hasPrefix("100.") {
-                        draft.tailscaleIp = rawIp
-                    } else {
-                        draft.lanIp = rawIp
+            let parsed = VelaSavedHost.splitHostPort(remoteAddr, defaultPort: draft.port)
+            if !parsed.host.isEmpty {
+                if VelaPairingInfo.isGlobalUnicastIPv6(parsed.host) {
+                    let lowered = parsed.host.lowercased()
+                    if !draft.globalIpv6s.contains(lowered) {
+                        draft.globalIpv6s.insert(lowered, at: 0)
+                        if draft.globalIpv6s.count > 8 {
+                            draft.globalIpv6s = Array(draft.globalIpv6s.prefix(8))
+                        }
                     }
+                } else if parsed.host.hasPrefix("100.") || parsed.host.lowercased().hasPrefix("fd7a:115c:a1e0:") {
+                    draft.tailscaleIp = parsed.host
+                } else {
+                    draft.lanIp = parsed.host
                 }
-                if let p = UInt16(rawPort), p > 0 {
-                    draft.port = p
-                }
+            }
+            if parsed.hasExplicitPort {
+                draft.port = parsed.port
             }
         }
         draft.lastConnectedAt = Date().timeIntervalSince1970
@@ -2153,6 +2438,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             if let movedColor = slotColorMetadata.removeValue(forKey: slotId) {
                 slotColorMetadata[recon.finalSlotId] = movedColor
             }
+            if let movedFile = slotFileTransfers.removeValue(forKey: slotId) {
+                slotFileTransfers[recon.finalSlotId] = movedFile
+            }
             if let movedAttempt = autoReconnectAttemptBySlot.removeValue(forKey: slotId) {
                 autoReconnectAttemptBySlot[recon.finalSlotId] = movedAttempt
             }
@@ -2172,11 +2460,429 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             slotRoutes.removeValue(forKey: dupId)?.invalidate()
             slotScreenLockInfo.removeValue(forKey: dupId)
             slotColorMetadata.removeValue(forKey: dupId)
+            slotFileTransfers.removeValue(forKey: dupId)
             bridges.removeValue(forKey: dupId)?.cancel()
             _ = sessionPool.removeSlot(dupId)
         }
         reloadSavedHosts()
         return recon.finalSlotId
+    }
+
+    // MARK: - Bidirectional File Transfer
+
+    static func formatFileSize(_ bytes: UInt64) -> String {
+        if bytes < 1024 {
+            return "\(bytes) B"
+        } else if bytes < 1024 * 1024 {
+            return String(format: "%.1f KB", Double(bytes) / 1024.0)
+        } else if bytes < 1024 * 1024 * 1024 {
+            return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+        } else {
+            return String(format: "%.2f GB", Double(bytes) / (1024.0 * 1024.0 * 1024.0))
+        }
+    }
+
+    private func syncFileTransferPublishedIfActive(slotId: String) {
+        guard sessionPool.isSlotActive(slotId) else { return }
+        let fileState = slotFileTransfers[slotId]
+        pendingIncomingFileOffer = fileState?.pendingIncoming.first
+        activeFileTransfer = fileState?.activeTransfer
+        fileTransferBanner = fileState?.banner
+    }
+
+    private func handleIncomingFileOffer(
+        slotId: String,
+        transferId: UInt64,
+        rawFilename: String,
+        sizeBytes: UInt64,
+        sha256Hex: String
+    ) {
+        let safeName = ProtocolCodec.sanitizeFilename(rawFilename)
+        guard !safeName.isEmpty, safeName != ".", safeName != ".." else {
+            if let reject = ProtocolCodec.fileResponse(transferId: transferId, accepted: false, reason: "invalid filename") {
+                _ = bridges[slotId]?.sendControlJSON(reject)
+            }
+            return
+        }
+        guard sizeBytes > 0 else {
+            if let reject = ProtocolCodec.fileResponse(transferId: transferId, accepted: false, reason: "empty file") {
+                _ = bridges[slotId]?.sendControlJSON(reject)
+            }
+            return
+        }
+        guard sizeBytes <= Self.maxFileTransferBytes else {
+            if let reject = ProtocolCodec.fileResponse(
+                transferId: transferId,
+                accepted: false,
+                reason: "file exceeds 512 MiB limit"
+            ) {
+                _ = bridges[slotId]?.sendControlJSON(reject)
+            }
+            var state = slotFileTransfers[slotId] ?? SlotFileTransferState()
+            state.banner = ViewerFileTransferBanner(
+                message: "已拒收「\(safeName)」：超过 512 MiB 传输上限",
+                isError: true,
+                savedURL: nil
+            )
+            slotFileTransfers[slotId] = state
+            syncFileTransferPublishedIfActive(slotId: slotId)
+            return
+        }
+
+        var state = slotFileTransfers[slotId] ?? SlotFileTransferState()
+        guard state.pendingIncoming.count < Self.maxPendingFileOffers,
+              !state.pendingIncoming.contains(where: { $0.id == transferId }),
+              state.acceptedIncoming[transferId] == nil, state.pendingOutgoing[transferId] == nil,
+              !state.deliveries.contains(transferId) else {
+            if let reject = ProtocolCodec.fileResponse(
+                transferId: transferId,
+                accepted: false,
+                reason: "duplicate or too many pending file offers"
+            ) {
+                _ = bridges[slotId]?.sendControlJSON(reject)
+            }
+            return
+        }
+
+        let offer = ViewerIncomingFileOffer(
+            id: transferId,
+            filename: safeName,
+            sizeBytes: sizeBytes,
+            sha256Hex: sha256Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+        state.pendingIncoming.append(offer)
+        slotFileTransfers[slotId] = state
+        syncFileTransferPublishedIfActive(slotId: slotId)
+    }
+
+    func acceptIncomingFileOffer(_ transferId: UInt64) {
+        guard let slotId = activeHostId,
+              let bridge = bridges[slotId],
+              var state = slotFileTransfers[slotId],
+              let idx = state.pendingIncoming.firstIndex(where: { $0.id == transferId })
+        else { return }
+
+        let offer = state.pendingIncoming.remove(at: idx)
+        guard bridge.authorizeFileTransfer(transferId: offer.id, maxSizeBytes: offer.sizeBytes),
+              let accept = ProtocolCodec.fileResponse(transferId: offer.id, accepted: true, reason: ""),
+              bridge.sendControlJSON(accept) else {
+            if let reject = ProtocolCodec.fileResponse(transferId: offer.id, accepted: false, reason: "could not authorize transfer") {
+                bridge.sendControlJSON(reject)
+            }
+            state.banner = ViewerFileTransferBanner(
+                message: "无法授权接收「\(offer.filename)」，连接可能已断开",
+                isError: true,
+                savedURL: nil
+            )
+            slotFileTransfers[slotId] = state
+            syncFileTransferPublishedIfActive(slotId: slotId)
+            return
+        }
+
+        state.acceptedIncoming[offer.id] = offer
+        state.activeTransfer = ViewerActiveFileTransfer(
+            transferId: offer.id,
+            direction: .receiving,
+            filename: offer.filename,
+            bytesDone: 0,
+            totalBytes: offer.sizeBytes
+        )
+        state.banner = nil
+        slotFileTransfers[slotId] = state
+        syncFileTransferPublishedIfActive(slotId: slotId)
+    }
+
+    func declineIncomingFileOffer(_ transferId: UInt64) {
+        guard let slotId = activeHostId,
+              var state = slotFileTransfers[slotId],
+              let idx = state.pendingIncoming.firstIndex(where: { $0.id == transferId })
+        else { return }
+
+        let offer = state.pendingIncoming.remove(at: idx)
+        slotFileTransfers[slotId] = state
+        syncFileTransferPublishedIfActive(slotId: slotId)
+
+        if let rejectMsg = ProtocolCodec.fileResponse(
+            transferId: offer.id,
+            accepted: false,
+            reason: "user_declined"
+        ) {
+            _ = bridges[slotId]?.sendControlJSON(rejectMsg)
+        }
+    }
+
+    private func handleFileReceivedEvent(
+        slotId: String,
+        transferId: UInt64,
+        rawPath: String,
+        sizeBytes: UInt64,
+        actualSha256: String
+    ) {
+        let sourceURL = URL(fileURLWithPath: rawPath)
+        var state = slotFileTransfers[slotId] ?? SlotFileTransferState()
+        guard let offered = state.acceptedIncoming.removeValue(forKey: transferId) else {
+            try? FileManager.default.removeItem(at: sourceURL)
+            if let errMsg = ProtocolCodec.fileProgress(
+                transferId: transferId,
+                bytesDone: sizeBytes,
+                totalBytes: sizeBytes,
+                done: true,
+                error: "unexpected_file_transfer"
+            ) {
+                _ = bridges[slotId]?.sendControlJSON(errMsg)
+            }
+            return
+        }
+
+        if state.activeTransfer?.transferId == transferId {
+            state.activeTransfer = nil
+        }
+
+        let normalizedActual = actualSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        func failTransfer(_ wireError: String, _ uiMessage: String) {
+            try? FileManager.default.removeItem(at: sourceURL)
+            if let errMsg = ProtocolCodec.fileProgress(
+                transferId: transferId,
+                bytesDone: sizeBytes,
+                totalBytes: offered.sizeBytes,
+                done: true,
+                error: wireError
+            ) {
+                _ = bridges[slotId]?.sendControlJSON(errMsg)
+            }
+            state.banner = ViewerFileTransferBanner(message: uiMessage, isError: true, savedURL: nil)
+            slotFileTransfers[slotId] = state
+            syncFileTransferPublishedIfActive(slotId: slotId)
+        }
+
+        if sizeBytes > Self.maxFileTransferBytes || (offered.sizeBytes > 0 && sizeBytes != offered.sizeBytes) {
+            failTransfer("file size mismatch", "接收「\(offered.filename)」失败：文件大小校验不一致")
+            return
+        }
+
+        if !offered.sha256Hex.isEmpty && (normalizedActual.isEmpty || offered.sha256Hex != normalizedActual) {
+            failTransfer("SHA-256 mismatch", "接收「\(offered.filename)」校验失败（SHA-256 不一致），已自动丢弃")
+            return
+        }
+
+        let finalURL: URL
+        do {
+            finalURL = try VelaP2PBridge.commitReceivedFile(
+                sourceURL, filename: offered.filename, in: downloadsDirectoryURL, sizeBytes: sizeBytes
+            )
+        } catch {
+            failTransfer("commit_failed", "保存「\(offered.filename)」失败：\(error.localizedDescription)")
+            return
+        }
+
+        if let doneMsg = ProtocolCodec.fileProgress(
+            transferId: transferId,
+            bytesDone: sizeBytes,
+            totalBytes: offered.sizeBytes,
+            done: true,
+            error: ""
+        ) {
+            _ = bridges[slotId]?.sendControlJSON(doneMsg)
+        }
+
+        let sizeLabel = Self.formatFileSize(sizeBytes)
+        state.banner = ViewerFileTransferBanner(
+            message: "已保存到下载：\(finalURL.lastPathComponent) (\(sizeLabel))",
+            isError: false,
+            savedURL: finalURL
+        )
+        slotFileTransfers[slotId] = state
+        syncFileTransferPublishedIfActive(slotId: slotId)
+    }
+
+    private func handleFileResponseControl(
+        slotId: String,
+        transferId: UInt64,
+        accepted: Bool,
+        reason: String
+    ) {
+        guard var state = slotFileTransfers[slotId],
+              let pending = state.pendingOutgoing.removeValue(forKey: transferId)
+        else { return }
+
+        if accepted {
+            if bridges[slotId]?.sendFile(transferId: transferId, filePath: pending.url.path) == true {
+                state.deliveries.start(transferId, filename: pending.filename, sizeBytes: pending.sizeBytes)
+                state.activeTransfer = ViewerActiveFileTransfer(
+                    transferId: transferId, direction: .sending, filename: pending.filename,
+                    bytesDone: 0, totalBytes: pending.sizeBytes
+                )
+                state.banner = nil
+            } else {
+                if state.activeTransfer?.transferId == transferId { state.activeTransfer = nil }
+                if let failed = ProtocolCodec.fileProgress(
+                    transferId: transferId, bytesDone: 0, totalBytes: pending.sizeBytes, done: true, error: "source_unavailable"
+                ) {
+                    bridges[slotId]?.sendControlJSON(failed)
+                }
+                state.banner = ViewerFileTransferBanner(
+                    message: "发送「\(pending.filename)」失败：无法打开传输流", isError: true, savedURL: nil
+                )
+            }
+            slotFileTransfers[slotId] = state
+            syncFileTransferPublishedIfActive(slotId: slotId)
+        } else {
+            if state.activeTransfer?.transferId == transferId {
+                state.activeTransfer = nil
+            }
+            let detail = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = detail.isEmpty
+                ? "对方已拒绝接收「\(pending.filename)」"
+                : "对方拒绝了「\(pending.filename)」：\(detail)"
+            state.banner = ViewerFileTransferBanner(message: msg, isError: true, savedURL: nil)
+            slotFileTransfers[slotId] = state
+            syncFileTransferPublishedIfActive(slotId: slotId)
+        }
+    }
+
+    private func handleFileProgressControl(
+        slotId: String,
+        transferId: UInt64,
+        bytesDone: UInt64,
+        totalBytes: UInt64,
+        done: Bool,
+        error: String
+    ) {
+        guard var state = slotFileTransfers[slotId] else { return }
+        if let status = state.deliveries.progress(
+            transferId, bytesDone: bytesDone, totalBytes: totalBytes, done: done, error: error
+        ) {
+            state.banner = ViewerFileTransferBanner(
+                message: status.message, isError: status.isError, savedURL: nil,
+                awaitingReceipt: state.deliveries.contains(transferId)
+            )
+            if state.activeTransfer?.transferId == transferId { state.activeTransfer = nil }
+        } else if !error.isEmpty, let incoming = state.acceptedIncoming.removeValue(forKey: transferId) {
+            state.banner = ViewerFileTransferBanner(
+                message: "文件「\(incoming.filename)」传输失败：\(error)", isError: true, savedURL: nil
+            )
+            if state.activeTransfer?.transferId == transferId { state.activeTransfer = nil }
+        } else if !done, state.activeTransfer?.transferId == transferId,
+                  state.deliveries.contains(transferId) || state.acceptedIncoming[transferId] != nil {
+            state.activeTransfer?.bytesDone = bytesDone
+        } else { return }
+        slotFileTransfers[slotId] = state
+        syncFileTransferPublishedIfActive(slotId: slotId)
+    }
+
+    func presentSendFilePanel() {
+        guard isConnected, activeHostId != nil else { return }
+        canvasView.releaseHeldRemoteModifiers()
+        let panel = NSOpenPanel()
+        panel.title = "选择要发送到远程主机的文件"
+        panel.prompt = "发送"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            sendLocalFiles(panel.urls)
+        }
+        restoreCanvasFocusIfNeeded()
+    }
+
+    func sendLocalFiles(_ urls: [URL]) {
+        guard let slotId = activeHostId,
+              isConnected,
+              let bridge = bridges[slotId]
+        else { return }
+
+        let maxBytes = Self.maxFileTransferBytes
+        for url in urls {
+            let fileURL = url.standardizedFileURL
+            fileTransferQueue.async { [weak self] in
+                guard let self else { return }
+                do {
+                    let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
+                    if values.isDirectory == true || values.isRegularFile == false {
+                        throw NSError(
+                            domain: "VelaViewerFileTransfer",
+                            code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: "仅支持发送单个文件，暂不支持直接拖拽文件夹"]
+                        )
+                    }
+                    let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+                    let sizeBytes = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                    guard sizeBytes > 0 else {
+                        throw NSError(
+                            domain: "VelaViewerFileTransfer",
+                            code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "无法发送空文件"]
+                        )
+                    }
+                    guard sizeBytes <= maxBytes else {
+                        throw NSError(
+                            domain: "VelaViewerFileTransfer",
+                            code: 3,
+                            userInfo: [NSLocalizedDescriptionKey: "文件超过 512 MiB 传输上限"]
+                        )
+                    }
+                    let sha256Hex = try VelaUpdater.sha256Hex(of: fileURL)
+                    let safeName = ProtocolCodec.sanitizeFilename(fileURL.lastPathComponent)
+
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self,
+                              bridge === self.bridges[slotId],
+                              self.sessionPool.slot(for: slotId)?.isConnected == true
+                        else { return }
+                        let transferId = self.nextFileTransferId
+                        self.nextFileTransferId &+= 1
+                        if self.nextFileTransferId == 0 {
+                            self.nextFileTransferId = 1
+                        }
+                        var state = self.slotFileTransfers[slotId] ?? SlotFileTransferState()
+                        state.pendingOutgoing[transferId] = (url: fileURL, filename: safeName, sizeBytes: sizeBytes)
+                        state.activeTransfer = ViewerActiveFileTransfer(
+                            transferId: transferId,
+                            direction: .sending,
+                            filename: safeName,
+                            bytesDone: 0,
+                            totalBytes: sizeBytes
+                        )
+                        state.banner = nil
+                        self.slotFileTransfers[slotId] = state
+                        self.syncFileTransferPublishedIfActive(slotId: slotId)
+
+                        guard let offerMsg = ProtocolCodec.fileOffer(
+                            transferId: transferId,
+                            filename: safeName,
+                            sizeBytes: sizeBytes,
+                            sha256Hex: sha256Hex
+                        ), bridge.sendControlJSON(offerMsg) else {
+                            state.pendingOutgoing.removeValue(forKey: transferId)
+                            state.activeTransfer = nil
+                            state.banner = ViewerFileTransferBanner(message: "发送文件请求失败", isError: true, savedURL: nil)
+                            self.slotFileTransfers[slotId] = state
+                            self.syncFileTransferPublishedIfActive(slotId: slotId)
+                            return
+                        }
+                    }
+                } catch {
+                    let message = error.localizedDescription
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, bridge === self.bridges[slotId] else { return }
+                        var state = self.slotFileTransfers[slotId] ?? SlotFileTransferState()
+                        state.banner = ViewerFileTransferBanner(message: message, isError: true, savedURL: nil)
+                        self.slotFileTransfers[slotId] = state
+                        self.syncFileTransferPublishedIfActive(slotId: slotId)
+                    }
+                }
+            }
+        }
+    }
+
+    func revealReceivedFile(_ url: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func dismissFileTransferBanner() {
+        guard let slotId = activeHostId else { return }
+        slotFileTransfers[slotId]?.banner = nil
+        syncFileTransferPublishedIfActive(slotId: slotId)
     }
 }
 
@@ -2311,8 +3017,44 @@ struct VelaDesktopViewerView: View {
                     }
                 }
 
-                VStack {
+                if model.isDragHoveringFiles && model.isConnected {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(
+                                palette.accent,
+                                style: StrokeStyle(lineWidth: 2.5, dash: [8, 6])
+                            )
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(palette.accent.opacity(0.12))
+                            )
+                            .padding(14)
+
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.up.doc.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                            Text("松开即可发送文件到「\(model.activeHostName.isEmpty ? "远程电脑" : model.activeHostName)」")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(Color(hex: 0x161618, opacity: 0.90), in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.accent.opacity(0.6), lineWidth: 1))
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                VStack(spacing: 8) {
                     Spacer()
+                    if let offer = model.pendingIncomingFileOffer {
+                        incomingFileOfferOverlay(offer)
+                    } else if let activeXfer = model.activeFileTransfer {
+                        activeFileTransferOverlay(activeXfer)
+                    } else if let banner = model.fileTransferBanner {
+                        fileTransferBannerOverlay(banner)
+                    }
                     if let notice = model.focusNoticeText {
                         HStack(spacing: 10) {
                             Image(systemName: "hand.raised.fill")
@@ -2394,19 +3136,145 @@ struct VelaDesktopViewerView: View {
                         .background(.ultraThinMaterial, in: Capsule())
                         .overlay(Capsule().strokeBorder(palette.amber.opacity(0.4), lineWidth: 1))
                         .padding(.bottom, 16)
-                    } else if model.remoteScreenLocked {
-                        HStack(spacing: 7) {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(model.canTypePasswordToUnlockRemote ? palette.accent : palette.amber)
-                            Text(model.remoteScreenLockBannerText)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.92))
+                    } else {
+                        let unlockState = model.unlockBarState
+                        switch unlockState.mode {
+                        case .hidden:
+                            EmptyView()
+
+                        case .securePromptBadge:
+                            HStack(spacing: 6) {
+                                Image(systemName: "lock.shield.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.accent)
+                                Text(unlockState.titleText)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(palette.accent.opacity(0.35), lineWidth: 1))
+                            .padding(.bottom, 14)
+
+                        case .transitioningBanner:
+                            HStack(spacing: 7) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(unlockState.titleText)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.bottom, 14)
+
+                        case .accessDeniedHint:
+                            VStack(spacing: 5) {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "lock.trianglebadge.exclamationmark.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(palette.amber)
+                                    Text(unlockState.titleText)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                    if unlockState.showCtrlAltDelButton {
+                                        Button("Ctrl+Alt+Del") {
+                                            model.sendRemoteCtrlAltDel()
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(palette.primaryCtaInk)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 3.5)
+                                        .background(palette.primaryCtaFill, in: Capsule())
+                                    }
+                                }
+                                if let hint = unlockState.actionHintText {
+                                    Text(hint)
+                                        .font(.system(size: 11, weight: .regular))
+                                        .foregroundStyle(.white.opacity(0.80))
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.amber.opacity(0.4), lineWidth: 1))
+                            .padding(.bottom, 14)
+
+                        case .unlockForm:
+                            VStack(spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "lock.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(palette.accent)
+                                    Text(unlockState.titleText)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                    if unlockState.showUsernameField {
+                                        TextField("用户名", text: $model.unlockForm.username)
+                                            .textFieldStyle(.plain)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .frame(width: 110)
+                                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    }
+                                    SecureField("输入密码解锁", text: $model.unlockForm.password)
+                                        .textFieldStyle(.plain)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .frame(width: 165)
+                                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .onSubmit {
+                                            model.submitRemoteUnlock()
+                                        }
+                                    Button {
+                                        model.submitRemoteUnlock()
+                                    } label: {
+                                        if model.unlockForm.isSubmitting {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .frame(width: 36, height: 16)
+                                        } else {
+                                            Text("解锁")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                                .foregroundStyle(palette.primaryCtaInk)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 4)
+                                                .background(palette.primaryCtaFill, in: Capsule())
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(model.unlockForm.isSubmitting)
+                                    if unlockState.showCtrlAltDelButton {
+                                        Button("Ctrl+Alt+Del") {
+                                            model.sendRemoteCtrlAltDel()
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(Color.white.opacity(0.14), in: Capsule())
+                                    }
+                                }
+                                if let status = model.unlockForm.statusMessage, !status.isEmpty {
+                                    Text(status)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(model.unlockForm.statusIsError ? palette.amber : .white.opacity(0.82))
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                            .padding(.bottom, 14)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, 14)
                     }
                 }
             }
@@ -2463,6 +3331,14 @@ struct VelaDesktopViewerView: View {
             }
 
             toolbarIconButton(
+                icon: "arrow.up.doc",
+                active: model.activeFileTransfer != nil || model.pendingIncomingFileOffer != nil,
+                help: "发送文件到远程主机（也支持直接拖入窗口）"
+            ) {
+                model.presentSendFilePanel()
+            }
+
+            toolbarIconButton(
                 icon: "arrow.up.left.and.arrow.down.right",
                 active: false,
                 help: "进入全屏 (⌃⌘F)"
@@ -2493,6 +3369,126 @@ struct VelaDesktopViewerView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(palette.sidebarBg)
+    }
+
+    @ViewBuilder
+    private func incomingFileOfferOverlay(_ offer: ViewerIncomingFileOffer) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "arrow.down.doc.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(palette.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("远程主机想要发送文件")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.75))
+                Text("\(offer.filename) · \(VelaDesktopViewerViewModel.formatFileSize(offer.sizeBytes))")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            Button("拒绝") {
+                model.declineIncomingFileOffer(offer.id)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.88))
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.14), in: Capsule())
+
+            Button("接收") {
+                model.acceptIncomingFileOffer(offer.id)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(palette.primaryCtaInk)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(palette.primaryCtaFill, in: Capsule())
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color(hex: 0x161618, opacity: 0.92), in: Capsule())
+        .overlay(Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
+        .padding(.bottom, 16)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    @ViewBuilder
+    private func activeFileTransferOverlay(_ active: ViewerActiveFileTransfer) -> some View {
+        let fraction = active.totalBytes > 0
+            ? min(1.0, Double(active.bytesDone) / Double(active.totalBytes))
+            : 0.0
+        let pct = Int((fraction * 100.0).rounded())
+        let verb = active.direction == .sending ? "正在发送" : "正在接收"
+        HStack(spacing: 12) {
+            Image(systemName: active.direction == .sending ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(palette.accent)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(verb)「\(active.filename)」· \(pct)% (\(VelaDesktopViewerViewModel.formatFileSize(active.bytesDone)) / \(VelaDesktopViewerViewModel.formatFileSize(active.totalBytes)))")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                ProgressView(value: fraction, total: 1.0)
+                    .progressViewStyle(.linear)
+                    .tint(palette.accent)
+                    .frame(width: 220)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(Color(hex: 0x161618, opacity: 0.90), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+        .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
+        .padding(.bottom, 16)
+    }
+
+    @ViewBuilder
+    private func fileTransferBannerOverlay(_ banner: ViewerFileTransferBanner) -> some View {
+        let tint = banner.isError ? palette.red : (banner.awaitingReceipt ? palette.amber : Color(hex: 0x5CE6A0))
+        let icon = banner.isError ? "exclamationmark.triangle.fill" : (banner.awaitingReceipt ? "clock" : "checkmark.circle.fill")
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(tint)
+            Text(banner.message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+            if let savedURL = banner.savedURL {
+                Button("在访达中显示") {
+                    model.revealReceivedFile(savedURL)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.primaryCtaInk)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(palette.primaryCtaFill, in: Capsule())
+            }
+            Button {
+                model.dismissFileTransferBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color(hex: 0x161618, opacity: 0.90), in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(
+                tint.opacity(0.45),
+                lineWidth: 1
+            )
+        )
+        .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
+        .padding(.bottom, 16)
     }
 
     private var fullScreenFloatingHud: some View {
@@ -2533,6 +3529,21 @@ struct VelaDesktopViewerView: View {
             }
             .buttonStyle(.plain)
             .help(model.audioEnabled ? "静音远程声音" : "开启远程声音")
+
+            Button {
+                model.presentSendFilePanel()
+            } label: {
+                Image(systemName: "arrow.up.doc")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(
+                        (model.activeFileTransfer != nil || model.pendingIncomingFileOffer != nil)
+                            ? Color(hex: 0x7AF0FA)
+                            : .white.opacity(0.82)
+                    )
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .help("发送文件到远程主机")
 
             Button {
                 model.canvasView.releaseHeldRemoteModifiers()

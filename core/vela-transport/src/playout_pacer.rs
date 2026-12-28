@@ -25,6 +25,10 @@ pub const PLAYOUT_MAX_DELAY_NS: i64 = 65_000_000;
 pub const PLAYOUT_MAX_SCHEDULE_AHEAD_NS: i64 = 80_000_000;
 /// Idle / discontinuity threshold (250ms) that cleanly re-anchors PTS-to-wall-clock mapping.
 pub const PLAYOUT_IDLE_RESET_GAP_NS: i64 = 250_000_000;
+/// Active user input window (5s) during which moderate jitter (`< 20ms`) bypasses playout delay.
+pub const PLAYOUT_INTERACTIVE_INPUT_WINDOW_NS: i64 = 5_000_000_000;
+/// Peak jitter ceiling (20ms) under which active interactive input bypasses playout smoothing.
+pub const PLAYOUT_INTERACTIVE_MAX_JITTER_NS: f64 = 20_000_000.0;
 /// Wall-clock exponential half-life (250ms) for peak arrival jitter decay across all frame rates.
 pub const PLAYOUT_JITTER_HALF_LIFE_NS: f64 = 250_000_000.0;
 /// Minimum clamped stream cadence estimate (fps).
@@ -132,6 +136,21 @@ impl AdaptivePlayoutPacer {
         frame_pts_us: u64,
         fallback_fps: u32,
     ) -> Option<i64> {
+        self.compute_render_timestamp_ns_with_mode(now_ns, frame_pts_us, fallback_fps, false, 0)
+    }
+
+    /// Mode-aware variant supporting ultra-low-latency bypass (`ultra_low_latency == true`) and
+    /// active interactive input bypass (`now - last_user_input < 5s && peak_jitter < 20ms`),
+    /// returning `None` for immediate 0.0ms presentation while still maintaining wall-clock
+    /// jitter/cadence tracking.
+    pub fn compute_render_timestamp_ns_with_mode(
+        &mut self,
+        now_ns: i64,
+        frame_pts_us: u64,
+        fallback_fps: u32,
+        ultra_low_latency: bool,
+        last_user_input_ns: i64,
+    ) -> Option<i64> {
         let dt_pts_ns = if self.has_last {
             frame_pts_us
                 .checked_sub(self.last_pts_us)
@@ -175,6 +194,16 @@ impl AdaptivePlayoutPacer {
             .min(PLAYOUT_MAX_DELAY_NS as f64);
         self.last_arrival_ns = now_ns;
         self.last_pts_us = frame_pts_us;
+
+        // Ultra-low-latency & active interactive input bypass: 0.0ms immediate presentation.
+        let interactive_recent = last_user_input_ns > 0
+            && now_ns.saturating_sub(last_user_input_ns) < PLAYOUT_INTERACTIVE_INPUT_WINDOW_NS;
+        if ultra_low_latency
+            || (interactive_recent && self.peak_jitter_ns < PLAYOUT_INTERACTIVE_MAX_JITTER_NS)
+        {
+            self.last_scheduled_render_ns = now_ns;
+            return None;
+        }
 
         // Zero-tax LAN/USB invariant: clean low-jitter paths present immediately with 0.0ms delay.
         if self.peak_jitter_ns < PLAYOUT_JITTER_ACTIVATION_NS as f64 {

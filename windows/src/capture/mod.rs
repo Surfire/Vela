@@ -267,13 +267,35 @@ pub enum CaptureTargetEvent {
     },
 }
 
-/// Pacer queue delay threshold (`> 38ms`) above which raw capture frames are skipped BEFORE
-/// feeding Media Foundation encode (parity with macOS `CapturePipeline.swift:443-452`).
+/// Pacer queue delay threshold (`> 38ms` at 60+ fps) above which raw capture frames are skipped
+/// BEFORE feeding Media Foundation encode (parity with macOS `CapturePipeline.swift`).
 pub const PACER_BACKPRESSURE_SKIP_THRESHOLD_MS: u64 = 38;
-/// Maximum consecutive ingress skip window (`120ms`) so the remote stream never freezes even
-/// under sustained severe congestion.
+/// Legacy maximum consecutive ingress skip window (`120ms`).
 pub const PACER_BACKPRESSURE_MAX_SKIP_WINDOW: std::time::Duration =
     std::time::Duration::from_millis(120);
+/// Floor for adaptive ingress skip window (`67ms` => `~15 fps` minimum cadence under sustained
+/// pacer backlog instead of collapsing to `8.3 fps` at `120ms`).
+pub const PACER_BACKPRESSURE_ADAPTIVE_MIN_SKIP_WINDOW_MS: u64 = 67;
+
+/// Computes the FPS-adaptive pacer queue delay threshold:
+/// - `60/120 fps`: `38ms` (`~2.25` frame budgets, matching high-FPS LAN/WAN responsiveness)
+/// - `30 fps`: `75ms` (`2.25 * 33.3ms`, so a single normal 10–15 KB frame draining in `40–60ms`
+///   at `2 Mbps` never triggers self-inflicted frame skipping)
+pub fn pacer_backpressure_skip_threshold_ms(target_fps: u32) -> u64 {
+    let fps = u64::from(target_fps.clamp(15, 120));
+    (2_250 / fps).max(PACER_BACKPRESSURE_SKIP_THRESHOLD_MS)
+}
+
+/// Computes the FPS-adaptive maximum consecutive ingress skip window (`67ms` at `30..=120 fps`
+/// so sustained WAN congestion holds `>= 15 fps` instead of collapsing to `8.1 fps`).
+pub fn pacer_backpressure_max_skip_window(target_fps: u32) -> std::time::Duration {
+    let fps = u64::from(target_fps.clamp(15, 120));
+    let ms = (2_000 / fps).clamp(
+        PACER_BACKPRESSURE_ADAPTIVE_MIN_SKIP_WINDOW_MS,
+        PACER_BACKPRESSURE_MAX_SKIP_WINDOW.as_millis() as u64,
+    );
+    std::time::Duration::from_millis(ms)
+}
 
 /// Pure ingress backpressure predicate matching macOS `CapturePipeline.shouldSkipIngressForPacerBackpressure`:
 /// skips raw capture/encode BEFORE feeding MFT whenever `pacer_delay_ms > 38`, `!force_idr`,
@@ -287,6 +309,22 @@ pub fn should_skip_capture_ingress_for_pacer(
         return false;
     }
     since_last_encoded < PACER_BACKPRESSURE_MAX_SKIP_WINDOW
+}
+
+/// FPS-adaptive ingress backpressure predicate used by the live capture loop: scales the pacer
+/// delay threshold (`38ms` @ 60fps, `75ms` @ 30fps) so normal single-frame pacing at 2 Mbps never
+/// skips every other frame, and caps skip intervals at `67ms` (`>= 15 fps` floor).
+pub fn should_skip_capture_ingress_for_pacer_for_fps(
+    pacer_delay_ms: u64,
+    force_idr: bool,
+    since_last_encoded: std::time::Duration,
+    target_fps: u32,
+) -> bool {
+    let threshold_ms = pacer_backpressure_skip_threshold_ms(target_fps);
+    if force_idr || pacer_delay_ms <= threshold_ms {
+        return false;
+    }
+    since_last_encoded < pacer_backpressure_max_skip_window(target_fps)
 }
 
 static SESSION_WAN_HINT: AtomicBool = AtomicBool::new(false);
@@ -370,6 +408,7 @@ pub struct CaptureControl {
     pacer_queue_delay_ms: AtomicU64,
     pacer_queue_delay_provider: std::sync::OnceLock<PacerDelayProvider>,
     is_wan: AtomicBool,
+    still_overlay_enabled: AtomicBool,
 }
 
 impl CaptureControl {
@@ -388,6 +427,7 @@ impl CaptureControl {
             pacer_queue_delay_ms: AtomicU64::new(0),
             pacer_queue_delay_provider: std::sync::OnceLock::new(),
             is_wan: AtomicBool::new(false),
+            still_overlay_enabled: AtomicBool::new(false),
         })
     }
 
@@ -504,6 +544,81 @@ impl CaptureControl {
     pub fn is_wan(&self) -> bool {
         self.is_wan.load(Ordering::Relaxed)
     }
+
+    /// Dynamically gates 250ms idle still-frame overlays on/off (lock-free).
+    /// Enabled ONLY for interactive Desktop Viewers running SDR (non-HDR PQ) with live video
+    /// unpaused; stays `false` for mobile (`phone`/`tablet`), `agent` CLI, and 10-bit HDR PQ.
+    pub fn set_still_overlay_enabled(&self, enabled: bool) {
+        self.still_overlay_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn is_still_overlay_enabled(&self) -> bool {
+        self.still_overlay_enabled.load(Ordering::Acquire)
+    }
+}
+
+/// Returns `true` when `ClientCapabilities.form_factor` identifies a Desktop Viewer
+/// (macOS / Windows / Linux) eligible for 250ms idle still-frame overlays.
+pub fn is_desktop_form_factor(form_factor: &str) -> bool {
+    let norm = form_factor.trim().to_ascii_lowercase();
+    norm == "desktop"
+        || norm.starts_with("desktop-")
+        || matches!(norm.as_str(), "mac" | "macos" | "windows" | "linux")
+}
+
+/// Evaluates whether 250ms idle still-frame overlays should be enabled for the active session.
+///
+/// Strictly enabled ONLY for interactive Desktop Viewers in SDR mode (`!is_hdr`) with live video
+/// unpaused (`!video_paused`). Mobile (`phone`/`tablet`), headless `agent` CLI, 10-bit HDR PQ,
+/// paused video, and lock/secure desktops stay OFF with zero readback or wire overhead.
+pub fn should_enable_still_overlay(
+    form_factor: &str,
+    is_hdr: bool,
+    video_paused: bool,
+    is_interactive: bool,
+) -> bool {
+    is_desktop_form_factor(form_factor) && !is_hdr && !video_paused && is_interactive
+}
+
+/// Runtime per-tick gate for automatic 250ms idle `StillFrame` (`0x04`) overlays inside the
+/// interactive capture loop.
+///
+/// Suppresses automatic unpaced 4K idle stills whenever the active path is classified as WAN
+/// (`is_wan == true`) or ABR target bitrate has dropped below
+/// [`still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS`] (`15 Mbps`), preventing 300-400 KB unpaced
+/// still bursts from blowing out shallow Tailscale/DERP/WAN queues on every mouse pause while
+/// preserving crisp LAN (`>= 15 Mbps`) desktop stills and separate Winlogon/UAC `SecurePrompt` stills.
+pub fn should_allow_idle_still_overlay(
+    still_overlay_enabled: bool,
+    is_hdr_pq: bool,
+    is_wan: bool,
+    target_bitrate_kbps: u32,
+) -> bool {
+    still_overlay_enabled
+        && !is_hdr_pq
+        && !is_wan
+        && target_bitrate_kbps >= still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS
+}
+
+/// Maximum duration a Phase 2 `D3D11_MAP_FLAG_DO_NOT_WAIT` staging readback may stay `Pending`
+/// before being cancelled so a wedged/stalled D3D11 UMD driver can never spin indefinitely.
+pub const STILL_READBACK_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Maximum consecutive `StillReadbackPoll::Pending` polls (~50 × 4ms = ~200ms) before cancelling
+/// an in-flight staging readback and marking that static frame skipped until new motion arrives.
+pub const STILL_READBACK_MAX_PENDING_POLLS: u32 = 50;
+
+/// Result of polling a non-blocking 2-phase GPU staging readback for an idle still frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StillReadbackPoll {
+    /// Staging copy completed and pixels were written into `out_buf`:
+    /// `(width, height, stride, max_long_edge)`.
+    Ready(u32, u32, usize, u32),
+    /// GPU copy is still in flight (`DXGI_ERROR_WAS_STILL_DRAWING`); caller returns with
+    /// 0.0ms stall and retries on the next idle tick.
+    Pending,
+    /// No frame is currently available to read back.
+    NotAvailable,
 }
 
 /// Runtime capability & fallback summary for diagnostics / headless CI.
@@ -563,22 +678,29 @@ pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration
 
 /// Minimum relative bitrate delta (`8%`) that triggers an in-place dynamic encoder bitrate update.
 pub const DYNAMIC_BITRATE_UPDATE_MIN_PCT: u32 = 8;
-/// Minimum absolute bitrate delta (`250 kbps`) that triggers an in-place dynamic encoder bitrate
-/// update even at lower bitrates so NVENC tracks GCC recovery promptly from 2 Mbps upward.
-pub const DYNAMIC_BITRATE_UPDATE_MIN_KBPS: u32 = 250;
+/// Minimum absolute bitrate delta (`200 kbps`) floor for in-place dynamic encoder bitrate updates.
+pub const DYNAMIC_BITRATE_UPDATE_MIN_KBPS: u32 = 200;
 
-/// Returns `true` when `desired_kbps` differs enough from `last_kbps` (`>= 8%` or `>= 250 kbps`)
-/// to justify an in-place encoder bitrate update.
+/// Returns `true` when `desired_kbps` differs enough from `last_kbps` to justify an in-place
+/// `ICodecAPI` bitrate/VBV update without spamming NVENC reconfiguration on tiny high-bitrate
+/// oscillations:
+/// - Requires `delta_kbps >= max(200 kbps, 8% of last_kbps)` (so 2 Mbps tracks 200 kbps changes
+///   promptly while 35–50 Mbps ignores sub-3 Mbps `+1250 kbps` / FEC wobble), OR
+/// - Reaching either ABR boundary (`<= 2_000` or `>= 50_000` kbps) with `delta_kbps >= 1_000` (or
+///   `>= 200` at the 2 Mbps floor) so recovery cleanly converges to full 50 Mbps.
 pub fn should_apply_dynamic_bitrate_update(last_kbps: u32, desired_kbps: u32) -> bool {
     let delta_kbps = desired_kbps.abs_diff(last_kbps);
     if delta_kbps == 0 {
         return false;
     }
-    if delta_kbps >= DYNAMIC_BITRATE_UPDATE_MIN_KBPS {
+    if desired_kbps >= 50_000 && last_kbps < 50_000 && delta_kbps >= 1_000 {
         return true;
     }
-    let delta_pct = (delta_kbps * 100) / last_kbps.max(1);
-    delta_pct >= DYNAMIC_BITRATE_UPDATE_MIN_PCT
+    if desired_kbps <= 2_000 && last_kbps > 2_000 && delta_kbps >= DYNAMIC_BITRATE_UPDATE_MIN_KBPS {
+        return true;
+    }
+    let rel_threshold = (last_kbps.saturating_mul(DYNAMIC_BITRATE_UPDATE_MIN_PCT)) / 100;
+    delta_kbps >= rel_threshold.max(DYNAMIC_BITRATE_UPDATE_MIN_KBPS)
 }
 
 /// Pure encoder-only BPP-driven resolution hysteresis ladder (`base -> 1920 -> 1600 -> 1280`).
@@ -668,6 +790,21 @@ impl EncodeResolutionLadder {
     pub fn reset_base(&mut self, base_width: u16, base_height: u16) {
         let (_, _, fps) = self.bpp_drs.base_geometry();
         *self = Self::with_base_fps(base_width, base_height, fps);
+    }
+
+    /// Returns the long-edge dimension that the next upscale step would move to, if downscaled.
+    pub fn next_upscale_long_edge(&self) -> Option<u16> {
+        self.rung_index
+            .checked_sub(1)
+            .map(|next_idx| self.rungs[next_idx])
+    }
+
+    /// Records an external MFT resolution transition (e.g. from [`FourKBitrateDownscaleGuard`])
+    /// so both guards share the [`RESOLUTION_RESTART_COOLDOWN`] window.
+    pub fn record_external_step(&mut self, now: std::time::Instant) {
+        self.last_step_at = Some(now);
+        self.congested_since = None;
+        self.healthy_since = None;
     }
 
     /// Evaluates one direct Bits-Per-Pixel (BPP) DRS tick using shared
@@ -762,6 +899,256 @@ impl EncodeResolutionLadder {
         self.healthy_since = None;
         None
     }
+}
+
+/// Minimum display long edge (`3000 px`) treated as a 4K physical display for bitrate-driven
+/// automatic GPU downscaling.
+pub const FOUR_K_DOWNSCALE_MIN_WIDTH: u16 = 3_000;
+/// Active bitrate threshold (`< 18_000 kbps`) below which a 4K physical display scales down to
+/// `1440p` or `1080p` to preserve bits-per-pixel clarity (`>= 0.10 bpp`).
+pub const FOUR_K_DOWNSCALE_BITRATE_KBPS: u32 = 18_000;
+/// Active bitrate recovery threshold (`>= 24_000 kbps`) required to restore native 4K encoding.
+pub const FOUR_K_RESTORE_BITRATE_KBPS: u32 = 24_000;
+/// Target minimum bits-per-pixel (`0.10 bpp`) used when choosing between `1440p` (`2560`) and
+/// `1080p` (`1920`) downscale targets for a 4K display.
+pub const FOUR_K_TARGET_MIN_BPP: f64 = 0.10;
+/// Sustained low-bitrate hold (`6s`) before downscaling a 4K display.
+pub const FOUR_K_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(6);
+/// Sustained high-bitrate hold (`8s`) before restoring a downscaled 4K display to native 4K.
+pub const FOUR_K_RESTORE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Computes encoded bits-per-pixel (`bpp`) for `(width, height)` at `bitrate_kbps` and `fps`.
+pub fn compute_encode_bpp(width: u16, height: u16, bitrate_kbps: u32, fps: u8) -> f64 {
+    let pixels_per_sec = f64::from(width.max(2)) * f64::from(height.max(2)) * f64::from(fps.max(1));
+    (f64::from(bitrate_kbps) * 1_000.0) / pixels_per_sec
+}
+
+/// Pure hysteresis state machine that automatically GPU-downscales 4K physical displays
+/// (`width >= 3000`) to `1440p` or `1080p` when sustained active bitrate drops `< 18_000 kbps`
+/// (preserving `>= 0.10 bpp`), and restores native 4K once bitrate recovers `>= 24_000 kbps`.
+/// Never alters the physical monitor's Windows resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FourKBitrateDownscaleGuard {
+    base_width: u16,
+    base_height: u16,
+    active_long_edge: Option<u16>,
+    low_bitrate_since: Option<std::time::Instant>,
+    high_bitrate_since: Option<std::time::Instant>,
+    last_transition_at: Option<std::time::Instant>,
+}
+
+impl FourKBitrateDownscaleGuard {
+    pub fn new(base_width: u16, base_height: u16) -> Self {
+        Self {
+            base_width: base_width.max(2) & !1,
+            base_height: base_height.max(2) & !1,
+            active_long_edge: None,
+            low_bitrate_since: None,
+            high_bitrate_since: None,
+            last_transition_at: None,
+        }
+    }
+
+    pub fn reset_base(&mut self, base_width: u16, base_height: u16) {
+        *self = Self::new(base_width, base_height);
+    }
+
+    pub fn base_dimensions(&self) -> (u16, u16) {
+        (self.base_width, self.base_height)
+    }
+
+    pub fn is_4k_display(&self) -> bool {
+        self.base_width.max(self.base_height) >= FOUR_K_DOWNSCALE_MIN_WIDTH
+    }
+
+    pub fn is_downscaled(&self) -> bool {
+        self.active_long_edge.is_some()
+    }
+
+    /// Syncs this guard's active ceiling & 45s restart cooldown after an external resolution step
+    /// (e.g. from [`EncodeResolutionLadder`]) so neither guard flaps back-to-back or gets stranded.
+    /// Clamps the tracked floor to `>= 1920` so `EncodeResolutionLadder` can always recover
+    /// `1280 -> 1600 -> 1920` once congestion clears.
+    pub fn sync_external_transition(
+        &mut self,
+        now: std::time::Instant,
+        active_w: u16,
+        active_h: u16,
+    ) {
+        let base_long = self.base_width.max(self.base_height);
+        let active_long = active_w.max(active_h);
+        self.active_long_edge = if active_long < base_long {
+            Some(active_long.max(1920))
+        } else {
+            None
+        };
+        self.low_bitrate_since = None;
+        self.high_bitrate_since = None;
+        self.last_transition_at = Some(now);
+    }
+
+    /// Returns `true` when `EncodeResolutionLadder` must not upscale to `candidate_long_edge`
+    /// because this 4K physical display's bitrate is still below [`FOUR_K_RESTORE_BITRATE_KBPS`]
+    /// (`24 Mbps`) and `candidate_long_edge` exceeds the bitrate-appropriate 4K downscale ceiling
+    /// (`1920` or `2560`). Never blocks `1280 -> 1600 -> 1920` recovery.
+    pub fn blocks_upscale(
+        &self,
+        is_physical_display: bool,
+        active_bitrate_kbps: u32,
+        fps: u8,
+        candidate_long_edge: Option<u16>,
+    ) -> bool {
+        if !is_physical_display || !self.is_4k_display() {
+            return false;
+        }
+        if active_bitrate_kbps >= FOUR_K_RESTORE_BITRATE_KBPS {
+            return false;
+        }
+        let Some(candidate) = candidate_long_edge else {
+            return false;
+        };
+        if self.active_long_edge.is_some() {
+            candidate > self.target_downscale_long_edge(active_bitrate_kbps, fps)
+        } else {
+            false
+        }
+    }
+
+    pub fn current_dimensions(&self) -> (u16, u16) {
+        match self.active_long_edge {
+            None => (self.base_width, self.base_height),
+            Some(long_edge) => {
+                compute_encode_dimensions(self.base_width, self.base_height, long_edge, long_edge)
+            }
+        }
+    }
+
+    /// Chooses the highest downscale target (`2560` / `1440p` or `1920` / `1080p`) that meets
+    /// `>= 0.10 bpp` at `(bitrate_kbps, fps)`, falling back to `1080p` (`1920`) when even `1440p`
+    /// would sit below `0.10 bpp`.
+    pub fn target_downscale_long_edge(&self, bitrate_kbps: u32, fps: u8) -> u16 {
+        let (w1440, h1440) =
+            compute_encode_dimensions(self.base_width, self.base_height, 2560, 2560);
+        if compute_encode_bpp(w1440, h1440, bitrate_kbps, fps) >= FOUR_K_TARGET_MIN_BPP {
+            2560
+        } else {
+            1920
+        }
+    }
+
+    /// Evaluates one ABR telemetry tick for a physical (non-virtual) display.
+    ///
+    /// Returns `Some((new_w, new_h, stepped_down))` when a GPU downscale or native-4K restore
+    /// transition triggers.
+    pub fn on_sample(
+        &mut self,
+        now: std::time::Instant,
+        is_physical_display: bool,
+        active_bitrate_kbps: u32,
+        fps: u8,
+    ) -> Option<(u16, u16, bool)> {
+        if !is_physical_display || !self.is_4k_display() {
+            self.low_bitrate_since = None;
+            self.high_bitrate_since = None;
+            return None;
+        }
+        let in_cooldown = self
+            .last_transition_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < RESOLUTION_RESTART_COOLDOWN);
+
+        if active_bitrate_kbps < FOUR_K_DOWNSCALE_BITRATE_KBPS {
+            self.high_bitrate_since = None;
+            let desired_long = self.target_downscale_long_edge(active_bitrate_kbps, fps);
+            let needs_step_down = match self.active_long_edge {
+                None => true,
+                Some(cur) => desired_long < cur,
+            };
+            if needs_step_down {
+                let since = *self.low_bitrate_since.get_or_insert(now);
+                if !in_cooldown && now.saturating_duration_since(since) >= FOUR_K_DOWNSCALE_HOLD {
+                    self.active_long_edge = Some(desired_long);
+                    self.low_bitrate_since = None;
+                    self.last_transition_at = Some(now);
+                    let (w, h) = self.current_dimensions();
+                    return Some((w, h, true));
+                }
+            } else {
+                self.low_bitrate_since = None;
+            }
+            return None;
+        }
+        self.low_bitrate_since = None;
+
+        if self.active_long_edge.is_some() && active_bitrate_kbps >= FOUR_K_RESTORE_BITRATE_KBPS {
+            let since = *self.high_bitrate_since.get_or_insert(now);
+            if !in_cooldown && now.saturating_duration_since(since) >= FOUR_K_RESTORE_HOLD {
+                self.active_long_edge = None;
+                self.high_bitrate_since = None;
+                self.last_transition_at = Some(now);
+                return Some((self.base_width, self.base_height, false));
+            }
+            return None;
+        }
+        self.high_bitrate_since = None;
+        None
+    }
+}
+
+/// Coordinates [`EncodeResolutionLadder`] and [`FourKBitrateDownscaleGuard`] on one ABR tick:
+/// - Keeps `four_k_guard` synced to `ladder.base_dimensions()`.
+/// - Shares the 45s MFT restart cooldown across both guards.
+/// - Prevents `EncodeResolutionLadder` from upscaling a 4K physical display above `four_k_guard`'s
+///   ceiling while bitrate is still `< 24 Mbps`, and syncs `four_k_guard` on every ladder step.
+#[allow(clippy::too_many_arguments)]
+pub fn coordinate_resolution_step(
+    ladder: &mut EncodeResolutionLadder,
+    four_k_guard: &mut FourKBitrateDownscaleGuard,
+    now: std::time::Instant,
+    is_physical_display: bool,
+    is_congested: bool,
+    bitrate_reduced: bool,
+    can_upscale: bool,
+    active_bitrate_kbps: u32,
+    fps: u8,
+) -> Option<(u16, u16, &'static str)> {
+    let base_dims = ladder.base_dimensions();
+    if four_k_guard.base_dimensions() != base_dims {
+        four_k_guard.reset_base(base_dims.0, base_dims.1);
+    }
+
+    let allow_ladder_upscale = can_upscale
+        && !four_k_guard.blocks_upscale(
+            is_physical_display,
+            active_bitrate_kbps,
+            fps,
+            ladder.next_upscale_long_edge(),
+        );
+    if let Some((new_w, new_h, stepped_down)) =
+        ladder.on_sample(now, is_congested, bitrate_reduced, allow_ladder_upscale)
+    {
+        four_k_guard.sync_external_transition(now, new_w, new_h);
+        let reason = if stepped_down {
+            "congestion_resolution"
+        } else {
+            "recovery"
+        };
+        return Some((new_w, new_h, reason));
+    }
+
+    if !ladder.is_downscaled()
+        && let Some((new_w, new_h, stepped_down)) =
+            four_k_guard.on_sample(now, is_physical_display, active_bitrate_kbps, fps)
+    {
+        ladder.record_external_step(now);
+        let reason = if stepped_down {
+            "4k_bitrate_downscale"
+        } else {
+            "4k_bitrate_restore"
+        };
+        return Some((new_w, new_h, reason));
+    }
+
+    None
 }
 
 /// Probes whether WGC + Media Foundation hardware encoding is available on this host.
@@ -874,27 +1261,44 @@ where
 /// Captures the thread's active desktop via GDI (`GetDC(None)` + `BitBlt(SRCCOPY | CAPTUREBLT)` +
 /// top-down 32bpp `GetDIBits`) as `(width, height, bgra_bytes)` with opaque alpha (`255`).
 pub fn capture_gdi_desktop_bgra() -> Result<(u16, u16, Vec<u8>)> {
+    capture_gdi_desktop_bgra_with_cursor(false)
+}
+
+/// Captures the thread's active desktop via GDI, optionally compositing the visible Win32 cursor
+/// (`draw_cursor == true` when `!client_cursor_enabled`).
+pub fn capture_gdi_desktop_bgra_with_cursor(draw_cursor: bool) -> Result<(u16, u16, Vec<u8>)> {
     #[cfg(windows)]
     {
-        sources::win32::capture_gdi_desktop_bgra_win32()
+        sources::win32::capture_gdi_desktop_bgra_win32(draw_cursor)
     }
     #[cfg(not(windows))]
     {
+        let _ = draw_cursor;
         anyhow::bail!("GDI desktop capture is only available on Windows")
     }
 }
 
 /// Captures the thread's active desktop via GDI and encodes a lossless crisp PNG [`EncodedStillFrame`].
 pub fn capture_gdi_still_frame(gop_id: u32, frame_id: u32) -> Result<EncodedStillFrame> {
-    let (w, h, bgra) = capture_gdi_desktop_bgra()?;
-    still_worker::build_still_frame_png(
+    capture_gdi_still_frame_with_cursor(gop_id, frame_id, false)
+}
+
+/// Captures the thread's active desktop via GDI (optionally compositing the cursor) and encodes
+/// a compact 1080p-capped [`EncodedStillFrame`] (`StillFormat::Jpeg` via native WIC on Windows
+/// with automatic `StillFormat::Png` fallback).
+pub fn capture_gdi_still_frame_with_cursor(
+    gop_id: u32,
+    frame_id: u32,
+    draw_cursor: bool,
+) -> Result<EncodedStillFrame> {
+    let (w, h, bgra) = capture_gdi_desktop_bgra_with_cursor(draw_cursor)?;
+    still_worker::build_lock_screen_still_frame(
         gop_id,
         frame_id,
         &bgra,
         u32::from(w),
         u32::from(h),
         usize::from(w) * 4,
-        still_worker::STILL_MAX_LONG_EDGE,
     )
 }
 
@@ -916,6 +1320,33 @@ pub fn compute_snapshot_dimensions(src_w: u32, src_h: u32, max_width: u16) -> (u
     )
 }
 
+/// Computes GDI readback target dimensions `(read_w, read_h, use_stretch_blt)`.
+///
+/// For full-monitor captures (`window_id` is `None` or `Some(0)`), when the requested `max_width`
+/// downscales the monitor, we downscale directly in Win32 GDI via `HALFTONE` `StretchBlt` into a
+/// smaller bitmap BEFORE `GetDIBits` (cutting 4K -> 1280px pixel readback by ~9x).
+/// Window captures (`window_id = Some(wid)`) keep native dimensions so `PrintWindow` renders cleanly.
+pub fn compute_gdi_readback_dimensions(
+    cap_w: i32,
+    cap_h: i32,
+    window_id: Option<u32>,
+    max_width: u16,
+) -> (i32, i32, bool) {
+    let w = cap_w.max(16);
+    let h = cap_h.max(16);
+    if window_id.is_some_and(|wid| wid != 0) {
+        return (w, h, false);
+    }
+    let (dst_w, dst_h) = compute_snapshot_dimensions(w as u32, h as u32, max_width);
+    let dw = i32::from(dst_w);
+    let dh = i32::from(dst_h);
+    if dw < w || dh < h {
+        (dw, dh, true)
+    } else {
+        (w, h, false)
+    }
+}
+
 /// Captures a single on-demand high-resolution snapshot for `ControlMessage::SnapshotRequest`,
 /// targeting either a specific window (`window_id`) or a monitor rectangle (`monitor_bounds`).
 /// Works with zero persistent WGC/NVENC encoder overhead even when live video is paused.
@@ -924,13 +1355,15 @@ pub fn capture_on_demand_snapshot(
     monitor_bounds: (i32, i32, i32, i32),
     window_id: Option<u32>,
     max_width: u16,
+    format: vela_protocol::StillFormat,
 ) -> Result<EncodedStillFrame> {
     #[cfg(windows)]
     {
-        let (src_w, src_h, bgra) = capture_region_or_window_bgra_win32(monitor_bounds, window_id)?;
+        let (src_w, src_h, bgra) =
+            capture_region_or_window_bgra_win32(monitor_bounds, window_id, max_width)?;
         let (dst_w, dst_h) = compute_snapshot_dimensions(src_w, src_h, max_width);
         let max_edge = u32::from(dst_w.max(dst_h));
-        still_worker::build_still_frame_png(
+        still_worker::build_on_demand_snapshot(
             vela_protocol::SNAPSHOT_GOP_ID,
             request_id,
             &bgra,
@@ -938,11 +1371,12 @@ pub fn capture_on_demand_snapshot(
             src_h,
             (src_w as usize) * 4,
             max_edge,
+            format,
         )
     }
     #[cfg(not(windows))]
     {
-        let _ = (request_id, monitor_bounds, window_id, max_width);
+        let _ = (request_id, monitor_bounds, window_id, max_width, format);
         anyhow::bail!("on-demand snapshot capture is only available on Windows")
     }
 }
@@ -951,12 +1385,13 @@ pub fn capture_on_demand_snapshot(
 fn capture_region_or_window_bgra_win32(
     monitor_bounds: (i32, i32, i32, i32),
     window_id: Option<u32>,
+    max_width: u16,
 ) -> Result<(u32, u32, Vec<u8>)> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, CreateCompatibleBitmap,
-        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HDC,
-        ReleaseDC, SRCCOPY, SelectObject,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HALFTONE,
+        HDC, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
     use windows_core::BOOL;
@@ -984,6 +1419,9 @@ fn capture_region_or_window_bgra_win32(
         (l, t, w.max(16), h.max(16), None)
     };
 
+    let (read_w, read_h, use_stretch_blt) =
+        compute_gdi_readback_dimensions(cap_w, cap_h, window_id, max_width);
+
     unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
@@ -994,7 +1432,7 @@ fn capture_region_or_window_bgra_win32(
             let _ = ReleaseDC(None, screen_dc);
             anyhow::bail!("CreateCompatibleDC failed");
         }
-        let bmp = CreateCompatibleBitmap(screen_dc, cap_w, cap_h);
+        let bmp = CreateCompatibleBitmap(screen_dc, read_w, read_h);
         if bmp.is_invalid() {
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
@@ -1008,25 +1446,44 @@ fn capture_region_or_window_bgra_win32(
             captured = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
         }
         if !captured {
-            captured = windows::Win32::Graphics::Gdi::BitBlt(
-                mem_dc,
-                0,
-                0,
-                cap_w,
-                cap_h,
-                Some(screen_dc),
-                cap_x,
-                cap_y,
-                SRCCOPY | CAPTUREBLT,
-            )
-            .is_ok();
+            if use_stretch_blt {
+                let _ = SetStretchBltMode(mem_dc, HALFTONE);
+                let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
+                captured = StretchBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    read_w,
+                    read_h,
+                    Some(screen_dc),
+                    cap_x,
+                    cap_y,
+                    cap_w,
+                    cap_h,
+                    SRCCOPY | CAPTUREBLT,
+                )
+                .as_bool();
+            } else {
+                captured = BitBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    read_w,
+                    read_h,
+                    Some(screen_dc),
+                    cap_x,
+                    cap_y,
+                    SRCCOPY | CAPTUREBLT,
+                )
+                .is_ok();
+            }
         }
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: cap_w,
-                biHeight: -cap_h, // top-down BGRA
+                biWidth: read_w,
+                biHeight: -read_h, // top-down BGRA
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -1034,13 +1491,14 @@ fn capture_region_or_window_bgra_win32(
             },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; (cap_w as usize) * (cap_h as usize) * 4];
+        let _ = SelectObject(mem_dc, old);
+        let mut bgra = vec![0u8; (read_w as usize) * (read_h as usize) * 4];
         let lines = if captured {
             GetDIBits(
                 mem_dc,
                 bmp,
                 0,
-                cap_h as u32,
+                read_h as u32,
                 Some(bgra.as_mut_ptr().cast()),
                 &mut bmi,
                 DIB_RGB_COLORS,
@@ -1049,7 +1507,6 @@ fn capture_region_or_window_bgra_win32(
             0
         };
 
-        let _ = SelectObject(mem_dc, old);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);
@@ -1060,7 +1517,7 @@ fn capture_region_or_window_bgra_win32(
         for px in bgra.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
-        Ok((cap_w as u32, cap_h as u32, bgra))
+        Ok((read_w as u32, read_h as u32, bgra))
     }
 }
 
@@ -1242,6 +1699,40 @@ impl CapturePipeline {
         {
             let _ = (&self._config, &self._extras, out_buf);
             Ok(None)
+        }
+    }
+
+    /// Phase 1 (non-blocking): schedules GPU scale + `CopyResource` into `still_staging_bgra`.
+    pub fn begin_still_readback(&mut self) -> Result<bool> {
+        #[cfg(windows)]
+        {
+            self.inner.begin_still_readback()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&self._config, &self._extras);
+            Ok(false)
+        }
+    }
+
+    /// Phase 2 (non-blocking): polls `still_staging_bgra` via `D3D11_MAP_FLAG_DO_NOT_WAIT`.
+    pub fn poll_still_readback_into(&mut self, out_buf: &mut Vec<u8>) -> Result<StillReadbackPoll> {
+        #[cfg(windows)]
+        {
+            self.inner.poll_still_readback_into(out_buf)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&self._config, &self._extras, out_buf);
+            Ok(StillReadbackPoll::NotAvailable)
+        }
+    }
+
+    /// Cancels any pending Phase 1 staging readback immediately when live motion resumes.
+    pub fn cancel_still_readback(&mut self) {
+        #[cfg(windows)]
+        {
+            self.inner.cancel_still_readback();
         }
     }
 
@@ -1468,6 +1959,18 @@ trait CapturePipelineOps {
         &mut self,
         out_buf: &mut Vec<u8>,
     ) -> Result<Option<(u32, u32, usize, u32)>>;
+    fn begin_still_readback(&mut self) -> Result<bool> {
+        Ok(true)
+    }
+    fn poll_still_readback_into(&mut self, out_buf: &mut Vec<u8>) -> Result<StillReadbackPoll> {
+        match self.capture_still_raw_into(out_buf)? {
+            Some((w, h, stride, max_long_edge)) => {
+                Ok(StillReadbackPoll::Ready(w, h, stride, max_long_edge))
+            }
+            None => Ok(StillReadbackPoll::NotAvailable),
+        }
+    }
+    fn cancel_still_readback(&mut self) {}
 }
 
 impl CapturePipelineOps for CapturePipeline {
@@ -1515,6 +2018,15 @@ impl CapturePipelineOps for CapturePipeline {
         out_buf: &mut Vec<u8>,
     ) -> Result<Option<(u32, u32, usize, u32)>> {
         CapturePipeline::capture_still_raw_into(self, out_buf)
+    }
+    fn begin_still_readback(&mut self) -> Result<bool> {
+        CapturePipeline::begin_still_readback(self)
+    }
+    fn poll_still_readback_into(&mut self, out_buf: &mut Vec<u8>) -> Result<StillReadbackPoll> {
+        CapturePipeline::poll_still_readback_into(self, out_buf)
+    }
+    fn cancel_still_readback(&mut self) {
+        CapturePipeline::cancel_still_readback(self);
     }
 }
 
@@ -1684,7 +2196,13 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             pipeline.is_ten_bit(),
             pipeline.is_hardware_encoder(),
             pipeline.is_gpu_zero_copy(),
-            still_tx.is_some(),
+            still_tx.is_some()
+                && should_allow_idle_still_overlay(
+                    control.is_still_overlay_enabled(),
+                    pipeline.active_color_profile().is_hdr_pq(),
+                    control.is_wan(),
+                    control.target_bitrate_kbps(),
+                ),
             control.target_fps()
         );
 
@@ -1699,6 +2217,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
         let mut info_dropped_disp: u64 = 0;
         let mut info_dropped_ref: u64 = 0;
         let mut still_debouncer = StillFrameDebouncer::with_delay(still_idle_delay);
+        let mut pending_still_readback: Option<(u32, u32, std::time::Instant, u32)> = None;
         let mut consecutive_errors: u32 = 0;
         let mut needs_recovery = false;
         let mut was_paused = false;
@@ -1709,6 +2228,9 @@ fn run_capture_loop_with_factory_and_events<P, F>(
 
         while !control.is_stopped() && !video_tx.is_closed() {
             if control.is_paused() {
+                if pending_still_readback.take().is_some() {
+                    pipeline.cancel_still_readback();
+                }
                 was_paused = true;
                 pacer.wait(CAPTURE_WARM_PAUSE_SLICE);
                 continue;
@@ -1760,7 +2282,12 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             let since_last_encoded = last_encoded_at.map_or(std::time::Duration::MAX, |prev| {
                 tick_now.saturating_duration_since(prev)
             });
-            if should_skip_capture_ingress_for_pacer(pacer_delay_ms, force_kf, since_last_encoded) {
+            if should_skip_capture_ingress_for_pacer_for_fps(
+                pacer_delay_ms,
+                force_kf,
+                since_last_encoded,
+                target_fps,
+            ) {
                 control.record_dropped_disposable();
                 info_dropped_disp += 1;
                 let skip_slice = frame_budget.min(std::time::Duration::from_millis(8));
@@ -1773,6 +2300,9 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             let mut had_error = false;
             match pipeline.poll_encoded_frame_with_wait_info(force_kf) {
                 Ok((Some(first_frame), _)) => {
+                    if pending_still_readback.take().is_some() {
+                        pipeline.cancel_still_readback();
+                    }
                     let encoded_now = std::time::Instant::now();
                     last_encoded_at = Some(encoded_now);
                     first_frame_timing = Some((encoded_now, first_frame.encode_us));
@@ -1844,43 +2374,100 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                     // Never clear `consecutive_errors` on an empty poll: otherwise an intermittent
                     // WGC ContentSize mismatch on a mostly-idle rotated display resets to 0 before
                     // hitting the recovery threshold and freezes permanently.
-                    if let Some(worker) = still_worker.as_ref()
+                    let still_allowed = should_allow_idle_still_overlay(
+                        control.is_still_overlay_enabled(),
+                        pipeline.active_color_profile().is_hdr_pq(),
+                        control.is_wan(),
+                        control.target_bitrate_kbps(),
+                    );
+                    if !still_allowed {
+                        if pending_still_readback.take().is_some() {
+                            pipeline.cancel_still_readback();
+                        }
+                    } else if let Some(worker) = still_worker.as_ref()
                         && let Some(stx) = still_tx.as_ref()
                         && !stx.is_closed()
                         && !worker.is_busy()
-                        && let Some((gop_id, frame_id)) =
-                            still_debouncer.peek_due_still(std::time::Instant::now())
                     {
-                        let mut buf = worker.acquire_buffer();
-                        match pipeline.capture_still_raw_into(&mut buf) {
-                            Ok(Some((w, h, stride, max_long_edge))) => {
-                                let job = StillEncodeJob {
-                                    gop_id,
-                                    frame_id,
-                                    width: w,
-                                    height: h,
-                                    stride,
-                                    max_long_edge,
-                                    bgra: buf,
-                                };
-                                match worker.try_submit(job) {
-                                    Ok(()) => {
-                                        still_debouncer.mark_emitted(gop_id, frame_id);
-                                        sent_stills += 1;
-                                    }
-                                    Err(rejected) => {
-                                        worker.recycle_buffer(rejected.bgra);
+                        if let Some((gop_id, frame_id, started_at, pending_polls)) =
+                            pending_still_readback
+                        {
+                            // Phase 2: non-blocking DO_NOT_WAIT poll of the staging texture.
+                            let mut buf = worker.acquire_buffer();
+                            match pipeline.poll_still_readback_into(&mut buf) {
+                                Ok(StillReadbackPoll::Ready(w, h, stride, max_long_edge)) => {
+                                    pending_still_readback = None;
+                                    let is_wan = still_worker::should_use_wan_still_jpeg(
+                                        control.is_wan(),
+                                        control.target_bitrate_kbps(),
+                                    );
+                                    let job = StillEncodeJob {
+                                        gop_id,
+                                        frame_id,
+                                        width: w,
+                                        height: h,
+                                        stride,
+                                        max_long_edge,
+                                        is_wan,
+                                        bgra: buf,
+                                    };
+                                    match worker.try_submit(job) {
+                                        Ok(()) => {
+                                            still_debouncer.mark_emitted(gop_id, frame_id);
+                                            sent_stills += 1;
+                                        }
+                                        Err(rejected) => {
+                                            worker.recycle_buffer(rejected.bgra);
+                                        }
                                     }
                                 }
+                                Ok(StillReadbackPoll::Pending) => {
+                                    // GPU still drawing — 0.0ms stall; retry up to bounded cap.
+                                    worker.recycle_buffer(buf);
+                                    let next_polls = pending_polls.saturating_add(1);
+                                    if next_polls >= STILL_READBACK_MAX_PENDING_POLLS
+                                        || started_at.elapsed() >= STILL_READBACK_POLL_TIMEOUT
+                                    {
+                                        pending_still_readback = None;
+                                        pipeline.cancel_still_readback();
+                                        still_debouncer.mark_emitted(gop_id, frame_id);
+                                        tracing::debug!(
+                                            "[vela-win-capture] cancelled wedged still readback after {} polls ({}ms)",
+                                            next_polls,
+                                            started_at.elapsed().as_millis()
+                                        );
+                                    } else {
+                                        pending_still_readback =
+                                            Some((gop_id, frame_id, started_at, next_polls));
+                                    }
+                                }
+                                Ok(StillReadbackPoll::NotAvailable) => {
+                                    worker.recycle_buffer(buf);
+                                    pending_still_readback = None;
+                                }
+                                Err(err) => {
+                                    worker.recycle_buffer(buf);
+                                    pending_still_readback = None;
+                                    tracing::debug!(
+                                        "[vela-win-capture] still BGRA readback poll skipped: {err:#}"
+                                    );
+                                }
                             }
-                            Ok(None) => {
-                                worker.recycle_buffer(buf);
-                            }
-                            Err(err) => {
-                                worker.recycle_buffer(buf);
-                                tracing::debug!(
-                                    "[vela-win-capture] still BGRA copy skipped: {err:#}"
-                                );
+                        } else if let Some((gop_id, frame_id)) =
+                            still_debouncer.peek_due_still(std::time::Instant::now())
+                        {
+                            // Phase 1: issue non-blocking GPU scale + CopyResource + Flush into staging.
+                            match pipeline.begin_still_readback() {
+                                Ok(true) => {
+                                    pending_still_readback =
+                                        Some((gop_id, frame_id, std::time::Instant::now(), 0));
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    tracing::debug!(
+                                        "[vela-win-capture] still BGRA readback begin skipped: {err:#}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -2079,8 +2666,8 @@ mod windows_pipeline {
     };
     use super::still_worker;
     use super::{
-        CaptureConfig, CaptureExtras, EncodedVideoFrame, compute_encode_dimensions,
-        compute_snapshot_dimensions, fallback_mft_encode_dimensions,
+        CaptureConfig, CaptureExtras, EncodedVideoFrame, StillReadbackPoll,
+        compute_encode_dimensions, compute_snapshot_dimensions, fallback_mft_encode_dimensions,
     };
     use anyhow::{Context, Result, anyhow};
     use bytes::Bytes;
@@ -2088,12 +2675,14 @@ mod windows_pipeline {
     use std::time::Instant;
     use vela_protocol::VideoCodec;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device,
+        ID3D11DeviceContext, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
     };
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
@@ -2199,6 +2788,14 @@ mod windows_pipeline {
         Some((sdesc.Width, sdesc.Height, bgra))
     }
 
+    #[derive(Clone, Copy, Debug)]
+    struct PendingStillStaging {
+        width: u32,
+        height: u32,
+        target_cap: u32,
+        is_gdi: bool,
+    }
+
     /// Holds every COM, WinRT/WGC, D3D11, DXGI, and Media Foundation object inside an explicit
     /// inner struct so `WgcMfPipeline::drop` releases ALL interfaces cleanly BEFORE invoking
     /// `MFShutdown()` and `CoUninitialize()`.
@@ -2208,6 +2805,7 @@ mod windows_pipeline {
         staging_yuv: Option<ID3D11Texture2D>,
         staging_bgra: Option<ID3D11Texture2D>,
         still_staging_bgra: Option<ID3D11Texture2D>,
+        pending_still: Option<PendingStillStaging>,
         source: CaptureSource,
         context: ID3D11DeviceContext,
         device: ID3D11Device,
@@ -2366,6 +2964,7 @@ mod windows_pipeline {
                 staging_yuv: None,
                 staging_bgra: None,
                 still_staging_bgra: None,
+                pending_still: None,
                 source: opened.source,
                 context: opened.context,
                 device: opened.device,
@@ -2577,6 +3176,231 @@ mod windows_pipeline {
                 Some(self.build_encoded_frame(payload, out_pts_us, work_start)),
                 false,
             ))
+        }
+
+        /// Phase 1 (non-blocking): schedules GPU scale/convert + `CopyResource` into
+        /// `still_staging_bgra` without blocking on a GPU fence. Call [`Self::poll_still_readback_into`]
+        /// on subsequent idle ticks to map with `D3D11_MAP_FLAG_DO_NOT_WAIT`.
+        pub fn begin_still_readback(&mut self) -> Result<bool> {
+            let target_cap = u32::from(self.enc_width.max(self.enc_height))
+                .min(still_worker::STILL_MAX_LONG_EDGE);
+            let res = self.res_mut()?;
+            res.pending_still = None;
+
+            let src_tex: ID3D11Texture2D = match &res.source {
+                CaptureSource::Wgc {
+                    last_capture_frame, ..
+                } => {
+                    let Some(frame) = last_capture_frame.as_ref() else {
+                        return Ok(false);
+                    };
+                    let surface = frame.Surface()?;
+                    let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+                    unsafe { access.GetInterface() }?
+                }
+                CaptureSource::DxgiDupl { last_frame_tex, .. } => {
+                    let Some(tex) = last_frame_tex.as_ref() else {
+                        return Ok(false);
+                    };
+                    tex.clone()
+                }
+                CaptureSource::Gdi {
+                    width,
+                    height,
+                    bgra_buf,
+                    has_frame,
+                    ..
+                } => {
+                    if !*has_frame || bgra_buf.is_empty() {
+                        return Ok(false);
+                    }
+                    res.pending_still = Some(PendingStillStaging {
+                        width: *width,
+                        height: *height,
+                        target_cap,
+                        is_gdi: true,
+                    });
+                    return Ok(true);
+                }
+            };
+
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_tex.GetDesc(&mut desc) };
+            let src_is_fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            let (cap_w, cap_h) =
+                still_worker::cap_still_dimensions(desc.Width, desc.Height, target_cap);
+
+            let need_gpu_convert = desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                || cap_w < desc.Width
+                || cap_h < desc.Height;
+            let copy_source = if need_gpu_convert && cap_w > 0 && cap_h > 0 {
+                let need_new_scaler = match res.still_scaler.as_ref() {
+                    None => true,
+                    Some(s) => {
+                        s.src_w != desc.Width
+                            || s.src_h != desc.Height
+                            || s.dst_w != cap_w
+                            || s.dst_h != cap_h
+                            || s.src_is_fp16 != src_is_fp16
+                    }
+                };
+                if need_new_scaler {
+                    res.still_scaler = GpuBgraScaler::create(
+                        &res.device,
+                        &res.context,
+                        desc.Width,
+                        desc.Height,
+                        cap_w,
+                        cap_h,
+                        src_is_fp16,
+                    )
+                    .ok();
+                }
+                match res
+                    .still_scaler
+                    .as_ref()
+                    .and_then(|s| s.scale(&src_tex).ok())
+                {
+                    Some(scaled_tex) => scaled_tex,
+                    None if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM => src_tex,
+                    None => return Ok(false),
+                }
+            } else {
+                src_tex
+            };
+
+            let mut copy_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { copy_source.GetDesc(&mut copy_desc) };
+
+            let needs_recreate = match &res.still_staging_bgra {
+                None => true,
+                Some(tex) => {
+                    let mut cur = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { tex.GetDesc(&mut cur) };
+                    cur.Width != copy_desc.Width
+                        || cur.Height != copy_desc.Height
+                        || cur.Format != copy_desc.Format
+                }
+            };
+            if needs_recreate {
+                let mut sdesc = copy_desc;
+                sdesc.Usage = D3D11_USAGE_STAGING;
+                sdesc.BindFlags = 0;
+                sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                sdesc.MiscFlags = 0;
+                let mut tex: Option<ID3D11Texture2D> = None;
+                unsafe { res.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
+                res.still_staging_bgra = tex;
+            }
+            let staging = res
+                .still_staging_bgra
+                .as_ref()
+                .ok_or_else(|| anyhow!("still BGRA staging texture missing"))?
+                .clone();
+
+            unsafe {
+                res.context.CopyResource(&staging, &copy_source);
+                // Non-blocking submit so the GPU executes the staging copy during the 4ms idle
+                // sleep even when no further desktop video frames are queued behind it.
+                res.context.Flush();
+            }
+            res.pending_still = Some(PendingStillStaging {
+                width: copy_desc.Width,
+                height: copy_desc.Height,
+                target_cap,
+                is_gdi: false,
+            });
+            Ok(true)
+        }
+
+        /// Phase 2 (non-blocking): polls the pending staging texture using
+        /// `D3D11_MAP_FLAG_DO_NOT_WAIT`. Returns `StillReadbackPoll::Pending` with 0.0ms stall
+        /// on `DXGI_ERROR_WAS_STILL_DRAWING`.
+        pub fn poll_still_readback_into(
+            &mut self,
+            out_buf: &mut Vec<u8>,
+        ) -> Result<StillReadbackPoll> {
+            let res = self.res_mut()?;
+            let Some(pending) = res.pending_still else {
+                return Ok(StillReadbackPoll::NotAvailable);
+            };
+            if pending.is_gdi {
+                res.pending_still = None;
+                if let CaptureSource::Gdi {
+                    width,
+                    height,
+                    bgra_buf,
+                    has_frame,
+                    ..
+                } = &res.source
+                    && *has_frame
+                    && !bgra_buf.is_empty()
+                {
+                    out_buf.clear();
+                    out_buf.extend_from_slice(bgra_buf);
+                    return Ok(StillReadbackPoll::Ready(
+                        *width,
+                        *height,
+                        (*width as usize) * 4,
+                        pending.target_cap,
+                    ));
+                }
+                return Ok(StillReadbackPoll::NotAvailable);
+            }
+
+            let Some(staging) = res.still_staging_bgra.as_ref().cloned() else {
+                res.pending_still = None;
+                return Ok(StillReadbackPoll::NotAvailable);
+            };
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            match unsafe {
+                res.context.Map(
+                    &staging,
+                    0,
+                    D3D11_MAP_READ,
+                    D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                    Some(&mut mapped),
+                )
+            } {
+                Ok(()) => {}
+                Err(err) if err.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                    return Ok(StillReadbackPoll::Pending);
+                }
+                Err(err) => {
+                    res.pending_still = None;
+                    return Err(err.into());
+                }
+            }
+
+            let row_pitch = mapped.RowPitch as usize;
+            let dst_stride = (pending.width as usize) * 4;
+            let height = pending.height as usize;
+            let total_src = row_pitch.saturating_mul(height);
+            out_buf.resize(dst_stride.saturating_mul(height), 0);
+            let src_slice =
+                unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_src) };
+            for y in 0..height {
+                let s0 = y * row_pitch;
+                let d0 = y * dst_stride;
+                out_buf[d0..d0 + dst_stride].copy_from_slice(&src_slice[s0..s0 + dst_stride]);
+            }
+            unsafe { res.context.Unmap(&staging, 0) };
+            res.pending_still = None;
+
+            Ok(StillReadbackPoll::Ready(
+                pending.width,
+                pending.height,
+                dst_stride,
+                pending.target_cap,
+            ))
+        }
+
+        /// Cancels any pending Phase 1 staging readback immediately (e.g. when live motion resumes).
+        pub fn cancel_still_readback(&mut self) {
+            if let Ok(res) = self.res_mut() {
+                res.pending_still = None;
+            }
         }
 
         /// GPU-downscales (and converts FP16 HDR -> sRGB BGRA8 when active) and copies the last
@@ -3057,7 +3881,7 @@ pub fn capture_display_jpeg_in_memory(
             max_width,
             quality,
             windows_pipeline::try_capture_display_gpu_scaled_bgra_win32,
-            |bounds| capture_region_or_window_bgra_win32(bounds, None),
+            |bounds| capture_region_or_window_bgra_win32(bounds, None, max_width),
             crate::png_util::encode_bgra_to_jpeg,
         )
     }
@@ -3071,6 +3895,33 @@ pub fn capture_display_jpeg_in_memory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_gdi_readback_dimensions_downscales_monitor_and_preserves_window() {
+        // 4K full-monitor capture with max_width=1280 -> StretchBlt directly to 1280x720.
+        assert_eq!(
+            compute_gdi_readback_dimensions(3840, 2160, None, 1280),
+            (1280, 720, true)
+        );
+        assert_eq!(
+            compute_gdi_readback_dimensions(3840, 2160, Some(0), 1280),
+            (1280, 720, true)
+        );
+        // Window capture keeps native size so PrintWindow renders cleanly.
+        assert_eq!(
+            compute_gdi_readback_dimensions(2560, 1440, Some(42), 1280),
+            (2560, 1440, false)
+        );
+        // Monitor already within max_width uses 1:1 BitBlt without upscaling.
+        assert_eq!(
+            compute_gdi_readback_dimensions(1280, 720, None, 1280),
+            (1280, 720, false)
+        );
+        assert_eq!(
+            compute_gdi_readback_dimensions(800, 600, None, 1280),
+            (800, 600, false)
+        );
+    }
 
     #[test]
     fn capture_display_jpeg_with_scales_and_clamps_quality() {
@@ -3407,6 +4258,7 @@ mod tests {
         }
 
         let control = CaptureControl::new(120, 20_000, false);
+        control.set_still_overlay_enabled(true);
         let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(32);
         let (still_tx, mut still_rx) = tokio::sync::mpsc::channel(4);
         let starts = Arc::new(AtomicUsize::new(0));
@@ -4810,6 +5662,42 @@ mod tests {
             std::time::Duration::from_millis(5)
         ));
 
+        // FPS-adaptive gate: at 30fps (2 Mbps WAN), a single-frame 60ms pacer drain must NOT
+        // skip capture ingress (threshold=75ms), while genuine backlog (>75ms) still skips and
+        // releases after 67ms (>= 15 fps floor instead of 8.1 fps).
+        assert_eq!(pacer_backpressure_skip_threshold_ms(60), 38);
+        assert_eq!(pacer_backpressure_skip_threshold_ms(30), 75);
+        assert!(!should_skip_capture_ingress_for_pacer_for_fps(
+            60,
+            false,
+            std::time::Duration::from_millis(33),
+            30
+        ));
+        assert!(should_skip_capture_ingress_for_pacer_for_fps(
+            80,
+            false,
+            std::time::Duration::from_millis(33),
+            30
+        ));
+        assert!(!should_skip_capture_ingress_for_pacer_for_fps(
+            80,
+            false,
+            std::time::Duration::from_millis(67),
+            30
+        ));
+        assert!(should_skip_capture_ingress_for_pacer_for_fps(
+            45,
+            false,
+            std::time::Duration::from_millis(16),
+            60
+        ));
+        assert!(!should_skip_capture_ingress_for_pacer_for_fps(
+            45,
+            false,
+            std::time::Duration::from_millis(67),
+            60
+        ));
+
         // Live capture loop test: verify CaptureControl provider skips raw poll_encoded_frame calls
         // under pacer backlog > 38ms, still emits periodic frames once >= 120ms elapsed, and
         // immediately honors forced IDR without waiting 120ms.
@@ -4957,14 +5845,923 @@ mod tests {
     #[test]
     fn dynamic_bitrate_update_triggers_at_8pct_or_250kbps() {
         assert!(!should_apply_dynamic_bitrate_update(2_000, 2_000));
-        // Small noise (<8% and <250 kbps) is ignored.
+        // Small noise (<200 kbps and <8%) is ignored.
         assert!(!should_apply_dynamic_bitrate_update(2_000, 2_100));
-        // 2000 -> 2200 (+10% >= 8%): previously ignored by 15% deadband, now applied immediately.
+        // 2000 -> 2200 (+200 kbps, +10% >= 8%): applied immediately for low-bitrate WAN recovery.
         assert!(should_apply_dynamic_bitrate_update(2_000, 2_200));
-        // 2100 -> 2400 (+300 kbps >= 250 kbps, +14.3%): previously ignored, now applied.
+        // 2100 -> 2400 (+300 kbps, +14.3%): applied immediately.
         assert!(should_apply_dynamic_bitrate_update(2_100, 2_400));
-        // Higher bitrates: 10_000 -> 10_250 (+250 kbps) triggers immediately.
-        assert!(should_apply_dynamic_bitrate_update(10_000, 10_250));
-        assert!(!should_apply_dynamic_bitrate_update(10_000, 10_200));
+        // Higher bitrates: tiny 0.5%–3.5% jitter/step noise MUST NOT spam NVENC VBV reconfig.
+        assert!(!should_apply_dynamic_bitrate_update(10_000, 10_250));
+        assert!(should_apply_dynamic_bitrate_update(10_000, 10_800));
+        assert!(!should_apply_dynamic_bitrate_update(35_000, 36_250));
+        assert!(!should_apply_dynamic_bitrate_update(50_000, 49_044));
+        assert!(should_apply_dynamic_bitrate_update(35_000, 38_000));
+        assert!(should_apply_dynamic_bitrate_update(50_000, 42_500));
+        // Reaching the 50 Mbps ceiling from 47.5 Mbps still converges cleanly.
+        assert!(should_apply_dynamic_bitrate_update(47_500, 50_000));
+        assert!(!should_apply_dynamic_bitrate_update(49_872, 50_000));
+    }
+
+    #[test]
+    fn still_overlay_capability_gate_enables_only_desktop_sdr_unpaused_interactive() {
+        // Desktop viewers + SDR + unpaused + interactive -> ON
+        for ff in [
+            "desktop",
+            "desktop-macos",
+            "desktop-windows",
+            "desktop-linux",
+            "mac",
+            "macos",
+            "windows",
+            "linux",
+            " Desktop ",
+        ] {
+            assert!(
+                should_enable_still_overlay(ff, false, false, true),
+                "expected still overlay ON for desktop form_factor={ff:?}"
+            );
+        }
+        // Mobile, agent, unknown, HDR, paused, or non-interactive -> strictly OFF
+        for ff in ["phone", "tablet", "agent", "", "android"] {
+            assert!(
+                !should_enable_still_overlay(ff, false, false, true),
+                "expected still overlay OFF for non-desktop form_factor={ff:?}"
+            );
+        }
+        assert!(!should_enable_still_overlay("desktop", true, false, true)); // HDR PQ -> OFF
+        assert!(!should_enable_still_overlay("desktop", false, true, true)); // paused -> OFF
+        assert!(!should_enable_still_overlay("desktop", false, false, false)); // lock/secure -> OFF
+    }
+
+    #[test]
+    fn still_overlay_suppressed_on_wan_or_low_bitrate_and_kept_on_lan_desktop() {
+        let threshold = still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS;
+        // LAN >= 15 Mbps desktop SDR -> ON
+        assert!(should_allow_idle_still_overlay(
+            true, false, false, threshold
+        ));
+        assert!(should_allow_idle_still_overlay(true, false, false, 35_000));
+        // WAN (even at high bitrate) -> strictly OFF
+        assert!(!should_allow_idle_still_overlay(true, false, true, 45_000));
+        assert!(!should_allow_idle_still_overlay(
+            true, false, true, threshold
+        ));
+        // LAN degraded below 15 Mbps -> strictly OFF
+        assert!(!should_allow_idle_still_overlay(
+            true,
+            false,
+            false,
+            threshold - 1
+        ));
+        assert!(!should_allow_idle_still_overlay(true, false, false, 8_000));
+        // Disabled or HDR PQ -> strictly OFF
+        assert!(!should_allow_idle_still_overlay(
+            false, false, false, 35_000
+        ));
+        assert!(!should_allow_idle_still_overlay(true, true, false, 35_000));
+    }
+
+    #[test]
+    fn capture_loop_suppresses_idle_still_overlay_on_wan_and_low_bitrate() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct IdleStillProbePipeline {
+            poll_count: usize,
+            begin_calls: Arc<AtomicUsize>,
+        }
+
+        impl CapturePipelineOps for IdleStillProbePipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (16, 8)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::Hevc
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_encoded_frame(
+                &mut self,
+                _force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                self.poll_count += 1;
+                if self.poll_count == 1 {
+                    return Ok(Some(EncodedVideoFrame {
+                        header: vela_protocol::VideoFrameHeader {
+                            gop_id: 1,
+                            frame_id: 1,
+                            width: 16,
+                            height: 8,
+                            codec: VideoCodec::Hevc,
+                            flags: 0x01,
+                            pts_us: 16_000,
+                        },
+                        payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
+                        encode_us: 100,
+                    }));
+                }
+                Ok(None)
+            }
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+            fn begin_still_readback(&mut self) -> Result<bool> {
+                self.begin_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+            fn poll_still_readback_into(
+                &mut self,
+                out_buf: &mut Vec<u8>,
+            ) -> Result<StillReadbackPoll> {
+                out_buf.resize(16 * 8 * 4, 0xCC);
+                Ok(StillReadbackPoll::Ready(
+                    16,
+                    8,
+                    16 * 4,
+                    still_worker::STILL_MAX_LONG_EDGE,
+                ))
+            }
+            fn cancel_still_readback(&mut self) {}
+        }
+
+        for (is_wan, bitrate_kbps, label) in [
+            (true, 45_000, "wan_high_bitrate"),
+            (
+                false,
+                still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS - 1,
+                "lan_sub_15mbps",
+            ),
+        ] {
+            let control = CaptureControl::new(60, bitrate_kbps, false);
+            control.set_is_wan(is_wan);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(8);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let b_c = Arc::clone(&begins);
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(IdleStillProbePipeline {
+                            poll_count: 0,
+                            begin_calls: Arc::clone(&b_c),
+                        })
+                    },
+                );
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            control.stop();
+            let _ = h.join();
+
+            assert_eq!(
+                begins.load(Ordering::Relaxed),
+                0,
+                "{label}: capture loop must never trigger still readback"
+            );
+            assert!(
+                s_rx.try_recv().is_err(),
+                "{label}: capture loop must never emit idle still frame"
+            );
+        }
+    }
+
+    #[test]
+    fn two_phase_still_readback_handles_pending_and_cancels_on_motion_resume() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TwoPhaseStillPipeline {
+            /// 0 = emit initial motion frame, 1..=pending_polls = idle,
+            /// then either emit motion resume (if `interrupt_with_motion`) or keep idle.
+            poll_count: usize,
+            pending_polls_before_ready: usize,
+            interrupt_with_motion: bool,
+            color_profile: CaptureColorProfile,
+            begin_calls: Arc<AtomicUsize>,
+            poll_calls: Arc<AtomicUsize>,
+            cancel_calls: Arc<AtomicUsize>,
+            in_flight: bool,
+            in_flight_polls: usize,
+        }
+
+        impl CapturePipelineOps for TwoPhaseStillPipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (16, 8)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::Hevc
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                self.color_profile
+            }
+            fn is_ten_bit(&self) -> bool {
+                self.color_profile.is_ten_bit()
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_encoded_frame(
+                &mut self,
+                _force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                self.poll_count += 1;
+                let emit_motion = self.poll_count == 1
+                    || (self.interrupt_with_motion && self.in_flight && self.in_flight_polls >= 1);
+                if emit_motion {
+                    return Ok(Some(EncodedVideoFrame {
+                        header: vela_protocol::VideoFrameHeader {
+                            gop_id: 1,
+                            frame_id: self.poll_count as u32,
+                            width: 16,
+                            height: 8,
+                            codec: VideoCodec::Hevc,
+                            flags: if self.poll_count == 1 { 0x01 } else { 0x00 },
+                            pts_us: (self.poll_count as u64) * 16_000,
+                        },
+                        payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
+                        encode_us: 100,
+                    }));
+                }
+                Ok(None)
+            }
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+            fn begin_still_readback(&mut self) -> Result<bool> {
+                self.begin_calls.fetch_add(1, Ordering::Relaxed);
+                self.in_flight = true;
+                self.in_flight_polls = 0;
+                Ok(true)
+            }
+            fn poll_still_readback_into(
+                &mut self,
+                out_buf: &mut Vec<u8>,
+            ) -> Result<StillReadbackPoll> {
+                self.poll_calls.fetch_add(1, Ordering::Relaxed);
+                if !self.in_flight {
+                    return Ok(StillReadbackPoll::NotAvailable);
+                }
+                self.in_flight_polls += 1;
+                if self.in_flight_polls <= self.pending_polls_before_ready {
+                    return Ok(StillReadbackPoll::Pending);
+                }
+                self.in_flight = false;
+                out_buf.resize(16 * 8 * 4, 0xCC);
+                Ok(StillReadbackPoll::Ready(
+                    16,
+                    8,
+                    16 * 4,
+                    still_worker::STILL_MAX_LONG_EDGE,
+                ))
+            }
+            fn cancel_still_readback(&mut self) {
+                self.cancel_calls.fetch_add(1, Ordering::Relaxed);
+                self.in_flight = false;
+            }
+        }
+
+        // Case 1: Desktop SDR -> Phase 1 begins, Phase 2 gets Pending (0ms stall) then Ready -> emits PNG.
+        {
+            let control = CaptureControl::new(60, 25_000, false);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(8);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let (b_c, p_c, c_c) = (
+                Arc::clone(&begins),
+                Arc::clone(&polls),
+                Arc::clone(&cancels),
+            );
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps: 25_000,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(TwoPhaseStillPipeline {
+                            poll_count: 0,
+                            pending_polls_before_ready: 2,
+                            interrupt_with_motion: false,
+                            color_profile: CaptureColorProfile::Sdr8Bit420Bt709,
+                            begin_calls: Arc::clone(&b_c),
+                            poll_calls: Arc::clone(&p_c),
+                            cancel_calls: Arc::clone(&c_c),
+                            in_flight: false,
+                            in_flight_polls: 0,
+                        })
+                    },
+                );
+            });
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let still = loop {
+                if let Ok(s) = s_rx.try_recv() {
+                    break s;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for 2-phase still"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            };
+            control.stop();
+            let _ = h.join();
+
+            assert_eq!(still.header.format, vela_protocol::StillFormat::Png);
+            assert_eq!((still.header.width, still.header.height), (16, 8));
+            assert_eq!(begins.load(Ordering::Relaxed), 1);
+            assert!(polls.load(Ordering::Relaxed) >= 3);
+            assert_eq!(cancels.load(Ordering::Relaxed), 0);
+        }
+
+        // Case 2: Live motion arrives while Phase 1 readback is Pending -> MUST cancel immediately!
+        {
+            let control = CaptureControl::new(60, 25_000, false);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(32);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let (b_c, p_c, c_c) = (
+                Arc::clone(&begins),
+                Arc::clone(&polls),
+                Arc::clone(&cancels),
+            );
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps: 25_000,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(TwoPhaseStillPipeline {
+                            poll_count: 0,
+                            pending_polls_before_ready: 10,
+                            interrupt_with_motion: true,
+                            color_profile: CaptureColorProfile::Sdr8Bit420Bt709,
+                            begin_calls: Arc::clone(&b_c),
+                            poll_calls: Arc::clone(&p_c),
+                            cancel_calls: Arc::clone(&c_c),
+                            in_flight: false,
+                            in_flight_polls: 0,
+                        })
+                    },
+                );
+            });
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while cancels.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            control.stop();
+            let _ = h.join();
+
+            assert!(
+                cancels.load(Ordering::Relaxed) >= 1,
+                "pending still readback must be cancelled immediately when live motion resumes"
+            );
+            assert!(
+                s_rx.try_recv().is_err(),
+                "cancelled pending readback must not emit a stale still frame"
+            );
+        }
+
+        // Case 3: HDR PQ pipeline -> defense-in-depth keeps still readback strictly OFF even if flag set.
+        {
+            let control = CaptureControl::new(60, 25_000, false);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(8);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let (b_c, p_c, c_c) = (
+                Arc::clone(&begins),
+                Arc::clone(&polls),
+                Arc::clone(&cancels),
+            );
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps: 25_000,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(TwoPhaseStillPipeline {
+                            poll_count: 0,
+                            pending_polls_before_ready: 0,
+                            interrupt_with_motion: false,
+                            color_profile: CaptureColorProfile::Hdr10Bit420PqBt2020,
+                            begin_calls: Arc::clone(&b_c),
+                            poll_calls: Arc::clone(&p_c),
+                            cancel_calls: Arc::clone(&c_c),
+                            in_flight: false,
+                            in_flight_polls: 0,
+                        })
+                    },
+                );
+            });
+
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            control.stop();
+            let _ = h.join();
+
+            assert_eq!(begins.load(Ordering::Relaxed), 0);
+            assert!(s_rx.try_recv().is_err());
+        }
+
+        // Case 4: Wedged driver returning Pending indefinitely -> MUST cancel after bounded cap
+        // and NOT re-trigger endlessly on the same static frame.
+        {
+            let control = CaptureControl::new(60, 25_000, false);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(8);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let (b_c, p_c, c_c) = (
+                Arc::clone(&begins),
+                Arc::clone(&polls),
+                Arc::clone(&cancels),
+            );
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps: 25_000,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(TwoPhaseStillPipeline {
+                            poll_count: 0,
+                            pending_polls_before_ready: usize::MAX,
+                            interrupt_with_motion: false,
+                            color_profile: CaptureColorProfile::Sdr8Bit420Bt709,
+                            begin_calls: Arc::clone(&b_c),
+                            poll_calls: Arc::clone(&p_c),
+                            cancel_calls: Arc::clone(&c_c),
+                            in_flight: false,
+                            in_flight_polls: 0,
+                        })
+                    },
+                );
+            });
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while cancels.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Wait a few extra ticks to confirm it stays quiescent instead of re-beginning.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            control.stop();
+            let _ = h.join();
+
+            assert_eq!(
+                begins.load(Ordering::Relaxed),
+                1,
+                "cancelled wedged readback must not endlessly re-begin on the same static frame"
+            );
+            assert_eq!(
+                cancels.load(Ordering::Relaxed),
+                1,
+                "wedged Pending readback must be cancelled once after bounded retry budget"
+            );
+            assert!(polls.load(Ordering::Relaxed) <= (STILL_READBACK_MAX_PENDING_POLLS as usize));
+            assert!(s_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn four_k_bitrate_downscale_guard_scales_with_hysteresis_and_restores_native_4k() {
+        let t0 = std::time::Instant::now();
+
+        // Non-4K display (< 3000px) never triggers 4K downscaling.
+        let mut fhd = FourKBitrateDownscaleGuard::new(2560, 1440);
+        assert!(!fhd.is_4k_display());
+        assert_eq!(fhd.on_sample(t0, true, 10_000, 60), None);
+        assert_eq!(
+            fhd.on_sample(t0 + std::time::Duration::from_secs(10), true, 10_000, 60),
+            None
+        );
+
+        // 4K physical display at 30fps and 15 Mbps: 1440p has ~0.135 bpp (>= 0.10) -> scales to 2560x1440.
+        let mut guard_30 = FourKBitrateDownscaleGuard::new(3840, 2160);
+        assert!(guard_30.is_4k_display());
+        // Virtual display never triggers physical 4K guard.
+        assert_eq!(guard_30.on_sample(t0, false, 15_000, 30), None);
+        // Transient dip (< 6s hold) does not trigger.
+        assert_eq!(guard_30.on_sample(t0, true, 15_000, 30), None);
+        assert_eq!(
+            guard_30.on_sample(t0 + std::time::Duration::from_secs(5), true, 15_000, 30),
+            None
+        );
+        // Sustained 6s < 18 Mbps triggers proportional 1440p downscale.
+        assert_eq!(
+            guard_30.on_sample(t0 + std::time::Duration::from_secs(6), true, 15_000, 30),
+            Some((2560, 1440, true))
+        );
+        assert!(guard_30.is_downscaled());
+
+        // Hysteresis band (18..24 Mbps): stays at 1440p without flapping.
+        let t_after_cd = t0 + std::time::Duration::from_secs(60);
+        assert_eq!(guard_30.on_sample(t_after_cd, true, 21_000, 30), None);
+        assert_eq!(
+            guard_30.on_sample(
+                t_after_cd + std::time::Duration::from_secs(10),
+                true,
+                23_999,
+                30
+            ),
+            None
+        );
+        assert!(guard_30.is_downscaled());
+
+        // Sustained >= 24 Mbps for 8s restores native 4K.
+        let t_rec = t_after_cd + std::time::Duration::from_secs(20);
+        assert_eq!(guard_30.on_sample(t_rec, true, 24_000, 30), None);
+        assert_eq!(
+            guard_30.on_sample(t_rec + std::time::Duration::from_secs(7), true, 25_000, 30),
+            None
+        );
+        assert_eq!(
+            guard_30.on_sample(t_rec + std::time::Duration::from_secs(8), true, 25_000, 30),
+            Some((3840, 2160, false))
+        );
+        assert!(!guard_30.is_downscaled());
+
+        // 4K physical display at 60fps and 15 Mbps: 1440p is 0.068 bpp (< 0.10), so selects 1080p (~0.121 bpp).
+        let mut guard_60 = FourKBitrateDownscaleGuard::new(3840, 2160);
+        assert_eq!(guard_60.on_sample(t0, true, 15_000, 60), None);
+        assert_eq!(
+            guard_60.on_sample(t0 + std::time::Duration::from_secs(6), true, 15_000, 60),
+            Some((1920, 1080, true))
+        );
+    }
+
+    #[test]
+    fn coordinated_resolution_step_shares_cooldown_and_blocks_sub_24mbps_4k_upscale() {
+        let t0 = std::time::Instant::now();
+        let mut ladder = EncodeResolutionLadder::new(3840, 2160);
+        let mut four_k = FourKBitrateDownscaleGuard::new(1920, 1080);
+
+        // 1. Ladder steps down 4K -> 1920x1080 after 15s congestion.
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t0,
+                true,
+                true,
+                true,
+                false,
+                10_000,
+                60,
+            ),
+            None
+        );
+        let t1 = t0 + RESOLUTION_DOWNSCALE_HOLD;
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t1,
+                true,
+                true,
+                true,
+                false,
+                10_000,
+                60,
+            ),
+            Some((1920, 1080, "congestion_resolution"))
+        );
+        // four_k must now be synced to 1920 ceiling & 45s cooldown.
+        assert!(four_k.is_downscaled());
+
+        // 2. Congestion clears at 10 Mbps (>= 6 Mbps ladder threshold, but < 24 Mbps 4K restore threshold):
+        //    even after cooldown + upscale hold, ladder MUST NOT upscale back to 4K!
+        let t2 = t1 + RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t2,
+                true,
+                false,
+                false,
+                true,
+                10_000,
+                60,
+            ),
+            None
+        );
+        let t3 = t2 + RESOLUTION_UPSCALE_HOLD + std::time::Duration::from_secs(5);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t3,
+                true,
+                false,
+                false,
+                true,
+                10_000,
+                60,
+            ),
+            None
+        );
+        assert_eq!(ladder.current_dimensions(), (1920, 1080));
+
+        // 3. Once bitrate recovers >= 24 Mbps for 8s, ladder restores native 4K and clears four_k.
+        let t4 = t3 + std::time::Duration::from_secs(1);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t4,
+                true,
+                false,
+                false,
+                true,
+                25_000,
+                60,
+            ),
+            None
+        );
+        let t5 = t4 + RESOLUTION_UPSCALE_HOLD;
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t5,
+                true,
+                false,
+                false,
+                true,
+                25_000,
+                60,
+            ),
+            Some((3840, 2160, "recovery"))
+        );
+        assert!(!four_k.is_downscaled());
+
+        // 4. Immediately after ladder restores 4K, shared cooldown & hold prevent four_k from
+        //    triggering an immediate back-to-back MFT restart even if bitrate dips < 18 Mbps.
+        let t6 = t5 + std::time::Duration::from_secs(1);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t6,
+                true,
+                false,
+                false,
+                false,
+                12_000,
+                60,
+            ),
+            None
+        );
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t5 + RESOLUTION_RESTART_COOLDOWN - std::time::Duration::from_millis(100),
+                true,
+                false,
+                false,
+                false,
+                12_000,
+                60,
+            ),
+            None
+        );
+
+        // 5. After both shared cooldown and FOUR_K_DOWNSCALE_HOLD elapse, four_k downscales to
+        //    1080p and sets ladder's shared cooldown so ladder cannot restart immediately after.
+        let t7 = (t5 + RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1))
+            .max(t6 + FOUR_K_DOWNSCALE_HOLD);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t7,
+                true,
+                false,
+                false,
+                false,
+                12_000,
+                60,
+            ),
+            Some((1920, 1080, "4k_bitrate_downscale"))
+        );
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t7 + RESOLUTION_DOWNSCALE_HOLD,
+                true,
+                true,
+                true,
+                false,
+                4_000,
+                60,
+            ),
+            None,
+            "shared cooldown must prevent ladder from restarting immediately after four_k step"
+        );
+    }
+
+    #[test]
+    fn four_k_guard_allows_1280_to_1600_to_1920_recovery_at_20mbps_while_blocking_4k() {
+        let t0 = std::time::Instant::now();
+        let mut ladder = EncodeResolutionLadder::new(3840, 2160);
+        let mut four_k = FourKBitrateDownscaleGuard::new(3840, 2160);
+
+        // Step ladder all the way down: 3840 -> 1920 -> 1600 -> 1280.
+        let mut now = t0;
+        for expected_long in [1920u16, 1600u16, 1280u16] {
+            let _ = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                true,
+                true,
+                false,
+                4_000,
+                60,
+            );
+            now += RESOLUTION_DOWNSCALE_HOLD;
+            let step = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                true,
+                true,
+                false,
+                4_000,
+                60,
+            );
+            assert_eq!(step.map(|(w, h, _)| w.max(h)), Some(expected_long));
+            now += RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
+        }
+        assert_eq!(ladder.current_long_edge(), 1280);
+
+        // Congestion clears at 20 Mbps (< 24 Mbps 4K restore threshold):
+        // Ladder MUST recover 1280 -> 1600 -> 1920 cleanly!
+        for expected_long in [1600u16, 1920u16] {
+            let _ = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                false,
+                false,
+                true,
+                20_000,
+                60,
+            );
+            now += RESOLUTION_UPSCALE_HOLD;
+            let step = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                false,
+                false,
+                true,
+                20_000,
+                60,
+            );
+            assert_eq!(step.map(|(w, h, _)| w.max(h)), Some(expected_long));
+            now += RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
+        }
+        assert_eq!(ladder.current_long_edge(), 1920);
+
+        // Next upscale rung is 3840 (4K): MUST remain blocked at 20 Mbps (< 24 Mbps)!
+        let _ = coordinate_resolution_step(
+            &mut ladder,
+            &mut four_k,
+            now,
+            true,
+            false,
+            false,
+            true,
+            20_000,
+            60,
+        );
+        now += RESOLUTION_UPSCALE_HOLD + std::time::Duration::from_secs(5);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                false,
+                false,
+                true,
+                20_000,
+                60,
+            ),
+            None
+        );
+        assert_eq!(ladder.current_long_edge(), 1920);
     }
 }

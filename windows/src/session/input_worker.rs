@@ -5,20 +5,18 @@
 use super::HostPlatform;
 use crate::input::{
     STYLUS_FLAG_CONTACT, STYLUS_FLAG_HOVER, apply_clamped_delta_in_monitor, is_point_in_monitor,
-    record_input_cum_recovered, record_input_focus_drop,
+    record_input_focus_drop,
 };
-use crate::lock_screen::{DesktopCoordinator, is_sas_key_chord};
+use crate::lock_screen::{DesktopCoordinator, DesktopState, DesktopSwitchPolicy, is_sas_key_chord};
 use crate::windows_mgr::interaction::FocusDecision;
 use anyhow::Result;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use vela_protocol::{
-    ControlMessage, FastInputOp, FastInputPacket, InputEvent, MouseButton,
-    POINTER_DELTA_FLAG_CUMULATIVE,
-};
+use vela_protocol::{ControlMessage, FastInputOp, FastInputPacket, InputEvent, MouseButton};
 use vela_transport::{ClientPermissionTier, HostAuthManager, VelaSession};
+use zeroize::Zeroizing;
 
 pub use crate::input::Win32InputWorker;
 
@@ -173,12 +171,78 @@ impl SessionInputState {
         self.unlock_canceller.end_session();
     }
 
+    /// Returns `true` when the Winlogon lock curtain has not been recently woken within
+    /// [`LOCK_WAKE_COOLDOWN_MS`] and should be dismissed before typing credentials.
+    pub(crate) fn should_wake_lock_curtain_now(&self) -> bool {
+        let now_ms = elapsed_ms(self.session_start).max(1);
+        let prev_wake = self.last_lock_wake_ms.load(Ordering::Relaxed);
+        should_wake_lock_curtain(prev_wake, now_ms)
+    }
+
+    /// Clears the lock-curtain wake cooldown on desktop state transitions (entering `Locked` /
+    /// `PreLogon` or `Interactive`) so a quick re-lock within [`LOCK_WAKE_COOLDOWN_MS`] (`3.5s`)
+    /// never skips waking the new lock curtain.
+    pub(crate) fn reset_lock_wake_cooldown(&self) {
+        self.last_lock_wake_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// Launches a dedicated short-lived `"vela-win-unlock"` OS thread to type `secret` onto
+    /// `"Winlogon"` (`PreLogon | Locked`) with zeroizing memory hygiene and instant cancellation
+    /// on desktop transition or session teardown. Never logs `secret`.
+    pub(crate) fn spawn_winlogon_unlock_attempt(
+        &self,
+        secret: Zeroizing<String>,
+        wake_curtain_first: bool,
+        auto_submit: bool,
+        force_replace_active: bool,
+        platform: &Arc<dyn HostPlatform>,
+        last_remote_input_ms: &AtomicU64,
+    ) -> std::result::Result<(), &'static str> {
+        let now_ms = elapsed_ms(self.session_start).max(1);
+        last_remote_input_ms.store(now_ms, Ordering::Relaxed);
+        if !force_replace_active && self.unlock_typing_active.swap(true, Ordering::SeqCst) {
+            return Err("UNLOCK_ALREADY_IN_PROGRESS");
+        }
+        if force_replace_active {
+            self.unlock_typing_active.store(true, Ordering::SeqCst);
+        }
+        let Some(cancel_token) = self.unlock_canceller.begin_attempt() else {
+            self.unlock_typing_active.store(false, Ordering::SeqCst);
+            return Err("SESSION_CLOSED");
+        };
+        self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
+        let plat_u = Arc::clone(platform);
+        let typing_flag = Arc::clone(&self.unlock_typing_active);
+        let wake_ref = Arc::clone(&self.last_lock_wake_ms);
+        let start = self.session_start;
+        if std::thread::Builder::new()
+            .name("vela-win-unlock".to_string())
+            .spawn(move || {
+                let _reset_guard = ResetAtomicBoolOnDrop(typing_flag);
+                plat_u.inject_winlogon_unlock_text(
+                    secret.as_str(),
+                    wake_curtain_first,
+                    auto_submit,
+                    cancel_token,
+                );
+                wake_ref.store(elapsed_ms(start).max(1), Ordering::Relaxed);
+            })
+            .is_err()
+        {
+            self.unlock_typing_active.store(false, Ordering::SeqCst);
+            return Err("THREAD_SPAWN_FAILED");
+        }
+        Ok(())
+    }
+
     /// Handles one `ControlMessage::Input(event)` and returns `true` when auto-follow should be
     /// nudged after a short input debounce.
     ///
-    /// Enforces [`DesktopCoordinator`] isolation (freezing all normal input during `Locked`,
-    /// `SecurePrompt`, `AccessDenied`, `Transitioning`, and post-unlock `awaiting_interactive_keyframe`)
-    /// and stops input cleanly whenever the bound target display has disappeared.
+    /// Routes direct input via [`DesktopCoordinator::required_input_policy`] (`DefaultOnly` on
+    /// `Interactive` after 1st IDR; `WinlogonOnly` on `PreLogon | Locked` after 1st lock still
+    /// and `SecurePrompt` after 1st lock still + 250ms UAC guard; `None` on `Transitioning |
+    /// AccessDenied`), checks `SendSAS` BEFORE `required_input_policy`, bypasses `FocusArbitrator`
+    /// on `PreLogon | Locked`, and stops input cleanly whenever the bound display disappeared.
     pub(crate) async fn handle_input_event(
         &mut self,
         event: InputEvent,
@@ -188,8 +252,18 @@ impl SessionInputState {
         last_remote_input_ms: &AtomicU64,
     ) -> Result<bool> {
         let mut trigger_auto_follow = false;
-        let normal_input_allowed =
-            desktop_coordinator.allows_normal_input() && !platform.is_display_target_missing();
+        let desktop_state = desktop_coordinator.state();
+        let target_missing = platform.is_display_target_missing();
+        let input_policy = if target_missing {
+            None
+        } else {
+            desktop_coordinator.required_input_policy()
+        };
+        let normal_default_allowed = desktop_coordinator.allows_normal_input() && !target_missing;
+        let bypass_focus_borrow = matches!(
+            desktop_state,
+            DesktopState::PreLogon | DesktopState::Locked | DesktopState::SecurePrompt
+        );
         match event {
             InputEvent::PointerButton {
                 x_norm,
@@ -198,11 +272,13 @@ impl SessionInputState {
                 down: true,
                 use_current_pos,
             } => {
-                if !normal_input_allowed {
+                let Some(policy) = input_policy else {
                     return Ok(false);
-                }
+                };
                 let bounds = platform.target_monitor_bounds();
-                if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                if !bypass_focus_borrow
+                    && platform.check_focus_click(false) == FocusDecision::RequireBorrow
+                {
                     record_input_focus_drop();
                     self.suppressed_button_mask |= mouse_button_bit(button);
                     if button == MouseButton::Left {
@@ -240,13 +316,16 @@ impl SessionInputState {
                     last_remote_input_ms
                         .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
                     platform.record_remote_input();
-                    platform.inject_input(&InputEvent::PointerButton {
-                        x_norm,
-                        y_norm,
-                        button,
-                        down: true,
-                        use_current_pos,
-                    });
+                    platform.inject_input_with_policy(
+                        &InputEvent::PointerButton {
+                            x_norm,
+                            y_norm,
+                            button,
+                            down: true,
+                            use_current_pos,
+                        },
+                        policy,
+                    );
                 }
             }
             InputEvent::PointerButton {
@@ -262,43 +341,53 @@ impl SessionInputState {
                     if button == MouseButton::Left {
                         self.left_down_px = None;
                     }
-                } else if !normal_input_allowed {
-                    self.left_down_px = None;
-                    return Ok(false);
                 } else {
+                    let Some(policy) = input_policy else {
+                        self.left_down_px = None;
+                        return Ok(false);
+                    };
                     last_remote_input_ms
                         .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
                     platform.record_remote_input();
-                    platform.inject_input(&InputEvent::PointerButton {
-                        x_norm,
-                        y_norm,
-                        button,
-                        down: false,
-                        use_current_pos,
-                    });
+                    platform.inject_input_with_policy(
+                        &InputEvent::PointerButton {
+                            x_norm,
+                            y_norm,
+                            button,
+                            down: false,
+                            use_current_pos,
+                        },
+                        policy,
+                    );
                     let mut allow_auto_follow = true;
                     if button == MouseButton::Left
                         && let Some(down_px) = self.left_down_px.take()
                     {
-                        let bounds = platform.target_monitor_bounds();
-                        let up_px = if use_current_pos {
-                            match platform.current_cursor_screen_pos() {
-                                Some(pos) if is_point_in_monitor(pos, bounds) => pos,
-                                Some(_) => apply_clamped_delta_in_monitor(None, 0.0, 0.0, bounds),
-                                None => norm_to_screen_px(x_norm, y_norm, bounds),
+                        if normal_default_allowed {
+                            let bounds = platform.target_monitor_bounds();
+                            let up_px = if use_current_pos {
+                                match platform.current_cursor_screen_pos() {
+                                    Some(pos) if is_point_in_monitor(pos, bounds) => pos,
+                                    Some(_) => {
+                                        apply_clamped_delta_in_monitor(None, 0.0, 0.0, bounds)
+                                    }
+                                    None => norm_to_screen_px(x_norm, y_norm, bounds),
+                                }
+                            } else {
+                                norm_to_screen_px(x_norm, y_norm, bounds)
+                            };
+                            if is_non_drag_click(down_px, up_px) {
+                                platform.probe_editable_focus_after_click(up_px.0, up_px.1, bounds);
+                            } else {
+                                // Drag gestures (e.g. intentionally dragging a window onto the physical
+                                // monitor) must not trigger auto-follow pull-back.
+                                allow_auto_follow = false;
                             }
                         } else {
-                            norm_to_screen_px(x_norm, y_norm, bounds)
-                        };
-                        if is_non_drag_click(down_px, up_px) {
-                            platform.probe_editable_focus_after_click(up_px.0, up_px.1, bounds);
-                        } else {
-                            // Drag gestures (e.g. intentionally dragging a window onto the physical
-                            // monitor) must not trigger auto-follow pull-back.
                             allow_auto_follow = false;
                         }
                     }
-                    if allow_auto_follow && desktop_coordinator.allows_normal_input() {
+                    if allow_auto_follow && normal_default_allowed {
                         trigger_auto_follow = true;
                     }
                 }
@@ -308,34 +397,39 @@ impl SessionInputState {
                 y_norm,
                 button,
             } => {
-                if !normal_input_allowed {
+                let Some(policy) = input_policy else {
                     return Ok(false);
-                }
+                };
                 self.suppressed_button_mask &= !mouse_button_bit(button);
                 self.left_down_px = None;
                 last_remote_input_ms
                     .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
                 platform.confirm_focus_borrow();
                 platform.record_remote_input();
-                platform.inject_input(&InputEvent::ConfirmFocusBorrow {
-                    x_norm,
-                    y_norm,
-                    button,
-                });
-                if button == MouseButton::Left {
-                    let bounds = platform.target_monitor_bounds();
-                    let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
-                    platform.probe_editable_focus_after_click(sx, sy, bounds);
-                }
-                if desktop_coordinator.allows_normal_input() {
+                platform.inject_input_with_policy(
+                    &InputEvent::ConfirmFocusBorrow {
+                        x_norm,
+                        y_norm,
+                        button,
+                    },
+                    policy,
+                );
+                if normal_default_allowed {
+                    if button == MouseButton::Left {
+                        let bounds = platform.target_monitor_bounds();
+                        let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
+                        platform.probe_editable_focus_after_click(sx, sy, bounds);
+                    }
                     trigger_auto_follow = true;
                 }
             }
             InputEvent::SemanticTap { x_norm, y_norm } => {
-                if !normal_input_allowed {
+                let Some(policy) = input_policy else {
                     return Ok(false);
-                }
-                if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                };
+                if !bypass_focus_borrow
+                    && platform.check_focus_click(false) == FocusDecision::RequireBorrow
+                {
                     record_input_focus_drop();
                     session
                         .send_control(&ControlMessage::FocusRequiredNotice {
@@ -348,11 +442,14 @@ impl SessionInputState {
                     last_remote_input_ms
                         .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
                     platform.record_remote_input();
-                    platform.inject_input(&InputEvent::SemanticTap { x_norm, y_norm });
-                    let bounds = platform.target_monitor_bounds();
-                    let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
-                    platform.probe_editable_focus_after_click(sx, sy, bounds);
-                    if desktop_coordinator.allows_normal_input() {
+                    platform.inject_input_with_policy(
+                        &InputEvent::SemanticTap { x_norm, y_norm },
+                        policy,
+                    );
+                    if normal_default_allowed {
+                        let bounds = platform.target_monitor_bounds();
+                        let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
+                        platform.probe_editable_focus_after_click(sx, sy, bounds);
                         trigger_auto_follow = true;
                     }
                 }
@@ -373,10 +470,26 @@ impl SessionInputState {
                     if !desktop_coordinator.allows_sas_chord() {
                         return Ok(false);
                     }
-                } else if !normal_input_allowed {
+                    let now_ms = elapsed_ms(self.session_start).max(1);
+                    if down {
+                        self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
+                    }
+                    last_remote_input_ms.store(now_ms, Ordering::Relaxed);
+                    platform.record_remote_input();
+                    platform.inject_input(&InputEvent::Key {
+                        mac_keycode,
+                        modifiers,
+                        down,
+                    });
+                    if down {
+                        platform.wake_lock_monitor();
+                    }
                     return Ok(false);
                 }
-                if !sas {
+                let Some(policy) = input_policy else {
+                    return Ok(false);
+                };
+                if !bypass_focus_borrow {
                     if down {
                         if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
                             record_input_focus_drop();
@@ -404,19 +517,25 @@ impl SessionInputState {
                             return Ok(false);
                         }
                     }
+                } else if down {
+                    self.suppressed_keycodes.remove(&mac_keycode);
+                    self.active_keycodes.insert(mac_keycode);
+                } else {
+                    self.suppressed_keycodes.remove(&mac_keycode);
+                    self.active_keycodes.remove(&mac_keycode);
                 }
                 let now_ms = elapsed_ms(self.session_start).max(1);
-                if sas && down {
-                    self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
-                }
                 last_remote_input_ms.store(now_ms, Ordering::Relaxed);
                 platform.record_remote_input();
-                platform.inject_input(&InputEvent::Key {
-                    mac_keycode,
-                    modifiers,
-                    down,
-                });
-                if down && !sas && desktop_coordinator.allows_normal_input() {
+                platform.inject_input_with_policy(
+                    &InputEvent::Key {
+                        mac_keycode,
+                        modifiers,
+                        down,
+                    },
+                    policy,
+                );
+                if down && normal_default_allowed {
                     trigger_auto_follow = true;
                 }
             }
@@ -424,49 +543,34 @@ impl SessionInputState {
                 text,
                 bracketed_paste_if_multiline,
             } => {
-                if desktop_coordinator.state() == crate::lock_screen::DesktopState::Locked {
+                if matches!(desktop_state, DesktopState::PreLogon | DesktopState::Locked) {
                     if !desktop_coordinator.allows_winlogon_unlock_input() {
                         return Ok(false);
                     }
-                    let now_ms = elapsed_ms(self.session_start).max(1);
-                    last_remote_input_ms.store(now_ms, Ordering::Relaxed);
-                    if !text.is_empty() && !self.unlock_typing_active.swap(true, Ordering::SeqCst) {
-                        let Some(cancel_token) = self.unlock_canceller.begin_attempt() else {
-                            self.unlock_typing_active.store(false, Ordering::SeqCst);
-                            return Ok(false);
-                        };
+                    let secret = Zeroizing::new(text);
+                    if !secret.is_empty() {
+                        let now_ms = elapsed_ms(self.session_start).max(1);
                         let prev_wake = self.last_lock_wake_ms.load(Ordering::Relaxed);
                         let need_wake = should_wake_lock_curtain(prev_wake, now_ms);
-                        self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
-                        let plat_u = Arc::clone(platform);
-                        let typing_flag = Arc::clone(&self.unlock_typing_active);
-                        let wake_ref = Arc::clone(&self.last_lock_wake_ms);
-                        let start = self.session_start;
-                        // Run Winlogon unlock typing on a dedicated short-lived OS thread
-                        // (never Tokio's blocking pool) so SetThreadDesktop stays isolated,
-                        // bound to `cancel_token` for instant abort on unlock or disconnect.
-                        if std::thread::Builder::new()
-                            .name("vela-win-unlock".to_string())
-                            .spawn(move || {
-                                let _reset_guard = ResetAtomicBoolOnDrop(typing_flag);
-                                plat_u.inject_winlogon_unlock_text(
-                                    &text,
-                                    need_wake,
-                                    true,
-                                    cancel_token,
-                                );
-                                wake_ref.store(elapsed_ms(start).max(1), Ordering::Relaxed);
-                            })
-                            .is_err()
-                        {
-                            self.unlock_typing_active.store(false, Ordering::SeqCst);
-                        }
+                        let _ = self.spawn_winlogon_unlock_attempt(
+                            secret,
+                            need_wake,
+                            true,
+                            false,
+                            platform,
+                            last_remote_input_ms,
+                        );
                     }
                 } else {
-                    if !normal_input_allowed || text.is_empty() {
+                    let Some(policy) = input_policy else {
+                        return Ok(false);
+                    };
+                    if text.is_empty() {
                         return Ok(false);
                     }
-                    if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                    if !bypass_focus_borrow
+                        && platform.check_focus_click(false) == FocusDecision::RequireBorrow
+                    {
                         record_input_focus_drop();
                         session
                             .send_control(&ControlMessage::FocusRequiredNotice {
@@ -482,20 +586,24 @@ impl SessionInputState {
                     let now_ms = elapsed_ms(self.session_start).max(1);
                     last_remote_input_ms.store(now_ms, Ordering::Relaxed);
                     platform.record_remote_input();
-                    platform.inject_input(&InputEvent::TextCommit {
-                        text,
-                        bracketed_paste_if_multiline,
-                    });
+                    platform.inject_input_with_policy(
+                        &InputEvent::TextCommit {
+                            text,
+                            bracketed_paste_if_multiline: bracketed_paste_if_multiline
+                                && policy == DesktopSwitchPolicy::DefaultOnly,
+                        },
+                        policy,
+                    );
                 }
             }
             other => {
-                if !normal_input_allowed {
+                let Some(policy) = input_policy else {
                     return Ok(false);
-                }
+                };
                 last_remote_input_ms
                     .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
                 platform.record_remote_input();
-                platform.inject_input(&other);
+                platform.inject_input_with_policy(&other, policy);
             }
         }
         Ok(trigger_auto_follow)
@@ -508,13 +616,18 @@ impl Drop for SessionInputState {
     }
 }
 
-/// Tracks active stylus contact/range across `FastInputPacket` (`0x05`) delivery so pen lift
-/// (`!CONTACT`) and range exit (`!HOVER && !CONTACT`) transitions are ALWAYS forwarded even if
-/// local physical HID triggers `FocusDecision::RequireBorrow` mid-stroke.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Tracks active stylus contact/range plus active `FastInputOp::PointerButton` / `FastInputOp::Key`
+/// holds across `FastInputPacket` (`0x05`) delivery so pen lifts, button releases, and key releases
+/// for already-pressed inputs are ALWAYS forwarded even if local physical HID triggers
+/// `FocusDecision::RequireBorrow` mid-hold (1:1 parity with `SessionInputState::handle_input_event`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FastInputStylusGate {
     pen_in_contact: bool,
     pen_in_range: bool,
+    active_button_mask: u8,
+    suppressed_button_mask: u8,
+    active_keycodes: HashSet<u16>,
+    suppressed_keycodes: HashSet<u16>,
 }
 
 impl FastInputStylusGate {
@@ -531,6 +644,10 @@ impl FastInputStylusGate {
         if is_locked {
             self.pen_in_contact = false;
             self.pen_in_range = false;
+            self.active_button_mask = 0;
+            self.suppressed_button_mask = 0;
+            self.active_keycodes.clear();
+            self.suppressed_keycodes.clear();
             return false;
         }
         if matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState)) {
@@ -555,149 +672,71 @@ impl FastInputStylusGate {
             self.pen_in_range = pkt_range;
             return true;
         }
+        if let Some(InputEvent::PointerButton { button, down, .. }) = pkt.decode_pointer_button() {
+            let bit = mouse_button_bit(button);
+            if down {
+                if focus_decision == FocusDecision::RequireBorrow {
+                    self.suppressed_button_mask |= bit;
+                    return false;
+                }
+                self.suppressed_button_mask &= !bit;
+                self.active_button_mask |= bit;
+                return true;
+            }
+            if (self.suppressed_button_mask & bit) != 0 {
+                self.suppressed_button_mask &= !bit;
+                return false;
+            }
+            let was_active = (self.active_button_mask & bit) != 0;
+            self.active_button_mask &= !bit;
+            return was_active || focus_decision != FocusDecision::RequireBorrow;
+        }
+        if let Some(InputEvent::Key {
+            mac_keycode, down, ..
+        }) = pkt.decode_key()
+        {
+            if down {
+                if focus_decision == FocusDecision::RequireBorrow {
+                    self.suppressed_keycodes.insert(mac_keycode);
+                    return false;
+                }
+                self.suppressed_keycodes.remove(&mac_keycode);
+                self.active_keycodes.insert(mac_keycode);
+                return true;
+            }
+            if self.suppressed_keycodes.remove(&mac_keycode) {
+                return false;
+            }
+            let was_active = self.active_keycodes.remove(&mac_keycode);
+            return was_active || focus_decision != FocusDecision::RequireBorrow;
+        }
         focus_decision != FocusDecision::RequireBorrow
     }
 }
 
-/// Lossless cumulative `PointerDelta` gap-recovery state for unreliable `0x15` datagrams.
-///
-/// When `FastInputPacket::flags` carries [`POINTER_DELTA_FLAG_CUMULATIVE`] (`0x02`), `aux` holds a
-/// monotonic wrapping `u16` sequence number, `(f0, f1)` carry the incremental `(dx, dy)` for that
-/// packet, and `(f2, f3)` carry monotonic cumulative `(cum_dx, cum_dy)` totals.
-///
-/// - Consecutive packets (`diff == 1`) pass `(f0, f1)` directly at full `f32` precision.
-/// - Dropped datagrams (`diff > 1`) recover exact net displacement `(cum - last_cum)` automatically
-///   on the very next arriving packet.
-/// - Duplicate or out-of-order datagrams (`diff == 0 || diff >= 32_768`) are rejected with zero
-///   double-counting.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PointerDeltaCumState {
-    last: Option<(u16, f32, f32)>,
-    gaps_recovered: u64,
-    packets_recovered: u64,
-    out_of_order_dropped: u64,
-}
-
-impl PointerDeltaCumState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn reset(&mut self) {
-        self.last = None;
-    }
-
-    pub fn gaps_recovered(&self) -> u64 {
-        self.gaps_recovered
-    }
-
-    pub fn packets_recovered(&self) -> u64 {
-        self.packets_recovered
-    }
-
-    pub fn out_of_order_dropped(&self) -> u64 {
-        self.out_of_order_dropped
-    }
-
-    /// Advances cumulative baseline for a suppressed/dropped `PointerDelta` packet (e.g. during
-    /// `FocusDecision::RequireBorrow` or desktop freeze) without emitting displacement, so resuming
-    /// never replays suppressed motion in one jump.
-    pub fn discard_packet(&mut self, pkt: &FastInputPacket) {
-        if (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) == 0 {
-            self.last = None;
-            return;
-        }
-        if pkt.aux == 0 || !pkt.f2.is_finite() || !pkt.f3.is_finite() {
-            return;
-        }
-        let seq = pkt.aux;
-        match self.last {
-            None => {
-                self.last = Some((seq, pkt.f2, pkt.f3));
-            }
-            Some((prev_seq, _, _)) => {
-                let diff = seq.wrapping_sub(prev_seq);
-                if diff != 0 && diff < 32_768 {
-                    self.last = Some((seq, pkt.f2, pkt.f3));
-                }
-            }
-        }
-    }
-
-    /// Resolves one incoming `PointerDelta` packet into `(effective_pkt, recovered_missing_packets)`,
-    /// returning `None` for duplicate or stale out-of-order packets.
-    pub fn resolve(&mut self, pkt: &FastInputPacket) -> Option<(FastInputPacket, u64)> {
-        if (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) == 0 {
-            self.last = None;
-            return Some((*pkt, 0));
-        }
-        let inc_x = if pkt.f0.is_finite() { pkt.f0 } else { 0.0 };
-        let inc_y = if pkt.f1.is_finite() { pkt.f1 } else { 0.0 };
-        let cum_x = pkt.f2;
-        let cum_y = pkt.f3;
-        if pkt.aux == 0 || !cum_x.is_finite() || !cum_y.is_finite() {
-            let mut out = *pkt;
-            out.f0 = inc_x;
-            out.f1 = inc_y;
-            return Some((out, 0));
-        }
-
-        let seq = pkt.aux;
-        match self.last {
-            None => {
-                self.last = Some((seq, cum_x, cum_y));
-                let mut out = *pkt;
-                out.f0 = inc_x;
-                out.f1 = inc_y;
-                Some((out, 0))
-            }
-            Some((prev_seq, prev_cum_x, prev_cum_y)) => {
-                let diff = seq.wrapping_sub(prev_seq);
-                if diff == 0 || diff >= 32_768 {
-                    self.out_of_order_dropped = self.out_of_order_dropped.saturating_add(1);
-                    return None;
-                }
-                let (out_dx, out_dy, recovered) = if diff == 1 {
-                    (inc_x, inc_y, 0)
-                } else {
-                    let rec_dx = cum_x - prev_cum_x;
-                    let rec_dy = cum_y - prev_cum_y;
-                    let valid = rec_dx.is_finite()
-                        && rec_dy.is_finite()
-                        && rec_dx.abs() <= 100_000.0
-                        && rec_dy.abs() <= 100_000.0;
-                    if valid {
-                        // Treat 65535 -> 1 zero-skip sequence wrap with matching delta as normal.
-                        let is_zero_skip_wrap = prev_seq == u16::MAX
-                            && seq == 1
-                            && (rec_dx - inc_x).abs() < 1e-2
-                            && (rec_dy - inc_y).abs() < 1e-2;
-                        if is_zero_skip_wrap {
-                            (inc_x, inc_y, 0)
-                        } else {
-                            let missing = u64::from(diff - 1);
-                            self.gaps_recovered = self.gaps_recovered.saturating_add(1);
-                            self.packets_recovered = self.packets_recovered.saturating_add(missing);
-                            (rec_dx, rec_dy, missing)
-                        }
-                    } else {
-                        (inc_x, inc_y, 0)
-                    }
-                };
-                self.last = Some((seq, cum_x, cum_y));
-                let mut out = *pkt;
-                out.f0 = out_dx;
-                out.f1 = out_dy;
-                Some((out, recovered))
-            }
-        }
-    }
+/// Session-level hooks shared between the Stream-0 control loop and `spawn_fast_input_task` so
+/// `FastInputOp::PointerButton (6)` and `FastInputOp::Key (7)` achieve 1:1 behavioral parity with
+/// `ControlMessage::Input`:
+/// - `input_state`: shared `SessionInputState` (click-up `probe_editable_focus_after_click`,
+///   `FocusRequiredNotice`, `unlock_typing_active` Return suppression, SAS chord, button/key masks)
+/// - `auto_follow_tx`: nudges `AutoFollowTrigger::AfterInputDelay` on non-drag clicks & keys
+/// - `gdi_input_tx`: notifies `LockGdiPump::notify_input()` on non-interactive desktops
+/// - `active_display_is_virtual`: enforces `ClientPermissionTier::VirtualOnly` on live display ID
+pub(crate) struct FastInputTaskHooks {
+    pub(crate) input_state: Arc<tokio::sync::Mutex<SessionInputState>>,
+    pub(crate) auto_follow_tx: Option<tokio::sync::mpsc::Sender<super::AutoFollowTrigger>>,
+    pub(crate) gdi_input_tx: Option<tokio::sync::mpsc::Sender<()>>,
+    pub(crate) active_display_is_virtual: Arc<AtomicBool>,
 }
 
 /// Spawns the dedicated binary `FastInputPacket` (`0x05`) receiver task for one `VelaSession`.
-/// Suppresses ALL fast input (pointer, scroll, stylus, AND virtual gamepad) whenever
-/// [`DesktopCoordinator`] freezes input (`Locked`, `SecurePrompt`, `AccessDenied`, `Transitioning`,
-/// or awaiting post-unlock real keyframe) or when the target display has disappeared.
+///
+/// Cumulative `0x15` `PointerDelta` gap recovery is already performed authoritatively inside
+/// `VelaSession::recv_fast_input()`.
+/// Routes `FastInputOp::PointerButton (6)` and `FastInputOp::Key (7)` through the shared
+/// [`SessionInputState::handle_input_event`] path for 1:1 parity with `ControlMessage::Input`,
+/// and enforces both `ObserveOnly` and `VirtualOnly` permission tiers on all `FastInputOp`s.
+#[cfg(test)]
 pub(crate) fn spawn_fast_input_task(
     session: Arc<VelaSession>,
     platform: Arc<dyn HostPlatform>,
@@ -706,52 +745,114 @@ pub(crate) fn spawn_fast_input_task(
     last_remote_input_ms: Arc<AtomicU64>,
     host_auth: Option<Arc<HostAuthManager>>,
 ) -> tokio::task::JoinHandle<()> {
+    let hooks = FastInputTaskHooks {
+        input_state: Arc::new(tokio::sync::Mutex::new(SessionInputState::new(
+            session_start,
+        ))),
+        auto_follow_tx: None,
+        gdi_input_tx: None,
+        active_display_is_virtual: Arc::new(AtomicBool::new(true)),
+    };
+    spawn_fast_input_task_with_hooks(
+        session,
+        platform,
+        session_start,
+        desktop_coordinator,
+        last_remote_input_ms,
+        host_auth,
+        hooks,
+    )
+}
+
+pub(crate) fn spawn_fast_input_task_with_hooks(
+    session: Arc<VelaSession>,
+    platform: Arc<dyn HostPlatform>,
+    session_start: Instant,
+    desktop_coordinator: Arc<DesktopCoordinator>,
+    last_remote_input_ms: Arc<AtomicU64>,
+    host_auth: Option<Arc<HostAuthManager>>,
+    hooks: FastInputTaskHooks,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stylus_gate = FastInputStylusGate::new();
-        let mut cum_delta = PointerDeltaCumState::new();
         while let Ok(pkt) = session.recv_fast_input().await {
             if let Some(ref auth) = host_auth
                 && let Some(peer_id) = session.peer_auth_id()
-                && auth.permission_tier(peer_id) == ClientPermissionTier::ObserveOnly
             {
-                if matches!(pkt.op_kind(), Ok(FastInputOp::PointerDelta)) {
-                    cum_delta.discard_packet(&pkt);
+                match auth.permission_tier(peer_id) {
+                    ClientPermissionTier::ObserveOnly => continue,
+                    ClientPermissionTier::VirtualOnly
+                        if !hooks.active_display_is_virtual.load(Ordering::Acquire) =>
+                    {
+                        continue;
+                    }
+                    ClientPermissionTier::VirtualOnly | ClientPermissionTier::FullControl => {}
+                }
+            }
+            if let Some(ev) = pkt.decode_pointer_button().or_else(|| pkt.decode_key()) {
+                let should_auto_follow = {
+                    let mut st = hooks.input_state.lock().await;
+                    st.handle_input_event(
+                        ev,
+                        &session,
+                        &platform,
+                        &desktop_coordinator,
+                        &last_remote_input_ms,
+                    )
+                    .await
+                    .unwrap_or(false)
+                };
+                if should_auto_follow && let Some(ref af_tx) = hooks.auto_follow_tx {
+                    let _ = af_tx.try_send(super::AutoFollowTrigger::AfterInputDelay);
+                }
+                if !desktop_coordinator.state().is_interactive()
+                    && let Some(ref gdi_tx) = hooks.gdi_input_tx
+                {
+                    let _ = gdi_tx.try_send(());
                 }
                 continue;
             }
+            let target_missing = platform.is_display_target_missing();
             let is_gamepad = matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState));
-            let isolated_or_frozen =
-                !desktop_coordinator.allows_normal_input() || platform.is_display_target_missing();
-            let decision = if isolated_or_frozen || is_gamepad {
+            if is_gamepad {
+                if !desktop_coordinator.allows_normal_input() || target_missing {
+                    let _ = stylus_gate.should_forward(&pkt, true, FocusDecision::Allow);
+                    continue;
+                }
+                last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
+                platform.record_remote_input();
+                platform.inject_fast_input_with_policy(&pkt, DesktopSwitchPolicy::DefaultOnly);
+                continue;
+            }
+            let input_policy = if target_missing {
+                None
+            } else {
+                desktop_coordinator.required_input_policy()
+            };
+            let Some(policy) = input_policy else {
+                let _ = stylus_gate.should_forward(&pkt, true, FocusDecision::Allow);
+                continue;
+            };
+            let bypass_focus = matches!(
+                desktop_coordinator.state(),
+                DesktopState::PreLogon | DesktopState::Locked | DesktopState::SecurePrompt
+            );
+            let decision = if bypass_focus {
                 FocusDecision::Allow
             } else {
                 platform.check_focus_click(false)
             };
-            if !stylus_gate.should_forward(&pkt, isolated_or_frozen, decision) {
-                if matches!(pkt.op_kind(), Ok(FastInputOp::PointerDelta)) {
-                    cum_delta.discard_packet(&pkt);
-                }
-                if decision == FocusDecision::RequireBorrow && !isolated_or_frozen {
+            if !stylus_gate.should_forward(&pkt, false, decision) {
+                if decision == FocusDecision::RequireBorrow {
                     record_input_focus_drop();
                 }
                 continue;
             }
-            let pkt = if matches!(pkt.op_kind(), Ok(FastInputOp::PointerDelta)) {
-                let Some((resolved, recovered)) = cum_delta.resolve(&pkt) else {
-                    continue;
-                };
-                if recovered > 0 {
-                    record_input_cum_recovered(recovered);
-                }
-                resolved
-            } else {
-                pkt
-            };
             if decision != FocusDecision::RequireBorrow {
                 last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
             }
             platform.record_remote_input();
-            platform.inject_fast_input(&pkt);
+            platform.inject_fast_input_with_policy(&pkt, policy);
         }
     })
 }
@@ -1252,88 +1353,37 @@ mod tests {
     }
 
     #[test]
-    fn cumulative_pointer_delta_recovers_dropped_datagrams_and_rejects_out_of_order() {
-        let mut state = PointerDeltaCumState::new();
-        let make_pkt = |seq: u16, dx: f32, dy: f32, cum_x: f32, cum_y: f32| FastInputPacket {
-            op: FastInputOp::PointerDelta as u8,
-            flags: POINTER_DELTA_FLAG_CUMULATIVE | vela_protocol::POINTER_DELTA_FLAG_RAW_RELATIVE,
-            aux: seq,
-            f0: dx,
-            f1: dy,
-            f2: cum_x,
-            f3: cum_y,
-            f4: 0.0,
-        };
+    fn fast_input_gate_preserves_button_and_key_release_parity_under_focus_borrow() {
+        let mut gate = FastInputStylusGate::new();
 
-        // 1. Initial packet initializes baseline without jumping by prior cum totals.
-        let (p1, rec1) = state
-            .resolve(&make_pkt(10, 4.0, -2.0, 1004.0, 498.0))
-            .expect("first packet must pass");
-        assert_eq!(rec1, 0);
-        assert!((p1.f0 - 4.0).abs() < 1e-6);
-        assert!((p1.f1 - -2.0).abs() < 1e-6);
+        // Active PointerButton press allowed -> release MUST still pass even under RequireBorrow.
+        let btn_down = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Left, true, false);
+        let btn_up = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Left, false, false);
+        assert!(gate.should_forward(&btn_down, false, FocusDecision::Allow));
+        assert!(gate.should_forward(&btn_up, false, FocusDecision::RequireBorrow));
 
-        // 2. Packets 11 (+5, +3) and 12 (+7, -1) are dropped in flight; packet 13 (+2, +4) arrives!
-        //    Exact net displacement: dx = 5 + 7 + 2 = 14, dy = 3 - 1 + 4 = 6.
-        let (p13, rec13) = state
-            .resolve(&make_pkt(13, 2.0, 4.0, 1018.0, 504.0))
-            .expect("gap packet must recover missing delta");
-        assert_eq!(rec13, 2);
-        assert!((p13.f0 - 14.0).abs() < 1e-6);
-        assert!((p13.f1 - 6.0).abs() < 1e-6);
-        assert_eq!(state.gaps_recovered(), 1);
-        assert_eq!(state.packets_recovered(), 2);
+        // Suppressed PointerButton press under RequireBorrow -> matching release is also suppressed.
+        let rbtn_down = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Right, true, true);
+        let rbtn_up = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Right, false, true);
+        assert!(!gate.should_forward(&rbtn_down, false, FocusDecision::RequireBorrow));
+        assert!(!gate.should_forward(&rbtn_up, false, FocusDecision::Allow));
 
-        // 3. Delayed out-of-order packet 12 and duplicate packet 13 MUST be dropped (0 double-count).
-        assert!(
-            state
-                .resolve(&make_pkt(12, 7.0, -1.0, 1016.0, 500.0))
-                .is_none()
-        );
-        assert!(
-            state
-                .resolve(&make_pkt(13, 2.0, 4.0, 1018.0, 504.0))
-                .is_none()
-        );
-        assert_eq!(state.out_of_order_dropped(), 2);
+        // Active Key press allowed -> key release MUST still pass even under RequireBorrow.
+        let key_down = FastInputPacket::key(0, 0x0001_0002, true);
+        let key_up = FastInputPacket::key(0, 0x0001_0002, false);
+        assert!(gate.should_forward(&key_down, false, FocusDecision::Allow));
+        assert!(gate.should_forward(&key_up, false, FocusDecision::RequireBorrow));
 
-        // 4. 16-bit wraparound across 65535 -> 0 -> 2 with packet 0 & 1 dropped recovers cleanly.
-        state.reset();
-        let _ = state
-            .resolve(&make_pkt(65_535, 1.0, 1.0, 50.0, 20.0))
-            .unwrap();
-        let (p_wrap, rec_wrap) = state
-            .resolve(&make_pkt(2, 3.0, -1.0, 62.0, 15.0))
-            .expect("wraparound gap must recover");
-        assert_eq!(rec_wrap, 2);
-        assert!((p_wrap.f0 - 12.0).abs() < 1e-6);
-        assert!((p_wrap.f1 - -5.0).abs() < 1e-6);
-
-        // 5. Suppressed packets discarded during RequireBorrow advance baseline without jump on resume.
-        state.discard_packet(&make_pkt(3, 50.0, 50.0, 112.0, 65.0));
-        let (p4, rec4) = state
-            .resolve(&make_pkt(4, 3.0, 2.0, 115.0, 67.0))
-            .expect("post-suppression packet must emit only its own delta");
-        assert_eq!(rec4, 0);
-        assert!((p4.f0 - 3.0).abs() < 1e-6);
-        assert!((p4.f1 - 2.0).abs() < 1e-6);
-
-        // 6. aux == 0 with CUMULATIVE flag passes through as incremental without poisoning baseline.
-        let mut aux_zero_state = PointerDeltaCumState::new();
-        let (z1, zr1) = aux_zero_state
-            .resolve(&make_pkt(0, 2.5, -1.5, 2.5, -1.5))
-            .expect("first aux==0 packet must pass");
-        let (z2, zr2) = aux_zero_state
-            .resolve(&make_pkt(0, 3.0, 4.0, 5.5, 2.5))
-            .expect("second aux==0 packet must not be dropped as duplicate");
-        assert_eq!((zr1, zr2), (0, 0));
-        assert!((z1.f0 - 2.5).abs() < 1e-6 && (z1.f1 - -1.5).abs() < 1e-6);
-        assert!((z2.f0 - 3.0).abs() < 1e-6 && (z2.f1 - 4.0).abs() < 1e-6);
+        // Suppressed Key press under RequireBorrow -> matching release is also suppressed.
+        let sup_down = FastInputPacket::key(13, 0, true);
+        let sup_up = FastInputPacket::key(13, 0, false);
+        assert!(!gate.should_forward(&sup_down, false, FocusDecision::RequireBorrow));
+        assert!(!gate.should_forward(&sup_up, false, FocusDecision::Allow));
     }
 
     #[tokio::test]
-    async fn recv_fast_input_and_pointer_delta_cum_state_are_idempotent_across_drops_borrow_and_reconnect()
-     {
+    async fn recv_fast_input_is_idempotent_across_drops_borrow_and_reconnect() {
+        use vela_protocol::POINTER_DELTA_FLAG_CUMULATIVE;
         let make_pkt = |seq: u16, dx: f32, dy: f32, cum_x: f32, cum_y: f32| FastInputPacket {
             op: FastInputOp::PointerDelta as u8,
             flags: POINTER_DELTA_FLAG_CUMULATIVE | vela_protocol::POINTER_DELTA_FLAG_RAW_RELATIVE,
@@ -1492,5 +1542,411 @@ mod tests {
         drop(client2);
         task2.abort();
         let _ = task2.await;
+    }
+
+    #[test]
+    fn reset_lock_wake_cooldown_forces_curtain_wake_on_quick_relock() {
+        let state = SessionInputState::new(Instant::now());
+        assert!(
+            state.should_wake_lock_curtain_now(),
+            "fresh session must wake lock curtain"
+        );
+        // Simulate recent SAS/unlock attempt stamping last_lock_wake_ms within 3.5s cooldown.
+        let now_ms = elapsed_ms(state.session_start).max(1);
+        state.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
+        assert!(
+            !state.should_wake_lock_curtain_now(),
+            "second attempt within 3.5s on the same lock screen skips redundant curtain wake"
+        );
+
+        // Desktop transitions (unlock -> quick re-lock within 3.5s) call reset_lock_wake_cooldown().
+        state.reset_lock_wake_cooldown();
+        assert!(
+            state.should_wake_lock_curtain_now(),
+            "after desktop transition reset, new lock screen must wake curtain immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn secure_prompt_bypasses_focus_borrow_for_system_and_blocks_user_mode() {
+        use crate::lock_screen::{DesktopCapabilities, LockStateSnapshot};
+        use crate::windows_mgr::interaction::FocusDecision;
+        use std::time::Duration;
+
+        struct UacInputMockPlatform {
+            require_borrow: AtomicBool,
+            injected: Mutex<Vec<(InputEvent, DesktopSwitchPolicy)>>,
+        }
+        impl HostPlatform for UacInputMockPlatform {
+            fn host_name(&self) -> String {
+                "WIN-UAC".into()
+            }
+            fn p2p_endpoint_id(&self) -> String {
+                "p2p-uac".into()
+            }
+            fn downloads_dir(&self) -> std::path::PathBuf {
+                std::env::temp_dir()
+            }
+            fn display_status(&self) -> crate::display::DisplayModeStatus {
+                crate::display::DisplayModeStatus::default()
+            }
+            fn clipboard_sync_enabled(&self) -> bool {
+                false
+            }
+            fn inject_input(&self, _event: &InputEvent) {}
+            fn inject_input_with_policy(&self, event: &InputEvent, policy: DesktopSwitchPolicy) {
+                self.injected.lock().unwrap().push((event.clone(), policy));
+            }
+            fn inject_fast_input(&self, _pkt: &FastInputPacket) {}
+            fn switch_space(&self, _direction: i8) {}
+            fn pinch_zoom(&self, _scale_delta: f32, _x_norm: f32, _y_norm: f32) {}
+            fn list_windows(&self) -> Vec<vela_protocol::WindowInfo> {
+                Vec::new()
+            }
+            fn pull_window(&self, _window_id: u32) {}
+            fn return_window(&self, _window_id: u32) {}
+            fn return_all_windows(&self) {}
+            fn focus_window(&self, _window_id: u32) {}
+            fn set_clipboard_text(&self, _text: &str) {}
+            fn set_clipboard_image(&self, _mime: &str, _bytes: &[u8]) {}
+            fn check_focus_click(&self, _force_borrow: bool) -> FocusDecision {
+                if self.require_borrow.load(Ordering::SeqCst) {
+                    FocusDecision::RequireBorrow
+                } else {
+                    FocusDecision::Allow
+                }
+            }
+        }
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let srv = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move { Arc::new(srv.accept().await.unwrap()) });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .expect("open control stream");
+        let server_session = accept_task.await.unwrap();
+        let platform = Arc::new(UacInputMockPlatform {
+            require_borrow: AtomicBool::new(true),
+            injected: Mutex::new(Vec::new()),
+        });
+        let plat_dyn: Arc<dyn HostPlatform> = Arc::clone(&platform) as Arc<dyn HostPlatform>;
+        let last_remote = Arc::new(AtomicU64::new(0));
+        let mut input_state = SessionInputState::new(Instant::now());
+
+        let uac_snap = LockStateSnapshot {
+            locked: false,
+            state: DesktopState::SecurePrompt,
+            desktop_name: "Winlogon".into(),
+            service_unlock_available: true,
+            ..LockStateSnapshot::default()
+        };
+
+        // 1. User-mode (system=false, can_switch_desktop=false): SecurePrompt strictly blocks input.
+        let user_coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &uac_snap,
+            DesktopCapabilities::from_system_privilege(false),
+        ));
+        let _ = input_state
+            .handle_input_event(
+                InputEvent::PointerButton {
+                    x_norm: 0.5,
+                    y_norm: 0.6,
+                    button: MouseButton::Left,
+                    down: true,
+                    use_current_pos: false,
+                },
+                &server_session,
+                &plat_dyn,
+                &user_coord,
+                &last_remote,
+            )
+            .await
+            .unwrap();
+        assert!(
+            platform.injected.lock().unwrap().is_empty(),
+            "unprivileged user mode must never inject into SecurePrompt"
+        );
+
+        // 2. Service-mode (system=true): after 1st UAC still + 250ms guard, click + key bypass
+        //    FocusArbitrator (even under RequireBorrow) and route strictly to WinlogonOnly!
+        let sys_coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &uac_snap,
+            DesktopCapabilities::from_system_privilege(true),
+        ));
+        assert!(sys_coord.mark_lock_still_delivered(sys_coord.epoch()));
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert_eq!(
+            sys_coord.required_input_policy(),
+            Some(DesktopSwitchPolicy::WinlogonOnly)
+        );
+
+        let _ = input_state
+            .handle_input_event(
+                InputEvent::PointerButton {
+                    x_norm: 0.48,
+                    y_norm: 0.62,
+                    button: MouseButton::Left,
+                    down: true,
+                    use_current_pos: false,
+                },
+                &server_session,
+                &plat_dyn,
+                &sys_coord,
+                &last_remote,
+            )
+            .await
+            .unwrap();
+        let _ = input_state
+            .handle_input_event(
+                InputEvent::Key {
+                    mac_keycode: 16, // 'Y' for Alt+Y
+                    modifiers: crate::keymap::mac_modifiers::OPTION,
+                    down: true,
+                },
+                &server_session,
+                &plat_dyn,
+                &sys_coord,
+                &last_remote,
+            )
+            .await
+            .unwrap();
+        let injected = platform.injected.lock().unwrap();
+        assert_eq!(injected.len(), 2);
+        assert_eq!(injected[0].1, DesktopSwitchPolicy::WinlogonOnly);
+        assert_eq!(injected[1].1, DesktopSwitchPolicy::WinlogonOnly);
+    }
+
+    #[tokio::test]
+    async fn fast_input_button_and_key_share_focus_probe_auto_follow_notice_and_gdi_parity() {
+        struct ParityMockPlatform {
+            require_borrow: AtomicBool,
+            probed_clicks: Mutex<Vec<(i32, i32)>>,
+            injected: Mutex<Vec<InputEvent>>,
+        }
+
+        impl HostPlatform for ParityMockPlatform {
+            fn host_name(&self) -> String {
+                "ParityHost".into()
+            }
+            fn p2p_endpoint_id(&self) -> String {
+                String::new()
+            }
+            fn downloads_dir(&self) -> PathBuf {
+                PathBuf::new()
+            }
+            fn display_status(&self) -> DisplayModeStatus {
+                DisplayModeStatus::default()
+            }
+            fn clipboard_sync_enabled(&self) -> bool {
+                false
+            }
+            fn inject_input(&self, event: &InputEvent) {
+                self.injected.lock().unwrap().push(event.clone());
+            }
+            fn inject_fast_input(&self, _pkt: &FastInputPacket) {}
+            fn switch_space(&self, _direction: i8) {}
+            fn pinch_zoom(&self, _scale_delta: f32, _x_norm: f32, _y_norm: f32) {}
+            fn list_windows(&self) -> Vec<WindowInfo> {
+                Vec::new()
+            }
+            fn pull_window(&self, _window_id: u32) {}
+            fn return_window(&self, _window_id: u32) {}
+            fn return_all_windows(&self) {}
+            fn focus_window(&self, _window_id: u32) {}
+            fn set_clipboard_text(&self, _text: &str) {}
+            fn set_clipboard_image(&self, _mime: &str, _bytes: &[u8]) {}
+            fn check_focus_click(&self, _force_borrow: bool) -> FocusDecision {
+                if self.require_borrow.load(Ordering::SeqCst) {
+                    FocusDecision::RequireBorrow
+                } else {
+                    FocusDecision::Allow
+                }
+            }
+            fn probe_editable_focus_after_click(
+                &self,
+                screen_x: i32,
+                screen_y: i32,
+                _monitor_bounds: (i32, i32, i32, i32),
+            ) {
+                self.probed_clicks
+                    .lock()
+                    .unwrap()
+                    .push((screen_x, screen_y));
+            }
+        }
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let accept_task = tokio::spawn({
+            let srv = Arc::clone(&server);
+            async move { Arc::new(srv.accept().await.unwrap()) }
+        });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .expect("negotiate ext_v3");
+        let server_session = accept_task.await.unwrap();
+        // Drain client's ProtocolExtensionCapabilities on server side so peer_ext_version=3 is set.
+        let _ = server_session.recv_control().await.unwrap();
+        client.set_peer_ext_version(vela_protocol::PROTOCOL_EXTENSION_VERSION_V3);
+
+        let platform = Arc::new(ParityMockPlatform {
+            require_borrow: AtomicBool::new(false),
+            probed_clicks: Mutex::new(Vec::new()),
+            injected: Mutex::new(Vec::new()),
+        });
+        let desktop_coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &crate::lock_screen::LockStateSnapshot::default(),
+            crate::lock_screen::DesktopCapabilities::default(),
+        ));
+        let last_remote = Arc::new(AtomicU64::new(0));
+        let input_state = Arc::new(tokio::sync::Mutex::new(SessionInputState::new(
+            Instant::now(),
+        )));
+        let (af_tx, mut af_rx) = tokio::sync::mpsc::channel(8);
+        let (gdi_tx, mut gdi_rx) = tokio::sync::mpsc::channel(8);
+        let active_is_virtual = Arc::new(AtomicBool::new(true));
+
+        let task = spawn_fast_input_task_with_hooks(
+            Arc::clone(&server_session),
+            Arc::clone(&platform) as Arc<dyn HostPlatform>,
+            Instant::now(),
+            Arc::clone(&desktop_coord),
+            Arc::clone(&last_remote),
+            None,
+            FastInputTaskHooks {
+                input_state: Arc::clone(&input_state),
+                auto_follow_tx: Some(af_tx),
+                gdi_input_tx: Some(gdi_tx),
+                active_display_is_virtual: Arc::clone(&active_is_virtual),
+            },
+        );
+
+        // 1. Non-drag FastInputOp::PointerButton down+up probes editable focus AND triggers auto-follow.
+        client
+            .send_fast_input(FastInputPacket::pointer_button(
+                0.5,
+                0.5,
+                MouseButton::Left,
+                true,
+                false,
+            ))
+            .await
+            .unwrap();
+        client
+            .send_fast_input(FastInputPacket::pointer_button(
+                0.5,
+                0.5,
+                MouseButton::Left,
+                false,
+                false,
+            ))
+            .await
+            .unwrap();
+        let trigger = tokio::time::timeout(Duration::from_secs(2), af_rx.recv())
+            .await
+            .expect("auto-follow must trigger on fast PointerButton click-up");
+        assert!(matches!(
+            trigger,
+            Some(crate::session::AutoFollowTrigger::AfterInputDelay)
+        ));
+        assert_eq!(
+            platform.probed_clicks.lock().unwrap().len(),
+            1,
+            "click-up must probe editable focus for Android soft keyboard"
+        );
+
+        // 2. Under RequireBorrow, FastInputOp::Key down emits FocusRequiredNotice (not silent drop).
+        platform.require_borrow.store(true, Ordering::SeqCst);
+        client
+            .send_fast_input(FastInputPacket::key(0, 0, true))
+            .await
+            .unwrap();
+        let notice = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("FocusRequiredNotice timeout")
+            .expect("recv FocusRequiredNotice");
+        assert!(matches!(notice, ControlMessage::FocusRequiredNotice { .. }));
+
+        // 3. On non-interactive Locked desktop, FastInputOp::Key notifies gdi_input_tx.
+        platform.require_borrow.store(false, Ordering::SeqCst);
+        let lock_snap = crate::lock_screen::resolve_lock_state_v3(
+            Some("Winlogon"),
+            true,
+            false,
+            None,
+            None,
+            None,
+            true,
+            "alice".into(),
+        );
+        let _ = desktop_coord.on_state_change(&lock_snap);
+        let _ = desktop_coord.mark_lock_still_delivered(desktop_coord.epoch());
+        client
+            .send_fast_input(FastInputPacket::key(0, 0, true))
+            .await
+            .unwrap();
+        let gdi_hit = tokio::time::timeout(Duration::from_secs(2), gdi_rx.recv())
+            .await
+            .expect("gdi_input_tx must fire on Locked desktop fast key");
+        assert_eq!(gdi_hit, Some(()));
+
+        // 4. VirtualOnly permission tier blocks FastInput immediately when active_display_is_virtual flips false.
+        task.abort();
+        let auth = Arc::new(HostAuthManager::new(None, false).expect("in-memory auth"));
+        let peer_id = server_session
+            .peer_auth_id()
+            .unwrap_or("test-peer")
+            .to_string();
+        auth.enroll_peer(peer_id.clone(), None, Some("vonly-client".into()))
+            .expect("enroll peer");
+        auth.set_permission_tier(&peer_id, ClientPermissionTier::VirtualOnly)
+            .expect("set VirtualOnly tier");
+        let auth_task = spawn_fast_input_task_with_hooks(
+            Arc::clone(&server_session),
+            Arc::clone(&platform) as Arc<dyn HostPlatform>,
+            Instant::now(),
+            Arc::clone(&desktop_coord),
+            Arc::clone(&last_remote),
+            Some(Arc::clone(&auth)),
+            FastInputTaskHooks {
+                input_state: Arc::clone(&input_state),
+                auto_follow_tx: None,
+                gdi_input_tx: None,
+                active_display_is_virtual: Arc::clone(&active_is_virtual),
+            },
+        );
+        active_is_virtual.store(false, Ordering::Release);
+        let before_count = platform.injected.lock().unwrap().len();
+        client
+            .send_fast_input(FastInputPacket::key(13, 0, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            platform.injected.lock().unwrap().len(),
+            before_count,
+            "VirtualOnly must drop FastInput immediately when active_display_is_virtual=false"
+        );
+
+        auth_task.abort();
+        drop(client);
     }
 }

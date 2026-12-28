@@ -1,11 +1,12 @@
 //! QUIC `VelaServer` listener, dual-stack / USB bridge / `iroh` P2P accept pipeline,
 //! pre-authentication `IncomingClient` admission, and active connection management.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quinn::{Endpoint, EndpointConfig};
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -118,7 +119,91 @@ pub struct IncomingClient {
     usb_bridge_peers: Option<UsbBridgePeerTracker>,
 }
 
+const HANDSHAKE_WARN_RATE_LIMIT: Duration = Duration::from_secs(60);
+const HANDSHAKE_NOISE_TRACKER_MAX_ENTRIES: usize = 256;
+
+/// Returns `true` for stray RFC 9001 Initial AEAD decryption failures (`"authentication failed"`)
+/// caused by non-Vela UDP scanners / stale NAT packets hitting the iroh/QUIC UDP port before
+/// TLS handshake establishment.
+fn is_rfc9001_initial_aead_noise(err_msg: &str) -> bool {
+    err_msg
+        .to_ascii_lowercase()
+        .contains("authentication failed")
+}
+
+#[derive(Default)]
+struct HandshakeNoiseTracker {
+    initial_aead_counts: BTreeMap<String, u64>,
+    warn_state: BTreeMap<String, (Instant, u64)>,
+}
+
+impl HandshakeNoiseTracker {
+    fn record_initial_aead_noise(&mut self, remote_key: &str) -> u64 {
+        if !self.initial_aead_counts.contains_key(remote_key)
+            && self.initial_aead_counts.len() >= HANDSHAKE_NOISE_TRACKER_MAX_ENTRIES
+        {
+            self.initial_aead_counts.clear();
+        }
+        let entry = self
+            .initial_aead_counts
+            .entry(remote_key.to_owned())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Returns `Some(suppressed_since_last_warn)` when a `WARN` should be emitted for `remote_key`,
+    /// or `None` when suppressed inside the 60s per-IP rate-limit window.
+    fn check_warn_rate_limit(&mut self, remote_key: &str, now: Instant) -> Option<u64> {
+        if !self.warn_state.contains_key(remote_key)
+            && self.warn_state.len() >= HANDSHAKE_NOISE_TRACKER_MAX_ENTRIES
+        {
+            self.warn_state.retain(|_, (ts, _)| {
+                now.saturating_duration_since(*ts) < HANDSHAKE_WARN_RATE_LIMIT
+            });
+            if self.warn_state.len() >= HANDSHAKE_NOISE_TRACKER_MAX_ENTRIES {
+                self.warn_state.clear();
+            }
+        }
+        if let Some((last_warn, suppressed)) = self.warn_state.get_mut(remote_key) {
+            if now.saturating_duration_since(*last_warn) < HANDSHAKE_WARN_RATE_LIMIT {
+                *suppressed = suppressed.saturating_add(1);
+                return None;
+            }
+            let prev_suppressed = *suppressed;
+            *last_warn = now;
+            *suppressed = 0;
+            return Some(prev_suppressed);
+        }
+        self.warn_state.insert(remote_key.to_owned(), (now, 0));
+        Some(0)
+    }
+}
+
+fn incoming_p2p_remote_key(remote: &iroh::endpoint::IncomingAddr) -> String {
+    match remote {
+        iroh::endpoint::IncomingAddr::Ip(addr) => normalize_mapped_v4(*addr).ip().to_string(),
+        iroh::endpoint::IncomingAddr::Relay { url, endpoint_id } => {
+            format!("relay:{url}:{endpoint_id}")
+        }
+        other => format!("{other:?}"),
+    }
+}
+
 impl IncomingClient {
+    fn remote_log_info(&self) -> (String, String) {
+        match &self.kind {
+            IncomingKind::Direct(inc) => {
+                let addr = normalize_mapped_v4(inc.remote_address());
+                (addr.ip().to_string(), addr.to_string())
+            }
+            IncomingKind::P2p(inc) => {
+                let remote = inc.remote_addr();
+                (incoming_p2p_remote_key(&remote), format!("{remote:?}"))
+            }
+        }
+    }
+
     /// Completes the QUIC/TLS handshake, opens Stream-0, and enforces host mutual peer
     /// authentication BEFORE constructing `VelaSession` or spawning any media/input demuxers.
     /// Bounded by a 10-second handshake timeout so stalled/aborted peers never leak tasks.
@@ -144,11 +229,23 @@ impl IncomingClient {
                 }
             }
             IncomingKind::P2p(inc) => {
-                let c = tokio::time::timeout(Duration::from_secs(10), inc)
+                let remote = inc.remote_addr();
+                let accepting = inc.accept().map_err(|e| {
+                    TransportError::P2p(format!(
+                        "incoming P2P pre-handshake failed (remote={remote:?}): {e}"
+                    ))
+                })?;
+                let c = tokio::time::timeout(Duration::from_secs(10), accepting)
                     .await
-                    .map_err(|_| TransportError::P2p("incoming P2P handshake timed out".into()))?
+                    .map_err(|_| {
+                        TransportError::P2p(format!(
+                            "incoming P2P handshake timed out (remote={remote:?})"
+                        ))
+                    })?
                     .map_err(|e| {
-                        TransportError::P2p(format!("incoming P2P handshake failed: {e}"))
+                        TransportError::P2p(format!(
+                            "incoming P2P handshake failed (remote={remote:?}): {e}"
+                        ))
                     })?;
                 QuicConn::P2p {
                     conn: c,
@@ -602,6 +699,7 @@ impl VelaServer {
             let sem = Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_PREAUTH_HANDSHAKES,
             ));
+            let noise_tracker = Arc::new(std::sync::Mutex::new(HandshakeNoiseTracker::default()));
             loop {
                 let shutdown_notified = shutdown.notified();
                 tokio::pin!(shutdown_notified);
@@ -642,6 +740,7 @@ impl VelaServer {
                 let tx = ready_tx.clone();
                 let task_shutdown = shutdown.clone();
                 let task_closed = closed.clone();
+                let task_noise = noise_tracker.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let n = task_shutdown.notified();
@@ -650,13 +749,42 @@ impl VelaServer {
                     if task_closed.load(Ordering::Acquire) {
                         return;
                     }
+                    let (remote_key, remote) = incoming.remote_log_info();
                     let session = tokio::select! {
                         biased;
                         _ = n.as_mut() => return,
                         res = incoming.accept() => match res {
                             Ok(s) => s,
                             Err(err) => {
-                                tracing::warn!("Incoming connection rejected/failed during handshake: {err}");
+                                let err_str = err.to_string();
+                                if is_rfc9001_initial_aead_noise(&err_str) {
+                                    let count = task_noise
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .record_initial_aead_noise(&remote_key);
+                                    tracing::debug!(
+                                        ?remote,
+                                        count,
+                                        "Ignored stray pre-handshake RFC 9001 Initial AEAD UDP packet: {err}"
+                                    );
+                                } else {
+                                    let warn_suppressed = task_noise
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .check_warn_rate_limit(&remote_key, Instant::now());
+                                    if let Some(suppressed) = warn_suppressed {
+                                        tracing::warn!(
+                                            ?remote,
+                                            suppressed,
+                                            "Incoming connection rejected/failed during handshake: {err}"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            ?remote,
+                                            "Rate-limited incoming connection handshake failure: {err}"
+                                        );
+                                    }
+                                }
                                 return;
                             }
                         }
@@ -706,8 +834,20 @@ impl VelaServer {
         }
     }
 
-    pub fn close(&self) {
+    /// The first QUIC close wins. Close the live sessions (including iroh) before
+    /// waking the accept loop or letting session destructors send a generic "bye".
+    fn begin_close(&self, reason: &[u8]) {
         self.closed.store(true, Ordering::SeqCst);
+        let active = std::mem::take(
+            &mut *self
+                .active_connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for entry in active {
+            entry.conn.close_with_code(0, reason);
+        }
+        self.endpoint.close(0u32.into(), reason);
         self.shutdown.notify_waiters();
         if let Some(pipeline) = self
             .accept_pipeline
@@ -717,14 +857,25 @@ impl VelaServer {
         {
             pipeline.pump_task.abort();
         }
+    }
+
+    /// Keep the runtime and USB relay alive long enough to forward CONNECTION_CLOSE.
+    /// This window is bounded and does not imply acknowledgement by the peer.
+    pub async fn close_gracefully(&self, reason: &[u8]) {
+        self.begin_close(reason);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        self.close_bridges();
+    }
+
+    pub fn close(&self) {
+        self.begin_close(b"server shutdown");
+        self.close_bridges();
+    }
+
+    fn close_bridges(&self) {
         if let Some(bridge) = &self.usb_bridge {
             bridge.close();
         }
-        self.active_connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.endpoint.close(0u32.into(), b"server shutdown");
         if let Some(p2p_ep) = &self.p2p_endpoint {
             close_p2p_endpoint(p2p_ep, self.p2p_runtime.as_ref());
         }
@@ -762,6 +913,46 @@ mod tests {
         parse_fingerprint_hex,
     };
     use vela_protocol::{Orientation, PROTOCOL_VERSION, VideoCodec, encode_control};
+
+    #[test]
+    fn handshake_noise_tracker_classifies_initial_aead_and_rate_limits_warns_per_ip() {
+        assert!(is_rfc9001_initial_aead_noise(
+            "incoming P2P handshake failed: authentication failed"
+        ));
+        assert!(is_rfc9001_initial_aead_noise("AUTHENTICATION FAILED"));
+        assert!(!is_rfc9001_initial_aead_noise("peer closed connection"));
+
+        let mut tracker = HandshakeNoiseTracker::default();
+        assert_eq!(tracker.record_initial_aead_noise("203.0.113.9"), 1);
+        assert_eq!(tracker.record_initial_aead_noise("203.0.113.9"), 2);
+        assert_eq!(tracker.record_initial_aead_noise("198.51.100.4"), 1);
+
+        let t0 = Instant::now();
+        assert_eq!(tracker.check_warn_rate_limit("203.0.113.9", t0), Some(0));
+        assert_eq!(
+            tracker.check_warn_rate_limit("203.0.113.9", t0 + Duration::from_secs(10)),
+            None
+        );
+        assert_eq!(
+            tracker.check_warn_rate_limit("203.0.113.9", t0 + Duration::from_secs(59)),
+            None
+        );
+        assert_eq!(
+            tracker.check_warn_rate_limit("198.51.100.4", t0 + Duration::from_secs(10)),
+            Some(0)
+        );
+        assert_eq!(
+            tracker.check_warn_rate_limit("203.0.113.9", t0 + Duration::from_secs(60)),
+            Some(2)
+        );
+        let p2p_a = iroh::endpoint::IncomingAddr::Ip("203.0.113.9:50001".parse().unwrap());
+        let p2p_b = iroh::endpoint::IncomingAddr::Ip("203.0.113.9:50002".parse().unwrap());
+        let p2p_mapped =
+            iroh::endpoint::IncomingAddr::Ip("[::ffff:203.0.113.9]:50003".parse().unwrap());
+        assert_eq!(incoming_p2p_remote_key(&p2p_a), "203.0.113.9");
+        assert_eq!(incoming_p2p_remote_key(&p2p_b), "203.0.113.9");
+        assert_eq!(incoming_p2p_remote_key(&p2p_mapped), "203.0.113.9");
+    }
 
     #[tokio::test]
     async fn server_accept_concurrent_preauth_not_blocked_by_stalled_or_2mib_rogue_peers() {

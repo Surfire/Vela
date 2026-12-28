@@ -106,8 +106,7 @@ class HostDisplaySwitchTransitionPolicyTest {
             targetConnectGeneration = 1,
             kind = SwitchTransitionKind.DISPLAY_SWITCH,
             nowMs = 1_000L,
-            baselineGopId = 10,
-            baselineFrameId = 100,
+            outputAfterNs = 1_000L * 1_000_000,
             baselineWidth = 2240,
             baselineHeight = 1260
         )
@@ -139,11 +138,7 @@ class HostDisplaySwitchTransitionPolicyTest {
                 hostId = "mac-1",
                 connectGeneration = 1,
                 helloAcked = true,
-                nowMs = 1_260L,
-                gopId = 11,
-                frameId = 1,
-                width = 709,
-                height = 1260,
+                gopStartNs = 1_260L * 1_000_000,
                 callbackToken = snap.token
             )
         )
@@ -156,6 +151,7 @@ class HostDisplaySwitchTransitionPolicyTest {
             targetConnectGeneration = 1,
             kind = SwitchTransitionKind.DISPLAY_SWITCH,
             nowMs = 2_000L,
+            outputAfterNs = 2_000L * 1_000_000,
             baselineWidth = 2240,
             baselineHeight = 1260
         )
@@ -248,8 +244,7 @@ class HostDisplaySwitchTransitionPolicyTest {
             targetConnectGeneration = 2,
             kind = SwitchTransitionKind.DISPLAY_SWITCH,
             nowMs = 5_000L,
-            baselineGopId = 20,
-            baselineFrameId = 40,
+            outputAfterNs = 5_000L * 1_000_000,
             baselineWidth = 2560,
             baselineHeight = 1440
         )
@@ -267,12 +262,7 @@ class HostDisplaySwitchTransitionPolicyTest {
                 hostId = "mac-1",
                 connectGeneration = 2,
                 helloAcked = true,
-                nowMs = 5_090L,
-                gopId = 21,
-                frameId = 1,
-                width = 1856,
-                height = 2960,
-                isKeyframe = true,
+                gopStartNs = 5_090L * 1_000_000,
                 callbackToken = snap.token
             )
         )

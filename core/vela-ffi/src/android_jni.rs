@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -31,12 +32,13 @@ use vela_protocol::{
 };
 use vela_transport::{
     DEFAULT_USB_BRIDGE_PORT, MAX_AUDIO_FRAME_BYTES, MAX_INCOMING_FILE_BYTES, ReceivedMedia,
-    UsbTransportPriority, VelaSession, connect_race_with_options,
+    UsbTransportPriority, VelaSession, connect_race_with_handoff,
 };
 
 use crate::android_aaudio::{AaudioPcmSink, DirectAudioOutcome, PCM16_RING_CAPACITY};
 use crate::android_ndk_codec::{
     NdkCallbacks, NdkDecoderSlot, NdkTelemetry, NdkVideoConfig, NdkVideoDecoder, SubmitOutcome,
+    now_monotonic_ns,
 };
 use crate::{CallbackBarrier, HandleTable, SafeRuntime, parse_usb_transport_priority};
 
@@ -231,6 +233,7 @@ struct AndroidClientHandle {
     fast_input_tx: crate::FastInputSender,
     client_audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
     direct_audio: Arc<RwLock<Option<Arc<AaudioPcmSink>>>>,
+    inbound_audio_bytes: Arc<AtomicU64>,
     ndk_slot: Arc<NdkDecoderSlot<NdkVideoDecoder>>,
     ndk_config: Arc<Mutex<NdkVideoConfig>>,
     ndk_telemetry: Arc<NdkTelemetry>,
@@ -279,6 +282,7 @@ fn connect_impl(
     p2p_enabled: bool,
     custom_relay_url: Option<JString>,
     usb_priority: UsbTransportPriority,
+    handoff_addr: Option<JString>,
     callback_obj: JObject,
 ) -> jlong {
     if callback_obj.is_null() {
@@ -304,6 +308,9 @@ fn connect_impl(
         .as_ref()
         .map(|s| read_jstring_opt(&mut env, s))
         .unwrap_or_default();
+    let handoff_addr = handoff_addr
+        .as_ref()
+        .and_then(|s| read_jstring_opt(&mut env, s).parse::<SocketAddr>().ok());
 
     let mut candidates = Vec::new();
     if !endpoints_arr.is_null() {
@@ -347,7 +354,7 @@ fn connect_impl(
     };
 
     let connect_res = rt.block_on(async {
-        connect_race_with_options(
+        connect_race_with_handoff(
             &candidates,
             pin_opt,
             p2p_id_opt,
@@ -356,6 +363,7 @@ fn connect_impl(
             Some(DEFAULT_USB_BRIDGE_PORT),
             usb_priority,
             timeout,
+            handoff_addr,
         )
         .await
     });
@@ -391,6 +399,7 @@ fn connect_impl(
     let (fast_input_tx, mut fast_input_rx) = crate::fast_input_channel(256);
     let (client_audio_tx, mut client_audio_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(64);
     let direct_audio: Arc<RwLock<Option<Arc<AaudioPcmSink>>>> = Arc::new(RwLock::new(None));
+    let inbound_audio_bytes = Arc::new(AtomicU64::new(0));
     let ndk_slot = Arc::new(NdkDecoderSlot::<NdkVideoDecoder>::new());
     let ndk_config: Arc<Mutex<NdkVideoConfig>> = Arc::new(Mutex::new(NdkVideoConfig::default()));
     let ndk_telemetry = Arc::new(NdkTelemetry::default());
@@ -455,6 +464,7 @@ fn connect_impl(
     });
 
     // Spawn control receive loop
+    let ctrl_files = authorized_file_transfers.clone();
     let ctrl_sess = session.clone();
     let ctrl_vm = vm.clone();
     let ctrl_cb = cb_ref.clone();
@@ -465,6 +475,7 @@ fn connect_impl(
             match ctrl_sess.recv_control().await {
                 Ok(ControlMessage::Disconnect) => break,
                 Ok(msg) => {
+                    crate::clear_failed_upload(&msg, &ctrl_files);
                     match &msg {
                         ControlMessage::HelloAck { .. } if !sent_rtc_caps => {
                             // Advertise vela-rtc over UniStreamKind::RtcCapabilities (0x09), NEVER
@@ -517,6 +528,7 @@ fn connect_impl(
     let media_sess = session.clone();
     let media_ndk = ndk_slot.clone();
     let media_direct_audio = direct_audio.clone();
+    let media_inbound_audio_bytes = inbound_audio_bytes.clone();
     let media_ctrl_tx = control_tx.clone();
     let media_vm = vm.clone();
     let media_cb = cb_ref.clone();
@@ -566,7 +578,13 @@ fn connect_impl(
                     if let Some(sink) = direct_sink {
                         let now_ms = media_clock_origin.elapsed().as_millis() as u64;
                         match sink.ingest_audio_frame(header, &payload, now_ms) {
-                            DirectAudioOutcome::Consumed => continue,
+                            DirectAudioOutcome::Consumed => {
+                                media_inbound_audio_bytes.fetch_add(
+                                    (AudioFrameHeader::WIRE_LEN + payload.len()) as u64,
+                                    Ordering::Relaxed,
+                                );
+                                continue;
+                            }
                             DirectAudioOutcome::Disconnected => {
                                 let mut slot = media_direct_audio
                                     .write()
@@ -659,6 +677,7 @@ fn connect_impl(
         fast_input_tx,
         client_audio_tx,
         direct_audio,
+        inbound_audio_bytes,
         ndk_slot,
         ndk_config,
         ndk_telemetry,
@@ -788,6 +807,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
             false,
             None,
             UsbTransportPriority::PreferUsb,
+            None,
             callback_obj,
         )
     })
@@ -813,6 +833,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
             p2p_enabled != JNI_FALSE,
             Some(custom_relay_url),
             UsbTransportPriority::PreferUsb,
+            None,
             callback_obj,
         )
     })
@@ -840,6 +861,36 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
             p2p_enabled != JNI_FALSE,
             Some(custom_relay_url),
             parse_usb_transport_priority(usb_mode),
+            None,
+            callback_obj,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeConnectForHandoff(
+    env: JNIEnv,
+    _cls: JClass,
+    endpoints_arr: JObjectArray,
+    pinned_fp: JString,
+    p2p_endpoint_id: JString,
+    p2p_enabled: jboolean,
+    custom_relay_url: JString,
+    usb_mode: jint,
+    handoff_addr: JString,
+    callback_obj: JObject,
+) -> jlong {
+    jni_guard(0, || {
+        connect_impl(
+            env,
+            endpoints_arr,
+            pinned_fp,
+            Some(p2p_endpoint_id),
+            p2p_enabled != JNI_FALSE,
+            Some(custom_relay_url),
+            parse_usb_transport_priority(usb_mode),
+            Some(handoff_addr),
             callback_obj,
         )
     })
@@ -951,9 +1002,9 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGe
     })
 }
 
-/// Returns a 7-element `LongArray` atomic snapshot of NDK zero-GC decoder telemetry:
+/// Returns an 8-element `LongArray` coherent snapshot of NDK zero-GC decoder telemetry:
 /// `[decoded_frames, latest_gop_id, latest_frame_id, first_frame_rendered (0/1),
-///   active_width, active_height, fallback_triggered (0/1)]`.
+///   active_width, active_height, fallback_triggered (0/1), rendered_gop_start_ns]`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGetNdkTelemetry(
     mut env: JNIEnv,
@@ -965,7 +1016,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGe
             return std::ptr::null_mut();
         };
         let snap = h.ndk_telemetry.snapshot();
-        let vals: [jlong; 7] = [
+        let vals = [
             snap.decoded_frames as jlong,
             snap.latest_gop_id as jlong,
             snap.latest_frame_id as jlong,
@@ -973,8 +1024,9 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGe
             snap.active_width as jlong,
             snap.active_height as jlong,
             jlong::from(snap.fallback_triggered),
+            snap.gop_start_ns,
         ];
-        let Ok(arr) = env.new_long_array(7) else {
+        let Ok(arr) = env.new_long_array(vals.len() as i32) else {
             clear_jni_exception(&mut env);
             return std::ptr::null_mut();
         };
@@ -986,8 +1038,9 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGe
     })
 }
 
-/// Zero-allocation variant of `nativeGetNdkTelemetry`: writes the 7-element atomic snapshot directly
-/// into caller-owned `out` (`LongArray(7)`) without allocating a new JNI array on every 250ms tick.
+/// Zero-allocation variant of `nativeGetNdkTelemetry`: writes the coherent snapshot directly
+/// into caller-owned `out` (`LongArray(8)`, or `LongArray(7)` for backwards compatibility)
+/// without allocating a new JNI array on every 250ms tick.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativePollNdkTelemetryInto(
     mut env: JNIEnv,
@@ -1010,7 +1063,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativePo
             return JNI_FALSE;
         };
         let snap = h.ndk_telemetry.snapshot();
-        let vals: [jlong; 7] = [
+        let vals = [
             snap.decoded_frames as jlong,
             snap.latest_gop_id as jlong,
             snap.latest_frame_id as jlong,
@@ -1018,12 +1071,118 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativePo
             snap.active_width as jlong,
             snap.active_height as jlong,
             jlong::from(snap.fallback_triggered),
+            snap.gop_start_ns,
         ];
-        if env.set_long_array_region(&out, 0, &vals).is_err() {
+        let write_len = if len >= 8 { 8 } else { 7 };
+        if env
+            .set_long_array_region(&out, 0, &vals[..write_len])
+            .is_err()
+        {
             clear_jni_exception(&mut env);
             return JNI_FALSE;
         }
         JNI_TRUE
+    })
+}
+
+/// Enables or disables ultra-low-latency video playout (forces 0ms immediate `releaseOutputBuffer`
+/// and tightens the NDK feeder queue to 2 frames).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSetVideoUltraLowLatency(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    enabled: jboolean,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
+        };
+        h.ndk_telemetry.set_ultra_low_latency(enabled != JNI_FALSE);
+        JNI_TRUE
+    })
+}
+
+/// Binds (or unbinds when `aaudio_handle <= 0`) a native AAudio sink handle directly to the
+/// client's Rust media receive loop so desktop audio (`0x03` + `0x19`) decodes via pure-Rust
+/// `rusty-opus` straight into the lock-free AAudio SPSC ring with zero JNI crossings.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeBindDirectAaudioSink(
+    _env: JNIEnv,
+    _cls: JClass,
+    client_handle: jlong,
+    aaudio_handle: jlong,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        attach_audio_direct_impl(client_handle, aaudio_handle)
+    })
+}
+
+/// Atomically takes and resets inbound audio bytes handled directly by the bound Rust AAudio sink
+/// so Kotlin's traffic monitor accounts for direct-sink audio without JNI per-packet callbacks.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeTakeInboundAudioBytes(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jlong {
+    jni_guard(0, || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return 0;
+        };
+        h.inbound_audio_bytes.swap(0, Ordering::Relaxed) as jlong
+    })
+}
+
+/// Returns a 12-element `LongArray` matching `ControlMessage::ClientMediaTelemetry` 1-to-1:
+/// `[ndk_decoder_active, ultra_low_latency_active, feeder_queue_depth, playout_delay_ms_x10,
+///   decode_time_us_p95, rendered_fps, aaudio_direct_bound, aaudio_exclusive, aaudio_ring_ms_x10,
+///   aaudio_underruns, pointer_delta_dgram_sent, pointer_delta_stream_sent]`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGetMediaTelemetrySnapshot(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jlongArray {
+    jni_guard(std::ptr::null_mut(), || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return std::ptr::null_mut();
+        };
+        let ndk = h.ndk_telemetry.snapshot_at(now_monotonic_ns());
+        let sink_opt = h
+            .direct_audio
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned();
+        let (aaudio_direct_bound, aaudio_snap) = match sink_opt {
+            Some(sink) => (true, sink.telemetry_snapshot()),
+            None => (false, Default::default()),
+        };
+        let (pd_dgram, pd_stream) = h.session.pointer_delta_transport_counts();
+        let vals = [
+            jlong::from(ndk.ndk_decoder_active),
+            jlong::from(ndk.ultra_low_latency_active),
+            jlong::from(ndk.feeder_queue_depth),
+            jlong::from(ndk.playout_delay_ms_x10),
+            jlong::from(ndk.decode_time_us_p95),
+            jlong::from(ndk.rendered_fps),
+            jlong::from(aaudio_direct_bound),
+            jlong::from(aaudio_snap.is_exclusive),
+            jlong::from(aaudio_snap.ring_ms_x10),
+            jlong::from(aaudio_snap.underruns),
+            jlong::from(pd_dgram),
+            jlong::from(pd_stream),
+        ];
+        let Ok(arr) = env.new_long_array(vals.len() as i32) else {
+            clear_jni_exception(&mut env);
+            return std::ptr::null_mut();
+        };
+        if env.set_long_array_region(&arr, 0, &vals).is_err() {
+            clear_jni_exception(&mut env);
+            return std::ptr::null_mut();
+        }
+        arr.into_raw()
     })
 }
 
@@ -1170,7 +1329,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
                     transfer_id: xfer_id,
                     bytes_done: sent_bytes,
                     total_bytes: sent_bytes,
-                    done: true,
+                    done: false, // 0x01 confirms staging. Only the receiver can confirm final save.
                     error: String::new(),
                 },
                 Err(e) => ControlMessage::FileProgress {
@@ -1205,7 +1364,11 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
             clear_jni_exception(&mut env);
             return JNI_FALSE;
         };
-        let Ok(msg) = serde_json::from_slice::<ControlMessage>(&raw) else {
+        let Some(msg) = crate::parse_control_json(&raw) else {
+            eprintln!(
+                "[vela-ffi] nativeSendControlJson rejected invalid ControlMessage JSON: {}",
+                crate::summarize_invalid_control_json_for_log(&raw)
+            );
             return JNI_FALSE;
         };
 
@@ -1216,6 +1379,13 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
             let updated = *cfg;
             drop(cfg);
             h.ndk_slot.set_config(updated);
+        } else if matches!(
+            msg,
+            ControlMessage::Input(_)
+                | ControlMessage::PinchZoom { .. }
+                | ControlMessage::SwitchSpace { .. }
+        ) {
+            h.ndk_telemetry.record_user_input_ns(now_monotonic_ns());
         }
 
         if h.control_tx.try_send(msg).is_ok() {
@@ -1282,6 +1452,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeDe
             return;
         };
         h.ndk_slot.detach_and_join();
+        h.ndk_telemetry.set_decoder_active(false);
     });
 }
 
@@ -1307,6 +1478,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
         let Some(h) = lookup_client_handle(handle) else {
             return JNI_FALSE;
         };
+        h.ndk_telemetry.record_user_input_ns(now_monotonic_ns());
         let pkt = FastInputPacket {
             op: op as u8,
             flags: (flags & 0xFF) as u8,
@@ -1436,6 +1608,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeDi
         h.barrier.mark_stopped();
         // 1b. Detach any direct Rust AAudio pipeline reference immediately.
         *h.direct_audio.write().unwrap_or_else(|e| e.into_inner()) = None;
+        h.ndk_telemetry.set_decoder_active(false);
         // 2. Close QUIC session so background receive/send loops wake and exit promptly.
         h.session.close();
         // 3. Serialize against concurrent surface attach/detach and synchronously join NDK
@@ -2136,6 +2309,24 @@ pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeOpen(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeOpenEx(
+    _env: JNIEnv,
+    _cls: JClass,
+    sample_rate: jint,
+    channels: jint,
+    allow_exclusive: jboolean,
+) -> jlong {
+    jni_guard(0, || {
+        let Some(sink) =
+            AaudioPcmSink::open_with_options(sample_rate, channels, allow_exclusive != JNI_FALSE)
+        else {
+            return 0;
+        };
+        register_aaudio_handle(Arc::new(sink))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeWritePcm16(
     mut env: JNIEnv,
     _cls: JClass,
@@ -2185,6 +2376,51 @@ pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeWritePc
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeAaudioWriteOpus(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    opus_bytes: JByteArray,
+    sample_rate: jint,
+    channels: jint,
+) -> jint {
+    jni_guard(-1, || {
+        let Some(sink) = lookup_aaudio_handle(handle) else {
+            return -1;
+        };
+        if opus_bytes.is_null() {
+            return sink.write_opus(None, sample_rate, channels);
+        }
+        let Ok(arr_len) = env.get_array_length(&opus_bytes) else {
+            clear_jni_exception(&mut env);
+            return -2;
+        };
+        if arr_len <= 0 {
+            return sink.write_opus(None, sample_rate, channels);
+        }
+        let len = arr_len as usize;
+        // Stack fast-path covers standard 20ms Opus packets (typically 80..640B; RFC 6716 max 1275B).
+        if len <= 2_048 {
+            let mut stack_buf = [0i8; 2_048];
+            if env
+                .get_byte_array_region(&opus_bytes, 0, &mut stack_buf[..len])
+                .is_err()
+            {
+                clear_jni_exception(&mut env);
+                return -2;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), len) };
+            return sink.write_opus(Some(bytes), sample_rate, channels);
+        }
+        let Ok(bytes) = env.convert_byte_array(&opus_bytes) else {
+            clear_jni_exception(&mut env);
+            return -2;
+        };
+        sink.write_opus(Some(&bytes), sample_rate, channels)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeSetMuted(
     _env: JNIEnv,
     _cls: JClass,
@@ -2196,6 +2432,52 @@ pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeSetMute
             sink.set_muted(muted != JNI_FALSE);
         }
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeFlush(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    jni_guard((), || {
+        if let Some(sink) = lookup_aaudio_handle(handle) {
+            sink.flush();
+        }
+    });
+}
+
+/// Returns a 6-element `LongArray` of live AAudio hardware/ring telemetry:
+/// `[performance_mode, sharing_mode, frames_per_burst, ring_ms_x10, underruns, is_exclusive]`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeGetTelemetry(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jlongArray {
+    jni_guard(std::ptr::null_mut(), || {
+        let Some(sink) = lookup_aaudio_handle(handle) else {
+            return std::ptr::null_mut();
+        };
+        let snap = sink.telemetry_snapshot();
+        let vals = [
+            jlong::from(snap.performance_mode),
+            jlong::from(snap.sharing_mode),
+            jlong::from(snap.frames_per_burst),
+            jlong::from(snap.ring_ms_x10),
+            jlong::from(snap.underruns),
+            jlong::from(snap.is_exclusive),
+        ];
+        let Ok(arr) = env.new_long_array(vals.len() as i32) else {
+            clear_jni_exception(&mut env);
+            return std::ptr::null_mut();
+        };
+        if env.set_long_array_region(&arr, 0, &vals).is_err() {
+            clear_jni_exception(&mut env);
+            return std::ptr::null_mut();
+        }
+        arr.into_raw()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2229,6 +2511,9 @@ fn attach_audio_direct_impl(client_handle: jlong, aaudio_handle: jlong) -> jbool
     if sink.is_disconnected_or_stopped() {
         return JNI_FALSE;
     }
+    // Defense-in-depth: a direct-bound AAudio sink bypasses Kotlin `VelaAudioPlayer::ensurePlaying()`,
+    // so explicitly clear any prior `pauseAndFlush()` mute flag before binding to prevent permanent silence.
+    sink.shared_state().set_muted(false);
     *client
         .direct_audio
         .write()

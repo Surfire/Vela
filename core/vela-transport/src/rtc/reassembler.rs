@@ -325,6 +325,7 @@ struct BlockAssembly {
 struct FrameAssembly {
     frame_len: usize,
     block_count: u8,
+    is_keyframe: bool,
     is_disposable: bool,
     first_shard_at: Instant,
     last_shard_at: Instant,
@@ -400,6 +401,9 @@ pub struct FrameReassembler {
     latest_gop_id: u32,
     highest_decoded_gop_id: u32,
     highest_decoded_frame_id: u32,
+    // Highest complete delta still waiting for its GOP's IDR, and first arrival time.
+    // The media reorder buffer owns the payloads.
+    deferred_ack: Option<((u32, u32), Instant)>,
     highest_seen_frame: Option<(u32, u32)>,
     feedback_seq: u32,
     frames: BTreeMap<(u32, u32), FrameAssembly>,
@@ -436,6 +440,7 @@ impl FrameReassembler {
             latest_gop_id: 0,
             highest_decoded_gop_id: 0,
             highest_decoded_frame_id: 0,
+            deferred_ack: None,
             highest_seen_frame: None,
             feedback_seq: 0,
             frames: BTreeMap::new(),
@@ -655,6 +660,7 @@ impl FrameReassembler {
         let frame = self.frames.entry(key).or_insert_with(|| FrameAssembly {
             frame_len: header.frame_len as usize,
             block_count: header.block_count,
+            is_keyframe: header.is_keyframe(),
             is_disposable: header.is_disposable(),
             first_shard_at: now,
             last_shard_at: now,
@@ -764,10 +770,12 @@ impl FrameReassembler {
                         break;
                     }
                     let take = remaining.min(data.len());
+                    debug_assert_eq!(envelope.len(), blk.geom.byte_offset + copied);
                     envelope.extend_from_slice(&data[..take]);
                     copied += take;
                 }
             }
+            debug_assert_eq!(envelope.len(), finished.frame_len);
             deserialize_frame_envelope_owned(envelope)?
         };
         self.stats.total_frames_assembled = self.stats.total_frames_assembled.saturating_add(1);
@@ -777,11 +785,25 @@ impl FrameReassembler {
         if finished.saw_retransmit {
             self.stats.nack_recovered_frames = self.stats.nack_recovered_frames.saturating_add(1);
         }
-        if (video_hdr.gop_id, video_hdr.frame_id)
-            > (self.highest_decoded_gop_id, self.highest_decoded_frame_id)
-        {
-            self.highest_decoded_gop_id = video_hdr.gop_id;
-            self.highest_decoded_frame_id = video_hdr.frame_id;
+        let mut ack = (video_hdr.gop_id, video_hdr.frame_id);
+        if !video_hdr.is_keyframe() && video_hdr.gop_id > self.highest_decoded_gop_id {
+            // A delta may beat every shard of its keyframe. ACKing it now would
+            // retire the missing keyframe from the sender's NACK ring.
+            match &mut self.deferred_ack {
+                Some((pending, _)) if pending.0 == ack.0 => *pending = (*pending).max(ack),
+                Some((pending, _)) if pending.0 > ack.0 => {}
+                _ => self.deferred_ack = Some((ack, now)),
+            }
+        } else {
+            if let Some((pending, _)) = self.deferred_ack
+                && pending.0 <= ack.0
+            {
+                ack = ack.max(pending);
+                self.deferred_ack = None;
+            }
+            if ack > (self.highest_decoded_gop_id, self.highest_decoded_frame_id) {
+                (self.highest_decoded_gop_id, self.highest_decoded_frame_id) = ack;
+            }
         }
         Ok(Some(ReassembledFrame {
             header: video_hdr,
@@ -807,6 +829,21 @@ impl FrameReassembler {
             .is_some_and(|t| now.saturating_duration_since(t) < REASSEMBLER_MIN_FEEDBACK_SPACING)
         {
             return None;
+        }
+
+        // A totally lost IDR or a partial IDR discarded on roam has no assembly
+        // to expire. Let normal NACK/stall handling cover any still in flight.
+        if let Some(((gop, _), first_delta)) = self.deferred_ack
+            && gop >= self.latest_gop_id
+            && self.pli_retry.is_none_or(|st| st.pli_gop < gop)
+            && now.saturating_duration_since(first_delta)
+                >= Self::delivery_deadline_for_rtt_and_jitter(rtt, self.estimated_jitter())
+            && !self
+                .frames
+                .iter()
+                .any(|(&(id, _), frame)| id == gop && frame.is_keyframe)
+        {
+            self.schedule_pli(gop);
         }
 
         let (fresh_nack_entries, fresh_nack_frames) = self.collect_nack_entries_readonly(now, rtt);
@@ -1110,6 +1147,7 @@ impl FrameReassembler {
         self.twcc_buf.clear();
         self.loss_tracker.reset();
         self.highest_seen_frame = None;
+        self.deferred_ack = None;
         self.last_feedback_at = None;
         self.last_echo_recv_at = None;
         self.prev_jitter_sample = None;
@@ -1280,9 +1318,30 @@ impl FrameReassembler {
             let elapsed_quiet = quiet_elapsed >= base_nack_grace;
             let quiet_past_reorder_and_pacing =
                 quiet_elapsed >= frame_nack_grace.max(reorder_grace);
-            let frame_aged_past_grace =
-                now.saturating_duration_since(frame.first_shard_at) >= base_nack_grace;
+            let age = now.saturating_duration_since(frame.first_shard_at);
+            let frame_aged_past_grace = age >= base_nack_grace;
             let newer_frame_seen = highest_seen.is_some_and(|highest| highest > (gop_id, frame_id));
+            // The two NACK attempts are shared across blocks. While the frame is
+            // still being paced, batch interior holes with later losses.
+            if frame.block_count > 1
+                && frame.nack_attempts == 0
+                && !newer_frame_seen
+                && !elapsed_quiet
+            {
+                // Wait at most one-way propagation, reserving the initial RTT,
+                // retry interval and jitter margin before the oldest shard expires.
+                let batch_until = super::nack::ShardRingBuffer::retention_for_rtt(rtt)
+                    .saturating_sub(rtt + repeat_interval + base_nack_grace)
+                    .min(rtt / 2);
+                if age < batch_until
+                    && !frame
+                        .blocks
+                        .iter()
+                        .all(|b| b.as_ref().is_some_and(|b| b.completed || b.saw_tail_shard))
+                {
+                    continue;
+                }
+            }
             let mut emitted_for_frame = false;
 
             for (block_idx, block_opt) in frame.blocks.iter().enumerate() {
@@ -1626,6 +1685,99 @@ mod tests {
         assert_eq!(frame.payload.as_ref(), payload.as_slice());
         assert!(frame.recovered_by_nack);
         assert_eq!(reassembler.stats().nack_recovered_frames, 1);
+    }
+
+    #[test]
+    fn complete_delta_after_total_idr_loss_needs_one_pli_without_acknowledging_the_idr() {
+        let start = Instant::now();
+        let rtt = Duration::from_millis(40);
+        let mut seq = 1;
+        let mut frame = |gop, id, key| {
+            let header = make_video_header(gop, id, key, false);
+            let mut shards =
+                shard_frame_with_fec(&header, &make_payload(4000, id as u8), 0.01).unwrap();
+            stamp_seq(&mut shards, &mut seq, 1000);
+            shards
+        };
+        let mut rx = FrameReassembler::new();
+        let deliver = |rx: &mut FrameReassembler, now, shards: Vec<PreparedShard>| {
+            for shard in shards {
+                rx.on_shard(shard.header, shard.payload, now, 1000).unwrap();
+            }
+        };
+        deliver(&mut rx, start, frame(1, 1, true));
+        let late_idr = frame(2, 2, true);
+        deliver(&mut rx, start, frame(2, 3, false));
+        let early = rx.poll_feedback(start, rtt).unwrap();
+        assert!(!early.is_pli());
+
+        // A reordered IDR must release the deferred ACK and cancel the loss timer.
+        let deadline = FrameReassembler::delivery_deadline_for_rtt(rtt);
+        deliver(&mut rx, start + deadline / 2, late_idr);
+        let recovered = rx.poll_feedback(start + deadline, rtt).unwrap();
+        assert!(!recovered.is_pli());
+        assert_eq!(
+            (
+                recovered.highest_decoded_gop_id,
+                recovered.highest_decoded_frame_id
+            ),
+            (2, 3)
+        );
+
+        // Drop every data and FEC shard of GOP 3's IDR. Later P frames must not
+        // restart the deadline or be acknowledged as decodable.
+        let _lost_idr = frame(3, 4, true);
+        let now = start + deadline * 2;
+        deliver(&mut rx, now, frame(3, 5, false));
+        deliver(&mut rx, now + deadline / 2, frame(3, 6, false));
+        let request = rx.poll_feedback(now + deadline, rtt).unwrap();
+        assert!(request.is_pli());
+        assert_eq!(
+            (early.highest_decoded_gop_id, early.highest_decoded_frame_id),
+            (1, 1)
+        );
+        assert_eq!(request.pli_gop_id, 3);
+        assert_eq!(request.highest_decoded_gop_id, 2);
+        // A late, partial reference from GOP 2 may expire after the GOP 3 PLI.
+        let mut stale = frame(2, 9, false);
+        stale.truncate(1);
+        deliver(&mut rx, now + deadline * 2, stale);
+        deliver(&mut rx, now + deadline * 2, frame(3, 7, false));
+        // Wave 1A exponential-backoff PLI retry (60s retry loop) may re-request GOP 3 after
+        // `>= 120ms` when GOP 4 has not yet arrived, but expired GOP 2 `stale` must NEVER
+        // regress `pli_gop_id` to 2 or acknowledge un-keyframed GOP 3.
+        let follow_up = rx.poll_feedback(now + deadline * 3, rtt).unwrap();
+        if follow_up.is_pli() {
+            assert_eq!(follow_up.pli_gop_id, 3);
+        }
+        assert_eq!(follow_up.highest_decoded_gop_id, 2);
+        deliver(&mut rx, now + deadline * 4, frame(4, 8, true));
+        let fresh = rx.poll_feedback(now + deadline * 4, rtt).unwrap();
+        assert_eq!(fresh.highest_decoded_gop_id, 4);
+        assert!(!fresh.is_pli());
+
+        // Roam preserves an already completed IDR but clears partial assemblies.
+        let resume = now + deadline * 5;
+        rx.reset_on_roam();
+        deliver(&mut rx, resume, frame(4, 9, false));
+        let continued = rx.poll_feedback(resume + deadline, rtt).unwrap();
+        assert!(!continued.is_pli());
+        assert_eq!(continued.highest_decoded_frame_id, 9);
+
+        let mut partial = frame(5, 10, true);
+        partial.truncate(1);
+        deliver(&mut rx, resume + deadline, frame(5, 11, false));
+        deliver(&mut rx, resume + deadline + deadline / 2, partial);
+        let in_flight = rx.poll_feedback(resume + deadline * 2, rtt).unwrap();
+        assert!(!in_flight.is_pli());
+        rx.reset_on_roam();
+        let after_roam = resume + deadline * 3;
+        assert!(rx.poll_feedback(after_roam, rtt).is_none());
+        deliver(&mut rx, after_roam, frame(5, 12, false));
+        let lost = rx.poll_feedback(after_roam + deadline, rtt).unwrap();
+        assert!(lost.is_pli());
+        assert_eq!(lost.pli_gop_id, 5);
+        assert_eq!(lost.highest_decoded_gop_id, 4);
     }
 
     #[test]
@@ -2343,6 +2495,67 @@ mod tests {
     }
 
     #[test]
+    fn paced_idr_recovers_late_loss_even_if_its_first_retransmission_is_lost() {
+        // Cold RTC handoff at 240ms RTT, before feedback has enabled FEC.
+        let start = Instant::now();
+        let rtt = Duration::from_millis(240);
+        let mut rx = FrameReassembler::new();
+        let mut ring = ShardRingBuffer::new(DEFAULT_NACK_RING_MAX_BYTES);
+        let hdr = make_video_header(5, 0, true, false);
+        let payload = make_payload(120_000, 0x5a);
+        let shards = shard_frame_with_fec(&hdr, &payload, 0.0).unwrap();
+        let late = &shards[shards.len() - 6].header;
+        let late_key = (late.block_idx, late.shard_idx);
+        let mut arrivals = VecDeque::new();
+        let mut seq = 1;
+        // ~25 Mbps pacing: the second erasure only becomes visible after
+        // the first interior gap becomes eligible for a NACK.
+        for (idx, mut shard) in shards.into_iter().enumerate() {
+            let delay = Duration::from_micros(idx as u64 * 340);
+            shard.header.transport_seq = seq;
+            seq += 1;
+            shard.header.send_ts_us = delay.as_micros() as u32;
+            ring.record_sent(shard.clone(), start + delay);
+            if idx != 5 && (shard.header.block_idx, shard.header.shard_idx) != late_key {
+                arrivals.push_back((start + delay + rtt / 2, shard));
+            }
+        }
+        let mut lost_retry = false;
+        let mut retransmits = 0;
+        for ms in 120..1_000 {
+            let now = start + Duration::from_millis(ms);
+            while arrivals.front().is_some_and(|(at, _)| *at <= now) {
+                let (_, shard) = arrivals.pop_front().unwrap();
+                if let Some(frame) = rx
+                    .on_shard(shard.header, shard.payload, now, ms as u32 * 1000)
+                    .unwrap()
+                {
+                    assert!(lost_retry);
+                    assert_eq!(retransmits, 3, "only the lost retransmit needs a retry");
+                    assert_eq!(frame.payload.as_ref(), payload.as_slice());
+                    return;
+                }
+            }
+            if let Some(fb) = rx.poll_feedback(now, rtt) {
+                for mut shard in ring.handle_nack_entries(&fb.nack_entries, now + rtt / 2, rtt) {
+                    let key = (shard.header.block_idx, shard.header.shard_idx);
+                    retransmits += 1;
+                    if key == late_key && !lost_retry {
+                        lost_retry = true;
+                        continue;
+                    }
+                    shard.header.transport_seq = seq;
+                    seq += 1;
+                    shard.header.flags |= RTC_SHARD_FLAG_RETRANSMIT;
+                    shard.header.send_ts_us = (ms as u32 + 120) * 1000;
+                    arrivals.push_back((now + rtt, shard));
+                }
+            }
+        }
+        panic!("lost the entire GOP anchor: {:?}", rx.stats());
+    }
+
+    #[test]
     fn actively_paced_large_idr_never_triggers_phantom_nack_or_260ms_pli_murder() {
         // Reproduce live 13:52:07..34 regression: a 110 KB Retina IDR paced smoothly at 2.5 Mbps
         // (~3.5ms/shard = ~380ms total) over a 40ms 5G link must NEVER emit phantom NACKs at
@@ -2558,5 +2771,50 @@ mod tests {
             .expect("Fast-PLI must trigger at 1.25*RTT instead of waiting 260-1200ms");
         assert!(fb_fast_pli.is_pli());
         assert_eq!(fb_fast_pli.pli_gop_id, 2);
+    }
+
+    #[test]
+    fn poll_feedback_retains_twcc_buf_capacity_across_cycles() {
+        let mut reassembler = FrameReassembler::new();
+        let initial_cap = reassembler.twcc_buf.capacity();
+        assert!(
+            initial_cap >= RTC_MAX_FEEDBACK_TWCC_SAMPLES,
+            "twcc_buf should be pre-allocated with at least {RTC_MAX_FEEDBACK_TWCC_SAMPLES} slots"
+        );
+
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(20);
+        let mut seq = 1u32;
+
+        for cycle in 0..4u32 {
+            let hdr = make_video_header(1, cycle + 1, cycle == 0, false);
+            let payload = make_payload(4_000, cycle as u8 + 1);
+            let mut shards = shard_frame_with_fec(&hdr, &payload, 0.0).unwrap();
+            let cycle_t = t0 + Duration::from_millis(u64::from(cycle) * 25);
+            for (i, s) in shards.iter_mut().enumerate() {
+                s.header.transport_seq = seq;
+                seq = seq.wrapping_add(1);
+                s.header.send_ts_us = cycle * 25_000 + (i as u32) * 100;
+                let _ = reassembler
+                    .on_shard(
+                        s.header,
+                        s.payload.clone(),
+                        cycle_t + Duration::from_micros(u64::from(i as u32) * 100),
+                        cycle * 25_000 + (i as u32) * 100 + 5_000,
+                    )
+                    .unwrap();
+            }
+
+            let fb = reassembler
+                .poll_feedback(cycle_t + Duration::from_millis(20), rtt)
+                .expect("feedback due each cycle");
+            assert!(!fb.twcc_samples.is_empty());
+            assert!(reassembler.twcc_buf.is_empty());
+            assert!(
+                reassembler.twcc_buf.capacity() >= initial_cap,
+                "twcc_buf capacity must be retained after drain (cycle {cycle}: cap={}, initial={initial_cap})",
+                reassembler.twcc_buf.capacity()
+            );
+        }
     }
 }

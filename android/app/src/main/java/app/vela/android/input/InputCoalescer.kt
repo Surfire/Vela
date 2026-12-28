@@ -58,7 +58,9 @@ interface PrimitiveInputSink {
  * - Supports zero-boxing [flushPrimitive] and backwards-compatible [flush] / [drainPending].
  * - Supports immediate pre-click / pre-key flush so discrete event ordering is 100% preserved.
  */
-class InputCoalescer {
+class InputCoalescer(
+    private val seqProvider: (() -> Int)? = null
+) {
     private var hasMove = false
     private var moveX = 0f
     private var moveY = 0f
@@ -188,7 +190,7 @@ class InputCoalescer {
         if (hasMove) {
             val x = moveX
             val y = moveY
-            val seq = moveSeq
+            val seq = if (moveSeq != 0) moveSeq else (seqProvider?.invoke() ?: 0)
             hasMove = false
             moveSeq = 0
             sink.onPointerMove(x, y, seq)
@@ -196,7 +198,7 @@ class InputCoalescer {
         if (hasDelta) {
             val dx = deltaX
             val dy = deltaY
-            val seq = deltaSeq
+            val rawSeq = deltaSeq
             val rawRel = deltaRawRelative
             hasDelta = false
             deltaX = 0f
@@ -204,6 +206,7 @@ class InputCoalescer {
             deltaSeq = 0
             deltaRawRelative = false
             if (dx != 0f || dy != 0f) {
+                val seq = if (rawSeq != 0) rawSeq else (seqProvider?.invoke() ?: 0)
                 sink.onPointerDelta(dx, dy, seq, rawRel)
             }
         }
@@ -225,7 +228,7 @@ class InputCoalescer {
             val tx = stylusTiltX
             val ty = stylusTiltY
             val flags = stylusFlags
-            val seq = stylusSeq
+            val seq = if (stylusSeq != 0) stylusSeq else (seqProvider?.invoke() ?: 0)
             hasStylus = false
             stylusSeq = 0
             sink.onStylus(x, y, pressure, tx, ty, flags, seq)
@@ -241,7 +244,8 @@ class InputCoalescer {
         if (orderedEvents.isEmpty()) {
             // Avoid intermediate ArrayList allocation on single-mode frames.
             if (hasMove) {
-                val ev = CoalescedInputEvent.PointerMove(moveX, moveY, moveSeq)
+                val seq = if (moveSeq != 0) moveSeq else (seqProvider?.invoke() ?: 0)
+                val ev = CoalescedInputEvent.PointerMove(moveX, moveY, seq)
                 hasMove = false
                 moveSeq = 0
                 sink(ev)
@@ -249,7 +253,7 @@ class InputCoalescer {
             if (hasDelta) {
                 val dx = deltaX
                 val dy = deltaY
-                val seq = deltaSeq
+                val rawSeq = deltaSeq
                 val rawRel = deltaRawRelative
                 hasDelta = false
                 deltaX = 0f
@@ -257,6 +261,7 @@ class InputCoalescer {
                 deltaSeq = 0
                 deltaRawRelative = false
                 if (dx != 0f || dy != 0f) {
+                    val seq = if (rawSeq != 0) rawSeq else (seqProvider?.invoke() ?: 0)
                     sink(CoalescedInputEvent.PointerDelta(dx, dy, seq, rawRel))
                 }
             }
@@ -268,6 +273,7 @@ class InputCoalescer {
                 sink(ev)
             }
             if (hasStylus) {
+                val seq = if (stylusSeq != 0) stylusSeq else (seqProvider?.invoke() ?: 0)
                 val ev = CoalescedInputEvent.Stylus(
                     xNorm = stylusX,
                     yNorm = stylusY,
@@ -275,7 +281,7 @@ class InputCoalescer {
                     tiltX = stylusTiltX,
                     tiltY = stylusTiltY,
                     flags = stylusFlags,
-                    inputSeq = stylusSeq
+                    inputSeq = seq
                 )
                 hasStylus = false
                 stylusSeq = 0
@@ -335,7 +341,8 @@ class InputCoalescer {
 
     private fun commitPendingMove() {
         if (!hasMove) return
-        orderedEvents.add(CoalescedInputEvent.PointerMove(moveX, moveY, moveSeq))
+        val effectiveSeq = if (moveSeq != 0) moveSeq else (seqProvider?.invoke() ?: 0)
+        orderedEvents.add(CoalescedInputEvent.PointerMove(moveX, moveY, effectiveSeq))
         hasMove = false
         moveSeq = 0
     }
@@ -343,11 +350,12 @@ class InputCoalescer {
     private fun commitPendingDelta() {
         if (!hasDelta) return
         if (deltaX != 0f || deltaY != 0f) {
+            val effectiveSeq = if (deltaSeq != 0) deltaSeq else (seqProvider?.invoke() ?: 0)
             orderedEvents.add(
                 CoalescedInputEvent.PointerDelta(
                     dx = deltaX,
                     dy = deltaY,
-                    inputSeq = deltaSeq,
+                    inputSeq = effectiveSeq,
                     rawRelative = deltaRawRelative
                 )
             )
@@ -377,6 +385,7 @@ class InputCoalescer {
 
     private fun commitPendingStylus() {
         if (!hasStylus) return
+        val effectiveSeq = if (stylusSeq != 0) stylusSeq else (seqProvider?.invoke() ?: 0)
         orderedEvents.add(
             CoalescedInputEvent.Stylus(
                 xNorm = stylusX,
@@ -385,7 +394,7 @@ class InputCoalescer {
                 tiltX = stylusTiltX,
                 tiltY = stylusTiltY,
                 flags = stylusFlags,
-                inputSeq = stylusSeq
+                inputSeq = effectiveSeq
             )
         )
         hasStylus = false
@@ -406,31 +415,36 @@ class VsyncInputDispatcher private constructor(
     private val boxedSink: ((CoalescedInputEvent) -> Unit)?,
     private val primitiveSink: PrimitiveInputSink?,
     private val immediateIntervalMs: Long,
-    private val uptimeMsProvider: () -> Long
+    private val uptimeMsProvider: () -> Long,
+    private val seqProvider: (() -> Int)?
 ) {
     constructor(
         sink: (CoalescedInputEvent) -> Unit,
         immediateIntervalMs: Long = DEFAULT_IMMEDIATE_INTERVAL_MS,
-        uptimeMsProvider: () -> Long = { android.os.SystemClock.uptimeMillis() }
+        uptimeMsProvider: () -> Long = { android.os.SystemClock.uptimeMillis() },
+        seqProvider: (() -> Int)? = null
     ) : this(
         boxedSink = sink,
         primitiveSink = null,
         immediateIntervalMs = immediateIntervalMs,
-        uptimeMsProvider = uptimeMsProvider
+        uptimeMsProvider = uptimeMsProvider,
+        seqProvider = seqProvider
     )
 
     constructor(
         primitiveSink: PrimitiveInputSink,
         immediateIntervalMs: Long = DEFAULT_IMMEDIATE_INTERVAL_MS,
-        uptimeMsProvider: () -> Long = { android.os.SystemClock.uptimeMillis() }
+        uptimeMsProvider: () -> Long = { android.os.SystemClock.uptimeMillis() },
+        seqProvider: (() -> Int)? = null
     ) : this(
         boxedSink = null,
         primitiveSink = primitiveSink,
         immediateIntervalMs = immediateIntervalMs,
-        uptimeMsProvider = uptimeMsProvider
+        uptimeMsProvider = uptimeMsProvider,
+        seqProvider = seqProvider
     )
 
-    private val coalescer = InputCoalescer()
+    private val coalescer = InputCoalescer(seqProvider = seqProvider)
     private var frameScheduled = false
     private var released = false
     private var lastFlushMs = Long.MIN_VALUE
@@ -459,20 +473,22 @@ class VsyncInputDispatcher private constructor(
     }
 
     private fun dispatchPointerMoveDirect(xNorm: Float, yNorm: Float, inputSeq: Int) {
+        val effectiveSeq = if (inputSeq != 0) inputSeq else (seqProvider?.invoke() ?: 0)
         val prim = primitiveSink
         if (prim != null) {
-            prim.onPointerMove(xNorm, yNorm, inputSeq)
+            prim.onPointerMove(xNorm, yNorm, effectiveSeq)
         } else {
-            boxedSink?.invoke(CoalescedInputEvent.PointerMove(xNorm, yNorm, inputSeq))
+            boxedSink?.invoke(CoalescedInputEvent.PointerMove(xNorm, yNorm, effectiveSeq))
         }
     }
 
     private fun dispatchPointerDeltaDirect(dx: Float, dy: Float, inputSeq: Int, rawRelative: Boolean) {
+        val effectiveSeq = if (inputSeq != 0) inputSeq else (seqProvider?.invoke() ?: 0)
         val prim = primitiveSink
         if (prim != null) {
-            prim.onPointerDelta(dx, dy, inputSeq, rawRelative)
+            prim.onPointerDelta(dx, dy, effectiveSeq, rawRelative)
         } else {
-            boxedSink?.invoke(CoalescedInputEvent.PointerDelta(dx, dy, inputSeq, rawRelative))
+            boxedSink?.invoke(CoalescedInputEvent.PointerDelta(dx, dy, effectiveSeq, rawRelative))
         }
     }
 
@@ -494,9 +510,10 @@ class VsyncInputDispatcher private constructor(
         flags: Int,
         inputSeq: Int
     ) {
+        val effectiveSeq = if (inputSeq != 0) inputSeq else (seqProvider?.invoke() ?: 0)
         val prim = primitiveSink
         if (prim != null) {
-            prim.onStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags, inputSeq)
+            prim.onStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags, effectiveSeq)
         } else {
             boxedSink?.invoke(
                 CoalescedInputEvent.Stylus(
@@ -506,7 +523,7 @@ class VsyncInputDispatcher private constructor(
                     tiltX = tiltX,
                     tiltY = tiltY,
                     flags = flags,
-                    inputSeq = inputSeq
+                    inputSeq = effectiveSeq
                 )
             )
         }

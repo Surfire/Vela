@@ -182,6 +182,14 @@ public enum VelaFastInputOp: UInt8, Sendable, Equatable {
     case scroll = 3
     case stylus = 4
     case gamepadState = 5
+    case pointerButton = 6
+    case key = 7
+}
+
+/// Bitfield flags for `FastInputPacket` when `op == .pointerButton` or `op == .key`.
+public enum VelaFastInputFlags {
+    public static let down: UInt8 = 0x01
+    public static let useCurrentPos: UInt8 = 0x02
 }
 
 /// Virtual gamepad emulation profile matching Rust `vela_protocol::GamepadKind`
@@ -293,6 +301,119 @@ public struct FastInputPacket: Sendable, Equatable {
         writeBEFloat(f3, at: 16)
         writeBEFloat(f4, at: 20)
         return Data(bytes)
+    }
+
+    /// Encodes a reliable binary `FastInputOp::PointerButton = 6` packet for persistent `0x05` delivery.
+    public static func pointerButton(
+        xNorm: Float,
+        yNorm: Float,
+        button: VelaMouseButton,
+        down: Bool,
+        useCurrentPos: Bool
+    ) -> FastInputPacket {
+        var flags: UInt8 = 0
+        if down { flags |= VelaFastInputFlags.down }
+        if useCurrentPos { flags |= VelaFastInputFlags.useCurrentPos }
+        let aux: UInt16
+        switch button {
+        case .left: aux = 0
+        case .right: aux = 1
+        case .middle: aux = 2
+        }
+        return FastInputPacket(
+            op: .pointerButton,
+            flags: flags,
+            aux: aux,
+            f0: xNorm.isFinite ? xNorm : 0,
+            f1: yNorm.isFinite ? yNorm : 0
+        )
+    }
+
+    /// Decodes a `FastInputOp::PointerButton (6)` packet into its equivalent `InputEvent::PointerButton` fields.
+    public func decodePointerButton() -> (xNorm: Double, yNorm: Double, button: VelaMouseButton, down: Bool, useCurrentPos: Bool)? {
+        guard op == .pointerButton else { return nil }
+        let button: VelaMouseButton
+        switch aux {
+        case 0: button = .left
+        case 1: button = .right
+        case 2: button = .middle
+        default: return nil
+        }
+        return (
+            xNorm: f0.isFinite ? Double(f0) : 0.0,
+            yNorm: f1.isFinite ? Double(f1) : 0.0,
+            button: button,
+            down: (flags & VelaFastInputFlags.down) != 0,
+            useCurrentPos: (flags & VelaFastInputFlags.useCurrentPos) != 0
+        )
+    }
+
+    /// Encodes a reliable binary `FastInputOp::Key = 7` packet for persistent `0x05` delivery.
+    /// Splits `modifiers: UInt32` into exact low/high `UInt16` integer floats in `(f0, f1)`.
+    public static func key(macKeycode: UInt16, modifiers: UInt32, down: Bool) -> FastInputPacket {
+        FastInputPacket(
+            op: .key,
+            flags: down ? VelaFastInputFlags.down : 0,
+            aux: macKeycode,
+            f0: Float(modifiers & 0xFFFF),
+            f1: Float((modifiers >> 16) & 0xFFFF)
+        )
+    }
+
+    /// Decodes a `FastInputOp::Key (7)` packet into its equivalent `InputEvent::Key` fields.
+    public func decodeKey() -> (macKeycode: UInt16, modifiers: UInt32, down: Bool)? {
+        guard op == .key else { return nil }
+        let lo: UInt32 = (f0.isFinite && f0 >= 0) ? UInt32(min(max(f0, 0), 65535).rounded()) : 0
+        let hi: UInt32 = (f1.isFinite && f1 >= 0) ? UInt32(min(max(f1, 0), 65535).rounded()) : 0
+        return (
+            macKeycode: aux,
+            modifiers: lo | (hi << 16),
+            down: (flags & VelaFastInputFlags.down) != 0
+        )
+    }
+}
+
+/// Compact client media pipeline telemetry (`ControlMessage::ClientMediaTelemetry`, discriminant 66).
+public struct VelaClientMediaTelemetry: Sendable, Equatable {
+    public let ndkDecoderActive: Bool
+    public let ultraLowLatencyActive: Bool
+    public let feederQueueDepth: UInt8
+    public let playoutDelayMsX10: UInt16
+    public let decodeTimeUsP95: UInt16
+    public let renderedFps: UInt8
+    public let aaudioDirectBound: Bool
+    public let aaudioExclusive: Bool
+    public let aaudioRingMsX10: UInt16
+    public let aaudioUnderruns: UInt32
+    public let pointerDeltaDgramSent: UInt32
+    public let pointerDeltaStreamSent: UInt32
+
+    public init(
+        ndkDecoderActive: Bool = false,
+        ultraLowLatencyActive: Bool = false,
+        feederQueueDepth: UInt8 = 0,
+        playoutDelayMsX10: UInt16 = 0,
+        decodeTimeUsP95: UInt16 = 0,
+        renderedFps: UInt8 = 0,
+        aaudioDirectBound: Bool = false,
+        aaudioExclusive: Bool = false,
+        aaudioRingMsX10: UInt16 = 0,
+        aaudioUnderruns: UInt32 = 0,
+        pointerDeltaDgramSent: UInt32 = 0,
+        pointerDeltaStreamSent: UInt32 = 0
+    ) {
+        self.ndkDecoderActive = ndkDecoderActive
+        self.ultraLowLatencyActive = ultraLowLatencyActive
+        self.feederQueueDepth = feederQueueDepth
+        self.playoutDelayMsX10 = playoutDelayMsX10
+        self.decodeTimeUsP95 = decodeTimeUsP95
+        self.renderedFps = renderedFps
+        self.aaudioDirectBound = aaudioDirectBound
+        self.aaudioExclusive = aaudioExclusive
+        self.aaudioRingMsX10 = aaudioRingMsX10
+        self.aaudioUnderruns = aaudioUnderruns
+        self.pointerDeltaDgramSent = pointerDeltaDgramSent
+        self.pointerDeltaStreamSent = pointerDeltaStreamSent
     }
 }
 
@@ -554,6 +675,158 @@ public struct VelaLiveSessionControl: Codable, Sendable, Equatable {
     }
 }
 
+/// Six-state desktop classification matching Rust `vela_protocol::DesktopStateKind`
+/// (`#[serde(rename_all = "snake_case")]`). Unknown values parse gracefully as `.transitioning`.
+public enum VelaDesktopStateKind: String, Codable, Sendable, Equatable {
+    case interactive = "interactive"
+    case locked = "locked"
+    case securePrompt = "secure_prompt"
+    case accessDenied = "access_denied"
+    case transitioning = "transitioning"
+    case preLogon = "pre_logon"
+
+    public static func fromWire(_ raw: String?) -> VelaDesktopStateKind {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return .transitioning
+        }
+        return VelaDesktopStateKind(rawValue: trimmed) ?? .transitioning
+    }
+}
+
+/// Typed `ControlMessage::DesktopStateV2` (`61`) payload matching Rust `vela_protocol::ControlMessage::DesktopStateV2`.
+public struct VelaDesktopStateV2: Sendable, Equatable {
+    public let sessionId: UInt32
+    public let desktopEpoch: UInt64
+    public let state: VelaDesktopStateKind
+    public let desktopName: String
+    public let canCaptureSecureDesktop: Bool
+    public let canSendSas: Bool
+    public let inputFrozen: Bool
+    public let suggestedUsername: String
+
+    public init(
+        sessionId: UInt32,
+        desktopEpoch: UInt64,
+        state: VelaDesktopStateKind,
+        desktopName: String = "",
+        canCaptureSecureDesktop: Bool = false,
+        canSendSas: Bool = false,
+        inputFrozen: Bool = false,
+        suggestedUsername: String = ""
+    ) {
+        self.sessionId = sessionId
+        self.desktopEpoch = desktopEpoch
+        self.state = state
+        self.desktopName = desktopName
+        self.canCaptureSecureDesktop = canCaptureSecureDesktop
+        self.canSendSas = canSendSas
+        self.inputFrozen = inputFrozen
+        self.suggestedUsername = suggestedUsername
+    }
+}
+
+/// Mixed-DPI physical-pixel display geometry entry matching Rust `vela_protocol::DisplayGeometryEntryV2`.
+public struct VelaDisplayGeometryEntryV2: Codable, Sendable, Equatable {
+    public let epoch: UInt64
+    public let stableDeviceId: String
+    public let displayId: String
+    public let desktopEpoch: UInt64
+    public let monitorRectPx: [Int32]
+    public let workAreaPx: [Int32]
+    public let virtualDesktopRectPx: [Int32]
+    public let dpiX: UInt32
+    public let dpiY: UInt32
+    public let dpiPercent: UInt32
+    public let rotation: UInt16
+    public let captureRectPx: [Int32]
+    public let encodedWidth: UInt16
+    public let encodedHeight: UInt16
+    public let contentViewportPx: [Int32]
+    public let isPrimary: Bool
+    public let isVirtual: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case epoch
+        case stableDeviceId = "stable_device_id"
+        case displayId = "display_id"
+        case desktopEpoch = "desktop_epoch"
+        case monitorRectPx = "monitor_rect_px"
+        case workAreaPx = "work_area_px"
+        case virtualDesktopRectPx = "virtual_desktop_rect_px"
+        case dpiX = "dpi_x"
+        case dpiY = "dpi_y"
+        case dpiPercent = "dpi_percent"
+        case rotation
+        case captureRectPx = "capture_rect_px"
+        case encodedWidth = "encoded_width"
+        case encodedHeight = "encoded_height"
+        case contentViewportPx = "content_viewport_px"
+        case isPrimary = "is_primary"
+        case isVirtual = "is_virtual"
+    }
+
+    public init(
+        epoch: UInt64,
+        stableDeviceId: String,
+        displayId: String,
+        desktopEpoch: UInt64,
+        monitorRectPx: [Int32],
+        workAreaPx: [Int32],
+        virtualDesktopRectPx: [Int32],
+        dpiX: UInt32,
+        dpiY: UInt32,
+        dpiPercent: UInt32,
+        rotation: UInt16,
+        captureRectPx: [Int32],
+        encodedWidth: UInt16,
+        encodedHeight: UInt16,
+        contentViewportPx: [Int32],
+        isPrimary: Bool,
+        isVirtual: Bool
+    ) {
+        self.epoch = epoch
+        self.stableDeviceId = stableDeviceId
+        self.displayId = displayId
+        self.desktopEpoch = desktopEpoch
+        self.monitorRectPx = monitorRectPx.count == 4 ? monitorRectPx : [0, 0, 0, 0]
+        self.workAreaPx = workAreaPx.count == 4 ? workAreaPx : [0, 0, 0, 0]
+        self.virtualDesktopRectPx = virtualDesktopRectPx.count == 4 ? virtualDesktopRectPx : [0, 0, 0, 0]
+        self.dpiX = dpiX
+        self.dpiY = dpiY
+        self.dpiPercent = dpiPercent
+        self.rotation = rotation
+        self.captureRectPx = captureRectPx.count == 4 ? captureRectPx : [0, 0, 0, 0]
+        self.encodedWidth = encodedWidth
+        self.encodedHeight = encodedHeight
+        self.contentViewportPx = contentViewportPx.count == 4 ? contentViewportPx : [0, 0, 0, 0]
+        self.isPrimary = isPrimary
+        self.isVirtual = isVirtual
+    }
+
+    public func toDict() -> [String: Any] {
+        [
+            "epoch": epoch,
+            "stable_device_id": stableDeviceId,
+            "display_id": displayId,
+            "desktop_epoch": desktopEpoch,
+            "monitor_rect_px": monitorRectPx,
+            "work_area_px": workAreaPx,
+            "virtual_desktop_rect_px": virtualDesktopRectPx,
+            "dpi_x": dpiX,
+            "dpi_y": dpiY,
+            "dpi_percent": dpiPercent,
+            "rotation": rotation,
+            "capture_rect_px": captureRectPx,
+            "encoded_width": encodedWidth,
+            "encoded_height": encodedHeight,
+            "content_viewport_px": contentViewportPx,
+            "is_primary": isPrimary,
+            "is_virtual": isVirtual,
+        ]
+    }
+}
+
 public enum IncomingControl: Sendable {
     case hello(
         clientName: String,
@@ -654,6 +927,13 @@ public enum IncomingControl: Sendable {
         supportsDesktopStateV2: Bool,
         supportsDisplayGeometryV2: Bool
     )
+    case unlockSessionRequest(
+        requestId: UInt32,
+        username: String,
+        secret: String,
+        autoSubmit: Bool
+    )
+    case clientMediaTelemetry(VelaClientMediaTelemetry)
     case mediaCapabilitiesV2(
         supportsUnlockedStillOverlay: Bool?,
         colorRange: String?,
@@ -665,6 +945,9 @@ public enum IncomingControl: Sendable {
 
 public enum ProtocolCodec {
     public static let protocolExtensionVersionV2: UInt16 = 2
+    public static let protocolExtensionVersionV3: UInt16 = 3
+    public static let protocolExtensionVersionV4: UInt16 = 4
+    public static let protocolExtensionVersionV5: UInt16 = 5
     public static let mediaCapAudioDatagramV1: UInt32 = 1 << 0
     public static let mediaCapInputBundleV1: UInt32 = 1 << 1
     public static let mediaCapBinaryAssetOffloadV1: UInt32 = 1 << 2
@@ -1032,11 +1315,44 @@ public enum ProtocolCodec {
 
         case "ProtocolExtensionCapabilities":
             guard let o = val as? [String: Any] else { return nil }
+            let version = clampedUInt16(o["version"], default: 1)
+            let supportsDesktopStateV2 = (o["supports_desktop_state_v2"] as? Bool) ?? false
+            let supportsDisplayGeometryV2 = (o["supports_display_geometry_v2"] as? Bool) ?? false
             return .protocolExtensionCapabilities(
-                version: clampedUInt16(o["version"], default: 1),
-                supportsDesktopStateV2: (o["supports_desktop_state_v2"] as? Bool) ?? false,
-                supportsDisplayGeometryV2: (o["supports_display_geometry_v2"] as? Bool) ?? false
+                version: version,
+                supportsDesktopStateV2: supportsDesktopStateV2,
+                supportsDisplayGeometryV2: supportsDisplayGeometryV2
             )
+
+        case "UnlockSessionRequest":
+            guard let o = val as? [String: Any] else { return nil }
+            let requestId = clampedUInt32(o["request_id"])
+            let username = o["username"] as? String ?? ""
+            let secret = o["secret"] as? String ?? ""
+            let autoSubmit = (o["auto_submit"] as? Bool) ?? false
+            return .unlockSessionRequest(
+                requestId: requestId,
+                username: username,
+                secret: secret,
+                autoSubmit: autoSubmit
+            )
+
+        case "ClientMediaTelemetry":
+            guard let o = val as? [String: Any] else { return nil }
+            return .clientMediaTelemetry(VelaClientMediaTelemetry(
+                ndkDecoderActive: (o["ndk_decoder_active"] as? Bool) ?? false,
+                ultraLowLatencyActive: (o["ultra_low_latency_active"] as? Bool) ?? false,
+                feederQueueDepth: clampedUInt8(o["feeder_queue_depth"]),
+                playoutDelayMsX10: clampedUInt16(o["playout_delay_ms_x10"]),
+                decodeTimeUsP95: clampedUInt16(o["decode_time_us_p95"]),
+                renderedFps: clampedUInt8(o["rendered_fps"]),
+                aaudioDirectBound: (o["aaudio_direct_bound"] as? Bool) ?? false,
+                aaudioExclusive: (o["aaudio_exclusive"] as? Bool) ?? false,
+                aaudioRingMsX10: clampedUInt16(o["aaudio_ring_ms_x10"]),
+                aaudioUnderruns: clampedUInt32(o["aaudio_underruns"]),
+                pointerDeltaDgramSent: clampedUInt32(o["pointer_delta_dgram_sent"]),
+                pointerDeltaStreamSent: clampedUInt32(o["pointer_delta_stream_sent"])
+            ))
 
         case "MediaCapabilitiesV2":
             guard let o = val as? [String: Any] else { return nil }
@@ -1045,7 +1361,6 @@ public enum ProtocolCodec {
                 colorRange: o["color_range"] as? String,
                 mediaFlags: clampedUInt32(o["media_flags"], default: 0)
             )
-
         case "Ping":
             guard let o = val as? [String: Any] else { return nil }
             return .ping(tsUs: (o["ts_us"] as? NSNumber)?.uint64Value ?? 0)
@@ -1753,10 +2068,38 @@ public enum ProtocolCodec {
         ])
     }
 
+    public static func desktopStateV2JSON(_ state: VelaDesktopStateV2) -> Data? {
+        encodeJSON([
+            "DesktopStateV2": [
+                "session_id": state.sessionId,
+                "desktop_epoch": state.desktopEpoch,
+                "state": state.state.rawValue,
+                "desktop_name": state.desktopName,
+                "can_capture_secure_desktop": state.canCaptureSecureDesktop,
+                "can_send_sas": state.canSendSas,
+                "input_frozen": state.inputFrozen,
+                "suggested_username": state.suggestedUsername,
+            ]
+        ])
+    }
+
+    public static func displayGeometryV2JSON(
+        displays: [VelaDisplayGeometryEntryV2],
+        activeStableDeviceId: String? = nil,
+        targetReselectRequired: Bool = false
+    ) -> Data? {
+        var body: [String: Any] = [
+            "displays": displays.map { $0.toDict() },
+            "target_reselect_required": targetReselectRequired,
+        ]
+        body["active_stable_device_id"] = activeStableDeviceId ?? NSNull()
+        return encodeJSON(["DisplayGeometryV2": body])
+    }
+
     public static func protocolExtensionCapabilitiesJSON(
-        version: UInt16 = protocolExtensionVersionV2,
-        supportsDesktopStateV2: Bool = false,
-        supportsDisplayGeometryV2: Bool = false
+        version: UInt16 = protocolExtensionVersionV5,
+        supportsDesktopStateV2: Bool = true,
+        supportsDisplayGeometryV2: Bool = true
     ) -> Data? {
         encodeJSON([
             "ProtocolExtensionCapabilities": [
@@ -1765,6 +2108,57 @@ public enum ProtocolCodec {
                 "supports_display_geometry_v2": supportsDisplayGeometryV2,
             ]
         ])
+    }
+
+    public static func clientMediaTelemetryJSON(_ telemetry: VelaClientMediaTelemetry) -> Data? {
+        encodeJSON([
+            "ClientMediaTelemetry": [
+                "ndk_decoder_active": telemetry.ndkDecoderActive,
+                "ultra_low_latency_active": telemetry.ultraLowLatencyActive,
+                "feeder_queue_depth": telemetry.feederQueueDepth,
+                "playout_delay_ms_x10": telemetry.playoutDelayMsX10,
+                "decode_time_us_p95": telemetry.decodeTimeUsP95,
+                "rendered_fps": telemetry.renderedFps,
+                "aaudio_direct_bound": telemetry.aaudioDirectBound,
+                "aaudio_exclusive": telemetry.aaudioExclusive,
+                "aaudio_ring_ms_x10": telemetry.aaudioRingMsX10,
+                "aaudio_underruns": telemetry.aaudioUnderruns,
+                "pointer_delta_dgram_sent": telemetry.pointerDeltaDgramSent,
+                "pointer_delta_stream_sent": telemetry.pointerDeltaStreamSent,
+            ]
+        ])
+    }
+
+    /// Encodes `UnlockSessionRequest (64)`. Callers MUST NEVER log `secret` or the returned JSON bytes.
+    public static func unlockSessionRequestJSON(
+        requestId: UInt32,
+        username: String,
+        secret: String,
+        autoSubmit: Bool = true
+    ) -> Data? {
+        encodeJSON([
+            "UnlockSessionRequest": [
+                "request_id": requestId,
+                "username": username,
+                "secret": secret,
+                "auto_submit": autoSubmit,
+            ]
+        ])
+    }
+
+    public static func unlockSessionResponseJSON(
+        requestId: UInt32,
+        accepted: Bool,
+        errorCode: String? = nil,
+        message: String = ""
+    ) -> Data? {
+        var body: [String: Any] = [
+            "request_id": requestId,
+            "accepted": accepted,
+            "message": message,
+        ]
+        body["error_code"] = errorCode ?? NSNull()
+        return encodeJSON(["UnlockSessionResponse": body])
     }
 
     public static func mediaCapabilitiesV2JSON(
@@ -2283,6 +2677,103 @@ public enum ProtocolCodec {
                 adaptiveEnabled: adaptiveEnabled
             )
 
+        case "HostDirectEndpoints":
+            guard let o = val as? [String: Any] else { return nil }
+            let lanIpv4 = (o["lan_ipv4"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let tailscaleIp = (o["tailscale_ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawIpv6s = (o["global_ipv6s"] as? [String]) ?? []
+            var globalIpv6s: [String] = []
+            for raw in rawIpv6s {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && !globalIpv6s.contains(clean) {
+                    globalIpv6s.append(clean)
+                    if globalIpv6s.count >= 8 { break }
+                }
+            }
+            let port = clampedUInt16(o["port"])
+            return .hostDirectEndpoints(
+                lanIpv4: lanIpv4,
+                tailscaleIp: tailscaleIp,
+                globalIpv6s: globalIpv6s,
+                port: port
+            )
+
+        case "DesktopStateV2":
+            guard let o = val as? [String: Any] else { return nil }
+            let state = VelaDesktopStateV2(
+                sessionId: clampedUInt32(o["session_id"]),
+                desktopEpoch: (o["desktop_epoch"] as? NSNumber)?.uint64Value ?? 0,
+                state: VelaDesktopStateKind.fromWire(o["state"] as? String),
+                desktopName: o["desktop_name"] as? String ?? "",
+                canCaptureSecureDesktop: (o["can_capture_secure_desktop"] as? Bool) ?? false,
+                canSendSas: (o["can_send_sas"] as? Bool) ?? false,
+                inputFrozen: (o["input_frozen"] as? Bool) ?? false,
+                suggestedUsername: o["suggested_username"] as? String ?? ""
+            )
+            return .desktopStateV2(state)
+
+        case "DisplayGeometryV2":
+            guard let o = val as? [String: Any] else { return nil }
+            let rawDisplays = (o["displays"] as? [[String: Any]]) ?? []
+            func readRect4(_ raw: Any?) -> [Int32] {
+                guard let arr = raw as? [NSNumber], arr.count == 4 else { return [0, 0, 0, 0] }
+                return arr.map { $0.int32Value }
+            }
+            let displays: [VelaDisplayGeometryEntryV2] = rawDisplays.map { d in
+                VelaDisplayGeometryEntryV2(
+                    epoch: (d["epoch"] as? NSNumber)?.uint64Value ?? 0,
+                    stableDeviceId: d["stable_device_id"] as? String ?? "",
+                    displayId: d["display_id"] as? String ?? "",
+                    desktopEpoch: (d["desktop_epoch"] as? NSNumber)?.uint64Value ?? 0,
+                    monitorRectPx: readRect4(d["monitor_rect_px"]),
+                    workAreaPx: readRect4(d["work_area_px"]),
+                    virtualDesktopRectPx: readRect4(d["virtual_desktop_rect_px"]),
+                    dpiX: clampedUInt32(d["dpi_x"]),
+                    dpiY: clampedUInt32(d["dpi_y"]),
+                    dpiPercent: clampedUInt32(d["dpi_percent"]),
+                    rotation: clampedUInt16(d["rotation"]),
+                    captureRectPx: readRect4(d["capture_rect_px"]),
+                    encodedWidth: clampedUInt16(d["encoded_width"]),
+                    encodedHeight: clampedUInt16(d["encoded_height"]),
+                    contentViewportPx: readRect4(d["content_viewport_px"]),
+                    isPrimary: (d["is_primary"] as? Bool) ?? false,
+                    isVirtual: (d["is_virtual"] as? Bool) ?? false
+                )
+            }
+            let activeStableDeviceId = (o["active_stable_device_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let targetReselectRequired = (o["target_reselect_required"] as? Bool) ?? false
+            return .displayGeometryV2(
+                displays: displays,
+                activeStableDeviceId: activeStableDeviceId,
+                targetReselectRequired: targetReselectRequired
+            )
+
+        case "ProtocolExtensionCapabilities":
+            guard let o = val as? [String: Any] else { return nil }
+            return .protocolExtensionCapabilities(
+                version: clampedUInt16(o["version"], default: 1),
+                supportsDesktopStateV2: (o["supports_desktop_state_v2"] as? Bool) ?? false,
+                supportsDisplayGeometryV2: (o["supports_display_geometry_v2"] as? Bool) ?? false
+            )
+
+        case "UnlockSessionResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            let errorCode = (o["error_code"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            return .unlockSessionResponse(
+                requestId: clampedUInt32(o["request_id"]),
+                accepted: (o["accepted"] as? Bool) ?? false,
+                errorCode: errorCode,
+                message: o["message"] as? String ?? ""
+            )
+
+        case "MediaCapabilitiesV2":
+            guard let o = val as? [String: Any] else { return nil }
+            return .mediaCapabilitiesV2(
+                supportsUnlockedStillOverlay: o["supports_unlocked_still_overlay"] as? Bool,
+                colorRange: o["color_range"] as? String,
+                mediaFlags: clampedUInt32(o["media_flags"], default: 0)
+            )
+
         default:
             return nil
         }
@@ -2359,6 +2850,34 @@ public enum VelaHostControlMessage: Sendable, Equatable {
         maxDatagramBytes: UInt16,
         fecSchemes: UInt8,
         adaptiveEnabled: Bool
+    )
+    case hostDirectEndpoints(
+        lanIpv4: String,
+        tailscaleIp: String,
+        globalIpv6s: [String],
+        port: UInt16
+    )
+    case desktopStateV2(VelaDesktopStateV2)
+    case displayGeometryV2(
+        displays: [VelaDisplayGeometryEntryV2],
+        activeStableDeviceId: String?,
+        targetReselectRequired: Bool
+    )
+    case protocolExtensionCapabilities(
+        version: UInt16,
+        supportsDesktopStateV2: Bool,
+        supportsDisplayGeometryV2: Bool
+    )
+    case unlockSessionResponse(
+        requestId: UInt32,
+        accepted: Bool,
+        errorCode: String?,
+        message: String
+    )
+    case mediaCapabilitiesV2(
+        supportsUnlockedStillOverlay: Bool?,
+        colorRange: String?,
+        mediaFlags: UInt32
     )
     case disconnect
 }

@@ -40,16 +40,19 @@ public struct EncodedVideoCallback: Sendable {
     public var onVideoBorrowed: BorrowedVideoHandler? { onVideoBuffer }
     public let onStill: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void
     public let onAudio: EncodedAudioHandler?
+    public let onAudioPcm: PcmAudioHandler?
 
     public init(
         onVideo: @escaping EncodedVideoHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
-        onAudio: EncodedAudioHandler? = nil
+        onAudio: EncodedAudioHandler? = nil,
+        onAudioPcm: PcmAudioHandler? = nil
     ) {
         self.onVideo = onVideo
         self.onVideoBuffer = nil
         self.onStill = onStill
         self.onAudio = onAudio
+        self.onAudioPcm = onAudioPcm
     }
 
     /// Direct single-copy video callback receiving a borrowed Annex-B byte view held under
@@ -58,20 +61,23 @@ public struct EncodedVideoCallback: Sendable {
     public init(
         onVideoBuffer: @escaping EncodedVideoBufferHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
-        onAudio: EncodedAudioHandler? = nil
+        onAudio: EncodedAudioHandler? = nil,
+        onAudioPcm: PcmAudioHandler? = nil
     ) {
         self.onVideo = nil
         self.onVideoBuffer = onVideoBuffer
         self.onStill = onStill
         self.onAudio = onAudio
+        self.onAudioPcm = onAudioPcm
     }
 
     public init(
         onVideoBorrowed: @escaping BorrowedVideoHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
-        onAudio: EncodedAudioHandler? = nil
+        onAudio: EncodedAudioHandler? = nil,
+        onAudioPcm: PcmAudioHandler? = nil
     ) {
-        self.init(onVideoBuffer: onVideoBorrowed, onStill: onStill, onAudio: onAudio)
+        self.init(onVideoBuffer: onVideoBorrowed, onStill: onStill, onAudio: onAudio, onAudioPcm: onAudioPcm)
     }
 }
 
@@ -616,6 +622,25 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return sinceLastEncodedNs < pacerBackpressureMaxSkipIntervalNs
     }
 
+    /// FPS-adaptive ingress backpressure gate (parity with Windows `should_skip_capture_ingress_for_pacer_for_fps`):
+    /// uses `38ms` threshold at 60+ fps and `75ms` at 30 fps so a single normal 2 Mbps WAN frame
+    /// draining in `40–60ms` never triggers self-inflicted frame skipping, while capping consecutive
+    /// skips at `67ms` (`>= 15 fps` floor instead of `8.3 fps`).
+    public static func shouldSkipIngressForPacerBackpressure(
+        queueDelayMs: UInt32,
+        forceKey: Bool,
+        sinceLastEncodedNs: UInt64,
+        targetFps: Int
+    ) -> Bool {
+        let clampedFps = UInt32(max(15, min(120, targetFps)))
+        let thresholdMs = max(pacerBackpressureSkipThresholdMs, 2_250 / clampedFps)
+        guard !forceKey, queueDelayMs > thresholdMs else {
+            return false
+        }
+        let maxSkipMs = UInt64(max(67, min(120, 2_000 / clampedFps)))
+        return sinceLastEncodedNs < (maxSkipMs * 1_000_000)
+    }
+
     /// Resolves the ScreenCaptureKit color space for the active codec & color mode.
     /// Uses Display P3 for 10-bit and 4:4:4 HEVC modes, and sRGB for standard 8-bit 4:2:0 / H.264.
     public static func colorSpaceName(for colorMode: VelaVideoColorMode, codec: VelaVideoCodec) -> CFString {
@@ -1106,12 +1131,20 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return types.contains("org.webmproject.webp")
     }()
 
+    /// Optional callback invoked when ScreenCaptureKit unexpectedly stops an active `SCStream`
+    /// with an error so `HostSessionController` can run bounded self-heal recovery.
+    public var onStreamStoppedWithError: (@Sendable (_ displayID: CGDirectDisplayID, _ error: NSError) -> Void)? {
+        get { stateLock.withLock { onStreamStoppedWithErrorStorage } }
+        set { stateLock.withLock { onStreamStoppedWithErrorStorage = newValue } }
+    }
+    private var onStreamStoppedWithErrorStorage: (@Sendable (_ displayID: CGDirectDisplayID, _ error: NSError) -> Void)?
+
     public init(callbacks: EncodedVideoCallback, telemetry: SessionTelemetry? = nil) {
         self.callbacks = callbacks
         self.telemetry = telemetry
-        let audioCallback = callbacks.onAudio
-        self.audioEncoder = AudioCaptureEncoder { seq, ptsUs, sampleRate, channels, codec, data in
-            audioCallback?(seq, ptsUs, sampleRate, channels, codec, data)
+        let audioPcmCallback = callbacks.onAudioPcm
+        self.audioEncoder = AudioCaptureEncoder { ptsUs, sampleRate, channels, pcmF32, numFrames in
+            audioPcmCallback?(ptsUs, sampleRate, channels, pcmF32, numFrames)
         }
         super.init()
         Self.registerActivePipeline(self)
@@ -2421,10 +2454,10 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        // Force strictly closed-GOP IDR keyframes (prevent Apple Silicon HEVC from emitting Open-GOP
+        // Request closed-GOP IDR keyframes (prevent Apple Silicon HEVC from emitting Open-GOP
         // CRA frames whose pictures can reference across GOP resets and cause brief visual artifacts
         // on Tailscale/WAN recovery — Issue #16).
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
+        let gopStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: Self.maxFrameDelayCount as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
@@ -2461,6 +2494,17 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             throw NSError(domain: "VelaCapture", code: Int(prepStatus), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionPrepareToEncodeFrames failed for \(codec.rawValue)/\(colorMode.rawValue): \(prepStatus)"])
         }
 
+        // Check the prepared encoder once, after profile selection. Some encoders
+        // reject the option or cannot report it. Do not claim a closed GOP in either case.
+        var actual: Unmanaged<CFTypeRef>?
+        let readStatus = VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP,
+                                               allocator: nil, valueOut: &actual)
+        let reported = actual?.takeRetainedValue() as? Bool
+        let isOpen = readStatus == noErr ? reported : nil
+        let level = gopStatus == noErr && isOpen == false ? "INFO" : "WARN"
+        let openGop = isOpen.map { String($0) } ?? "unknown"
+        VelaDiagnosticLog.log("capture", level: level,
+                              "VideoToolbox GOP codec=\(codec.rawValue) size=\(width)x\(height) set=\(gopStatus) read=\(readStatus) open=\(openGop)")
         return (session, boxPtr)
     }
 
@@ -2746,7 +2790,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         if Self.shouldSkipIngressForPacerBackpressure(
             queueDelayMs: observedPacerQueueDelayMs,
             forceKey: forceKey,
-            sinceLastEncodedNs: sinceLastEncodedNs
+            sinceLastEncodedNs: sinceLastEncodedNs,
+            targetFps: governedFps
         ) {
             stateLock.unlock()
             telemetry?.recordDroppedFrame()
@@ -3835,17 +3880,23 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        stateLock.withLock {
+        let (wasActiveStream, stoppedDisplayID, callback): (Bool, CGDirectDisplayID, (@Sendable (CGDirectDisplayID, NSError) -> Void)?) = stateLock.withLock {
             if self.stream === stream {
+                let did = self.activeDisplayID
                 self.stream = nil
                 self.activeFilter = nil
                 self.activeDisplayID = kCGNullDirectDisplay
                 self.pendingOrActiveConfig = nil
+                return (true, did, self.onStreamStoppedWithErrorStorage)
             }
+            return (false, kCGNullDirectDisplay, nil)
         }
         print("[vela-capture] SCStream stopped with error: \(error)")
         let nsErr = error as NSError
         VelaDiagnosticLog.log("capture", level: "ERROR", "SCStream didStopWithError domain=\(nsErr.domain) code=\(nsErr.code): \(nsErr.localizedDescription)")
+        if wasActiveStream {
+            callback?(stoppedDisplayID, nsErr)
+        }
     }
 }
 

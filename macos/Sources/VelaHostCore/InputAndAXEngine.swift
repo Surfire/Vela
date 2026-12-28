@@ -398,6 +398,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private var rejectedMouseButtons: Set<VelaMouseButton> = []
     private var semanticHandledButtons: Set<VelaMouseButton> = []
     private var pressedKeycodes: Set<UInt16> = []
+    // Also covers one-shot shortcuts after their key-up removed the last pressed key.
+    private var syntheticKeyboardUsed = false
     private var suppressedOneShotDockKeycodes: Set<UInt16> = []
     private var focusBorrowSnapshot: FocusBorrowSnapshot?
     private var lastClickUptime: TimeInterval = 0
@@ -807,9 +809,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
         stateLock.withLock { Self.modifierFlags(forPressedKeycodes: pressedKeycodes) }
     }
 
-    private func postSyntheticKeyEvent(_ ev: CGEvent, targetPid: pid_t = 0) {
+    private func postSyntheticKeyEvent(_ ev: CGEvent, targetPid: pid_t = 0, resetting: Bool = false) {
         let (cgInterceptor, summaryInterceptor) = stateLock.withLock {
-            (syntheticCGEventInterceptorForTest, syntheticEventInterceptorForTest)
+            if !resetting { syntheticKeyboardUsed = true }
+            return (syntheticCGEventInterceptorForTest, syntheticEventInterceptorForTest)
         }
         if let cgInterceptor {
             cgInterceptor(CapturedCGEvent(event: ev))
@@ -835,7 +838,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Emits a `.flagsChanged` event carrying the exact active synthetic modifier flags so
     /// WindowServer, `syntheticEventSource`, and Electron/Chromium apps never retain stale
     /// `Control`/`Command`/`Option`/`Shift` flags after modified shortcuts or disconnect.
-    private func postModifierFlagsSync(keycode: UInt16 = 0, flags: CGEventFlags, targetPid: pid_t = 0) {
+    private func postModifierFlagsSync(
+        keycode: UInt16 = 0, flags: CGEventFlags, targetPid: pid_t = 0, resetting: Bool = false
+    ) {
         guard let ev = CGEvent(
             keyboardEventSource: currentSyntheticEventSource(),
             virtualKey: CGKeyCode(keycode),
@@ -845,7 +850,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
         ev.type = .flagsChanged
         ev.flags = flags
-        postSyntheticKeyEvent(ev, targetPid: targetPid)
+        postSyntheticKeyEvent(ev, targetPid: targetPid, resetting: resetting)
     }
 
     private func postSyntheticMouseEvent(_ ev: CGEvent, button: CGMouseButton) {
@@ -923,8 +928,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
         isScrollGestureActive = false
         isScrollInMomentum = false
         let prevSource = syntheticEventSource
-        syntheticEventSource = CGEventSource(stateID: .privateState)
-        _syntheticEventSourceGeneration &+= 1
+        let resetKeyboard = syntheticKeyboardUsed || !prevKeycodes.isEmpty
+        syntheticKeyboardUsed = false
+        if resetKeyboard || !prevButtons.isEmpty || wasStylusDown || wasStylusBarrel || wasInProximity {
+            syntheticEventSource = CGEventSource(stateID: .privateState)
+            _syntheticEventSourceGeneration &+= 1
+        }
         stateLock.unlock()
 
         // Release held keyboard keys with empty flags: non-modifiers strictly before modifiers.
@@ -934,14 +943,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
             for code in nonModifiers + modifiers {
                 if let ev = CGEvent(keyboardEventSource: prevSource, virtualKey: CGKeyCode(code), keyDown: false) {
                     ev.flags = []
-                    postSyntheticKeyEvent(ev)
+                    postSyntheticKeyEvent(ev, resetting: true)
                 }
             }
         }
-        // Unconditionally flush empty `.flagsChanged` even when `prevKeycodes` was empty so any
-        // one-shot modified shortcut (e.g. Ctrl+Up / Cmd+V) never leaves stale modifiers across
-        // disconnect/reconnect.
-        postModifierFlagsSync(keycode: 0, flags: [])
+        // Always flush after keyboard use, including completed shortcuts. An idle stop
+        // must not send an unrelated global modifier event through WindowServer.
+        if resetKeyboard {
+            postModifierFlagsSync(keycode: 0, flags: [], resetting: true)
+        }
 
         // Release every concurrently held mouse button cleanly with empty modifier flags.
         for prev in [VelaMouseButton.left, .right, .middle] where prevButtons.contains(prev) {
@@ -2081,8 +2091,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
         bundleId: String,
         bracketedPasteIfMultiline: Bool,
         canUseAX: Bool,
-        isElectronApp: Bool = false
+        isElectronApp: Bool = false,
+        secureInputActive: Bool = false
     ) -> TextInjectionRoute {
+        // Under macOS Secure Event Input (`IsSecureEventInputEnabled()` / SecurityAgent / password fields):
+        // NEVER touch `NSPasteboard.general` (`TransientClipboard` + `Cmd+V`) or `AXSelectedText`;
+        // inject strictly via direct HID-tap `CGEvent` Unicode keystrokes so secrets never leak to pasteboard.
+        if secureInputActive {
+            return .cgEventUnicode(text: text)
+        }
         let isTerminalOrIde = isTerminalBundleId(bundleId) || isIntegratedTerminalIdeBundleId(bundleId)
         // Inspect Unicode scalars so Windows CRLF (`\r\n`, a single Swift Character grapheme cluster)
         // is reliably recognized as multiline alongside standalone `\n` and `\r`.
@@ -2195,7 +2212,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
     public func injectUnicodeText(
         _ text: String,
         bracketedPasteIfMultiline: Bool,
-        forceBorrow: Bool = false
+        forceBorrow: Bool = false,
+        secureInputActive: Bool = false
     ) -> TextInjectionResult {
         guard !text.isEmpty else { return .ignoredEmpty }
         guard forceBorrow || !isMacPhysicalHidActive() else {
@@ -2203,9 +2221,34 @@ public final class InputAndAXEngine: @unchecked Sendable {
             return .blockedByLocalHid
         }
 
+        let hasTestDeps = (textInjectionDepsOverrideForTest ?? textInjectionDeps) != nil
+        let effectiveSecureInput = secureInputActive || (!hasTestDeps && MacDesktopSystemProbe.isSecureEventInputEnabled())
+
         let initialFrontmost = currentFrontmostApp()
         let frontmostPid = initialFrontmost.pid
         let frontmostBundleId = initialFrontmost.bundleId
+
+        // Fast-path during Secure Event Input / SecurityAgent prompts:
+        // bypass AX queries and TransientClipboard completely, and inject directly via HID-tap
+        // `CGEvent` keystrokes (`targetPid: 0`, never `postToPid`).
+        if effectiveSecureInput {
+            let planned = Self.planTextInjection(
+                text: text,
+                bundleId: frontmostBundleId,
+                bracketedPasteIfMultiline: bracketedPasteIfMultiline,
+                canUseAX: false,
+                isElectronApp: false,
+                secureInputActive: true
+            )
+            let posted = dispatchCGEventUnicode(text, targetPid: 0)
+            let result: TextInjectionResult = posted ? .injected(planned) : .failed(reason: "cg_event_unicode_failed")
+            let level = posted ? "INFO" : "WARN"
+            emitInputDiagnostic(
+                level: level,
+                "injectUnicodeText tier=CGEventUnicode(securePrompt) utf16=\(text.utf16.count) result=\(Self.diagnosticResultCode(result))"
+            )
+            return result
+        }
 
         // Query the actual focused AX element on the 80ms-fused serial queue so non-activating
         // LSUIElement floating panels (Spotlight, Raycast, Alfred) are identified by their
@@ -2449,7 +2492,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     private func postUnicodeCGEvents(_ text: String, targetPid: pid_t = 0) -> Bool {
         let chunks = Self.chunkUTF16CodeUnits(text, maxUnits: 20)
-        let source = currentSyntheticEventSource()
+        let source = stateLock.withLock {
+            syntheticKeyboardUsed = true
+            return syntheticEventSource
+        }
         for chunk in chunks {
             var sliceDown = chunk
             var sliceUp = chunk
@@ -4072,22 +4118,40 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return (outData as Data).base64EncodedString()
     }
 
-    public func pullWindowToVirtualDisplay(windowId: UInt32, virtualBounds: CGRect) {
+    public func pullWindowToVirtualDisplay(
+        windowId: UInt32,
+        virtualBounds: CGRect,
+        targetDisplayId: String = "virtual"
+    ) {
         guard AXIsProcessTrusted() else { return }
         axQueue.async {
-            self.pullWindowOnAxQueue(windowId: windowId, virtualBounds: virtualBounds, forceRefit: false)
+            self.pullWindowOnAxQueue(
+                windowId: windowId,
+                virtualBounds: virtualBounds,
+                forceRefit: false,
+                targetDisplayId: targetDisplayId
+            )
         }
     }
 
-    public func focusWindow(windowId: UInt32, virtualBounds: CGRect) {
+    public func focusWindow(
+        windowId: UInt32,
+        virtualBounds: CGRect,
+        targetDisplayId: String = "virtual"
+    ) {
         guard AXIsProcessTrusted() else { return }
         axQueue.async {
             guard let info = self.windowInfoSnapshot(windowId: windowId) else { return }
             guard !Self.shouldSkipSelfProcessAX(targetPid: info.pid) else { return }
-            let isInsideVirtual = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
+            let isInsideTarget = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
 
-            if !isInsideVirtual {
-                self.pullWindowOnAxQueue(windowId: windowId, virtualBounds: virtualBounds, forceRefit: false)
+            if !isInsideTarget {
+                self.pullWindowOnAxQueue(
+                    windowId: windowId,
+                    virtualBounds: virtualBounds,
+                    forceRefit: false,
+                    targetDisplayId: targetDisplayId
+                )
                 return
             }
 
@@ -4287,6 +4351,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
             guard b.width > 1 && b.height > 1 else { return nil }
             if hasValidVirtual && b == vBounds { return nil }
             return b
+        }
+        if physical.isEmpty && mainBounds.width > 1 && mainBounds.height > 1 {
+            return ([mainBounds], mainBounds)
         }
         let primary = (mainBounds.width > 1 && mainBounds.height > 1 && !(hasValidVirtual && mainBounds == vBounds))
             ? mainBounds
@@ -4704,7 +4771,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// `AXSize` is written immediately or overflows the target display's visible height.
     /// Uses `WindowPlacementLedger` + per-window generation tokens so repeated or mid-return pulls
     /// preserve the exact physical-display anchor and avoid redundant jitter when already fitted.
-    internal func pullWindowOnAxQueue(windowId: UInt32, virtualBounds: CGRect, forceRefit: Bool) {
+    internal func pullWindowOnAxQueue(
+        windowId: UInt32,
+        virtualBounds: CGRect,
+        forceRefit: Bool,
+        targetDisplayId: String = "virtual"
+    ) {
         guard let info = windowInfoSnapshot(windowId: windowId) else { return }
         guard !Self.shouldSkipSelfProcessAX(targetPid: info.pid) else {
             VelaDiagnosticLog.log("window", level: "WARN", "Skipping pull/refit for self-process windowId=\(windowId) pid=\(info.pid)")
@@ -4713,9 +4785,24 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard let axWin = findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame),
               !Self.isSelfProcessAXElement(axWin) else { return }
 
+        var minRef: CFTypeRef?
+        let isMinimized = (AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success)
+            && ((minRef as? Bool) == true)
+        var fsRef: CFTypeRef?
+        let isFullScreen = (AXUIElementCopyAttributeValue(axWin, "AXFullScreen" as CFString, &fsRef) == .success)
+            && ((fsRef as? Bool) == true)
+
+        // Physical display same-monitor fast path: if already visible on the active physical
+        // display, raise & focus cleanly without shrinking/centering or recording a fake move.
+        if targetDisplayId != "virtual" && !forceRefit && !isMinimized && !isFullScreen &&
+            Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds) {
+            bringWindowToFront(pid: info.pid, axWin: axWin, checkMinimized: false)
+            return
+        }
+
         let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: virtualBounds)
         let descriptors = Self.enumerateDisplayDescriptors(virtualDisplayID: nil, screenNames: [:])
-        let currentDisplayId = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
+        let currentDisplayId = (targetDisplayId == "virtual" && Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds))
             ? "virtual"
             : (Self.resolveDisplayDescriptor(forWindowFrame: info.frame, displays: descriptors)?.displayId ?? "primary")
         stateLock.lock()
@@ -4727,7 +4814,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             physicalDisplayBounds: phys.all,
             primaryDisplayBounds: phys.primary,
             originalDisplayId: currentDisplayId,
-            targetDisplayId: "virtual"
+            targetDisplayId: targetDisplayId
         )
         stateLock.unlock()
 
@@ -4736,13 +4823,6 @@ public final class InputAndAXEngine: @unchecked Sendable {
         case let .proceed(_, wasPulled):
             alreadyPulled = wasPulled
         }
-
-        var minRef: CFTypeRef?
-        let isMinimized = (AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success)
-            && ((minRef as? Bool) == true)
-        var fsRef: CFTypeRef?
-        let isFullScreen = (AXUIElementCopyAttributeValue(axWin, "AXFullScreen" as CFString, &fsRef) == .success)
-            && ((fsRef as? Bool) == true)
 
         let topInset: CGFloat = 34
         let targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + topInset)

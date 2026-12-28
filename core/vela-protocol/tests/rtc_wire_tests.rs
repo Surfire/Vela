@@ -77,6 +77,93 @@ fn datagram_kind_discriminants_exact_and_fail_closed() {
 }
 
 #[test]
+fn audio_frame_0x19_roundtrip_redundancy_and_1080b_boundary() {
+    use bytes::Bytes;
+    use vela_protocol::{
+        AUDIO_DGRAM_FLAG_FRAME_10MS, AUDIO_DGRAM_FLAG_HAS_PREV, AudioCodec, AudioFrameDatagram,
+    };
+
+    assert_eq!(AudioFrameDatagram::FIXED_HEADER_LEN, 20);
+    assert_eq!(AudioFrameDatagram::MAX_COMBINED_PAYLOAD_BYTES, 1060);
+
+    let dg = AudioFrameDatagram {
+        seq: 101,
+        pts_us: 1_010_000,
+        sample_rate_khz: 48,
+        channels: 2,
+        flags: AUDIO_DGRAM_FLAG_FRAME_10MS | AUDIO_DGRAM_FLAG_HAS_PREV,
+        curr_opus: Bytes::from_static(&[0xF8, 0x11, 0x22, 0x33]),
+        prev_opus: Bytes::from_static(&[0xF8, 0xAA, 0xBB]),
+    };
+    assert_eq!(dg.wire_len(), 20 + 4 + 3);
+    assert_eq!(dg.sample_rate_hz(), 48_000);
+    assert!(dg.is_10ms());
+    assert!(dg.has_prev());
+    let mut wire = BytesMut::new();
+    dg.encode(&mut wire).unwrap();
+    assert_eq!(wire[0], DatagramKind::AudioFrame as u8);
+    assert_eq!(wire.len(), 27);
+    let decoded = AudioFrameDatagram::decode(&wire).unwrap();
+    assert_eq!(decoded, dg);
+    let curr_hdr = decoded.to_audio_frame_header();
+    assert_eq!(curr_hdr.seq, 101);
+    assert_eq!(curr_hdr.pts_us, 1_010_000);
+    assert_eq!(curr_hdr.sample_rate, 48_000);
+    assert_eq!(curr_hdr.channels, 2);
+    assert_eq!(curr_hdr.codec, AudioCodec::Opus);
+    let prev_hdr = decoded.prev_audio_frame_header();
+    assert_eq!(prev_hdr.seq, 100);
+    assert_eq!(prev_hdr.pts_us, 1_000_000);
+
+    // Exact 1080 B ceiling accepted; 1081 B rejected.
+    let exact = AudioFrameDatagram {
+        seq: 1,
+        pts_us: 10_000,
+        sample_rate_khz: 48,
+        channels: 2,
+        flags: AUDIO_DGRAM_FLAG_FRAME_10MS,
+        curr_opus: Bytes::from(vec![0x55; 530]),
+        prev_opus: Bytes::from(vec![0x66; 530]),
+    };
+    assert_eq!(exact.wire_len(), RTC_MAX_DATAGRAM_BYTES);
+    let mut exact_wire = BytesMut::new();
+    exact.encode(&mut exact_wire).unwrap();
+    assert_eq!(exact_wire.len(), 1080);
+    assert_eq!(
+        AudioFrameDatagram::decode(&exact_wire)
+            .unwrap()
+            .curr_opus
+            .len(),
+        530
+    );
+
+    let oversized = AudioFrameDatagram {
+        curr_opus: Bytes::from(vec![0x55; 531]),
+        ..exact.clone()
+    };
+    let mut over_wire = BytesMut::new();
+    assert!(oversized.encode(&mut over_wire).is_err());
+
+    // Empty curr_opus, bad sample rate, bad channels, truncation, trailing garbage rejected.
+    let mut empty_curr = dg.clone();
+    empty_curr.curr_opus = Bytes::new();
+    assert!(empty_curr.encode(&mut over_wire).is_err());
+
+    let mut bad_sr = dg.clone();
+    bad_sr.sample_rate_khz = 44;
+    assert!(bad_sr.encode(&mut over_wire).is_err());
+
+    let mut bad_ch = dg.clone();
+    bad_ch.channels = 3;
+    assert!(bad_ch.encode(&mut over_wire).is_err());
+
+    assert!(AudioFrameDatagram::decode(&wire[..wire.len() - 1]).is_err());
+    let mut with_extra = wire.to_vec();
+    with_extra.push(0x00);
+    assert!(AudioFrameDatagram::decode(&with_extra).is_err());
+}
+
+#[test]
 fn video_shard_0x17_roundtrip_flags_and_max_1080b_boundary() {
     // 1080 B exact ceiling (30 B header + 1050 B payload).
     assert_eq!(VideoShardHeader::WIRE_LEN, 30);
@@ -557,10 +644,10 @@ fn fuzz_2500_random_malformed_inputs_zero_panics() {
         for byte in &mut buf {
             *byte = (next_u64() >> 24) as u8;
         }
-        // Bias inputs across all datagram kinds (0x17..=0x1C) and control discriminants (59, 64)
+        // Bias inputs across all datagram kinds (0x17..=0x1C) and control discriminants (59, 64..=67)
         // so deep parser paths are hammered.
         if !buf.is_empty() {
-            match iter % 8 {
+            match iter % 11 {
                 0 => buf[0] = DatagramKind::VideoShard as u8,
                 1 => buf[0] = DatagramKind::VideoFeedback as u8,
                 2 => buf[0] = DatagramKind::AudioFrame as u8,
@@ -568,7 +655,10 @@ fn fuzz_2500_random_malformed_inputs_zero_panics() {
                 4 => buf[0] = DatagramKind::InputBundle as u8,
                 5 => buf[0] = DatagramKind::InputAck as u8,
                 6 => buf[0] = 59, // RtcMediaCapabilities postcard discriminant
-                _ => buf[0] = 64, // MediaCapabilitiesV2 postcard discriminant
+                7 => buf[0] = 64, // UnlockSessionRequest postcard discriminant
+                8 => buf[0] = 65, // UnlockSessionResponse postcard discriminant
+                9 => buf[0] = 66, // ClientMediaTelemetry postcard discriminant
+                _ => buf[0] = 67, // MediaCapabilitiesV2 postcard discriminant
             }
         }
 

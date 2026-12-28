@@ -451,13 +451,13 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testVirtualDisplayManagerLogicalDimsPhoneFoldableTablet() {
-        // Phone: 1260x2800 @2x -> 1400x624 logical (8pt aligned)
+        // Phone: 1260x2800 @2x -> 1400x630 logical (exact even logical points for 1:1 2800x1260 match)
         let phone = VirtualDisplayManager.computeLogicalDims(physWidth: 1260, physHeight: 2800, scale: 2)
         XCTAssertEqual(phone.long, 1400)
-        XCTAssertEqual(phone.short, 624)
+        XCTAssertEqual(phone.short, 630)
         XCTAssertEqual(phone.scale, 2)
-        XCTAssertEqual(phone.long % 8, 0)
-        XCTAssertEqual(phone.short % 8, 0)
+        XCTAssertEqual(phone.long % 2, 0)
+        XCTAssertEqual(phone.short % 2, 0)
 
         // Foldable inner display: 2208x2480 @2x -> 1240x1104 logical
         let foldable = VirtualDisplayManager.computeLogicalDims(physWidth: 2208, physHeight: 2480, scale: 2)
@@ -1459,39 +1459,38 @@ final class VelaHostCoreTests: XCTestCase {
 
     // MARK: - Wave 2: AudioToolbox Opus/PCM16, Bi-Directional Clipboard, File Transfer & P2P Pairing
 
-    func testAudioCaptureEncoderSyntheticSineWaveOpusAndPCM16Fallback() throws {
-        struct CapturedAudioPacket: Sendable {
-            let seq: UInt32
+    func testAudioCaptureEncoderDirectPcmFloat32SubmissionAndSampleBufferNormalization() throws {
+        struct CapturedPcmChunk: Sendable {
             let ptsUs: UInt64
             let sampleRate: UInt32
             let channels: UInt8
-            let codec: UInt8
-            let data: Data
+            let samples: [Float]
+            let numFrames: Int
         }
 
-        final class PacketSink: @unchecked Sendable {
+        final class PcmSink: @unchecked Sendable {
             private let lock = NSLock()
-            private var storage: [CapturedAudioPacket] = []
-            func append(_ pkt: CapturedAudioPacket) {
-                lock.withLock { storage.append(pkt) }
+            private var storage: [CapturedPcmChunk] = []
+            func append(_ chunk: CapturedPcmChunk) {
+                lock.withLock { storage.append(chunk) }
             }
-            var packets: [CapturedAudioPacket] {
+            var chunks: [CapturedPcmChunk] {
                 lock.withLock { storage }
             }
         }
 
-        // 1. Default encoder (prefers native AudioToolbox Opus, cleanly falls back to PCM16 if unavailable)
-        let sink = PacketSink()
-        let encoder = AudioCaptureEncoder(preferOpus: true) { seq, ptsUs, sampleRate, channels, codec, data in
-            sink.append(CapturedAudioPacket(
-                seq: seq,
+        // 1. Direct interleaved 48kHz stereo Float32 submission emits immediately (zero 20ms priming swallow)
+        let sink = PcmSink()
+        let encoder = AudioCaptureEncoder { ptsUs, sampleRate, channels, pcmBuf, numFrames in
+            sink.append(CapturedPcmChunk(
                 ptsUs: ptsUs,
                 sampleRate: sampleRate,
                 channels: channels,
-                codec: codec,
-                data: data
+                samples: Array(pcmBuf),
+                numFrames: numFrames
             ))
         }
+        XCTAssertEqual(encoder.codec, .opus)
 
         // Generate 5 x 20ms (4800 stereo frames = 9600 floats) of 440Hz / 880Hz stereo sine wave
         let totalFrames = AudioCaptureEncoder.framesPerPacket * 5
@@ -1503,66 +1502,86 @@ final class VelaHostCoreTests: XCTestCase {
             interleaved.append(0.35 * sinf(2.0 * .pi * 880.0 * t))
         }
 
-        // Feed in irregular chunks to verify 960-frame accumulation
+        // Feed in irregular chunks and verify exact 1:1 immediate PCM delivery with zero dropped frames
         encoder.processInterleavedFloat32(samples: Array(interleaved[0..<1000]), ptsUs: 1_000_000)
         encoder.processInterleavedFloat32(samples: Array(interleaved[1000..<4500]), ptsUs: 1_010_416)
         encoder.processInterleavedFloat32(samples: Array(interleaved[4500..<interleaved.count]), ptsUs: 1_046_875)
 
-        let produced = sink.packets
-        XCTAssertGreaterThanOrEqual(produced.count, 4, "Expected >=4 encoded 20ms packets from 100ms audio, got \(produced.count)")
-        for (idx, pkt) in produced.enumerated() {
-            XCTAssertEqual(pkt.seq, UInt32(idx + 1), "Audio seq must be strictly monotonic starting at 1")
-            XCTAssertEqual(pkt.sampleRate, 48_000)
-            XCTAssertEqual(pkt.channels, 2)
-            XCTAssertTrue(pkt.codec == VelaAudioCodec.opus.rawValue || pkt.codec == VelaAudioCodec.pcm16.rawValue)
-            XCTAssertGreaterThan(pkt.data.count, 0)
+        let produced = sink.chunks
+        XCTAssertEqual(produced.count, 3)
+        let deliveredFrames = produced.reduce(0) { $0 + $1.numFrames }
+        XCTAssertEqual(deliveredFrames, totalFrames, "Direct PCM submission must not swallow any priming block")
+        for (idx, chunk) in produced.enumerated() {
+            XCTAssertEqual(chunk.sampleRate, 48_000)
+            XCTAssertEqual(chunk.channels, 2)
+            XCTAssertEqual(chunk.samples.count, chunk.numFrames * 2)
             if idx > 0 {
-                XCTAssertGreaterThan(pkt.ptsUs, produced[idx - 1].ptsUs)
+                XCTAssertGreaterThan(chunk.ptsUs, produced[idx - 1].ptsUs)
             }
         }
 
-        // 2. Also verify CMSampleBuffer (non-interleaved stereo Float32, matching ScreenCaptureKit) path
-        let sbSink = PacketSink()
-        let sbEncoder = AudioCaptureEncoder(preferOpus: true) { seq, ptsUs, sampleRate, channels, codec, data in
-            sbSink.append(CapturedAudioPacket(
-                seq: seq,
+        // 2. Verify CMSampleBuffer (non-interleaved stereo Float32, matching ScreenCaptureKit) path
+        let sbSink = PcmSink()
+        let sbEncoder = AudioCaptureEncoder { ptsUs, sampleRate, channels, pcmBuf, numFrames in
+            sbSink.append(CapturedPcmChunk(
                 ptsUs: ptsUs,
                 sampleRate: sampleRate,
                 channels: channels,
-                codec: codec,
-                data: data
+                samples: Array(pcmBuf),
+                numFrames: numFrames
             ))
         }
         let sb = try makeNonInterleavedStereoFloat32SampleBuffer(frameCount: AudioCaptureEncoder.framesPerPacket * 3)
         sbEncoder.process(sampleBuffer: sb)
-        let sbPackets = sbSink.packets
-        XCTAssertGreaterThanOrEqual(sbPackets.count, 2)
-        for (idx, pkt) in sbPackets.enumerated() {
-            XCTAssertEqual(pkt.seq, UInt32(idx + 1))
-            XCTAssertGreaterThan(pkt.data.count, 0)
-        }
+        let sbChunks = sbSink.chunks
+        XCTAssertEqual(sbChunks.count, 1)
+        XCTAssertEqual(sbChunks.first?.numFrames, AudioCaptureEncoder.framesPerPacket * 3)
+        XCTAssertEqual(sbChunks.first?.sampleRate, 48_000)
+        XCTAssertEqual(sbChunks.first?.channels, 2)
 
-        // 3. Explicit PCM16 fallback path produces exact 3840-byte 20ms stereo packets
-        let pcmSink = PacketSink()
-        let pcmEncoder = AudioCaptureEncoder(preferOpus: false) { seq, ptsUs, sampleRate, channels, codec, data in
-            pcmSink.append(CapturedAudioPacket(
-                seq: seq,
+        // 3. Verify mono -> stereo upmix and 44.1kHz -> 48kHz resampling
+        let resampleSink = PcmSink()
+        let resampleEncoder = AudioCaptureEncoder { ptsUs, sampleRate, channels, pcmBuf, numFrames in
+            resampleSink.append(CapturedPcmChunk(
                 ptsUs: ptsUs,
                 sampleRate: sampleRate,
                 channels: channels,
-                codec: codec,
-                data: data
+                samples: Array(pcmBuf),
+                numFrames: numFrames
             ))
         }
-        XCTAssertEqual(pcmEncoder.codec, .pcm16)
-        pcmEncoder.processInterleavedFloat32(samples: Array(interleaved[0..<(960 * 2 * 3)]), ptsUs: 500_000)
-        XCTAssertEqual(pcmSink.packets.count, 3)
-        for (idx, pkt) in pcmSink.packets.enumerated() {
-            XCTAssertEqual(pkt.seq, UInt32(idx + 1))
-            XCTAssertEqual(pkt.codec, VelaAudioCodec.pcm16.rawValue)
-            XCTAssertEqual(pkt.data.count, 960 * 2 * 2)
-            XCTAssertEqual(pkt.ptsUs, 500_000 + UInt64(idx) * 20_000)
+        let mono441 = [Float](repeating: 0.25, count: 441)
+        resampleEncoder.processInterleavedFloat32(samples: mono441, ptsUs: 500_000, sampleRate: 44_100, channels: 1)
+        XCTAssertEqual(resampleSink.chunks.count, 1)
+        XCTAssertEqual(resampleSink.chunks.first?.sampleRate, 48_000)
+        XCTAssertEqual(resampleSink.chunks.first?.channels, 2)
+        XCTAssertEqual(resampleSink.chunks.first?.numFrames, 480)
+        XCTAssertEqual(resampleSink.chunks.first?.samples.first ?? 0, 0.25, accuracy: 0.001)
+        XCTAssertEqual(resampleSink.chunks.first?.samples[1] ?? 0, 0.25, accuracy: 0.001)
+
+        // 4. Verify oversized submissions are cleanly chunked <= maxFramesPerSubmission with advancing PTS
+        let chunkSink = PcmSink()
+        let chunkEncoder = AudioCaptureEncoder { ptsUs, sampleRate, channels, pcmBuf, numFrames in
+            chunkSink.append(CapturedPcmChunk(
+                ptsUs: ptsUs,
+                sampleRate: sampleRate,
+                channels: channels,
+                samples: Array(pcmBuf),
+                numFrames: numFrames
+            ))
         }
+        let bigFrames = AudioCaptureEncoder.maxFramesPerSubmission + 1200
+        let bigPcm = [Float](repeating: 0.1, count: bigFrames * 2)
+        chunkEncoder.processInterleavedFloat32(samples: bigPcm, ptsUs: 2_000_000)
+        XCTAssertEqual(chunkSink.chunks.count, 2)
+        XCTAssertEqual(chunkSink.chunks[0].numFrames, AudioCaptureEncoder.maxFramesPerSubmission)
+        XCTAssertEqual(chunkSink.chunks[0].ptsUs, 2_000_000)
+        XCTAssertEqual(chunkSink.chunks[1].numFrames, 1200)
+        XCTAssertEqual(chunkSink.chunks[1].ptsUs, 2_100_000)
+
+        // 5. Verify PCM16 utility still encodes exact little-endian Int16 bytes
+        let pcm16 = AudioCaptureEncoder.encodePCM16LittleEndian(Array(interleaved[0..<(960 * 2)]))
+        XCTAssertEqual(pcm16.count, 960 * 2 * 2)
     }
 
     private func makeNonInterleavedStereoFloat32SampleBuffer(frameCount: Int) throws -> CMSampleBuffer {
@@ -3263,17 +3282,17 @@ final class VelaHostCoreTests: XCTestCase {
     func testAudioCaptureEncoderPtsDriftResetOnSilenceGapAndRingWraparound() {
         final class PtsSink: @unchecked Sendable {
             private let lock = NSLock()
-            private var ptsList: [UInt64] = []
-            func append(_ pts: UInt64) { lock.withLock { ptsList.append(pts) } }
-            var values: [UInt64] { lock.withLock { ptsList } }
+            private var ptsList: [(ptsUs: UInt64, numFrames: Int)] = []
+            func append(_ pts: UInt64, _ frames: Int) { lock.withLock { ptsList.append((pts, frames)) } }
+            var values: [(ptsUs: UInt64, numFrames: Int)] { lock.withLock { ptsList } }
         }
 
         let sink = PtsSink()
-        let encoder = AudioCaptureEncoder(preferOpus: false) { _, ptsUs, _, _, _, _ in
-            sink.append(ptsUs)
+        let encoder = AudioCaptureEncoder { ptsUs, _, _, _, numFrames in
+            sink.append(ptsUs, numFrames)
         }
 
-        // Feed 25 consecutive 512-frame chunks (non-960-aligned) to force multiple ring-buffer wraparounds.
+        // Feed 25 consecutive 512-frame chunks (direct PCM submission emits each chunk immediately without drift).
         let chunkFrames = 512
         let chunkFloats = [Float](repeating: 0.1, count: chunkFrames * 2)
         var cursorFrames: UInt64 = 0
@@ -3284,21 +3303,22 @@ final class VelaHostCoreTests: XCTestCase {
         }
 
         let preGap = sink.values
-        XCTAssertEqual(preGap.count, (25 * 512) / 960) // 13 packets, 320 leftover frames in ring
+        XCTAssertEqual(preGap.count, 25)
         for i in 1..<preGap.count {
-            let delta = Int64(preGap[i]) - Int64(preGap[i - 1])
-            XCTAssertTrue(abs(delta - 20_000) <= 50, "Expected ~20ms PTS step without drift, got \(delta)us")
+            let delta = Int64(preGap[i].ptsUs) - Int64(preGap[i - 1].ptsUs)
+            XCTAssertTrue(abs(delta - 10_667) <= 5, "Expected ~10.67ms PTS step without drift, got \(delta)us")
+            XCTAssertEqual(preGap[i].numFrames, chunkFrames)
         }
 
-        // Now inject a 250ms silence gap (>40ms threshold) while 320 frames remain in the ring buffer.
-        // Encoder must discard stale partial frames and re-anchor cleanly to 5_000_000us!
+        // Now inject a >250ms silence gap: encoder must re-anchor cleanly to 5_000_000us.
         let postGapPts: UInt64 = 5_000_000
         let fullPacketFloats = [Float](repeating: 0.2, count: AudioCaptureEncoder.framesPerPacket * 2)
         encoder.processInterleavedFloat32(samples: fullPacketFloats, ptsUs: postGapPts)
 
         let allPts = sink.values
         XCTAssertEqual(allPts.count, preGap.count + 1)
-        XCTAssertEqual(allPts.last, postGapPts)
+        XCTAssertEqual(allPts.last?.ptsUs, postGapPts)
+        XCTAssertEqual(allPts.last?.numFrames, AudioCaptureEncoder.framesPerPacket)
     }
 
     @MainActor
@@ -3499,7 +3519,7 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testVelaUpdaterHostAllowlistDefaultVersionAndBundleBuildVerification() throws {
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.2")
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.7")
 
         // Strict GitHub host allowlist
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.4.0/Vela.zip")!))
@@ -6134,6 +6154,27 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertNil(manager.displayID)
     }
 
+    func testCaptureReportsActualHEVCGopConfiguration() throws {
+        let pipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, _, _ in },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+        let prefix = "VideoToolbox GOP codec=\(VelaVideoCodec.hevc.rawValue) size=704x400 "
+        let log = VelaDiagnosticLog.shared
+        let previous = log.recentLinesSnapshot().last { $0.contains(prefix) }
+        let mode = try pipeline.configureEncoder(width: 704, height: 400, codec: .hevc,
+                                                 colorMode: .sdr8Bit420, expectedGen: pipeline.currentLifecycleGeneration)
+        XCTAssertNotNil(mode)
+        let line = try XCTUnwrap(log.recentLinesSnapshot().last { $0.contains(prefix) })
+        XCTAssertNotEqual(line, previous)
+        XCTAssertTrue(line.contains("set=") && line.contains("read="), line)
+        if line.contains("set=0 read=0 open=false") {
+            XCTAssertTrue(line.contains("INFO"), line)
+        } else {
+            XCTAssertTrue(line.contains("WARN"), line)
+        }
+    }
+
     func testMAC04CapturePipelineEncoderGenerationFenceAndDeinitInvalidation() async throws {
         let callbacks = EncodedVideoCallback(
             onVideo: { _, _, _, _, _, _, _, _ in },
@@ -6319,6 +6360,13 @@ final class VelaHostCoreTests: XCTestCase {
         engine.syntheticEventInterceptorForTest = { collector.append($0) }
         let bounds = CGRect(x: 100, y: 50, width: 1920, height: 1080)
 
+        // An idle stop must not inject a global key event or open another event source.
+        let initialGeneration = engine.syntheticEventSourceGenerationForTest
+        engine.resetPressedButtons()
+        XCTAssertTrue(collector.snapshot().isEmpty)
+        XCTAssertEqual(engine.syntheticEventSourceGenerationForTest, initialGeneration)
+        collector.clear()
+
         // 1. Hold Shift (56) + A (0) AND concurrent Left + Right mouse buttons, then resetPressedButtons()
         XCTAssertTrue(engine.handleKey(macKeycode: 56, modifiers: 0x01, down: true))
         XCTAssertTrue(engine.handleKey(macKeycode: 0, modifiers: 0x01, down: true))
@@ -6367,6 +6415,10 @@ final class VelaHostCoreTests: XCTestCase {
             resetEvents.contains(.flagsChanged(keycode: 0, flagsRaw: 0)),
             "resetPressedButtons must flush empty .flagsChanged"
         )
+
+        collector.clear()
+        engine.resetPressedButtons()
+        XCTAssertTrue(collector.snapshot().isEmpty, "Releasing held keys must not re-arm the modifier flush")
 
         // 2. Concurrent multi-button independent release: releasing Left leaves Right held until reset
         XCTAssertEqual(
@@ -7074,6 +7126,82 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(errNotices.count, 1)
         XCTAssertTrue(errNotices[0].contains("SHA-256 mismatch"))
 
+        // The transport ACK only stages bytes. Only a matching peer receipt confirms delivery.
+        ctrl.testSeedOutgoingFile(transferId: 402, url: outURL)
+        ctrl.testSeedOutgoingFile(transferId: 403, url: outURL)
+        ctrl.testProcessControlSync(.fileProgress(transferId: 402, bytesDone: 6, totalBytes: 6, done: false, error: ""))
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 2)
+        XCTAssertTrue(box.lock.withLock { box.notices.last?.contains("未确认") == true })
+        ctrl.testProcessControlSync(.fileProgress(transferId: 403, bytesDone: 6, totalBytes: 5, done: true, error: ""))
+        XCTAssertTrue(box.lock.withLock { box.notices.last?.contains("失败") == true })
+        ctrl.testProcessControlSync(.fileProgress(transferId: 402, bytesDone: 6, totalBytes: 6, done: true, error: ""))
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 0)
+        XCTAssertTrue(box.lock.withLock { box.notices.last?.contains("对方已保存") == true })
+
+        let downloads = tempDir.appendingPathComponent("downloads")
+        XCTAssertTrue(ctrl.p2pBridge.setFileDownloadDir(handle: nil, directory: downloads.path))
+        let data = Data("sample".utf8)
+        let digest = try VelaUpdater.sha256Hex(of: outURL)
+        for id in 410...412 {
+            let part = tempDir.appendingPathComponent("staging-\(id).part")
+            try data.write(to: part)
+            if id == 412 {
+                try FileManager.default.removeItem(at: downloads)
+                try data.write(to: downloads) // a file where the final directory should be
+            }
+            ctrl.testSeedIncomingFile(transferId: UInt64(id), filename: "report.pdf", sizeBytes: 6, sha256Hex: digest)
+            // Legacy senders emit a premature terminal progress. It must not consume the offer.
+            ctrl.testProcessControlSync(.fileProgress(transferId: UInt64(id), bytesDone: 6, totalBytes: 6, done: true, error: ""))
+            XCTAssertEqual(ctrl.testIncomingFileCount, 1)
+            box.lock.withLock { box.sentControls.removeAll() }
+            ctrl.testHandleFileReceivedSync(try JSONSerialization.data(withJSONObject: [
+                "transfer_id": id, "path": part.path, "size_bytes": 6, "sha256_hex": digest,
+            ]))
+            let controls = box.lock.withLock { box.sentControls }
+            guard case let .fileProgress(tid, count, total, done, error) = controls.compactMap({ ProtocolCodec.decodeHostControl($0) }).first else {
+                return XCTFail("missing final receipt")
+            }
+            XCTAssertEqual(tid, UInt64(id))
+            XCTAssertEqual(count, 6)
+            XCTAssertEqual(total, 6)
+            XCTAssertTrue(done)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: part.path))
+            if id == 412 {
+                XCTAssertFalse(error.isEmpty)
+            } else {
+                XCTAssertEqual(error, "")
+                let name = id == 410 ? "report.pdf" : "report (1).pdf"
+                XCTAssertEqual(try Data(contentsOf: downloads.appendingPathComponent(name)), data)
+            }
+        }
+
+        let moved = tempDir.appendingPathComponent("moved.txt")
+        try data.write(to: moved)
+        ctrl.testSeedOutgoingFile(transferId: 415, url: moved, accepted: false)
+        try FileManager.default.removeItem(at: moved)
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testProcessControlSync(.fileResponse(transferId: 415, accepted: true, reason: ""))
+        let failed = box.lock.withLock { box.sentControls.compactMap { ProtocolCodec.decodeHostControl($0) } }
+        XCTAssertTrue(failed.contains { if case .fileProgress(415, 0, 6, true, "source_unavailable") = $0 { return true }; return false })
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 0)
+
+        let revoked = tempDir.appendingPathComponent("revoked.part")
+        try data.write(to: revoked)
+        ctrl.testSeedIncomingFile(transferId: 413, filename: "revoked.pdf", sizeBytes: 6, sha256Hex: digest)
+        XCTAssertTrue(ctrl.p2pBridge.setFileDownloadDir(handle: nil, directory: tempDir.path))
+        ctrl.permissionTierOverrideForTest = { .observeOnly }
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testHandleFileReceivedSync(try JSONSerialization.data(withJSONObject: [
+            "transfer_id": 413, "path": revoked.path, "size_bytes": 6, "sha256_hex": digest,
+        ]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: revoked.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("revoked.pdf").path))
+        ctrl.testProcessControlSync(.fileOffer(transferId: 414, filename: "other.txt", sizeBytes: 6, sha256Hex: digest))
+        let denied = box.lock.withLock { box.sentControls.compactMap { ProtocolCodec.decodeHostControl($0) } }
+        XCTAssertTrue(denied.contains { if case let .fileProgress(413, _, _, true, error) = $0 { return !error.isEmpty }; return false })
+        XCTAssertTrue(denied.contains { if case .fileResponse(414, false, _) = $0 { return true }; return false })
+        ctrl.permissionTierOverrideForTest = nil
+
         // 4. Receiver SHA-256 mismatch in handleFileReceivedEvent discards file AND emits FileProgress(done:true, error)
         let badFileURL = tempDir.appendingPathComponent("incoming-bad.bin")
         try Data("corrupted".utf8).write(to: badFileURL)
@@ -7197,17 +7325,17 @@ final class VelaHostCoreTests: XCTestCase {
         ))
         XCTAssertEqual(ctrl.testSessionSnapshot.resolvedColorMode, .chroma444)
 
-        // ProtocolExtensionCapabilities v2 triggers MediaCapabilitiesV2(colorRange: "full") advertisement.
+        // ProtocolExtensionCapabilities v5 triggers MediaCapabilitiesV2(colorRange: "full") advertisement.
         box.lock.withLock { box.sentControls.removeAll() }
         ctrl.testProcessControlSync(.protocolExtensionCapabilities(
-            version: ProtocolCodec.protocolExtensionVersionV2,
+            version: ProtocolCodec.protocolExtensionVersionV5,
             supportsDesktopStateV2: false,
             supportsDisplayGeometryV2: true
         ))
         let negotiatedMsgs = box.lock.withLock { box.sentControls }
             .compactMap { ProtocolCodec.decodeControl($0) }
         XCTAssertTrue(negotiatedMsgs.contains {
-            if case let .protocolExtensionCapabilities(v, _, _) = $0 { return v >= 2 }
+            if case let .protocolExtensionCapabilities(v, _, _) = $0 { return v >= ProtocolCodec.protocolExtensionVersionV5 }
             return false
         })
         XCTAssertTrue(negotiatedMsgs.contains {
@@ -7219,9 +7347,9 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {
-        // 1. defaultVersion & defaultBuild synced to "0.8.2" / "43"
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.2")
-        XCTAssertEqual(VelaUpdater.defaultBuild, "43")
+        // 1. defaultVersion & defaultBuild synced to "0.8.7" / "58"
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.7")
+        XCTAssertEqual(VelaUpdater.defaultBuild, "58")
 
         // 2. github.com pinned to /surfire/vela/releases/ in isAllowedDownloadURL
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-macos-arm64.zip")!))
@@ -7853,13 +7981,16 @@ final class VelaHostCoreTests: XCTestCase {
         engine.pinchZoom(scaleDelta: 0.2, xNorm: 0.5, yNorm: 0.5, displayBounds: bounds)
         XCTAssertEqual(collector.snapshot().last, .flagsChanged(keycode: 0, flagsRaw: 0))
 
-        // 5. resetPressedButtons() unconditionally flushes empty .flagsChanged AND recreates
+        // 5. After a synthetic shortcut, resetPressedButtons() flushes empty .flagsChanged AND recreates
         //    syntheticEventSource even when pressedKeycodes is already empty.
         collector.clear()
         let genBefore = engine.syntheticEventSourceGenerationForTest
         engine.resetPressedButtons()
         XCTAssertEqual(engine.syntheticEventSourceGenerationForTest, genBefore + 1)
         XCTAssertEqual(collector.snapshot(), [.flagsChanged(keycode: 0, flagsRaw: 0)])
+        collector.clear()
+        engine.resetPressedButtons()
+        XCTAssertTrue(collector.snapshot().isEmpty, "Repeated teardown must not generate additional keyboard input")
     }
 
     func testResolveReturnFrameMultiDisplayAndUntrackedFallback() {
@@ -8119,6 +8250,36 @@ final class VelaHostCoreTests: XCTestCase {
         )
         let res3 = try await mirrorRescuesUpdater.checkForUpdates(channel: .prerelease)
         XCTAssertEqual(res3.release?.version, "0.7.0-rc.5")
+
+        // 4. Direct fails + all CDNs stale on .stable -> MUST rescue via single-hop mirrored raw macos-stable.json!
+        let (stableOldData, stableOldSig) = try signedManifest("0.8.3", build: "45")
+        let (stableNewData, stableNewSig) = try signedManifest("0.8.4", build: "46")
+        let stableMirrorRescuesUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "github.com" {
+                    throw VelaUpdateError("direct unreachable")
+                }
+                if url.host == "fastly.jsdelivr.net" || url.host == "cdn.jsdelivr.net" {
+                    if url.path.contains("mirrors.json") {
+                        throw VelaUpdateError("use default mirrors")
+                    }
+                    return url.path.hasSuffix(".sig") ? stableOldSig : stableOldData
+                }
+                if url.host == "gh-proxy.org" && url.absoluteString.contains("raw.githubusercontent.com/Surfire/Vela/update-feed/macos-stable.json") {
+                    return url.absoluteString.hasSuffix(".sig") ? stableNewSig : stableNewData
+                }
+                throw VelaUpdateError("unexpected \(url.absoluteString)")
+            },
+            preferCDNRaceOverride: true,
+            currentVersionOverride: "0.8.3",
+            currentBuildOverride: "45",
+            cdnFreshnessGraceSeconds: 0.2,
+            staleDirectWaitSeconds: 0.5
+        )
+        let res4 = try await stableMirrorRescuesUpdater.checkForUpdates(channel: .stable)
+        XCTAssertEqual(res4.release?.version, "0.8.4")
     }
 
     func testWindowPlacementLedgerIdempotencyAndStraddleClamping() {
@@ -9015,13 +9176,13 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(legacyControls, 4, "legacy peer must receive all 4 bulk payloads on Stream 0")
         XCTAssertEqual(legacyAssets, 0, "legacy peer must receive 0 BinaryAsset frames")
 
-        // 2. Peer negotiates ProtocolExtensionCapabilities v2 + MediaCapabilitiesV2 with offload bit.
+        // 2. Peer negotiates ProtocolExtensionCapabilities v5 + MediaCapabilitiesV2 with offload bit.
         box.lock.withLock {
             box.controls.removeAll()
             box.assets.removeAll()
         }
         ctrl.testProcessControlSync(.protocolExtensionCapabilities(
-            version: ProtocolCodec.protocolExtensionVersionV2,
+            version: ProtocolCodec.protocolExtensionVersionV5,
             supportsDesktopStateV2: false,
             supportsDisplayGeometryV2: true
         ))

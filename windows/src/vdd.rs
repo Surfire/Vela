@@ -281,6 +281,22 @@ impl VddHealthSnapshot {
         }
     }
 
+    /// Snapshot emitted when `prefer_virtual_display == false` (`--no-vdd`), short-circuiting
+    /// background SetupAPI / registry driver probes for strict EDR environments.
+    pub fn disabled_by_policy(generation: u64, is_rdp: bool) -> Self {
+        Self {
+            driver_kind: VddDriverKind::None,
+            state: VddHealthState::Unknown,
+            reason_code: VddReasonCode::NoDriverFound,
+            evidence: vec!["vdd_probe_skipped:prefer_virtual_display=false".to_string()],
+            active_monitor: None,
+            is_rdp,
+            capture_ready: false,
+            checked_generation: generation,
+            recommended_action: VddRecommendedAction::None,
+        }
+    }
+
     /// Returns `true` when the driver is confirmed installed or online-ready.
     pub fn is_healthy_or_ready(&self) -> bool {
         matches!(
@@ -297,7 +313,10 @@ impl VddHealthSnapshot {
                 | VddHealthState::Installed
                 | VddHealthState::NeedReboot
                 | VddHealthState::AdminRequired
-        )
+        ) || self
+            .evidence
+            .iter()
+            .any(|e| e.starts_with("vdd_probe_skipped:"))
     }
 
     /// Official trusted download/guide URL for the current state.
@@ -954,6 +973,19 @@ fn parse_utf16_multi_sz(buf: &[u16]) -> Vec<String> {
 }
 
 /// Collects a 100% read-only [`VddProbeEvidence`] snapshot from the local OS.
+/// When `prefer_virtual_display == false`, short-circuits immediately with zero SetupAPI or
+/// registry driver probes (safe for strict EDR machines).
+pub fn collect_vdd_probe_evidence_if_enabled(
+    checked_generation: u64,
+    prefer_virtual_display: bool,
+) -> Option<VddProbeEvidence> {
+    if !prefer_virtual_display {
+        return None;
+    }
+    Some(collect_vdd_probe_evidence(checked_generation))
+}
+
+/// Collects a 100% read-only [`VddProbeEvidence`] snapshot from the local OS.
 pub fn collect_vdd_probe_evidence(checked_generation: u64) -> VddProbeEvidence {
     let is_rdp = is_rdp_session();
     #[cfg(windows)]
@@ -969,6 +1001,20 @@ pub fn collect_vdd_probe_evidence(checked_generation: u64) -> VddProbeEvidence {
             ..Default::default()
         }
     }
+}
+
+/// Runs a single bounded read-only VDD health probe off the caller thread with explicit timeout
+/// protection, or short-circuits immediately with zero SetupAPI / registry probes when
+/// `prefer_virtual_display == false` (`--no-vdd`).
+pub fn probe_vdd_health_bounded_with_preference(
+    checked_generation: u64,
+    timeout: std::time::Duration,
+    prefer_virtual_display: bool,
+) -> VddHealthSnapshot {
+    if !prefer_virtual_display {
+        return VddHealthSnapshot::disabled_by_policy(checked_generation, is_rdp_session());
+    }
+    probe_vdd_health_bounded(checked_generation, timeout)
 }
 
 /// Runs a single bounded read-only VDD health probe off the caller thread with explicit timeout
@@ -1937,6 +1983,16 @@ pub fn detect_driver_kind_from_monitors(monitors: &[MonitorDescriptor]) -> VddDr
 /// Probes the local Windows host for installed IddCx virtual display drivers (active monitors,
 /// inactive `EnumDisplayDevicesW` adapters, Display Class registry for RDP/detached VDDs, and
 /// `HKLM\SOFTWARE\SudoMaker\SudoVDA` registry).
+/// Detects the highest-priority installed VDD driver when `prefer_virtual_display == true`.
+/// When `prefer_virtual_display == false` (`--no-vdd`), short-circuits immediately to
+/// [`VddDriverKind::None`] with zero SetupAPI / registry / display adapter probing.
+pub fn detect_installed_vdd_driver_if_enabled(prefer_virtual_display: bool) -> VddDriverKind {
+    if !prefer_virtual_display {
+        return VddDriverKind::None;
+    }
+    detect_installed_vdd_driver()
+}
+
 pub fn detect_installed_vdd_driver() -> VddDriverKind {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut best = detect_driver_kind_from_monitors(&enumerate_monitors());
@@ -8325,5 +8381,123 @@ mod tests {
         thread_b.join().unwrap();
         assert_eq!(mgr.op_in_flight.load(Ordering::Acquire), 0);
         assert!(!mgr.is_operation_in_flight());
+    }
+
+    #[test]
+    fn no_vdd_preference_short_circuits_background_probes_and_retries() {
+        assert_eq!(
+            detect_installed_vdd_driver_if_enabled(false),
+            VddDriverKind::None
+        );
+        assert!(collect_vdd_probe_evidence_if_enabled(7, false).is_none());
+
+        let snap = probe_vdd_health_bounded_with_preference(
+            7,
+            std::time::Duration::from_millis(500),
+            false,
+        );
+        assert_eq!(snap.driver_kind, VddDriverKind::None);
+        assert_eq!(snap.state, VddHealthState::Unknown);
+        assert_eq!(snap.reason_code, VddReasonCode::NoDriverFound);
+        assert_eq!(snap.recommended_action, VddRecommendedAction::None);
+        assert_eq!(snap.checked_generation, 7);
+        assert!(!snap.capture_ready);
+        assert!(snap.should_stop_retry());
+        assert!(
+            snap.evidence
+                .iter()
+                .any(|e| e == "vdd_probe_skipped:prefer_virtual_display=false")
+        );
+    }
+
+    #[test]
+    fn retina_16_10_hidpi_modes_match_exact_aspect_and_200pct_dpi() {
+        let modes = vec![
+            DisplayModeCandidate {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 2560,
+                height: 1440,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 2560,
+                height: 1600,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 2880,
+                height: 1800,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 3200,
+                height: 2000,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 3840,
+                height: 2160,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 3840,
+                height: 2400,
+                refresh_hz: 60,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+        ];
+
+        for (w, h, hz) in [
+            (2560u16, 1600u16, 120u16),
+            (2880, 1800, 120),
+            (3200, 2000, 120),
+            (3840, 2400, 60),
+        ] {
+            assert_eq!(
+                normalize_target_dimensions(w, h, Orientation::Landscape),
+                (w, h),
+                "16:10 Retina resolution {w}x{h} must not be clamped or distorted"
+            );
+            let best = choose_best_display_mode(&modes, w, h, hz).expect("matching 16:10 mode");
+            assert_eq!((best.width, best.height), (w, h));
+            assert_eq!(best.orientation_raw, DMDO_DEFAULT_RAW);
+        }
+
+        // When exact 2880x1800 is absent, 16:10 aspect ratio MUST beat closer 16:9 pixel count.
+        let modes_without_2880: Vec<_> = modes
+            .iter()
+            .copied()
+            .filter(|m| !(m.width == 2880 && m.height == 1800))
+            .collect();
+        let fallback = choose_best_display_mode(&modes_without_2880, 2880, 1800, 120)
+            .expect("16:10 fallback mode");
+        assert!(
+            (fallback.width == 2560 && fallback.height == 1600)
+                || (fallback.width == 3200 && fallback.height == 2000),
+            "expected 16:10 fallback instead of distorted 16:9, got {}x{}",
+            fallback.width,
+            fallback.height
+        );
+
+        // scale = 2 (200% Retina DPI) must resolve to 200% rather than dropping to 150%
+        // across all common Windows CCD recommended baselines (100%, 150%, 200%).
+        for (min_rel, max_rel) in [(0, 4), (-2, 4), (-4, 2)] {
+            let rel = compute_relative_dpi_scale_step(2, min_rel, max_rel);
+            assert_eq!(
+                ccd_relative_dpi_to_percent(min_rel, rel),
+                200,
+                "scale=2 must map to 200% DPI for CCD range ({min_rel}..={max_rel})"
+            );
+        }
     }
 }

@@ -15,8 +15,8 @@ import kotlin.math.roundToInt
 internal class AdaptivePlayoutPacer(initialFps: Int = 60) {
     companion object {
         const val JITTER_ACTIVATION_THRESHOLD_NS = 4_000_000L // 4ms
-        const val MAX_PLAYOUT_DELAY_NS = 65_000_000L          // 65ms
-        const val MAX_SCHEDULE_AHEAD_NS = 80_000_000L         // 80ms
+        const val MAX_PLAYOUT_DELAY_NS = 32_000_000L          // 32ms
+        const val MAX_SCHEDULE_AHEAD_NS = 45_000_000L         // 45ms
         const val IDLE_RESET_GAP_NS = 250_000_000L            // 250ms
         const val JITTER_HALF_LIFE_NS = 250_000_000.0         // 250ms wall-clock half-life
         const val MIN_CADENCE_FPS = 15
@@ -26,6 +26,9 @@ internal class AdaptivePlayoutPacer(initialFps: Int = 60) {
         private const val MIN_VALID_PTS_DELTA_NS = 4_000_000L // 4ms (~250fps upper sanity bound)
         private val LN_2 = ln(2.0)
     }
+
+    @Volatile
+    var ultraLowLatencyMode: Boolean = false
 
     private val defaultFps: Int = initialFps.coerceIn(MIN_CADENCE_FPS, MAX_CADENCE_FPS)
     private var hasLast = false
@@ -79,6 +82,9 @@ internal class AdaptivePlayoutPacer(initialFps: Int = 60) {
     }
 
     fun computeRenderTimestampNs(nowNs: Long, ptsUs: Long, targetFrameIntervalNs: Long): Long? {
+        if (ultraLowLatencyMode) {
+            return null
+        }
         val dtPtsNs = if (hasLast) (ptsUs - lastPtsUs) * 1_000L else 0L
         val dtArrivalNs = if (hasLast) nowNs - lastArrivalNs else 0L
         if (!hasLast || dtArrivalNs < 0L || dtArrivalNs > IDLE_RESET_GAP_NS || dtPtsNs <= 0L || dtPtsNs > IDLE_RESET_GAP_NS) {
@@ -130,7 +136,7 @@ internal class AdaptivePlayoutPacer(initialFps: Int = 60) {
         var ptsTargetNs = anchorArrivalNs + ptsOffsetNs + playoutDelayNs
         if (ptsTargetNs < nowNs) {
             // Re-anchor cleanly when a late burst arrives past its prior target so drift never accumulates.
-            anchorArrivalNs = nowNs - ptsOffsetNs
+            anchorArrivalNs = nowNs - ptsOffsetNs - playoutDelayNs
             ptsTargetNs = nowNs
         }
         val effectiveIntervalNs = if (hasEstimatedCadence) {
