@@ -8,13 +8,14 @@
 pub mod session;
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 use vela_protocol::StillFormat;
 
@@ -26,6 +27,60 @@ use crate::store::{daemon_socket_path, state_dir};
 /// Bounded LRU capacity for daemon-managed async `vela_delegate` jobs so long-running
 /// daemons never leak memory.
 pub const MAX_DELEGATE_JOBS: usize = 64;
+
+/// Hard upper bound on a single NDJSON IPC line accepted by the local daemon or client (8 MiB),
+/// preventing unbounded memory growth / OOM DoS on malformed streams.
+pub const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reads a single `\n`-delimited UTF-8 line from `reader`, failing closed with
+/// [`io::ErrorKind::InvalidData`] if the line exceeds `max_bytes` before a newline is seen.
+pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(nl) > max_bytes {
+                reader.consume(nl + 1);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("IPC line exceeds {max_bytes} byte limit"),
+                ));
+            }
+            buf.extend_from_slice(&chunk[..nl]);
+            reader.consume(nl + 1);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+        let len = chunk.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            reader.consume(len);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("IPC line exceeds {max_bytes} byte limit"),
+            ));
+        }
+        buf.extend_from_slice(chunk);
+        reader.consume(len);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
@@ -614,19 +669,39 @@ pub async fn run_daemon_server(sock_path: Option<PathBuf>) -> Result<(), String>
                 let sd = Arc::clone(&shutdown);
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
-                    let mut lines = BufReader::new(reader).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-                        let resp = match serde_json::from_str::<DaemonRequest>(&line) {
-                            Ok(req) => dispatch_request(&st, req, &sd).await,
-                            Err(e) => ApiResponse::err("BAD_IPC_REQUEST", e.to_string(), false),
-                        };
-                        if let Ok(mut out) = serde_json::to_string(&resp) {
-                            out.push('\n');
-                            let _ = writer.write_all(out.as_bytes()).await;
-                            let _ = writer.flush().await;
+                    let mut reader = BufReader::new(reader);
+                    loop {
+                        match read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES).await {
+                            Ok(Some(line)) => {
+                                if line.trim().is_empty() {
+                                    continue;
+                                }
+                                let resp = match serde_json::from_str::<DaemonRequest>(&line) {
+                                    Ok(req) => dispatch_request(&st, req, &sd).await,
+                                    Err(e) => {
+                                        ApiResponse::err("BAD_IPC_REQUEST", e.to_string(), false)
+                                    }
+                                };
+                                if let Ok(mut out) = serde_json::to_string(&resp) {
+                                    out.push('\n');
+                                    if writer.write_all(out.as_bytes()).await.is_err()
+                                        || writer.flush().await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                let resp =
+                                    ApiResponse::err("BAD_IPC_REQUEST", e.to_string(), false);
+                                if let Ok(mut out) = serde_json::to_string(&resp) {
+                                    out.push('\n');
+                                    let _ = writer.write_all(out.as_bytes()).await;
+                                    let _ = writer.flush().await;
+                                }
+                                break;
+                            }
                         }
                     }
                 });
@@ -666,17 +741,39 @@ pub async fn run_daemon_server(_sock_path: Option<PathBuf>) -> Result<(), String
                 let sd = Arc::clone(&shutdown);
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
-                    let mut lines = BufReader::new(reader).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if line.trim().is_empty() { continue; }
-                        let resp = match serde_json::from_str::<DaemonRequest>(&line) {
-                            Ok(req) => dispatch_request(&st, req, &sd).await,
-                            Err(e) => ApiResponse::err("BAD_IPC_REQUEST", e.to_string(), false),
-                        };
-                        if let Ok(mut out) = serde_json::to_string(&resp) {
-                            out.push('\n');
-                            let _ = writer.write_all(out.as_bytes()).await;
-                            let _ = writer.flush().await;
+                    let mut reader = BufReader::new(reader);
+                    loop {
+                        match read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES).await {
+                            Ok(Some(line)) => {
+                                if line.trim().is_empty() {
+                                    continue;
+                                }
+                                let resp = match serde_json::from_str::<DaemonRequest>(&line) {
+                                    Ok(req) => dispatch_request(&st, req, &sd).await,
+                                    Err(e) => {
+                                        ApiResponse::err("BAD_IPC_REQUEST", e.to_string(), false)
+                                    }
+                                };
+                                if let Ok(mut out) = serde_json::to_string(&resp) {
+                                    out.push('\n');
+                                    if writer.write_all(out.as_bytes()).await.is_err()
+                                        || writer.flush().await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                let resp =
+                                    ApiResponse::err("BAD_IPC_REQUEST", e.to_string(), false);
+                                if let Ok(mut out) = serde_json::to_string(&resp) {
+                                    out.push('\n');
+                                    let _ = writer.write_all(out.as_bytes()).await;
+                                    let _ = writer.flush().await;
+                                }
+                                break;
+                            }
                         }
                     }
                 });
@@ -687,40 +784,199 @@ pub async fn run_daemon_server(_sock_path: Option<PathBuf>) -> Result<(), String
     Ok(())
 }
 
+enum RpcRoundtripError {
+    /// Pooled connection was already closed/reset by peer before a reply arrived (safe to reconnect).
+    StaleConn(String),
+    /// Request was already delivered or reply was malformed/timed out (MUST NOT auto-retry).
+    Fatal(String),
+}
+
+impl RpcRoundtripError {
+    fn into_message(self) -> String {
+        match self {
+            Self::StaleConn(m) | Self::Fatal(m) => m,
+        }
+    }
+}
+
+fn is_stale_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+#[cfg(unix)]
+struct PooledUnixRpcConn {
+    sock_path: PathBuf,
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: tokio::net::unix::OwnedWriteHalf,
+}
+
+#[cfg(unix)]
+fn unix_rpc_pool() -> &'static Mutex<Option<PooledUnixRpcConn>> {
+    static POOL: OnceLock<Mutex<Option<PooledUnixRpcConn>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(unix)]
+async fn roundtrip_unix_rpc(
+    conn: &mut PooledUnixRpcConn,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<ApiResponse, RpcRoundtripError> {
+    conn.writer
+        .write_all(payload)
+        .await
+        .map_err(|e| RpcRoundtripError::StaleConn(format!("write daemon socket failed: {e}")))?;
+    conn.writer
+        .flush()
+        .await
+        .map_err(|e| RpcRoundtripError::StaleConn(format!("flush daemon socket failed: {e}")))?;
+
+    let read_res = tokio::time::timeout(
+        timeout,
+        read_bounded_line(&mut conn.reader, MAX_RPC_LINE_BYTES),
+    )
+    .await
+    .map_err(|_| RpcRoundtripError::Fatal("timed out waiting for daemon reply".to_string()))?;
+
+    let line = match read_res {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            return Err(RpcRoundtripError::StaleConn(
+                "daemon closed connection without replying".to_string(),
+            ));
+        }
+        Err(e) if is_stale_io_error(&e) => {
+            return Err(RpcRoundtripError::StaleConn(format!(
+                "read daemon reply failed: {e}"
+            )));
+        }
+        Err(e) => {
+            return Err(RpcRoundtripError::Fatal(format!(
+                "read daemon reply failed: {e}"
+            )));
+        }
+    };
+    serde_json::from_str(&line)
+        .map_err(|e| RpcRoundtripError::Fatal(format!("parse daemon reply failed: {e}")))
+}
+
 #[cfg(unix)]
 pub async fn send_rpc_to_socket(
     sock_path: &Path,
     req: &DaemonRequest,
 ) -> Result<ApiResponse, String> {
+    let timeout = Duration::from_secs(if matches!(req, DaemonRequest::Shutdown) {
+        2
+    } else {
+        30
+    });
+    send_rpc_to_socket_with_timeout(sock_path, req, timeout).await
+}
+
+#[cfg(unix)]
+async fn send_rpc_to_socket_with_timeout(
+    sock_path: &Path,
+    req: &DaemonRequest,
+    timeout: Duration,
+) -> Result<ApiResponse, String> {
     use tokio::net::UnixStream;
+
+    let mut payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    payload.push('\n');
+    let closes_daemon = matches!(req, DaemonRequest::Shutdown | DaemonRequest::Disconnect);
+
+    let mut pool = unix_rpc_pool().lock().await;
+    if let Some(mut conn) = pool.take()
+        && conn.sock_path == sock_path
+    {
+        match roundtrip_unix_rpc(&mut conn, payload.as_bytes(), timeout).await {
+            Ok(resp) => {
+                if !closes_daemon {
+                    *pool = Some(conn);
+                }
+                return Ok(resp);
+            }
+            Err(RpcRoundtripError::Fatal(msg)) => {
+                // Request may have already executed or timed out/overflowed; NEVER double-execute!
+                return Err(msg);
+            }
+            Err(RpcRoundtripError::StaleConn(_)) => {
+                // Pooled socket hit EOF/BrokenPipe/Reset -> drop and reconnect once below.
+            }
+        }
+    }
 
     let stream = UnixStream::connect(sock_path)
         .await
         .map_err(|e| format!("connect daemon socket failed: {e}"))?;
-    let (reader, mut writer) = stream.into_split();
-    let mut payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
-    payload.push('\n');
-    writer
-        .write_all(payload.as_bytes())
+    let (reader, writer) = stream.into_split();
+    let mut conn = PooledUnixRpcConn {
+        sock_path: sock_path.to_path_buf(),
+        reader: BufReader::new(reader),
+        writer,
+    };
+    let resp = roundtrip_unix_rpc(&mut conn, payload.as_bytes(), timeout)
         .await
-        .map_err(|e| format!("write daemon socket failed: {e}"))?;
-    writer
+        .map_err(RpcRoundtripError::into_message)?;
+    if !closes_daemon {
+        *pool = Some(conn);
+    }
+    Ok(resp)
+}
+
+#[cfg(not(unix))]
+struct PooledTcpRpcConn {
+    port: u16,
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: tokio::net::tcp::OwnedWriteHalf,
+}
+
+#[cfg(not(unix))]
+fn tcp_rpc_pool() -> &'static Mutex<Option<PooledTcpRpcConn>> {
+    static POOL: OnceLock<Mutex<Option<PooledTcpRpcConn>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(not(unix))]
+async fn roundtrip_tcp_rpc(
+    conn: &mut PooledTcpRpcConn,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<ApiResponse, RpcRoundtripError> {
+    conn.writer
+        .write_all(payload)
+        .await
+        .map_err(|e| RpcRoundtripError::StaleConn(e.to_string()))?;
+    conn.writer
         .flush()
         .await
-        .map_err(|e| format!("flush daemon socket failed: {e}"))?;
+        .map_err(|e| RpcRoundtripError::StaleConn(e.to_string()))?;
+    let read_res = tokio::time::timeout(
+        timeout,
+        read_bounded_line(&mut conn.reader, MAX_RPC_LINE_BYTES),
+    )
+    .await
+    .map_err(|_| RpcRoundtripError::Fatal("timed out waiting for daemon reply".to_string()))?;
 
-    let timeout_secs = if matches!(req, DaemonRequest::Shutdown) {
-        2
-    } else {
-        30
+    let line = match read_res {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            return Err(RpcRoundtripError::StaleConn(
+                "daemon closed connection".to_string(),
+            ));
+        }
+        Err(e) if is_stale_io_error(&e) => {
+            return Err(RpcRoundtripError::StaleConn(e.to_string()));
+        }
+        Err(e) => return Err(RpcRoundtripError::Fatal(e.to_string())),
     };
-    let mut lines = BufReader::new(reader).lines();
-    let line = tokio::time::timeout(Duration::from_secs(timeout_secs), lines.next_line())
-        .await
-        .map_err(|_| "timed out waiting for daemon reply".to_string())?
-        .map_err(|e| format!("read daemon reply failed: {e}"))?
-        .ok_or_else(|| "daemon closed connection without replying".to_string())?;
-    serde_json::from_str(&line).map_err(|e| format!("parse daemon reply failed: {e}"))
+    serde_json::from_str(&line).map_err(|e| RpcRoundtripError::Fatal(e.to_string()))
 }
 
 #[cfg(not(unix))]
@@ -736,24 +992,49 @@ pub async fn send_rpc_to_socket(
         .trim()
         .parse()
         .map_err(|_| "invalid daemon.port".to_string())?;
+    let mut payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    payload.push('\n');
+    let timeout = Duration::from_secs(if matches!(req, DaemonRequest::Shutdown) {
+        2
+    } else {
+        30
+    });
+    let closes_daemon = matches!(req, DaemonRequest::Shutdown | DaemonRequest::Disconnect);
+
+    let mut pool = tcp_rpc_pool().lock().await;
+    if let Some(mut conn) = pool.take()
+        && conn.port == port
+    {
+        match roundtrip_tcp_rpc(&mut conn, payload.as_bytes(), timeout).await {
+            Ok(resp) => {
+                if !closes_daemon {
+                    *pool = Some(conn);
+                }
+                return Ok(resp);
+            }
+            Err(RpcRoundtripError::Fatal(msg)) => {
+                return Err(msg);
+            }
+            Err(RpcRoundtripError::StaleConn(_)) => {}
+        }
+    }
+
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .map_err(|e| format!("connect daemon failed: {e}"))?;
-    let (reader, mut writer) = stream.into_split();
-    let mut payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
-    payload.push('\n');
-    writer
-        .write_all(payload.as_bytes())
+    let (reader, writer) = stream.into_split();
+    let mut conn = PooledTcpRpcConn {
+        port,
+        reader: BufReader::new(reader),
+        writer,
+    };
+    let resp = roundtrip_tcp_rpc(&mut conn, payload.as_bytes(), timeout)
         .await
-        .map_err(|e| e.to_string())?;
-    writer.flush().await.map_err(|e| e.to_string())?;
-    let mut lines = BufReader::new(reader).lines();
-    let line = lines
-        .next_line()
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "daemon closed connection".to_string())?;
-    serde_json::from_str(&line).map_err(|e| e.to_string())
+        .map_err(RpcRoundtripError::into_message)?;
+    if !closes_daemon {
+        *pool = Some(conn);
+    }
+    Ok(resp)
 }
 
 /// Sends an IPC request to the local daemon, optionally auto-spawning `vela daemon` if not yet running.
@@ -802,4 +1083,212 @@ fn spawn_background_daemon() -> Result<(), String> {
     cmd.spawn()
         .map_err(|e| format!("failed to spawn detached vela daemon: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn test_rpc_pool_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_cap_and_handles_crlf_and_eof() {
+        let mut r = BufReader::new(&b"hello\r\nworld\nlast"[..]);
+        assert_eq!(read_bounded_line(&mut r, 64).await.unwrap().as_deref(), Some("hello"));
+        assert_eq!(read_bounded_line(&mut r, 64).await.unwrap().as_deref(), Some("world"));
+        assert_eq!(read_bounded_line(&mut r, 64).await.unwrap().as_deref(), Some("last"));
+        assert_eq!(read_bounded_line(&mut r, 64).await.unwrap(), None);
+
+        let oversized = vec![b'x'; 256];
+        let mut r_big = BufReader::new(&oversized[..]);
+        let err = read_bounded_line(&mut r_big, 128).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_rpc_to_socket_reuses_persistent_connection_and_auto_reconnects_on_eof() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UnixListener;
+
+        let _pool_test_guard = test_rpc_pool_lock().lock().await;
+        *unix_rpc_pool().lock().await = None;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vela-cli-rpc-pool-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let sock_path = dir.join("daemon.sock");
+        let _ = fs::remove_file(&sock_path);
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let drop_after_three = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let reqs_bg = Arc::clone(&drop_after_three);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                let reqs = Arc::clone(&reqs_bg);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut reader = BufReader::new(reader);
+                    while let Ok(Some(line)) =
+                        read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES).await
+                    {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let n = reqs.fetch_add(1, Ordering::SeqCst) + 1;
+                        let resp = ApiResponse::ok(serde_json::json!({ "seq": n }));
+                        let mut out = serde_json::to_string(&resp).unwrap();
+                        out.push('\n');
+                        if writer.write_all(out.as_bytes()).await.is_err()
+                            || writer.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        if n == 3 {
+                            // Force-close after 3rd reply to prove transparent reconnect on 4th.
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        for expected in 1..=3usize {
+            let resp = send_rpc_to_socket(&sock_path, &DaemonRequest::Status)
+                .await
+                .unwrap();
+            assert!(resp.ok);
+            assert_eq!(resp.data.unwrap()["seq"], expected);
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "3 sequential RPCs must reuse 1 persistent Unix socket"
+        );
+
+        // Give server task a brief tick to close the 1st connection after reply #3.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let resp4 = send_rpc_to_socket(&sock_path, &DaemonRequest::Status)
+            .await
+            .unwrap();
+        assert!(resp4.ok);
+        assert_eq!(resp4.data.unwrap()["seq"], 4);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "EOF on pooled socket must transparently reconnect once"
+        );
+
+        server_task.abort();
+        *unix_rpc_pool().lock().await = None;
+        let _ = fs::remove_file(&sock_path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_rpc_to_socket_does_not_retry_fatal_timeout_or_parse_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UnixListener;
+
+        let _pool_test_guard = test_rpc_pool_lock().lock().await;
+        *unix_rpc_pool().lock().await = None;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vela-cli-rpc-no-retry-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let sock_path = dir.join("daemon.sock");
+        let _ = fs::remove_file(&sock_path);
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let delivered_bg = Arc::clone(&delivered);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                let delivered_c = Arc::clone(&delivered_bg);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut reader = BufReader::new(reader);
+                    while let Ok(Some(line)) =
+                        read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES).await
+                    {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let n = delivered_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            // Prime the persistent pool with a normal OK reply.
+                            let resp = ApiResponse::ok(serde_json::json!({ "primed": true }));
+                            let mut out = serde_json::to_string(&resp).unwrap();
+                            out.push('\n');
+                            let _ = writer.write_all(out.as_bytes()).await;
+                            let _ = writer.flush().await;
+                        } else if n == 2 {
+                            // 2nd request on pooled socket hangs past timeout (MUST NOT retry!).
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. Prime pooled connection.
+        let ok = send_rpc_to_socket_with_timeout(
+            &sock_path,
+            &DaemonRequest::Status,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(ok.ok);
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // 2. Timed-out RPC on pooled socket MUST fail fast without reconnecting or re-sending!
+        let err = send_rpc_to_socket_with_timeout(
+            &sock_path,
+            &DaemonRequest::Status,
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected err: {err}");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "timeout on pooled RPC must NOT reconnect"
+        );
+        assert_eq!(
+            delivered.load(Ordering::SeqCst),
+            2,
+            "timeout on pooled RPC must NOT double-execute the request"
+        );
+
+        server_task.abort();
+        *unix_rpc_pool().lock().await = None;
+        let _ = fs::remove_file(&sock_path);
+        let _ = fs::remove_dir(&dir);
+    }
 }

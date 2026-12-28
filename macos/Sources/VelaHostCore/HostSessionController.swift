@@ -197,6 +197,7 @@ public final class HostSessionController: @unchecked Sendable {
     private var clientSupportsCursor: Bool = false
     private var sentProtocolExtCapsAck: Bool = false
     private var sentMediaCapsV2: Bool = false
+    private var peerMediaFlags: UInt32 = 0
     private let workQueue = DispatchQueue(label: "app.vela.host.ctrl", qos: .userInitiated)
     private let inputFastQueue = DispatchQueue(label: "app.vela.host.input.fast", qos: .userInteractive)
     private let textInjectQueue = DispatchQueue(label: "app.vela.host.text.inject", qos: .userInteractive)
@@ -259,6 +260,7 @@ public final class HostSessionController: @unchecked Sendable {
     internal var fileSha256ProviderForTest: (@Sendable (URL) throws -> String)?
     internal var onCaptureStartInvokedForTest: (@Sendable (Int) -> Void)?
     internal var onControlSentForTest: (@Sendable (Data) -> Void)?
+    internal var onBinaryAssetSentForTest: (@Sendable (_ assetKind: UInt8, _ assetId: UInt64, _ flags: UInt16, _ payload: Data) -> Void)?
     internal var onAudioSentForTest: (@Sendable (_ seq: UInt32, _ ptsUs: UInt64, _ sampleRate: UInt32, _ channels: UInt8, _ codec: UInt8, _ data: Data) -> Void)?
     private var captureStartInvocationCount: Int = 0
     private var cachedScreenSharingAvailable: Bool = true
@@ -712,9 +714,7 @@ public final class HostSessionController: @unchecked Sendable {
                         self.sendControl(data)
                     }
                 case let .image(mime, dataBase64, contentHash):
-                    if let data = ProtocolCodec.clipboardImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash) {
-                        self.sendControl(data)
-                    }
+                    self.sendOutboundClipboardImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash)
                 }
             }
         }
@@ -1346,7 +1346,9 @@ public final class HostSessionController: @unchecked Sendable {
             return
 
         case UInt32(VELA_EVENT_BINARY_ASSET):
-            // Reserved for offloaded peer binary assets (0x07); handled off the control hot path.
+            workQueue.async { [weak self] in
+                self?.handleIncomingBinaryAsset(data)
+            }
             return
 
         case UInt32(VELA_EVENT_ABR_UPDATE):
@@ -1465,6 +1467,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.clientSupportsCursor = false
                 self.sentProtocolExtCapsAck = false
                 self.sentMediaCapsV2 = false
+                self.peerMediaFlags = 0
                 self.currentClientDeviceKey = nil
                 self.restoredSavedWorkspaceProfile = false
                 self.activeDisplayTargetId = "virtual"
@@ -2451,10 +2454,10 @@ public final class HostSessionController: @unchecked Sendable {
             let gen = self.sessionGeneration
             Task.detached(priority: .utility) { [weak self] in
                 let thumbs = await CapturePipeline.captureWindowThumbnails(maxWidth: maxW, maxHeight: maxH)
-                guard let self, let payload = ProtocolCodec.windowThumbnailsResponse(thumbs) else { return }
+                guard let self else { return }
                 self.workQueue.async { [weak self] in
                     guard let self, self.sessionGeneration == gen else { return }
-                    self.sendControl(payload)
+                    self.sendWindowThumbnails(thumbs)
                 }
             }
 
@@ -2467,10 +2470,10 @@ public final class HostSessionController: @unchecked Sendable {
                     maxWidth: maxW,
                     maxHeight: maxH
                 )
-                guard let self, let payload = ProtocolCodec.displayThumbnailsResponseJSON(thumbs) else { return }
+                guard let self else { return }
                 self.workQueue.async { [weak self] in
                     guard let self, self.sessionGeneration == gen, self.isClientConnected else { return }
-                    self.sendControl(payload)
+                    self.sendDisplayThumbnails(thumbs)
                 }
             }
 
@@ -2941,7 +2944,8 @@ public final class HostSessionController: @unchecked Sendable {
                 let color = resolvedColorSpaceMetadata()
                 if let mediaCaps = ProtocolCodec.mediaCapabilitiesV2JSON(
                     supportsUnlockedStillOverlay: nil,
-                    colorRange: color.range
+                    colorRange: color.range,
+                    mediaFlags: ProtocolCodec.hostMediaCapabilitiesV2Flags
                 ) {
                     sendControl(mediaCaps)
                 }
@@ -2949,8 +2953,10 @@ public final class HostSessionController: @unchecked Sendable {
             }
             print("[vela-host] Negotiated ProtocolExtensionCapabilities v\(version) desktopV2=\(supportsDesktopStateV2) geometryV2=\(supportsDisplayGeometryV2)")
 
-        case let .mediaCapabilitiesV2(supportsUnlockedStillOverlay, colorRange):
-            print("[vela-host] Peer MediaCapabilitiesV2 unlockedStill=\(String(describing: supportsUnlockedStillOverlay)) colorRange=\(colorRange ?? "none")")
+        case let .mediaCapabilitiesV2(supportsUnlockedStillOverlay, colorRange, mediaFlags):
+            let negotiated = mediaFlags & ProtocolCodec.hostMediaCapabilitiesV2Flags
+            self.peerMediaFlags = negotiated
+            print("[vela-host] Peer MediaCapabilitiesV2 unlockedStill=\(String(describing: supportsUnlockedStillOverlay)) colorRange=\(colorRange ?? "none") mediaFlags=0x\(String(negotiated, radix: 16))")
 
         case let .ping(tsUs):
             let currentKbps = capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps
@@ -4357,10 +4363,154 @@ public final class HostSessionController: @unchecked Sendable {
         iconQueue.async { [weak self] in
             guard let self else { return }
             let icons = self.inputEngine.extractAppIconsBase64(for: batchBundleIds, pidMap: batchPidMap)
-            guard !icons.isEmpty, let payload = ProtocolCodec.appIconsResponse(icons) else { return }
+            guard !icons.isEmpty else { return }
             self.workQueue.async { [weak self] in
                 guard let self, self.sessionGeneration == generation else { return }
-                self.sendControl(payload)
+                self.sendAppIcons(icons)
+            }
+        }
+    }
+
+    private var peerSupportsBinaryAssetOffload: Bool {
+        (peerMediaFlags & ProtocolCodec.mediaCapBinaryAssetOffloadV1) != 0
+    }
+
+    private func sendBinaryAsset(kind: UInt8, assetId: UInt64, flags: UInt16, payload: Data) {
+        onBinaryAssetSentForTest?(kind, assetId, flags, payload)
+        guard let h = currentServerHandle() else { return }
+        payload.withUnsafeBytes { buf in
+            let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            _ = vela_server_send_binary_asset(h, kind, assetId, flags, base, payload.count)
+        }
+    }
+
+    private func sendAppIcons(_ icons: [(bundleId: String, pngBase64: String)]) {
+        guard !icons.isEmpty else { return }
+        if peerSupportsBinaryAssetOffload {
+            for icon in icons {
+                guard let rawPng = Data(base64Encoded: icon.pngBase64),
+                      let encoded = ProtocolCodec.encodeAppIconBinaryAsset(bundleId: icon.bundleId, rawPng: rawPng)
+                else { continue }
+                sendBinaryAsset(
+                    kind: ProtocolCodec.binaryAssetKindAppIcon,
+                    assetId: encoded.assetId,
+                    flags: 0,
+                    payload: encoded.payload
+                )
+            }
+            return
+        }
+        if let payload = ProtocolCodec.appIconsResponse(icons) {
+            sendControl(payload)
+        }
+    }
+
+    private func sendWindowThumbnails(_ thumbs: [VelaWindowThumbnail]) {
+        if peerSupportsBinaryAssetOffload && !thumbs.isEmpty {
+            for thumb in thumbs {
+                guard let rawImg = Data(base64Encoded: thumb.jpegBase64),
+                      let payload = ProtocolCodec.encodeWindowThumbnailBinaryAsset(
+                        width: thumb.width,
+                        height: thumb.height,
+                        rawImage: rawImg
+                      )
+                else { continue }
+                sendBinaryAsset(
+                    kind: ProtocolCodec.binaryAssetKindWindowThumbnail,
+                    assetId: UInt64(thumb.windowId),
+                    flags: 0,
+                    payload: payload
+                )
+            }
+            return
+        }
+        if let payload = ProtocolCodec.windowThumbnailsResponse(thumbs) {
+            sendControl(payload)
+        }
+    }
+
+    private func sendDisplayThumbnails(_ thumbs: [VelaDisplayThumbnailEntry]) {
+        if peerSupportsBinaryAssetOffload && !thumbs.isEmpty {
+            for thumb in thumbs {
+                guard let rawImg = Data(base64Encoded: thumb.jpegBase64),
+                      let encoded = ProtocolCodec.encodeDisplayThumbnailBinaryAsset(
+                        displayId: thumb.displayId,
+                        width: thumb.width,
+                        height: thumb.height,
+                        rawImage: rawImg
+                      )
+                else { continue }
+                sendBinaryAsset(
+                    kind: ProtocolCodec.binaryAssetKindWindowThumbnail,
+                    assetId: encoded.assetId,
+                    flags: ProtocolCodec.binaryAssetFlagDisplayThumbnail,
+                    payload: encoded.payload
+                )
+            }
+            return
+        }
+        if let payload = ProtocolCodec.displayThumbnailsResponseJSON(thumbs) {
+            sendControl(payload)
+        }
+    }
+
+    private func sendOutboundClipboardImage(mime: String, dataBase64: String, contentHash: String) {
+        if peerSupportsBinaryAssetOffload,
+           let rawImg = Data(base64Encoded: dataBase64),
+           let encoded = ProtocolCodec.encodeClipboardImageBinaryAsset(
+            mime: mime,
+            contentHash: contentHash,
+            rawImage: rawImg
+           ) {
+            sendBinaryAsset(
+                kind: ProtocolCodec.binaryAssetKindClipboardImage,
+                assetId: encoded.assetId,
+                flags: 0,
+                payload: encoded.payload
+            )
+            return
+        }
+        if let data = ProtocolCodec.clipboardImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash) {
+            sendControl(data)
+        }
+    }
+
+    private func handleIncomingBinaryAsset(_ framed: Data) {
+        // Wire format from `vela-ffi`: 15-byte `AssetFrameHeader` body + payload bytes.
+        guard framed.count > 15 else { return }
+        let kind = framed[0]
+        guard kind == ProtocolCodec.binaryAssetKindClipboardImage else { return }
+        let payload = framed.subdata(in: 15..<framed.count)
+        guard let decoded = ProtocolCodec.decodeClipboardImageBinaryAsset(payload) else { return }
+        clipboardSync?.handleIncomingImage(
+            mime: decoded.mime,
+            dataBase64: decoded.rawImage.base64EncodedString(),
+            contentHash: decoded.contentHash
+        )
+    }
+
+    internal func testDispatchBulkAssetsSync(
+        icons: [(bundleId: String, pngBase64: String)],
+        windowThumbnails: [VelaWindowThumbnail],
+        displayThumbnails: [VelaDisplayThumbnailEntry],
+        clipboardImage: (mime: String, dataBase64: String, contentHash: String)?
+    ) {
+        workQueue.sync {
+            if !icons.isEmpty {
+                self.sendAppIcons(icons)
+            }
+            if !windowThumbnails.isEmpty {
+                self.sendWindowThumbnails(windowThumbnails)
+            }
+            if !displayThumbnails.isEmpty {
+                self.sendDisplayThumbnails(displayThumbnails)
+            }
+            if let clip = clipboardImage {
+                self.sendOutboundClipboardImage(
+                    mime: clip.mime,
+                    dataBase64: clip.dataBase64,
+                    contentHash: clip.contentHash
+                )
             }
         }
     }

@@ -656,7 +656,8 @@ public enum IncomingControl: Sendable {
     )
     case mediaCapabilitiesV2(
         supportsUnlockedStillOverlay: Bool?,
-        colorRange: String?
+        colorRange: String?,
+        mediaFlags: UInt32
     )
     case ping(tsUs: UInt64)
     case disconnect
@@ -664,6 +665,15 @@ public enum IncomingControl: Sendable {
 
 public enum ProtocolCodec {
     public static let protocolExtensionVersionV2: UInt16 = 2
+    public static let mediaCapAudioDatagramV1: UInt32 = 1 << 0
+    public static let mediaCapInputBundleV1: UInt32 = 1 << 1
+    public static let mediaCapBinaryAssetOffloadV1: UInt32 = 1 << 2
+    public static let hostMediaCapabilitiesV2Flags: UInt32 =
+        mediaCapAudioDatagramV1 | mediaCapInputBundleV1 | mediaCapBinaryAssetOffloadV1
+    public static let binaryAssetKindAppIcon: UInt8 = 1
+    public static let binaryAssetKindWindowThumbnail: UInt8 = 2
+    public static let binaryAssetKindClipboardImage: UInt8 = 3
+    public static let binaryAssetFlagDisplayThumbnail: UInt16 = 0x0001
     public static func decodeControl(_ data: Data) -> IncomingControl? {
         guard let raw = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return nil }
         if let str = raw as? String {
@@ -1032,7 +1042,8 @@ public enum ProtocolCodec {
             guard let o = val as? [String: Any] else { return nil }
             return .mediaCapabilitiesV2(
                 supportsUnlockedStillOverlay: o["supports_unlocked_still_overlay"] as? Bool,
-                colorRange: o["color_range"] as? String
+                colorRange: o["color_range"] as? String,
+                mediaFlags: clampedUInt32(o["media_flags"], default: 0)
             )
 
         case "Ping":
@@ -1758,7 +1769,8 @@ public enum ProtocolCodec {
 
     public static func mediaCapabilitiesV2JSON(
         supportsUnlockedStillOverlay: Bool? = nil,
-        colorRange: String? = nil
+        colorRange: String? = nil,
+        mediaFlags: UInt32 = 0
     ) -> Data? {
         var body: [String: Any] = [:]
         if let supportsUnlockedStillOverlay {
@@ -1767,7 +1779,109 @@ public enum ProtocolCodec {
         if let colorRange, !colorRange.isEmpty {
             body["color_range"] = colorRange
         }
+        if mediaFlags != 0 {
+            body["media_flags"] = mediaFlags
+        }
         return encodeJSON(["MediaCapabilitiesV2": body])
+    }
+
+    public static func fnv1a64String(_ value: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        let prime: UInt64 = 0x0000_0100_0000_01b3
+        for b in value.utf8 {
+            hash ^= UInt64(b)
+            hash &*= prime
+        }
+        return hash
+    }
+
+    private static func appendUInt16BE(_ value: UInt16, to data: inout Data) {
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    private static func readUInt16BE(_ data: Data, at offset: Int) -> UInt16? {
+        guard offset >= 0, offset + 2 <= data.count else { return nil }
+        return (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+    }
+
+    /// Encodes an offloaded `AssetKind::AppIcon` payload: `[bundle_len: u16 BE][bundle UTF-8][raw PNG]`.
+    public static func encodeAppIconBinaryAsset(bundleId: String, rawPng: Data) -> (assetId: UInt64, payload: Data)? {
+        let idBytes = Data(bundleId.utf8)
+        guard idBytes.count <= Int(UInt16.max), !rawPng.isEmpty else { return nil }
+        var out = Data(capacity: 2 + idBytes.count + rawPng.count)
+        appendUInt16BE(UInt16(idBytes.count), to: &out)
+        out.append(idBytes)
+        out.append(rawPng)
+        return (fnv1a64String(bundleId), out)
+    }
+
+    /// Encodes an offloaded `AssetKind::WindowThumbnail` payload: `[width: u16 BE][height: u16 BE][raw bytes]`.
+    public static func encodeWindowThumbnailBinaryAsset(width: UInt16, height: UInt16, rawImage: Data) -> Data? {
+        guard !rawImage.isEmpty else { return nil }
+        var out = Data(capacity: 4 + rawImage.count)
+        appendUInt16BE(width, to: &out)
+        appendUInt16BE(height, to: &out)
+        out.append(rawImage)
+        return out
+    }
+
+    /// Encodes an offloaded display thumbnail (`AssetKind::WindowThumbnail`, `flags = 0x0001`):
+    /// `[display_id_len: u16 BE][display_id UTF-8][width: u16 BE][height: u16 BE][raw bytes]`.
+    public static func encodeDisplayThumbnailBinaryAsset(
+        displayId: String,
+        width: UInt16,
+        height: UInt16,
+        rawImage: Data
+    ) -> (assetId: UInt64, payload: Data)? {
+        let idBytes = Data(displayId.utf8)
+        guard idBytes.count <= Int(UInt16.max), !rawImage.isEmpty else { return nil }
+        var out = Data(capacity: 6 + idBytes.count + rawImage.count)
+        appendUInt16BE(UInt16(idBytes.count), to: &out)
+        out.append(idBytes)
+        appendUInt16BE(width, to: &out)
+        appendUInt16BE(height, to: &out)
+        out.append(rawImage)
+        return (fnv1a64String(displayId), out)
+    }
+
+    /// Encodes an offloaded `AssetKind::ClipboardImage` payload:
+    /// `[mime_len: u16 BE][mime UTF-8][hash_len: u16 BE][content_hash UTF-8][raw bytes]`.
+    public static func encodeClipboardImageBinaryAsset(
+        mime: String,
+        contentHash: String,
+        rawImage: Data
+    ) -> (assetId: UInt64, payload: Data)? {
+        let mimeBytes = Data(mime.utf8)
+        let hashBytes = Data(contentHash.utf8)
+        guard mimeBytes.count <= Int(UInt16.max), hashBytes.count <= Int(UInt16.max), !rawImage.isEmpty else {
+            return nil
+        }
+        var out = Data(capacity: 4 + mimeBytes.count + hashBytes.count + rawImage.count)
+        appendUInt16BE(UInt16(mimeBytes.count), to: &out)
+        out.append(mimeBytes)
+        appendUInt16BE(UInt16(hashBytes.count), to: &out)
+        out.append(hashBytes)
+        out.append(rawImage)
+        return (fnv1a64String(contentHash), out)
+    }
+
+    /// Decodes an offloaded `AssetKind::ClipboardImage` payload back into `(mime, contentHash, rawImage)`.
+    public static func decodeClipboardImageBinaryAsset(_ payload: Data) -> (mime: String, contentHash: String, rawImage: Data)? {
+        guard let mimeLen = readUInt16BE(payload, at: 0) else { return nil }
+        let mimeEnd = 2 + Int(mimeLen)
+        guard mimeEnd + 2 <= payload.count else { return nil }
+        guard let mime = String(data: payload.subdata(in: 2..<mimeEnd), encoding: .utf8) else { return nil }
+        guard let hashLen = readUInt16BE(payload, at: mimeEnd) else { return nil }
+        let hashStart = mimeEnd + 2
+        let hashEnd = hashStart + Int(hashLen)
+        guard hashEnd < payload.count else { return nil }
+        guard let contentHash = String(data: payload.subdata(in: hashStart..<hashEnd), encoding: .utf8) else {
+            return nil
+        }
+        let rawImage = payload.subdata(in: hashEnd..<payload.count)
+        guard !rawImage.isEmpty else { return nil }
+        return (mime, contentHash, rawImage)
     }
 
     public static func pong(tsUs: UInt64, rttUs: UInt32, fps: UInt8, bitrateKbps: UInt32) -> Data? {

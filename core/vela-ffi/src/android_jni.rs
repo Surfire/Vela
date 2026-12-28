@@ -20,13 +20,15 @@ use std::time::Duration;
 use bytes::Bytes;
 use jni::JNIEnv;
 use jni::objects::{
-    GlobalRef, JByteArray, JClass, JMethodID, JObject, JObjectArray, JShortArray, JString, JValue,
+    GlobalRef, JByteArray, JClass, JLongArray, JMethodID, JObject, JObjectArray, JShortArray,
+    JString, JValue,
 };
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong, jlongArray, jstring, jvalue};
 use tokio::sync::{Notify, mpsc};
 use vela_protocol::{
-    AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputOp, FastInputPacket,
+    AssetFrameHeader, AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader,
+    FastInputOp, FastInputPacket,
 };
 use vela_transport::{
     DEFAULT_USB_BRIDGE_PORT, MAX_AUDIO_FRAME_BYTES, MAX_INCOMING_FILE_BYTES, ReceivedMedia,
@@ -137,6 +139,8 @@ struct NativeCallbackIds {
     on_cursor_update: Option<JMethodID>,
     /// Optional additive v0.5 callback (`onNdkFirstFrame(II)V`), skipped cleanly if absent.
     on_ndk_first_frame: Option<JMethodID>,
+    /// Optional additive Wave 1B callback (`onBinaryAsset(IJI[B)V`), skipped cleanly if absent.
+    on_binary_asset: Option<JMethodID>,
 }
 
 impl NativeCallbackIds {
@@ -154,6 +158,7 @@ impl NativeCallbackIds {
                 on_file_received: None,
                 on_cursor_update: None,
                 on_ndk_first_frame: None,
+                on_binary_asset: None,
             };
         };
         Self {
@@ -182,6 +187,7 @@ impl NativeCallbackIds {
             ),
             on_cursor_update: resolve_method_id(env, &cls, "onCursorUpdate", "(ZZIIIIFFJI[B)V"),
             on_ndk_first_frame: resolve_method_id(env, &cls, "onNdkFirstFrame", "(II)V"),
+            on_binary_asset: resolve_method_id(env, &cls, "onBinaryAsset", "(IJI[B)V"),
         }
     }
 }
@@ -628,6 +634,18 @@ fn connect_impl(
         }
     });
 
+    // Spawn low-priority offloaded BinaryAsset (`0x07`) receive loop (AppIcon / WindowThumbnail /
+    // DisplayThumbnail / ClipboardImage) keeping heavy bulk bytes off Stream 0 control channel.
+    let asset_sess = session.clone();
+    let asset_vm = vm.clone();
+    let asset_cb = cb_ref.clone();
+    let asset_barrier = barrier.clone();
+    rt.spawn(async move {
+        while let Ok((hdr, payload)) = asset_sess.recv_binary_asset().await {
+            emit_binary_asset(&asset_vm, &asset_cb, cb_ids, &asset_barrier, hdr, &payload);
+        }
+    });
+
     // Spawn incoming file receive loop (activates once nativeSetDownloadDir is called)
     let file_sess = session.clone();
     let file_vm = vm.clone();
@@ -858,24 +876,86 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
     })
 }
 
+fn rebind_network_sync(handle: jlong, same_interface: bool) -> jboolean {
+    let Some(h) = lookup_client_handle(handle) else {
+        return JNI_FALSE;
+    };
+    let Some(rt_handle) = h.rt.handle() else {
+        return JNI_FALSE;
+    };
+    // Guard against panicking if mistakenly called from inside a Tokio worker thread.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return JNI_FALSE;
+    }
+    let sess = h.session.clone();
+    let res = rt_handle.block_on(async move {
+        tokio::time::timeout(
+            Duration::from_millis(1_500),
+            sess.rebind_network_ex(same_interface),
+        )
+        .await
+    });
+    match res {
+        Ok(Ok(())) => JNI_TRUE,
+        Ok(Err(_)) | Err(_) => JNI_FALSE,
+    }
+}
+
 /// Triggers QUIC socket rebind / `iroh` network-change probing on Android Wi-Fi <-> 5G roaming.
+/// Blocks on the caller's IO thread (up to 1500ms) and returns `JNI_TRUE` strictly on `Ok(())`
+/// end-state confirmation (Anti-Regression Law #1: never fire-and-forget `JNI_TRUE`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeRebindNetwork(
     _env: JNIEnv,
     _cls: JClass,
     handle: jlong,
 ) -> jboolean {
+    jni_guard(JNI_FALSE, || rebind_network_sync(handle, false))
+}
+
+/// Extended roaming rebind passing `same_interface` (`true` preserves GCC/NACK/pacer state on
+/// minor CGNAT port churn without forcing an IDR reset; `false` resets cleanly on interface switch).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeRebindNetworkEx(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    same_interface: jboolean,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        rebind_network_sync(handle, same_interface != JNI_FALSE)
+    })
+}
+
+/// Returns the live QUIC transport smoothed RTT in milliseconds (`VelaSession::live_rtt_ms()`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGetTransportRttMs(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jint {
+    jni_guard(0, || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return 0;
+        };
+        h.session.live_rtt_ms().min(i32::MAX as u32) as jint
+    })
+}
+
+/// Applies negotiated `MediaCapabilitiesV2.media_flags` bitmask onto the active `VelaSession`
+/// so transport unlocks `0x19/0x1A` Audio RED and `0x1B/0x1C` InputBundle datagrams.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSetPeerMediaFlags(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    flags: jint,
+) -> jboolean {
     jni_guard(JNI_FALSE, || {
         let Some(h) = lookup_client_handle(handle) else {
             return JNI_FALSE;
         };
-        let Some(rt_handle) = h.rt.handle() else {
-            return JNI_FALSE;
-        };
-        let sess = h.session.clone();
-        rt_handle.spawn(async move {
-            let _ = sess.rebind_network().await;
-        });
+        h.session.set_peer_media_flags(flags as u32);
         JNI_TRUE
     })
 }
@@ -934,6 +1014,47 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGe
             return std::ptr::null_mut();
         }
         arr.into_raw()
+    })
+}
+
+/// Zero-allocation variant of `nativeGetNdkTelemetry`: writes the 7-element atomic snapshot directly
+/// into caller-owned `out` (`LongArray(7)`) without allocating a new JNI array on every 250ms tick.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativePollNdkTelemetryInto(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    out: JLongArray,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        if out.is_null() {
+            return JNI_FALSE;
+        }
+        let Ok(len) = env.get_array_length(&out) else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        if len < 7 {
+            return JNI_FALSE;
+        }
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
+        };
+        let snap = h.ndk_telemetry.snapshot();
+        let vals: [jlong; 7] = [
+            snap.decoded_frames as jlong,
+            snap.latest_gop_id as jlong,
+            snap.latest_frame_id as jlong,
+            jlong::from(snap.first_frame_rendered),
+            snap.active_width as jlong,
+            snap.active_height as jlong,
+            jlong::from(snap.fallback_triggered),
+        ];
+        if env.set_long_array_region(&out, 0, &vals).is_err() {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        }
+        JNI_TRUE
     })
 }
 
@@ -1227,7 +1348,9 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
             f3,
             f4,
         };
-        if crate::enqueue_fast_input(&h.fast_input_tx, pkt) {
+        if h.fast_input_tx
+            .send_or_enqueue(pkt, |p| h.session.try_send_fast_input_datagram(p))
+        {
             JNI_TRUE
         } else {
             JNI_FALSE
@@ -1641,6 +1764,39 @@ fn emit_cursor_update(
                 JValue::Object(&png_obj),
             ],
         );
+    });
+}
+
+fn emit_binary_asset(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    ids: NativeCallbackIds,
+    barrier: &CallbackBarrier,
+    hdr: AssetFrameHeader,
+    payload: &[u8],
+) {
+    let Some(mid) = ids.on_binary_asset else {
+        return;
+    };
+    emit_gated_jni(vm, barrier, |env| {
+        match env.byte_array_from_slice(payload) {
+            Ok(arr) => {
+                call_void_cached(
+                    env,
+                    cb,
+                    Some(mid),
+                    "onBinaryAsset",
+                    "(IJI[B)V",
+                    &[
+                        JValue::Int(hdr.asset_kind as i32),
+                        JValue::Long(hdr.asset_id as i64),
+                        JValue::Int(hdr.flags as i32),
+                        JValue::Object(&arr),
+                    ],
+                );
+            }
+            Err(_) => clear_jni_exception(env),
+        }
     });
 }
 

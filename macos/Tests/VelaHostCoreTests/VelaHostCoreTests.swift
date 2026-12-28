@@ -7211,7 +7211,9 @@ final class VelaHostCoreTests: XCTestCase {
             return false
         })
         XCTAssertTrue(negotiatedMsgs.contains {
-            if case let .mediaCapabilitiesV2(_, range) = $0 { return range == "full" }
+            if case let .mediaCapabilitiesV2(_, range, mediaFlags) = $0 {
+                return range == "full" && mediaFlags == ProtocolCodec.hostMediaCapabilitiesV2Flags
+            }
             return false
         })
     }
@@ -8973,5 +8975,119 @@ final class VelaHostCoreTests: XCTestCase {
         engine.invalidateCachedPid(9999)
         _ = engine.hitTestWindowOwner(at: CGPoint(x: 410, y: 410))
         XCTAssertEqual(box.lock.withLock { box.bundleLookupCalls }, 3)
+    }
+
+    func testWave1BMediaCapsBinaryAssetOffloadAndCursorMetaFlagSettle() {
+        final class CaptureBox: @unchecked Sendable {
+            let lock = NSLock()
+            var controls: [Data] = []
+            var assets: [(kind: UInt8, assetId: UInt64, flags: UInt16, payload: Data)] = []
+        }
+
+        let box = CaptureBox()
+        let ctrl = HostSessionController()
+        ctrl.onControlSentForTest = { data in
+            box.lock.withLock { box.controls.append(data) }
+        }
+        ctrl.onBinaryAssetSentForTest = { kind, assetId, flags, payload in
+            box.lock.withLock { box.assets.append((kind, assetId, flags, payload)) }
+        }
+
+        let samplePng = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4])
+        let sampleJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 5, 6, 7, 8])
+        let sampleIcons = [(bundleId: "com.apple.Terminal", pngBase64: samplePng.base64EncodedString())]
+        let sampleWinThumbs = [
+            VelaWindowThumbnail(windowId: 42, width: 320, height: 180, jpegBase64: sampleJpeg.base64EncodedString())
+        ]
+        let sampleDispThumbs = [
+            VelaDisplayThumbnailEntry(displayId: "display:1", width: 480, height: 270, jpegBase64: sampleJpeg.base64EncodedString())
+        ]
+        let sampleClip = (mime: "image/png", dataBase64: samplePng.base64EncodedString(), contentHash: "deadbeef")
+
+        // 1. Legacy peer (before MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1): all 4 bulk types stay on Stream 0.
+        ctrl.testDispatchBulkAssetsSync(
+            icons: sampleIcons,
+            windowThumbnails: sampleWinThumbs,
+            displayThumbnails: sampleDispThumbs,
+            clipboardImage: sampleClip
+        )
+        let (legacyControls, legacyAssets) = box.lock.withLock { (box.controls.count, box.assets.count) }
+        XCTAssertEqual(legacyControls, 4, "legacy peer must receive all 4 bulk payloads on Stream 0")
+        XCTAssertEqual(legacyAssets, 0, "legacy peer must receive 0 BinaryAsset frames")
+
+        // 2. Peer negotiates ProtocolExtensionCapabilities v2 + MediaCapabilitiesV2 with offload bit.
+        box.lock.withLock {
+            box.controls.removeAll()
+            box.assets.removeAll()
+        }
+        ctrl.testProcessControlSync(.protocolExtensionCapabilities(
+            version: ProtocolCodec.protocolExtensionVersionV2,
+            supportsDesktopStateV2: false,
+            supportsDisplayGeometryV2: true
+        ))
+        let advMsgs = box.lock.withLock { box.controls }.compactMap { ProtocolCodec.decodeControl($0) }
+        XCTAssertTrue(advMsgs.contains {
+            if case let .mediaCapabilitiesV2(_, range, mediaFlags) = $0 {
+                return range == "full" && mediaFlags == ProtocolCodec.hostMediaCapabilitiesV2Flags
+            }
+            return false
+        })
+
+        ctrl.testProcessControlSync(.mediaCapabilitiesV2(
+            supportsUnlockedStillOverlay: false,
+            colorRange: "full",
+            mediaFlags: ProtocolCodec.hostMediaCapabilitiesV2Flags
+        ))
+        box.lock.withLock {
+            box.controls.removeAll()
+            box.assets.removeAll()
+        }
+
+        // 3. Negotiated peer: all 4 bulk types offload to BinaryAsset (0x07) with raw binary bytes.
+        ctrl.testDispatchBulkAssetsSync(
+            icons: sampleIcons,
+            windowThumbnails: sampleWinThumbs,
+            displayThumbnails: sampleDispThumbs,
+            clipboardImage: sampleClip
+        )
+        let (offloadControls, offloadAssets) = box.lock.withLock { (box.controls, box.assets) }
+        XCTAssertEqual(offloadControls.count, 0, "offloaded bulk payloads must not block Stream 0")
+        XCTAssertEqual(offloadAssets.count, 4)
+
+        XCTAssertEqual(offloadAssets[0].kind, ProtocolCodec.binaryAssetKindAppIcon)
+        XCTAssertEqual(offloadAssets[0].flags, 0)
+        XCTAssertTrue(offloadAssets[0].payload.suffix(samplePng.count) == samplePng)
+
+        XCTAssertEqual(offloadAssets[1].kind, ProtocolCodec.binaryAssetKindWindowThumbnail)
+        XCTAssertEqual(offloadAssets[1].assetId, 42)
+        XCTAssertEqual(offloadAssets[1].flags, 0)
+        XCTAssertTrue(offloadAssets[1].payload.suffix(sampleJpeg.count) == sampleJpeg)
+
+        XCTAssertEqual(offloadAssets[2].kind, ProtocolCodec.binaryAssetKindWindowThumbnail)
+        XCTAssertEqual(offloadAssets[2].flags, ProtocolCodec.binaryAssetFlagDisplayThumbnail)
+        XCTAssertTrue(offloadAssets[2].payload.suffix(sampleJpeg.count) == sampleJpeg)
+
+        XCTAssertEqual(offloadAssets[3].kind, ProtocolCodec.binaryAssetKindClipboardImage)
+        let decodedClip = ProtocolCodec.decodeClipboardImageBinaryAsset(offloadAssets[3].payload)
+        XCTAssertEqual(decodedClip?.mime, "image/png")
+        XCTAssertEqual(decodedClip?.contentHash, "deadbeef")
+        XCTAssertEqual(decodedClip?.rawImage, samplePng)
+
+        // 4. Cursor settle anchor carries META_FLAG_SETTLE (0x04) strictly on empty-PNG settle frames.
+        let settle = VelaCursorUpdate(
+            visible: true, hotX: 1, hotY: 2, width: 16, height: 16,
+            xNorm: 0.5, yNorm: 0.5, shapeHash: 99, pngBytes: Data(),
+            inBounds: true, inputEchoSeq: 7, isSettle: true
+        )
+        XCTAssertEqual(
+            settle.wireMetaFlags(),
+            VelaCursorUpdate.metaFlagSettle | VelaCursorUpdate.metaFlagInBounds | VelaCursorUpdate.metaFlagHasInputEcho
+        )
+        let motion = VelaCursorUpdate(
+            visible: true, hotX: 1, hotY: 2, width: 16, height: 16,
+            xNorm: 0.5, yNorm: 0.5, shapeHash: 99, pngBytes: Data(),
+            inBounds: true, inputEchoSeq: 7, isSettle: false
+        )
+        XCTAssertEqual(motion.wireMetaFlags() & VelaCursorUpdate.metaFlagSettle, 0)
     }
 }

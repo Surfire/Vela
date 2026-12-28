@@ -343,6 +343,8 @@ pub(crate) fn build_p2p_transport_config_with_rtc_floor(
             rtc_cwnd_floor,
         )))
         .initial_rtt(crate::QUIC_INITIAL_RTT)
+        .packet_threshold(10)
+        .time_threshold(1.625)
         .send_window(crate::QUIC_SEND_WINDOW_BYTES)
         .receive_window(VarInt::from_u32(crate::QUIC_RECEIVE_WINDOW_BYTES))
         .stream_receive_window(VarInt::from_u32(crate::QUIC_STREAM_RECEIVE_WINDOW_BYTES))

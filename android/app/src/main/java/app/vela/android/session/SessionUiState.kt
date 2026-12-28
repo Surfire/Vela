@@ -77,6 +77,7 @@ data class SessionTelemetrySnapshot(
     val hostFps: Int = 0,
     val clientFps: Int = 0,
     val bitrateKbps: Int = 0,
+    val lossPct: Float = 0f,
     val stillActive: Boolean = false,
     val thermalThrottled: Boolean = false,
     val sampleCount: Int = 0
@@ -90,6 +91,41 @@ data class SessionTelemetrySnapshot(
             bitrateKbps > 0 -> "$bitrateKbps kbps"
             else -> "--"
         }
+}
+
+/**
+ * High-frequency telemetry state split out of [SessionUiState] so 4-6Hz FPS, 250ms live QUIC RTT,
+ * bitrate, packet-loss, and remote-input timestamps never trigger full-overlay Compose
+ * recomposition while the opt-in Telemetry HUD and More sheet are hidden.
+ */
+data class SessionTelemetryState(
+    val liveFps: Int = 0,
+    val hostFps: Int = 0,
+    val liveStillActive: Boolean = false,
+    val hasReceivedFpsSample: Boolean = false,
+    val rttMs: Float = 0f,
+    val p95RttMs: Float = 0f,
+    val bitrateKbps: Int = 0,
+    val lossPct: Float = 0f,
+    val thermalThrottled: Boolean = false,
+    val sampleCount: Int = 0,
+    val lastPongAtMs: Long = 0L,
+    val lastRemoteInputAtMs: Long = 0L
+) {
+    val effectiveFps: Int
+        get() = if (liveFps > 0) liveFps else hostFps
+
+    fun toSnapshot(): SessionTelemetrySnapshot = SessionTelemetrySnapshot(
+        rttMs = rttMs,
+        p95RttMs = p95RttMs,
+        hostFps = hostFps,
+        clientFps = liveFps,
+        bitrateKbps = bitrateKbps,
+        lossPct = lossPct,
+        stillActive = liveStillActive,
+        thermalThrottled = thermalThrottled,
+        sampleCount = sampleCount
+    )
 }
 
 /**
@@ -383,7 +419,21 @@ data class SessionUiState(
     val gamepadRumbleEnabled: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_ENABLED,
     val gamepadRumbleIntensity: Float = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_INTENSITY,
     val gamepadPhoneRumbleFallback: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK
-)
+) {
+    /**
+     * Merges a live [SessionTelemetryState] leaf snapshot onto this structural [SessionUiState]
+     * for leaf composables (Telemetry HUD / More sheet) and imperative callers (`store.current`).
+     */
+    fun withTelemetry(t: SessionTelemetryState): SessionUiState = copy(
+        liveFps = t.liveFps,
+        liveStillActive = t.liveStillActive,
+        hasReceivedFpsSample = t.hasReceivedFpsSample,
+        thermalThrottled = t.thermalThrottled,
+        lastPongAtMs = t.lastPongAtMs,
+        lastRemoteInputAtMs = t.lastRemoteInputAtMs,
+        telemetry = t.toSnapshot()
+    )
+}
 
 /**
  * Parsed payload of `ControlMessage::LiveSessionEvent` (discriminant 55).

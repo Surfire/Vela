@@ -28,11 +28,15 @@ use socket2::{Domain, Protocol, Socket, Type};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use vela_protocol::{
-    AssetFrameHeader, AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage,
-    CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp,
-    FastInputPacket, FileStreamHeader, GAMEPAD_FLAG_GEN_MASK, GAMEPAD_FLAG_RELIABLE_EDGE,
-    GAMEPAD_FLAG_SLOT_MASK, GAMEPAD_MAX_SLOTS, MAX_CONTROL_MSG_BYTES,
-    POINTER_DELTA_FLAG_CUMULATIVE, PointerDeltaCumTracker, QUIC_RFC9000_MIN_UDP_PAYLOAD,
+    AUDIO_DATAGRAM_MAX_RED_FRAMES, AssetFrameHeader, AudioCodec, AudioDatagram, AudioFrameHeader,
+    AudioRedFrame, BIDI_STREAM_FILE_TRANSFER, ControlMessage, CursorPositionDatagram,
+    CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp, FastInputPacket,
+    FileStreamHeader, GAMEPAD_FLAG_GEN_MASK, GAMEPAD_FLAG_RELIABLE_EDGE, GAMEPAD_FLAG_SLOT_MASK,
+    GAMEPAD_MAX_SLOTS, GamepadState, INPUT_BUNDLE_MAX_EDGES, InputAckDatagram, InputAckRumble,
+    InputBundleDatagram, InputBundleEdge, InputBundleGamepadState, InputBundlePointerState,
+    InputEdgePayload, InputEvent, MAX_CONTROL_MSG_BYTES, MEDIA_CAP_AUDIO_DATAGRAM_V1,
+    MEDIA_CAP_INPUT_BUNDLE_V1, MouseButton, POINTER_DELTA_FLAG_CUMULATIVE,
+    POINTER_DELTA_FLAG_RAW_RELATIVE, PointerDeltaCumTracker, QUIC_RFC9000_MIN_UDP_PAYLOAD,
     RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES, RTC_PROTOCOL_VERSION,
     RtcCapabilitiesHeader, StillFrameHeader, UniStreamKind, VideoFeedbackDatagram,
     VideoFrameHeader, decode_control, decode_gamepad_gen, encode_control, encode_gamepad_gen,
@@ -1079,6 +1083,72 @@ pub(crate) fn compute_rtc_cwnd_floor_bytes(pacing_rate_bps: u64, srtt: Duration)
     )
 }
 
+/// Sliding 1-second minimum-SRTT tracker used to gate `rtc_cwnd_floor` to `0` immediately
+/// whenever path SRTT jumps `> 2x` within 1s (bufferbloat / sudden congestion onset), while
+/// preserving `DIRECT_QUIC_MIN_WINDOW_BYTES` (`16 KiB`) inside [`DelayBoundState`].
+#[derive(Debug, Default)]
+pub(crate) struct RtcCwndFloorSrttTracker {
+    samples: VecDeque<(Instant, Duration)>,
+    last_recorded_at: Option<Instant>,
+}
+
+impl RtcCwndFloorSrttTracker {
+    pub(crate) fn observe(&mut self, now: Instant, srtt: Duration) -> bool {
+        const WINDOW: Duration = Duration::from_secs(1);
+        const MIN_SAMPLE_STEP: Duration = Duration::from_millis(20);
+        while let Some(&(ts, _)) = self.samples.front() {
+            if now.saturating_duration_since(ts) > WINDOW {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        let min_1s = self.samples.iter().map(|&(_, r)| r).min();
+        let jumped_2x = min_1s.is_some_and(|m| {
+            let base = m.max(Duration::from_millis(2));
+            srtt > base.saturating_mul(2)
+        });
+        if !srtt.is_zero()
+            && self
+                .last_recorded_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= MIN_SAMPLE_STEP)
+        {
+            if self.samples.len() >= 64 {
+                self.samples.pop_front();
+            }
+            self.samples.push_back((now, srtt));
+            self.last_recorded_at = Some(now);
+        }
+        jumped_2x
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.samples.clear();
+        self.last_recorded_at = None;
+    }
+}
+
+/// Congestion-gated cooperative `rtc_cwnd_floor`: immediately drops to `0` (retaining
+/// `DIRECT_QUIC_MIN_WINDOW_BYTES = 16 KiB` in `DelayBoundState`) whenever GCC is `Overusing`,
+/// `observed_loss_rate > 3%`, or `srtt` jumped `> 2x` within `1s`.
+pub(crate) fn compute_gated_rtc_cwnd_floor_bytes(
+    active_rtc: bool,
+    pacing_rate_bps: u64,
+    srtt: Duration,
+    bandwidth_usage: rtc::BandwidthUsage,
+    observed_loss_rate: f64,
+    srtt_jumped_2x: bool,
+) -> u64 {
+    if !active_rtc
+        || bandwidth_usage == rtc::BandwidthUsage::Overusing
+        || observed_loss_rate > 0.03
+        || srtt_jumped_2x
+    {
+        return 0;
+    }
+    compute_rtc_cwnd_floor_bytes(pacing_rate_bps, srtt)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DelayBoundState {
     current_mtu: u64,
@@ -1476,10 +1546,18 @@ impl quinn::congestion::Controller for DelayBoundedBbr {
 
 #[cfg(test)]
 fn build_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_with_rtc_floor(Arc::new(AtomicU64::new(0)))
+    build_transport_config_with_profile(Arc::new(AtomicU64::new(0)), false)
 }
 
-fn build_transport_config_with_rtc_floor(rtc_cwnd_floor: Arc<AtomicU64>) -> Arc<TransportConfig> {
+#[cfg(test)]
+fn build_wan_transport_config() -> Arc<TransportConfig> {
+    build_transport_config_with_profile(Arc::new(AtomicU64::new(0)), true)
+}
+
+fn build_transport_config_with_profile(
+    rtc_cwnd_floor: Arc<AtomicU64>,
+    wan_reorder: bool,
+) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.initial_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD);
     cfg.min_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD);
@@ -1492,11 +1570,20 @@ fn build_transport_config_with_rtc_floor(rtc_cwnd_floor: Arc<AtomicU64>) -> Arc<
         rtc_cwnd_floor,
     )));
     cfg.initial_rtt(QUIC_INITIAL_RTT);
+    if wan_reorder {
+        // Tolerate 5G/carrier ECMP/VPN UDP packet reordering without spurious fast-retransmit bursts.
+        cfg.packet_threshold(10);
+        cfg.time_threshold(1.625);
+    } else {
+        // Keep tight RFC 9002 loss detection on zero-reorder LAN and USB-C loopback paths.
+        cfg.packet_threshold(3);
+        cfg.time_threshold(1.125);
+    }
     cfg.send_window(QUIC_SEND_WINDOW_BYTES);
     cfg.receive_window(quinn::VarInt::from_u32(QUIC_RECEIVE_WINDOW_BYTES));
     cfg.stream_receive_window(quinn::VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW_BYTES));
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
-    if let Ok(timeout) = IdleTimeout::try_from(Duration::from_secs(20)) {
+    if let Ok(timeout) = IdleTimeout::try_from(Duration::from_secs(30)) {
         cfg.max_idle_timeout(Some(timeout));
     }
     cfg.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES));
@@ -1690,6 +1777,7 @@ struct ActiveServerConnection {
 
 pub struct VelaServer {
     endpoint: Endpoint,
+    wan_server_config: Arc<quinn::ServerConfig>,
     identity: HostIdentity,
     auth: Arc<HostAuthManager>,
     active_connections: Arc<std::sync::Mutex<Vec<ActiveServerConnection>>>,
@@ -1704,6 +1792,7 @@ pub struct VelaServer {
 
 async fn accept_incoming_pair(
     endpoint: &Endpoint,
+    wan_server_config: &Arc<quinn::ServerConfig>,
     p2p_endpoint: Option<&iroh::Endpoint>,
     auth: &Arc<HostAuthManager>,
     active_connections: &Arc<std::sync::Mutex<Vec<ActiveServerConnection>>>,
@@ -1711,6 +1800,7 @@ async fn accept_incoming_pair(
     usb_bridge_peers: Option<&UsbBridgePeerTracker>,
 ) -> Option<IncomingClient> {
     let auth = auth.clone();
+    let wan_server_config = wan_server_config.clone();
     let active_connections = active_connections.clone();
     let rtc_cwnd_floor = rtc_cwnd_floor.clone();
     let usb_bridge_peers = usb_bridge_peers.cloned();
@@ -1718,6 +1808,7 @@ async fn accept_incoming_pair(
         tokio::select! {
             direct = endpoint.accept() => direct.map(|inc| IncomingClient {
                 kind: IncomingKind::Direct(inc),
+                wan_server_config,
                 auth,
                 active_connections,
                 rtc_cwnd_floor,
@@ -1726,6 +1817,7 @@ async fn accept_incoming_pair(
             p2p_inc = p2p_ep.accept() => match p2p_inc {
                 Some(inc) => Some(IncomingClient {
                     kind: IncomingKind::P2p(inc),
+                    wan_server_config,
                     auth,
                     active_connections,
                     rtc_cwnd_floor,
@@ -1733,6 +1825,7 @@ async fn accept_incoming_pair(
                 }),
                 None => endpoint.accept().await.map(|inc| IncomingClient {
                     kind: IncomingKind::Direct(inc),
+                    wan_server_config,
                     auth,
                     active_connections,
                     rtc_cwnd_floor,
@@ -1743,6 +1836,7 @@ async fn accept_incoming_pair(
     } else {
         endpoint.accept().await.map(|inc| IncomingClient {
             kind: IncomingKind::Direct(inc),
+            wan_server_config,
             auth,
             active_connections,
             rtc_cwnd_floor,
@@ -1759,6 +1853,7 @@ enum IncomingKind {
 /// Pending QUIC incoming client connection awaiting TLS + Stream-0 + mutual auth verification.
 pub struct IncomingClient {
     kind: IncomingKind,
+    wan_server_config: Arc<quinn::ServerConfig>,
     auth: Arc<HostAuthManager>,
     active_connections: Arc<std::sync::Mutex<Vec<ActiveServerConnection>>>,
     rtc_cwnd_floor: Arc<AtomicU64>,
@@ -1772,7 +1867,15 @@ impl IncomingClient {
     pub async fn accept(self) -> Result<VelaSession, TransportError> {
         let conn = match self.kind {
             IncomingKind::Direct(inc) => {
-                let c = tokio::time::timeout(Duration::from_secs(10), inc)
+                let is_wan =
+                    classify_direct_candidate_tier(normalize_mapped_v4(inc.remote_address()))
+                        != DirectCandidateTier::Lan;
+                let connecting = if is_wan {
+                    inc.accept_with(self.wan_server_config)?
+                } else {
+                    inc.accept()?
+                };
+                let c = tokio::time::timeout(Duration::from_secs(10), connecting)
                     .await
                     .map_err(|_| {
                         TransportError::Tls("incoming QUIC handshake timed out".into())
@@ -1976,9 +2079,16 @@ impl VelaServer {
         };
         let rtc_cwnd_floor = Arc::new(AtomicU64::new(0));
         let mut server_config = tls::build_server_config(&identity)?;
-        server_config.transport_config(build_transport_config_with_rtc_floor(
+        let mut wan_cfg = server_config.clone();
+        server_config.transport_config(build_transport_config_with_profile(
             rtc_cwnd_floor.clone(),
+            false,
         ));
+        wan_cfg.transport_config(build_transport_config_with_profile(
+            rtc_cwnd_floor.clone(),
+            true,
+        ));
+        let wan_server_config = Arc::new(wan_cfg);
 
         let (udp_sock, is_dual_stack_v6) = create_server_udp_socket(bind_addr)?;
         let endpoint = Endpoint::new(
@@ -2007,6 +2117,7 @@ impl VelaServer {
         });
         Ok(Self {
             endpoint,
+            wan_server_config,
             identity,
             auth,
             active_connections: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -2200,6 +2311,7 @@ impl VelaServer {
         let tracker = self.usb_bridge.as_ref().map(UsbBridgeServer::peer_tracker);
         accept_incoming_pair(
             &self.endpoint,
+            &self.wan_server_config,
             self.p2p_endpoint.as_ref(),
             &self.auth,
             &self.active_connections,
@@ -2219,6 +2331,7 @@ impl VelaServer {
         }
         let (ready_tx, ready_rx) = mpsc::channel::<VelaSession>(MAX_CONCURRENT_PREAUTH_HANDSHAKES);
         let endpoint = self.endpoint.clone();
+        let wan_server_config = self.wan_server_config.clone();
         let p2p_endpoint = self.p2p_endpoint.clone();
         let auth = self.auth.clone();
         let active_connections = self.active_connections.clone();
@@ -2254,6 +2367,7 @@ impl VelaServer {
                     }
                     inc = accept_incoming_pair(
                         &endpoint,
+                        &wan_server_config,
                         p2p_endpoint.as_ref(),
                         &auth,
                         &active_connections,
@@ -2653,17 +2767,36 @@ pub(crate) async fn collect_happy_eyeballs_winner<S>(
     }
 }
 
+/// Zero-packet OS route probe returning `true` iff the kernel routes `target` via an active
+/// local Tailscale interface (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`).
+pub(crate) fn has_local_active_tailscale_interface(target: SocketAddr) -> bool {
+    let bind_addr: SocketAddr = match target {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    };
+    let Ok(sock) = std::net::UdpSocket::bind(bind_addr) else {
+        return false;
+    };
+    if sock.connect(target).is_err() {
+        return false;
+    }
+    sock.local_addr().is_ok_and(|local| {
+        classify_direct_candidate_tier(normalize_mapped_v4(local)) == DirectCandidateTier::Tailscale
+    })
+}
+
 pub(crate) fn p2p_launch_delay(
     has_direct: bool,
     has_tailscale: bool,
+    local_tailscale_active: bool,
     use_usb: bool,
 ) -> Option<Duration> {
     if has_direct {
-        // When a Tailscale endpoint (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) is configured, give
-        // Tailscale / FlClash Concord `mesh.tailscale` a 1,200ms head start to finish cellular
-        // DERP-to-WireGuard wake-up instead of letting an overseas `p2p:relay` abort it at +350ms
-        // (if all direct/Tailscale candidates fail fast, `all_higher_failed` still wakes P2P in <1ms).
-        if has_tailscale {
+        // Give Tailscale / FlClash Concord `mesh.tailscale` a 1,200ms head start ONLY when a
+        // Tailscale candidate is configured AND the local OS actually has an active Tailscale
+        // (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) interface/route; otherwise launch P2P at 350ms
+        // so non-Tailscale clients never waste 850ms waiting on an unreachable 100.x address.
+        if has_tailscale && local_tailscale_active {
             Some(Duration::from_millis(1_200))
         } else {
             Some(Duration::from_millis(350))
@@ -2861,6 +2994,12 @@ pub async fn connect_race_with_options(
         }));
     }
 
+    let local_tailscale_active = has_tailscale
+        && candidates.iter().copied().any(|a| {
+            classify_direct_candidate_tier(normalize_mapped_v4(a))
+                == DirectCandidateTier::Tailscale
+                && has_local_active_tailscale_interface(a)
+        });
     if let Some(p2p_id) = p2p_id_owned
         && use_p2p
     {
@@ -2869,7 +3008,9 @@ pub async fn connect_race_with_options(
         let mut usb_failed_rx = usb_failed_rx.clone();
         let mut direct_failed_rx = direct_failed_rx.clone();
         handles.push(tokio::spawn(async move {
-            if let Some(delay) = p2p_launch_delay(has_direct, has_tailscale, use_usb) {
+            if let Some(delay) =
+                p2p_launch_delay(has_direct, has_tailscale, local_tailscale_active, use_usb)
+            {
                 if has_direct {
                     // Tier 3: P2P starts after `delay` (+1,200ms with Tailscale, +350ms otherwise),
                     // waking immediately (<1ms) once BOTH USB and all direct candidates fail.
@@ -2999,8 +3140,11 @@ async fn connect_single_with_identity(
         None => tls::build_client_config(pinned)?,
     };
     let rtc_cwnd_floor = Arc::new(AtomicU64::new(0));
-    client_config.transport_config(build_transport_config_with_rtc_floor(
+    let is_wan =
+        classify_direct_candidate_tier(normalize_mapped_v4(addr)) != DirectCandidateTier::Lan;
+    client_config.transport_config(build_transport_config_with_profile(
         rtc_cwnd_floor.clone(),
+        is_wan,
     ));
     endpoint.set_default_client_config(client_config);
 
@@ -3577,8 +3721,683 @@ fn is_newer_u16_seq(candidate: u16, current: u16) -> bool {
     diff != 0 && diff < 32_768
 }
 
+/// Bounded capacity for real-time audio receive queues (`audio_rx` & `client_audio_rx`).
+/// 12 × 20ms = 240ms max (12 × 10ms = 120ms max) with head-drop freshness so stale audio never builds.
+const AUDIO_FRESH_CHANNEL_CAP: usize = 12;
+
+/// Decorrelated retransmit delay (`5ms`) for unacked `0x1B InputBundle` discrete edges.
+const INPUT_BUNDLE_DECORRELATED_DELAY: Duration = Duration::from_millis(5);
+
+struct AudioFreshQueueInner {
+    queue: VecDeque<(AudioFrameHeader, Bytes)>,
+    sender_count: usize,
+    closed: bool,
+}
+
+struct AudioFreshShared {
+    inner: std::sync::Mutex<AudioFreshQueueInner>,
+    notify: Notify,
+}
+
+struct AudioFreshSender {
+    shared: Arc<AudioFreshShared>,
+}
+
+impl Clone for AudioFreshSender {
+    fn clone(&self) -> Self {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sender_count = inner.sender_count.saturating_add(1);
+        drop(inner);
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl Drop for AudioFreshSender {
+    fn drop(&mut self) {
+        let should_notify = {
+            let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.sender_count = inner.sender_count.saturating_sub(1);
+            if inner.sender_count == 0 {
+                inner.closed = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.shared.notify.notify_waiters();
+        }
+    }
+}
+
+impl AudioFreshSender {
+    fn is_closed(&self) -> bool {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    }
+
+    fn send_fresh(&self, item: (AudioFrameHeader, Bytes)) -> Result<(), ()> {
+        {
+            let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.closed {
+                return Err(());
+            }
+            while inner.queue.len() >= AUDIO_FRESH_CHANNEL_CAP {
+                inner.queue.pop_front();
+            }
+            inner.queue.push_back(item);
+        }
+        self.shared.notify.notify_one();
+        Ok(())
+    }
+}
+
+struct AudioFreshReceiver {
+    shared: Arc<AudioFreshShared>,
+}
+
+impl Drop for AudioFreshReceiver {
+    fn drop(&mut self) {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        inner.queue.clear();
+    }
+}
+
+impl AudioFreshReceiver {
+    fn try_recv(&mut self) -> Result<(AudioFrameHeader, Bytes), mpsc::error::TryRecvError> {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = inner.queue.pop_front() {
+            Ok(item)
+        } else if inner.closed {
+            Err(mpsc::error::TryRecvError::Disconnected)
+        } else {
+            Err(mpsc::error::TryRecvError::Empty)
+        }
+    }
+
+    /// Cancel-safe & lost-wakeup-free async receive (`enable()` before lock).
+    async fn recv(&mut self) -> Option<(AudioFrameHeader, Bytes)> {
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(item) = inner.queue.pop_front() {
+                    return Some(item);
+                }
+                if inner.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+fn audio_fresh_channel() -> (AudioFreshSender, AudioFreshReceiver) {
+    let shared = Arc::new(AudioFreshShared {
+        inner: std::sync::Mutex::new(AudioFreshQueueInner {
+            queue: VecDeque::with_capacity(AUDIO_FRESH_CHANNEL_CAP),
+            sender_count: 1,
+            closed: false,
+        }),
+        notify: Notify::new(),
+    });
+    (
+        AudioFreshSender {
+            shared: shared.clone(),
+        },
+        AudioFreshReceiver { shared },
+    )
+}
+
+/// Sender-side 2-frame history ring building adaptive `0x`/`1x`/`2x` RED `AudioDatagram`s
+/// (`0x19` / `0x1A`) strictly bounded to `<= RTC_MAX_DATAGRAM_BYTES` (`1080 B`).
+#[derive(Debug, Default)]
+pub(crate) struct AudioRedSenderState {
+    history: VecDeque<(AudioFrameHeader, Bytes)>,
+}
+
+impl AudioRedSenderState {
+    pub(crate) fn select_red_count(loss_rate: f64, mean_burst_len: f64) -> usize {
+        if !loss_rate.is_finite() {
+            return 0;
+        }
+        if loss_rate > 0.03 || (mean_burst_len.is_finite() && mean_burst_len > 1.5 && loss_rate > 0.0)
+        {
+            2
+        } else if loss_rate >= 0.005 {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn build_datagram(
+        &mut self,
+        kind: DatagramKind,
+        header: AudioFrameHeader,
+        payload: Bytes,
+        loss_rate: f64,
+        mean_burst_len: f64,
+        max_wire_bytes: usize,
+    ) -> Result<AudioDatagram, vela_protocol::ProtocolError> {
+        let cap = max_wire_bytes.min(RTC_MAX_DATAGRAM_BYTES);
+        let desired_red =
+            Self::select_red_count(loss_rate, mean_burst_len).min(AUDIO_DATAGRAM_MAX_RED_FRAMES);
+        let mut wire_len = AudioDatagram::FIXED_HEADER_LEN.saturating_add(payload.len());
+        let mut red_frames = Vec::with_capacity(desired_red);
+
+        // Attach newest prior frames first (`seq-1`, then `seq-2`) and drop oldest RED copy
+        // automatically whenever combined wire length would exceed `<= 1080 B` (or peer max).
+        for (prev_hdr, prev_payload) in self.history.iter().rev() {
+            if red_frames.len() >= desired_red {
+                break;
+            }
+            if prev_hdr.sample_rate != header.sample_rate
+                || prev_hdr.channels != header.channels
+                || prev_hdr.codec != header.codec
+                || prev_payload.is_empty()
+            {
+                continue;
+            }
+            let diff = header.seq.wrapping_sub(prev_hdr.seq);
+            let Ok(seq_offset) = u8::try_from(diff) else {
+                continue;
+            };
+            if seq_offset == 0
+                || red_frames
+                    .iter()
+                    .any(|r: &AudioRedFrame| r.seq_offset == seq_offset)
+            {
+                continue;
+            }
+            let added = AudioRedFrame::HEADER_WIRE_LEN.saturating_add(prev_payload.len());
+            if wire_len.saturating_add(added) > cap {
+                continue;
+            }
+            let pts_delta_us = header
+                .pts_us
+                .saturating_sub(prev_hdr.pts_us)
+                .min(u64::from(u32::MAX)) as u32;
+            red_frames.push(AudioRedFrame {
+                seq_offset,
+                pts_delta_us,
+                payload: prev_payload.clone(),
+            });
+            wire_len = wire_len.saturating_add(added);
+        }
+
+        if self.history.len() >= AUDIO_DATAGRAM_MAX_RED_FRAMES {
+            self.history.pop_front();
+        }
+        self.history.push_back((header, payload.clone()));
+
+        let dg = AudioDatagram {
+            kind,
+            primary_seq: header.seq,
+            pts_us: header.pts_us,
+            sample_rate: header.sample_rate,
+            channels: header.channels,
+            codec: header.codec,
+            primary_payload: payload,
+            red_frames,
+        };
+        dg.validate()?;
+        Ok(dg)
+    }
+}
+
+/// Receiver-side `0x19` / `0x1A` RED deduplicator and in-order gap recoverer.
+#[derive(Debug, Default)]
+pub(crate) struct AudioRedReceiverState {
+    highest_delivered_seq: Option<u32>,
+    last_received_at: Option<Instant>,
+}
+
+impl AudioRedReceiverState {
+    pub(crate) fn on_datagram(
+        &mut self,
+        dg: AudioDatagram,
+        now: Instant,
+    ) -> Vec<(AudioFrameHeader, Bytes)> {
+        if self
+            .last_received_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_secs(2))
+        {
+            self.highest_delivered_seq = None;
+        }
+        self.last_received_at = Some(now);
+
+        if let Some(highest) = self.highest_delivered_seq {
+            let primary_delta = dg.primary_seq.wrapping_sub(highest) as i32;
+            if primary_delta < -1000 {
+                // Capture pipeline restarted sequence numbering from 0/1.
+                self.highest_delivered_seq = None;
+            }
+        }
+
+        // Order candidates oldest-to-newest: largest `seq_offset` first, primary frame last.
+        let mut candidates: Vec<(u8, AudioFrameHeader, Bytes)> =
+            Vec::with_capacity(1 + dg.red_frames.len());
+        for red in &dg.red_frames {
+            candidates.push((red.seq_offset, dg.red_header(red), red.payload.clone()));
+        }
+        candidates.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
+        let primary_hdr = dg.primary_header();
+        candidates.push((0, primary_hdr, dg.primary_payload));
+
+        let mut delivered = Vec::with_capacity(candidates.len());
+        for (_, hdr, payload) in candidates {
+            let is_new = match self.highest_delivered_seq {
+                None => true,
+                Some(highest) => (hdr.seq.wrapping_sub(highest) as i32) > 0,
+            };
+            if is_new {
+                self.highest_delivered_seq = Some(hdr.seq);
+                delivered.push((hdr, payload));
+            }
+        }
+        delivered
+    }
+}
+
+/// Sender-side K=6 unacked edge ring for `0x1B InputBundle` with 1x immediate + 1x decorrelated
+/// 5ms delivery retired on `0x1C InputAck`.
+#[derive(Debug)]
+pub(crate) struct InputBundleTxState {
+    next_bundle_seq: u32,
+    next_edge_seq: u32,
+    button_mask: u8,
+    unacked_edges: VecDeque<InputBundleEdge>,
+    last_pointer_state: Option<InputBundlePointerState>,
+    last_gamepad_state: Option<InputBundleGamepadState>,
+    retransmit_deadline: Option<Instant>,
+}
+
+impl Default for InputBundleTxState {
+    fn default() -> Self {
+        Self {
+            next_bundle_seq: 1,
+            next_edge_seq: 1,
+            button_mask: 0,
+            unacked_edges: VecDeque::with_capacity(INPUT_BUNDLE_MAX_EDGES),
+            last_pointer_state: None,
+            last_gamepad_state: None,
+            retransmit_deadline: None,
+        }
+    }
+}
+
+impl InputBundleTxState {
+    pub(crate) fn try_push_edge_and_build(
+        &mut self,
+        mut edge: InputBundleEdge,
+        pointer_state: Option<InputBundlePointerState>,
+        gamepad_state: Option<InputBundleGamepadState>,
+        ack_feedback_seq: u16,
+        now: Instant,
+        max_wire_bytes: usize,
+    ) -> Option<InputBundleDatagram> {
+        let cap = max_wire_bytes.min(RTC_MAX_DATAGRAM_BYTES);
+        let next_edge_seq_candidate = if edge.edge_seq == 0 {
+            edge.edge_seq = self.next_edge_seq;
+            self.next_edge_seq.wrapping_add(1).max(1)
+        } else if (edge.edge_seq.wrapping_sub(self.next_edge_seq) as i32) >= 0 {
+            edge.edge_seq.wrapping_add(1).max(1)
+        } else {
+            self.next_edge_seq
+        };
+        let next_pointer = pointer_state.or(self.last_pointer_state);
+        let next_gamepad = gamepad_state.or(self.last_gamepad_state);
+        let mut next_edges: Vec<InputBundleEdge> =
+            Vec::with_capacity(self.unacked_edges.len().min(INPUT_BUNDLE_MAX_EDGES - 1) + 1);
+        let skip = self
+            .unacked_edges
+            .len()
+            .saturating_sub(INPUT_BUNDLE_MAX_EDGES - 1);
+        next_edges.extend(self.unacked_edges.iter().skip(skip).copied());
+        next_edges.push(edge);
+
+        let mut next_button_mask = self.button_mask;
+        if let InputEdgePayload::PointerButton { button, down, .. } = edge.payload {
+            let bit = match button {
+                MouseButton::Left => 0x01,
+                MouseButton::Right => 0x02,
+                MouseButton::Middle => 0x04,
+            };
+            if down {
+                next_button_mask |= bit;
+            } else {
+                next_button_mask &= !bit;
+            }
+        }
+
+        let bundle = InputBundleDatagram {
+            bundle_seq: self.next_bundle_seq,
+            ack_feedback_seq,
+            button_mask: next_button_mask,
+            pointer_raw_relative: false,
+            pointer_state: next_pointer,
+            gamepad_state: next_gamepad,
+            edges: next_edges,
+        };
+        if bundle.wire_len() > cap || bundle.validate().is_err() {
+            return None;
+        }
+
+        self.next_bundle_seq = self.next_bundle_seq.wrapping_add(1).max(1);
+        self.next_edge_seq = next_edge_seq_candidate;
+        self.button_mask = next_button_mask;
+        self.last_pointer_state = next_pointer;
+        self.last_gamepad_state = next_gamepad;
+        while self.unacked_edges.len() >= INPUT_BUNDLE_MAX_EDGES {
+            self.unacked_edges.pop_front();
+        }
+        self.unacked_edges.push_back(edge);
+        self.retransmit_deadline = Some(now + INPUT_BUNDLE_DECORRELATED_DELAY);
+        Some(bundle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_edge_and_build(
+        &mut self,
+        edge: InputBundleEdge,
+        pointer_state: Option<InputBundlePointerState>,
+        gamepad_state: Option<InputBundleGamepadState>,
+        ack_feedback_seq: u16,
+        now: Instant,
+    ) -> InputBundleDatagram {
+        self.try_push_edge_and_build(
+            edge,
+            pointer_state,
+            gamepad_state,
+            ack_feedback_seq,
+            now,
+            RTC_MAX_DATAGRAM_BYTES,
+        )
+        .expect("input bundle within 1080B cap")
+    }
+
+    pub(crate) fn build_decorrelated_if_due(
+        &mut self,
+        now: Instant,
+        ack_feedback_seq: u16,
+    ) -> Option<InputBundleDatagram> {
+        let deadline = self.retransmit_deadline?;
+        if now < deadline {
+            return None;
+        }
+        self.retransmit_deadline = None;
+        if self.unacked_edges.is_empty() {
+            return None;
+        }
+        Some(self.build_current_bundle(ack_feedback_seq))
+    }
+
+    fn build_current_bundle(&mut self, ack_feedback_seq: u16) -> InputBundleDatagram {
+        let bundle_seq = self.next_bundle_seq;
+        self.next_bundle_seq = self.next_bundle_seq.wrapping_add(1).max(1);
+        InputBundleDatagram {
+            bundle_seq,
+            ack_feedback_seq,
+            button_mask: self.button_mask,
+            pointer_raw_relative: false,
+            pointer_state: self.last_pointer_state,
+            gamepad_state: self.last_gamepad_state,
+            edges: self.unacked_edges.iter().copied().collect(),
+        }
+    }
+
+    pub(crate) fn on_ack(&mut self, ack: &InputAckDatagram) {
+        self.unacked_edges.retain(|edge| {
+            let diff = edge.edge_seq.wrapping_sub(ack.ack_edge_seq) as i32;
+            if diff <= 0 {
+                return false;
+            }
+            // Bit `i` (0..=15) of `selective_ack_bitmap` represents `ack_edge_seq + 2 + i`
+            // (`diff in 2..=17`), because `ack_edge_seq + 1` (`diff == 1`) is the missing hole.
+            if (2..=17).contains(&diff)
+                && (ack.selective_ack_bitmap & (1u16 << ((diff - 2) as u32))) != 0
+            {
+                return false;
+            }
+            true
+        });
+        if self.unacked_edges.is_empty() {
+            self.retransmit_deadline = None;
+        }
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.retransmit_deadline
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unacked_len(&self) -> usize {
+        self.unacked_edges.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unacked_edge_seqs(&self) -> Vec<u32> {
+        self.unacked_edges.iter().map(|e| e.edge_seq).collect()
+    }
+}
+
+/// Receiver-side `0x1B InputBundle` deduplicator tracking contiguous `ack_edge_seq`, 16-bit
+/// `selective_ack_bitmap` (bit `i` = `ack_edge_seq + 2 + i` for `diff in 2..=17`), and latest
+/// pointer/gamepad bundle ordering.
+#[derive(Debug, Default)]
+pub(crate) struct InputBundleRxState {
+    contiguous_edge_seq: Option<u32>,
+    selective_ack_bitmap: u16,
+    last_bundle_seq: Option<u32>,
+    last_echo_seq: u16,
+    last_cum_dx: f32,
+    last_cum_dy: f32,
+    have_cum_baseline: bool,
+}
+
+impl InputBundleRxState {
+    fn mark_edge_if_new(&mut self, seq: u32) -> bool {
+        let Some(mut contig) = self.contiguous_edge_seq else {
+            self.contiguous_edge_seq = Some(seq);
+            self.selective_ack_bitmap = 0;
+            return true;
+        };
+        let diff = seq.wrapping_sub(contig) as i32;
+        if diff <= 0 {
+            return false;
+        }
+        if diff == 1 {
+            contig = contig.wrapping_add(1);
+            while (self.selective_ack_bitmap & 1) != 0 {
+                self.selective_ack_bitmap >>= 1;
+                contig = contig.wrapping_add(1);
+            }
+            self.selective_ack_bitmap >>= 1;
+            self.contiguous_edge_seq = Some(contig);
+            return true;
+        }
+        if diff <= 17 {
+            let bit = 1u16 << ((diff - 2) as u32);
+            if (self.selective_ack_bitmap & bit) != 0 {
+                return false;
+            }
+            self.selective_ack_bitmap |= bit;
+            return true;
+        }
+        // Large forward jump: advance contiguous watermark cleanly.
+        self.contiguous_edge_seq = Some(seq);
+        self.selective_ack_bitmap = 0;
+        true
+    }
+
+    pub(crate) fn ack_snapshot(&self, rumble: Option<InputAckRumble>) -> InputAckDatagram {
+        InputAckDatagram {
+            ack_edge_seq: self.contiguous_edge_seq.unwrap_or(0),
+            selective_ack_bitmap: self.selective_ack_bitmap,
+            echo_seq: self.last_echo_seq,
+            rumble,
+        }
+    }
+
+    pub(crate) fn on_bundle(
+        &mut self,
+        bundle: InputBundleDatagram,
+    ) -> (Vec<(FastInputPacket, bool)>, Vec<ControlMessage>, Option<InputAckDatagram>) {
+        let mut fast_pkts = Vec::new();
+        let mut controls = Vec::new();
+
+        let bundle_is_newer = is_newer_dgram_seq(bundle.bundle_seq, self.last_bundle_seq);
+        if bundle_is_newer {
+            self.last_bundle_seq = Some(bundle.bundle_seq);
+            if let Some(p) = bundle.pointer_state {
+                if p.input_seq != 0 {
+                    self.last_echo_seq = p.input_seq;
+                }
+                if bundle.pointer_raw_relative || p.cum_dx != 0.0 || p.cum_dy != 0.0 {
+                    let (dx, dy) = if self.have_cum_baseline {
+                        (p.cum_dx - self.last_cum_dx, p.cum_dy - self.last_cum_dy)
+                    } else {
+                        (p.cum_dx, p.cum_dy)
+                    };
+                    self.last_cum_dx = p.cum_dx;
+                    self.last_cum_dy = p.cum_dy;
+                    self.have_cum_baseline = true;
+                    let mut flags = POINTER_DELTA_FLAG_CUMULATIVE;
+                    if bundle.pointer_raw_relative {
+                        flags |= POINTER_DELTA_FLAG_RAW_RELATIVE;
+                    }
+                    fast_pkts.push((
+                        FastInputPacket {
+                            op: FastInputOp::PointerDelta as u8,
+                            flags,
+                            aux: p.input_seq,
+                            f0: dx,
+                            f1: dy,
+                            f2: p.cum_dx,
+                            f3: p.cum_dy,
+                            f4: 0.0,
+                        },
+                        false,
+                    ));
+                } else {
+                    fast_pkts.push((
+                        FastInputPacket {
+                            op: FastInputOp::PointerMove as u8,
+                            flags: 0,
+                            aux: p.input_seq,
+                            f0: p.x_norm,
+                            f1: p.y_norm,
+                            f2: 0.0,
+                            f3: 0.0,
+                            f4: 0.0,
+                        },
+                        false,
+                    ));
+                }
+            }
+            if let Some(gp) = bundle.gamepad_state {
+                fast_pkts.push((gp.to_gamepad_state().to_fast_packet(false), false));
+            }
+        }
+
+        let has_edges = !bundle.edges.is_empty();
+        let mut sorted_edges = bundle.edges;
+        if sorted_edges.len() > 1 {
+            sorted_edges.sort_by(|a, b| (a.edge_seq.wrapping_sub(b.edge_seq) as i32).cmp(&0));
+        }
+        for edge in sorted_edges {
+            if !self.mark_edge_if_new(edge.edge_seq) {
+                continue;
+            }
+            match edge.payload {
+                InputEdgePayload::PointerButton {
+                    button,
+                    down,
+                    use_current_pos,
+                    x_norm,
+                    y_norm,
+                } => {
+                    controls.push(ControlMessage::Input(InputEvent::PointerButton {
+                        x_norm,
+                        y_norm,
+                        button,
+                        down,
+                        use_current_pos,
+                    }));
+                }
+                InputEdgePayload::Key {
+                    mac_keycode,
+                    modifiers,
+                    down,
+                } => {
+                    controls.push(ControlMessage::Input(InputEvent::Key {
+                        mac_keycode,
+                        modifiers,
+                        down,
+                    }));
+                }
+                InputEdgePayload::Scroll {
+                    x_norm,
+                    y_norm,
+                    dx,
+                    dy,
+                    phase,
+                } => {
+                    controls.push(ControlMessage::Input(InputEvent::Scroll {
+                        x_norm,
+                        y_norm,
+                        dx,
+                        dy,
+                        phase,
+                    }));
+                }
+                InputEdgePayload::GamepadEdge {
+                    slot,
+                    buttons,
+                    lt,
+                    rt,
+                    neutral_reset,
+                } => {
+                    let mut gp = bundle
+                        .gamepad_state
+                        .filter(|s| s.slot == slot && !neutral_reset)
+                        .map(|s| s.to_gamepad_state())
+                        .unwrap_or(GamepadState {
+                            slot,
+                            ..Default::default()
+                        });
+                    gp.slot = slot;
+                    gp.buttons = buttons;
+                    gp.lt = lt;
+                    gp.rt = rt;
+                    if neutral_reset {
+                        gp.lx = 0.0;
+                        gp.ly = 0.0;
+                        gp.rx = 0.0;
+                        gp.ry = 0.0;
+                    }
+                    fast_pkts.push((gp.to_fast_packet(true), true));
+                }
+            }
+        }
+
+        let ack = has_edges.then(|| self.ack_snapshot(None));
+        (fast_pkts, controls, ack)
+    }
+}
+
 struct MediaReceivers {
-    audio_rx: mpsc::Receiver<(AudioFrameHeader, Bytes)>,
+    audio_rx: AudioFreshReceiver,
     video_rx: mpsc::Receiver<(VideoFrameHeader, Bytes)>,
     still_rx: mpsc::Receiver<(StillFrameHeader, Bytes)>,
     disposable_skip_rx: mpsc::Receiver<(u32, u32)>,
@@ -3638,6 +4457,8 @@ pub struct VelaSession {
     prefetched_control: Mutex<Option<ControlMessage>>,
     ctrl_send: Mutex<QuicSendStream>,
     ctrl_recv: Mutex<ControlFrameReader>,
+    injected_control_rx: Mutex<mpsc::Receiver<ControlMessage>>,
+    peer_media_flags: Arc<AtomicU32>,
     fast_input_send: Mutex<Option<QuicSendStream>>,
     cursor_send: Mutex<Option<QuicSendStream>>,
     fast_input_dgram_seq: std::sync::Mutex<u32>,
@@ -3647,6 +4468,11 @@ pub struct VelaSession {
         std::sync::Mutex<[Option<LastGamepadWireState>; GAMEPAD_MAX_SLOTS as usize]>,
     #[allow(clippy::type_complexity)]
     last_cursor_state: std::sync::Mutex<Option<(bool, bool, u64, u32, u32)>>,
+    audio_red_tx: std::sync::Mutex<AudioRedSenderState>,
+    client_audio_red_tx: std::sync::Mutex<AudioRedSenderState>,
+    input_bundle_tx: Arc<std::sync::Mutex<InputBundleTxState>>,
+    input_bundle_rx: Arc<std::sync::Mutex<InputBundleRxState>>,
+    input_bundle_rtx_notify: Arc<Notify>,
     congestion_tracker: std::sync::Mutex<p2p::MonotonicCongestionAccumulator>,
     send_video_state: Mutex<SendVideoState>,
     recv_video_order: Mutex<VideoReorderBuffer>,
@@ -3656,7 +4482,7 @@ pub struct VelaSession {
     fast_input_rx: Mutex<FastInputRxState>,
     cursor_rx: Mutex<mpsc::Receiver<(CursorUpdateHeader, Bytes)>>,
     asset_rx: Mutex<mpsc::Receiver<(AssetFrameHeader, Bytes)>>,
-    client_audio_rx: Mutex<mpsc::Receiver<(AudioFrameHeader, Bytes)>>,
+    client_audio_rx: Mutex<AudioFreshReceiver>,
     rtc_caps_rx: Mutex<mpsc::Receiver<RtcCapabilitiesHeader>>,
     file_authorizer: std::sync::Mutex<Option<FileTransferAuthorizer>>,
     rtc_peer_capable: Arc<AtomicBool>,
@@ -3665,6 +4491,7 @@ pub struct VelaSession {
     rtc_pacer_notify: Arc<Notify>,
     rtc_pacer_queue_delay_ms: Arc<AtomicU32>,
     rtc_cwnd_floor: Arc<AtomicU64>,
+    rtc_cwnd_srtt_tracker: Arc<std::sync::Mutex<RtcCwndFloorSrttTracker>>,
     rtc_last_shard_at: Arc<std::sync::Mutex<Option<Instant>>>,
     rtc_quic_loss_state: std::sync::Mutex<(u64, u64, f64, Instant)>,
     path_epoch: Arc<AtomicU64>,
@@ -3672,8 +4499,10 @@ pub struct VelaSession {
     pending_stream_roam_idr: AtomicBool,
     demux_task: tokio::task::AbortHandle,
     dgram_task: tokio::task::AbortHandle,
+    rtc_rx_task: tokio::task::AbortHandle,
     rtc_pacer_task: tokio::task::AbortHandle,
     rtc_feedback_task: tokio::task::AbortHandle,
+    input_bundle_rtx_task: tokio::task::AbortHandle,
     usb_eof_task: Option<tokio::task::AbortHandle>,
     _usb_bridge: Option<UsbBridgeClient>,
     server_usb_bridge_peers: Option<UsbBridgePeerTracker>,
@@ -3684,8 +4513,10 @@ impl Drop for VelaSession {
         self.rtc_cwnd_floor.store(0, Ordering::Relaxed);
         self.demux_task.abort();
         self.dgram_task.abort();
+        self.rtc_rx_task.abort();
         self.rtc_pacer_task.abort();
         self.rtc_feedback_task.abort();
+        self.input_bundle_rtx_task.abort();
         if let Some(h) = self.usb_eof_task.take() {
             h.abort();
         }
@@ -3705,11 +4536,12 @@ impl VelaSession {
         // Keep Stream 0 control (clicks, key events, Ping/Pong) strictly above video & file transfer
         // and just below real-time audio (`i32::MAX`).
         ctrl_send.set_priority(i32::MAX - 1);
-        let (audio_tx, audio_rx) = mpsc::channel(64);
+        let (audio_tx, audio_rx) = audio_fresh_channel();
         let (video_tx, video_rx) = mpsc::channel(64);
         let (still_tx, still_rx) = mpsc::channel(8);
         let (disposable_skip_tx, disposable_skip_rx) = mpsc::channel(64);
         let (fast_input_tx, fast_input_rx) = mpsc::channel::<(FastInputPacket, bool)>(256);
+        let (injected_control_tx, injected_control_rx) = mpsc::channel::<ControlMessage>(256);
         let rx_gamepad_reliable_gen: Arc<[AtomicU8; GAMEPAD_MAX_SLOTS as usize]> = Arc::new([
             AtomicU8::new(GAMEPAD_GEN_UNSET),
             AtomicU8::new(GAMEPAD_GEN_UNSET),
@@ -3718,8 +4550,12 @@ impl VelaSession {
         ]);
         let (cursor_tx, cursor_rx) = mpsc::channel(64);
         let (asset_tx, asset_rx) = mpsc::channel(16);
-        let (client_audio_tx, client_audio_rx) = mpsc::channel(64);
+        let (client_audio_tx, client_audio_rx) = audio_fresh_channel();
         let (rtc_caps_tx, rtc_caps_rx) = mpsc::channel(8);
+        let peer_media_flags = Arc::new(AtomicU32::new(0));
+        let input_bundle_tx = Arc::new(std::sync::Mutex::new(InputBundleTxState::default()));
+        let input_bundle_rx = Arc::new(std::sync::Mutex::new(InputBundleRxState::default()));
+        let input_bundle_rtx_notify = Arc::new(Notify::new());
         let latest_video_gop = Arc::new(AtomicU32::new(0));
         let rtc_peer_capable = Arc::new(AtomicBool::new(false));
         let rtc_epoch = Instant::now();
@@ -3737,11 +4573,15 @@ impl VelaSession {
         )));
         let rtc_pacer_notify = Arc::new(Notify::new());
         let rtc_pacer_queue_delay_ms = Arc::new(AtomicU32::new(0));
+        let rtc_cwnd_srtt_tracker =
+            Arc::new(std::sync::Mutex::new(RtcCwndFloorSrttTracker::default()));
         let rtc_feedback_notify = Arc::new(Notify::new());
         let rtc_last_shard_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
         let last_dgram_cursor_pos =
             Arc::new(std::sync::Mutex::new(None::<(Instant, f32, f32, u16)>));
         let dgram_video_tx = video_tx.clone();
+        let dgram_audio_tx = audio_tx.clone();
+        let dgram_client_audio_tx = client_audio_tx.clone();
 
         // Single concurrent uni-stream accept/demux loop: immediately spawns lightweight readers
         // per incoming uni-stream so a 200KB video IDR NEVER delays 20ms Opus audio (0x03/0x08),
@@ -3860,7 +4700,7 @@ impl VelaSession {
                                 uni.stop(0);
                                 return;
                             };
-                            let _ = audio_tx.send((header, Bytes::from(body))).await;
+                            let _ = audio_tx.send_fresh((header, Bytes::from(body)));
                         }
                         UniStreamKind::FastInput => {
                             let Ok(_fast_permit) = fast_input_sem.try_acquire_owned() else {
@@ -3894,7 +4734,9 @@ impl VelaSession {
                             };
                             let mut hdr_buf = [0u8; CursorUpdateHeader::WIRE_LEN];
                             while uni.read_exact(&mut hdr_buf).await.is_ok() {
-                                let Ok(mut hdr) = CursorUpdateHeader::decode_body(&hdr_buf) else {
+                                let Ok((mut hdr, meta)) =
+                                    CursorUpdateHeader::decode_body_with_meta(&hdr_buf)
+                                else {
                                     uni.stop(0);
                                     break;
                                 };
@@ -3912,33 +4754,68 @@ impl VelaSession {
                                         uni.stop(0);
                                         break;
                                     }
+                                    if meta.has_sprite_echo_trailer {
+                                        let mut echo_buf = [0u8; CursorUpdateHeader::SPRITE_ECHO_TRAILER_LEN];
+                                        if uni.read_exact(&mut echo_buf).await.is_err() {
+                                            uni.stop(0);
+                                            break;
+                                        }
+                                        hdr.input_echo_seq = u16::from_be_bytes(echo_buf);
+                                    }
                                     Bytes::from(img)
                                 } else {
                                     Bytes::new()
                                 };
-                                // Prevent a retransmitted `0x06` PNG shape packet (or an earlier
-                                // `0x06` settle anchor delayed by 5G QUIC loss/PTO) from pulling
-                                // the cursor backward over a fresher `0x16` position datagram:
-                                // - `!png.is_empty() && hdr.visible`: preserve live `0x16` coords
-                                //   for up to 1,500ms while applying the new PNG sprite.
-                                // - `png.is_empty() && hdr.visible`: host settle anchors are only
-                                //   emitted after >=50ms of zero motion, so if an unblocked `0x16`
-                                //   arrived <45ms ago this `0x06` packet is causally older; preserve
-                                //   the live `0x16` coordinate until motion truly settles.
-                                // - `!hdr.visible` or post-idle `0x06` settle (`>=45ms`): strictly
-                                //   authoritative and clears `dgram_cursor_pos`.
+                                // Prevent a retransmitted `0x06` PNG shape packet (or a causally
+                                // older `0x06` settle anchor delayed by 5G QUIC loss/PTO) from
+                                // pulling the cursor backward over a fresher `0x16` datagram:
+                                // - `!png.is_empty() && hdr.visible`: if the sprite carries a
+                                //   strictly newer `input_echo_seq` trailer than live `0x16`,
+                                //   trust the sprite directly; otherwise preserve live `0x16`
+                                //   coords (`<= 1,500ms`) without zeroing `hdr.input_echo_seq`.
+                                // - `png.is_empty() && hdr.visible && meta.is_settle`: explicit
+                                //   `META_FLAG_SETTLE` anchors (e.g. 25ms settle) are accepted
+                                //   cleanly unless live `0x16` carries a strictly newer
+                                //   `input_echo_seq` (causal check instead of blind `<45ms` wall
+                                //   clock drop).
+                                // - `png.is_empty() && hdr.visible && !meta.is_settle` (legacy
+                                //   v0.8.x peers): keep the existing `<45ms` guard.
+                                // - `!hdr.visible`: strictly authoritative and clears `pos_guard`.
                                 {
                                     let mut pos_guard =
                                         dgram_cursor_pos.lock().unwrap_or_else(|e| e.into_inner());
                                     if !png.is_empty() && hdr.visible {
-                                        if let Some((ts, dx, dy, decho)) = *pos_guard
-                                            && ts.elapsed() <= Duration::from_millis(1_500)
+                                        if let Some((ts, dx, dy, decho)) = *pos_guard {
+                                            let sprite_is_newer = hdr.input_echo_seq != 0
+                                                && decho != 0
+                                                && is_newer_u16_seq(hdr.input_echo_seq, decho);
+                                            if sprite_is_newer {
+                                                *pos_guard = None;
+                                            } else if ts.elapsed() <= Duration::from_millis(1_500) {
+                                                hdr.x_norm = dx;
+                                                hdr.y_norm = dy;
+                                                if decho != 0
+                                                    && (hdr.input_echo_seq == 0
+                                                        || is_newer_u16_seq(
+                                                            decho,
+                                                            hdr.input_echo_seq,
+                                                        ))
+                                                {
+                                                    hdr.input_echo_seq = decho;
+                                                }
+                                            }
+                                        }
+                                    } else if hdr.visible && meta.is_settle {
+                                        if let Some((_, dx, dy, decho)) = *pos_guard
+                                            && decho != 0
+                                            && hdr.input_echo_seq != 0
+                                            && is_newer_u16_seq(decho, hdr.input_echo_seq)
                                         {
                                             hdr.x_norm = dx;
                                             hdr.y_norm = dy;
-                                            if is_newer_u16_seq(decho, hdr.input_echo_seq) {
-                                                hdr.input_echo_seq = decho;
-                                            }
+                                            hdr.input_echo_seq = decho;
+                                        } else {
+                                            *pos_guard = None;
                                         }
                                     } else if hdr.visible {
                                         if let Some((ts, dx, dy, decho)) = *pos_guard
@@ -4013,7 +4890,7 @@ impl VelaSession {
                             }
                         }
                         UniStreamKind::ClientAudioFrame => {
-                            if client_audio_tx.is_closed() || client_audio_tx.capacity() == 0 {
+                            if client_audio_tx.is_closed() {
                                 uni.stop(0);
                                 return;
                             }
@@ -4030,7 +4907,7 @@ impl VelaSession {
                                 return;
                             };
                             if client_audio_tx
-                                .try_send((header, Bytes::from(body)))
+                                .send_fresh((header, Bytes::from(body)))
                                 .is_err()
                             {
                                 uni.stop(0);
@@ -4065,20 +4942,30 @@ impl VelaSession {
             }
         });
 
-        // Concurrent QUIC unreliable datagram receive loop for 120Hz coalesced pointer/stylus
-        // motion, position-only cursor updates, and `vela-rtc` FEC video shards / TWCC+NACK feedback.
+        // Dedicated bounded channel + `rtc_rx_handle` task offloading `0x17 VideoShard` FEC decode
+        // and reassembly off `dgram_handle`, so urgent `0x15`/`0x16`/`0x18`/`0x19`/`0x1A`/`0x1B`/`0x1C`
+        // datagrams are ALWAYS drained with zero blocking behind `fec::decode_block`.
+        let (rtc_shard_tx, mut rtc_shard_rx) = mpsc::channel::<(Bytes, Instant)>(512);
+
+        // Concurrent QUIC unreliable datagram receive loop for urgent low-latency datagrams:
+        // `0x15` FastInput, `0x16` CursorPosition, `0x18` VideoFeedback, `0x19`/`0x1A` Audio RED,
+        // `0x1B` InputBundle, `0x1C` InputAck/Rumble, plus non-blocking handoff of `0x17` shards.
         let dgram_conn = conn.clone();
         let dgram_rtc_sender = rtc_sender.clone();
-        let dgram_rtc_receiver = rtc_receiver.clone();
         let dgram_pacer_notify = rtc_pacer_notify.clone();
-        let dgram_fb_notify = rtc_feedback_notify.clone();
-        let dgram_last_shard = rtc_last_shard_at.clone();
+        let dgram_cwnd_floor = rtc_cwnd_floor.clone();
+        let dgram_srtt_tracker = rtc_cwnd_srtt_tracker.clone();
         let dgram_cursor_pos = last_dgram_cursor_pos.clone();
         let dgram_path_epoch = path_epoch.clone();
         let dgram_gamepad_reliable_gen = rx_gamepad_reliable_gen.clone();
+        let dgram_input_bundle_tx = input_bundle_tx.clone();
+        let dgram_input_bundle_rx = input_bundle_rx.clone();
+        let dgram_injected_control_tx = injected_control_tx.clone();
         let dgram_handle = tokio::spawn(async move {
             let mut last_fast_seq: Option<u32> = None;
             let mut last_cursor_seq: Option<u32> = None;
+            let mut audio_red_rx = AudioRedReceiverState::default();
+            let mut client_audio_red_rx = AudioRedReceiverState::default();
             while let Ok(dgram) = dgram_conn.read_datagram().await {
                 let Some(&kind_byte) = dgram.first() else {
                     continue;
@@ -4127,70 +5014,138 @@ impl VelaSession {
                         }
                     }
                     Ok(DatagramKind::VideoShard) => {
-                        let now = Instant::now();
-                        *dgram_last_shard.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
-                        let (reassembled, prepared_fb) = {
-                            let mut rx =
-                                dgram_rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
-                            let frame = rx.on_shard_bytes(dgram, now).ok().flatten();
-                            let fb = rx
-                                .prepare_feedback_datagram(now, dgram_conn.rtt())
-                                .ok()
-                                .flatten();
-                            (frame, fb)
-                        };
-                        if let Some(prepared) = prepared_fb {
-                            match dgram_conn.send_datagram(prepared.bytes) {
-                                Ok(()) => {
-                                    let mut rx = dgram_rtc_receiver
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    rx.commit_feedback(prepared.token);
-                                }
-                                Err(err) => {
-                                    tracing::debug!(
-                                        "vela-rtc 0x18 feedback send_datagram failed; preserving NACK/PLI state: {err}"
-                                    );
-                                }
-                            }
-                        }
-                        dgram_fb_notify.notify_one();
-                        if let Some(frame) = reassembled {
-                            match dgram_video_tx.try_send((frame.header, frame.payload)) {
-                                Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(item)) => {
-                                    let _ = dgram_video_tx.send(item).await;
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => {}
-                            }
-                        }
+                        // Stamp arrival immediately before channel handoff so TWCC `recv_ts_us`
+                        // preserves exact network arrival timing without scheduling jitter.
+                        let _ = rtc_shard_tx.try_send((dgram, Instant::now()));
                     }
                     Ok(DatagramKind::VideoFeedback) => {
                         if let Ok(fb) = VideoFeedbackDatagram::decode(&dgram) {
                             let fb_epoch = dgram_path_epoch.load(Ordering::Acquire);
-                            let has_pending = {
+                            let now = Instant::now();
+                            let srtt = dgram_conn.rtt();
+                            let srtt_jumped_2x = dgram_srtt_tracker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .observe(now, srtt);
+                            let (has_pending, cwnd_floor) = {
                                 let mut sender =
                                     dgram_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-                                let _ = sender.on_feedback_for_epoch(
-                                    fb_epoch,
-                                    &fb,
-                                    Instant::now(),
-                                    dgram_conn.rtt(),
+                                let _ = sender.on_feedback_for_epoch(fb_epoch, &fb, now, srtt);
+                                let tel = sender.telemetry();
+                                let floor = compute_gated_rtc_cwnd_floor_bytes(
+                                    tel.mode == rtc::VideoTransportMode::VelaRtc,
+                                    sender.pacer_rate_bps(),
+                                    srtt,
+                                    tel.bandwidth_usage,
+                                    tel.observed_loss_rate,
+                                    srtt_jumped_2x,
                                 );
-                                sender.next_send_deadline().is_some()
+                                (sender.next_send_deadline().is_some(), floor)
                             };
+                            dgram_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
                             if has_pending {
                                 dgram_pacer_notify.notify_one();
                             }
                         }
                     }
-                    Ok(
-                        DatagramKind::AudioFrame
-                        | DatagramKind::ClientAudioFrame
-                        | DatagramKind::InputBundle
-                        | DatagramKind::InputAck,
-                    ) => {}
+                    Ok(DatagramKind::AudioFrame) => {
+                        if let Ok(dg) = AudioDatagram::decode_bytes(&dgram) {
+                            let frames = audio_red_rx.on_datagram(dg, Instant::now());
+                            for item in frames {
+                                let _ = dgram_audio_tx.send_fresh(item);
+                            }
+                        }
+                    }
+                    Ok(DatagramKind::ClientAudioFrame) => {
+                        if let Ok(dg) = AudioDatagram::decode_bytes(&dgram) {
+                            let frames = client_audio_red_rx.on_datagram(dg, Instant::now());
+                            for item in frames {
+                                let _ = dgram_client_audio_tx.send_fresh(item);
+                            }
+                        }
+                    }
+                    Ok(DatagramKind::InputBundle) => {
+                        if let Ok(bundle) = InputBundleDatagram::decode(&dgram) {
+                            let (fast_pkts, controls, ack_opt) = dgram_input_bundle_rx
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .on_bundle(bundle);
+                            for pkt in fast_pkts {
+                                let _ = fast_input_tx.try_send(pkt);
+                            }
+                            for ctrl in controls {
+                                let _ = dgram_injected_control_tx.try_send(ctrl);
+                            }
+                            if let Some(ack) = ack_opt {
+                                let mut wire = [0u8; InputAckDatagram::WIRE_LEN];
+                                if ack.encode(&mut wire).is_ok() {
+                                    let _ = dgram_conn.send_datagram(Bytes::copy_from_slice(&wire));
+                                }
+                            }
+                        }
+                    }
+                    Ok(DatagramKind::InputAck) => {
+                        if let Ok(ack) = InputAckDatagram::decode(&dgram) {
+                            dgram_input_bundle_tx
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .on_ack(&ack);
+                            if let Some(r) = ack.rumble {
+                                let _ = dgram_injected_control_tx.try_send(
+                                    ControlMessage::GamepadRumble {
+                                        slot: r.slot,
+                                        large_motor: r.low_freq,
+                                        small_motor: r.high_freq,
+                                        duration_ms: r.duration_ms,
+                                    },
+                                );
+                            }
+                        }
+                    }
                     Err(_) => {}
+                }
+            }
+        });
+
+        // Dedicated `0x17 VideoShard` FEC reassembly task decoupled from `dgram_handle`.
+        let rx_conn = conn.clone();
+        let rx_rtc_receiver = rtc_receiver.clone();
+        let rx_fb_notify = rtc_feedback_notify.clone();
+        let rx_last_shard = rtc_last_shard_at.clone();
+        let rtc_rx_handle = tokio::spawn(async move {
+            while let Some((dgram, recv_now)) = rtc_shard_rx.recv().await {
+                *rx_last_shard.lock().unwrap_or_else(|e| e.into_inner()) = Some(recv_now);
+                let (reassembled, prepared_fb) = {
+                    let mut rx = rx_rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
+                    let frame = rx.on_shard_bytes(dgram, recv_now).ok().flatten();
+                    let fb = rx
+                        .prepare_feedback_datagram(Instant::now(), rx_conn.rtt())
+                        .ok()
+                        .flatten();
+                    (frame, fb)
+                };
+                if let Some(prepared) = prepared_fb {
+                    match rx_conn.send_datagram(prepared.bytes) {
+                        Ok(()) => {
+                            let mut rx = rx_rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
+                            rx.commit_feedback(prepared.token);
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                "vela-rtc 0x18 feedback send_datagram failed; preserving NACK/PLI state: {err}"
+                            );
+                        }
+                    }
+                }
+                rx_fb_notify.notify_one();
+                if let Some(frame) = reassembled {
+                    match dgram_video_tx.try_send((frame.header, frame.payload)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(item)) => {
+                            let _ = dgram_video_tx.send(item).await;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    }
                 }
             }
         });
@@ -4202,37 +5157,51 @@ impl VelaSession {
         let pacer_notify = rtc_pacer_notify.clone();
         let pacer_delay_ms = rtc_pacer_queue_delay_ms.clone();
         let pacer_cwnd_floor = rtc_cwnd_floor.clone();
+        let pacer_srtt_tracker = rtc_cwnd_srtt_tracker.clone();
         let rtc_pacer_handle = tokio::spawn(async move {
+            let mut backpressure_backoff_us = 250u64;
             loop {
                 if pacer_conn.is_closed() {
                     pacer_delay_ms.store(0, Ordering::Relaxed);
                     pacer_cwnd_floor.store(0, Ordering::Relaxed);
                     break;
                 }
-                let (active_rtc, pacing_bps) = {
+                let now = Instant::now();
+                let srtt = pacer_conn.rtt();
+                let srtt_jumped_2x = pacer_srtt_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe(now, srtt);
+                let cwnd_floor = {
                     let sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
-                    (
-                        sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
+                    let tel = sender.telemetry();
+                    compute_gated_rtc_cwnd_floor_bytes(
+                        tel.mode == rtc::VideoTransportMode::VelaRtc,
                         sender.pacer_rate_bps(),
+                        srtt,
+                        tel.bandwidth_usage,
+                        tel.observed_loss_rate,
+                        srtt_jumped_2x,
                     )
                 };
-                pacer_cwnd_floor.store(
-                    if active_rtc {
-                        compute_rtc_cwnd_floor_bytes(pacing_bps, pacer_conn.rtt())
-                    } else {
-                        0
-                    },
-                    Ordering::Relaxed,
-                );
+                pacer_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
                 // Protect `FastInput (0x15)` / `CursorPosition (0x16)` / `VideoFeedback (0x18)`
                 // AND prevent `noq-proto` 12 KB bursts inside QUIC's raw FIFO datagram buffer.
                 let queue_cap = compute_video_datagram_queue_cap_bytes(pacer_conn.cwnd_bytes());
                 let min_free = QUIC_DATAGRAM_BUFFER_BYTES.saturating_sub(queue_cap);
                 let free_space = pacer_conn.datagram_send_buffer_space();
                 if free_space < min_free {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    // Event-driven wakeup with bounded adaptive backoff (250us -> 2ms cap)
+                    // instead of blind 1ms sleep spinning.
+                    let wait = Duration::from_micros(backpressure_backoff_us);
+                    backpressure_backoff_us = (backpressure_backoff_us * 2).min(2_000);
+                    tokio::select! {
+                        _ = pacer_notify.notified() => {}
+                        _ = tokio::time::sleep(wait) => {}
+                    }
                     continue;
                 }
+                backpressure_backoff_us = 250;
                 let max_batch =
                     ((free_space - min_free) / vela_protocol::RTC_MAX_DATAGRAM_BYTES).clamp(1, 8);
                 let (ready_dgrams, next_deadline, queued_delay_ms) = {
@@ -4271,6 +5240,52 @@ impl VelaSession {
                     }
                     None => {
                         pacer_notify.notified().await;
+                    }
+                }
+            }
+        });
+
+        // Event-driven 5ms decorrelated retransmit task for unacked `0x1B InputBundle` edges:
+        // sleeps completely idle (0 wakeups) until an edge is pushed, and sends 0 extra packets
+        // on clean LAN when `0x1C InputAck` retires the edge before the 5ms deadline.
+        let bundle_rtx_conn = conn.clone();
+        let bundle_rtx_state = input_bundle_tx.clone();
+        let bundle_rtx_notify = input_bundle_rtx_notify.clone();
+        let input_bundle_rtx_handle = tokio::spawn(async move {
+            loop {
+                if bundle_rtx_conn.is_closed() {
+                    break;
+                }
+                let deadline = bundle_rtx_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .next_deadline();
+                let Some(due) = deadline else {
+                    bundle_rtx_notify.notified().await;
+                    continue;
+                };
+                let now = Instant::now();
+                if due > now {
+                    tokio::select! {
+                        _ = bundle_rtx_notify.notified() => continue,
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due)) => {}
+                    }
+                }
+                if bundle_rtx_conn.is_closed() {
+                    break;
+                }
+                let due_bundle = bundle_rtx_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .build_decorrelated_if_due(Instant::now(), 0);
+                if let Some(bundle) = due_bundle
+                    && bundle_rtx_conn
+                        .max_datagram_size()
+                        .is_some_and(|max| bundle.wire_len() <= max.min(RTC_MAX_DATAGRAM_BYTES))
+                {
+                    let mut buf = BytesMut::with_capacity(bundle.wire_len());
+                    if bundle.encode(&mut buf).is_ok() {
+                        let _ = bundle_rtx_conn.send_datagram(buf.freeze());
                     }
                 }
             }
@@ -4334,6 +5349,8 @@ impl VelaSession {
             prefetched_control: Mutex::new(prefetched_control),
             ctrl_send: Mutex::new(ctrl_send),
             ctrl_recv: Mutex::new(ControlFrameReader::new(ctrl_recv)),
+            injected_control_rx: Mutex::new(injected_control_rx),
+            peer_media_flags,
             fast_input_send: Mutex::new(None),
             cursor_send: Mutex::new(None),
             fast_input_dgram_seq: std::sync::Mutex::new(1),
@@ -4341,6 +5358,11 @@ impl VelaSession {
             last_stylus_flags: std::sync::Mutex::new(None),
             last_gamepad_state: std::sync::Mutex::new([None; GAMEPAD_MAX_SLOTS as usize]),
             last_cursor_state: std::sync::Mutex::new(None),
+            audio_red_tx: std::sync::Mutex::new(AudioRedSenderState::default()),
+            client_audio_red_tx: std::sync::Mutex::new(AudioRedSenderState::default()),
+            input_bundle_tx,
+            input_bundle_rx,
+            input_bundle_rtx_notify,
             congestion_tracker: std::sync::Mutex::new(p2p::MonotonicCongestionAccumulator::new()),
             send_video_state: Mutex::new(SendVideoState::default()),
             recv_video_order: Mutex::new(VideoReorderBuffer::default()),
@@ -4372,6 +5394,7 @@ impl VelaSession {
             rtc_pacer_notify,
             rtc_pacer_queue_delay_ms,
             rtc_cwnd_floor,
+            rtc_cwnd_srtt_tracker,
             rtc_last_shard_at,
             rtc_quic_loss_state: std::sync::Mutex::new((0, 0, 0.0, Instant::now())),
             path_epoch,
@@ -4379,8 +5402,10 @@ impl VelaSession {
             pending_stream_roam_idr: AtomicBool::new(false),
             demux_task: demux_handle.abort_handle(),
             dgram_task: dgram_handle.abort_handle(),
+            rtc_rx_task: rtc_rx_handle.abort_handle(),
             rtc_pacer_task: rtc_pacer_handle.abort_handle(),
             rtc_feedback_task: rtc_feedback_handle.abort_handle(),
+            input_bundle_rtx_task: input_bundle_rtx_handle.abort_handle(),
             usb_eof_task: None,
             _usb_bridge: None,
             server_usb_bridge_peers: None,
@@ -4405,6 +5430,27 @@ impl VelaSession {
 
     pub fn rtt(&self) -> Duration {
         self.conn.rtt()
+    }
+
+    /// Returns the live QUIC smoothed RTT in milliseconds (clamped to `u32::MAX`).
+    pub fn live_rtt_ms(&self) -> u32 {
+        self.conn.rtt().as_millis().min(u32::MAX as u128) as u32
+    }
+
+    /// Stores negotiated peer `MediaCapabilitiesV2.media_flags` bitmask (`0x01` Audio RED,
+    /// `0x02` InputBundle/InputAck, `0x04` BinaryAsset offload).
+    pub fn set_peer_media_flags(&self, flags: u32) {
+        self.peer_media_flags.store(flags, Ordering::Release);
+    }
+
+    /// Returns the currently negotiated peer `MediaCapabilitiesV2.media_flags` bitmask.
+    pub fn peer_media_flags(&self) -> u32 {
+        self.peer_media_flags.load(Ordering::Acquire)
+    }
+
+    /// Returns the current congestion-gated `rtc_cwnd_floor` atomic value (bytes).
+    pub fn rtc_cwnd_floor_bytes(&self) -> u64 {
+        self.rtc_cwnd_floor.load(Ordering::Relaxed)
     }
 
     /// Returns strictly monotonic cumulative `(lost_packets, sent_packets, congestion_events)`
@@ -4820,7 +5866,19 @@ impl VelaSession {
     /// interface transition (Wi-Fi <-> 5G cellular roaming) for seamless QUIC migration, and
     /// re-anchors `vela-rtc` pacer, NACK ring, GCC trendline, router hysteresis, and reassembler.
     pub async fn rebind_network(&self) -> Result<(), TransportError> {
+        self.rebind_network_ex(false).await
+    }
+
+    /// Rebinds the underlying client UDP socket / `iroh` network state with interface awareness:
+    /// - `same_interface == true` (minor CGNAT port churn on the same network interface): rebinds
+    ///   the socket cleanly WITHOUT tearing down GCC BWE, NACK ring, pacer, or forcing an IDR.
+    /// - `same_interface == false` (real interface switch, e.g. Wi-Fi <-> 5G): increments
+    ///   `path_epoch`, resets `vela-rtc` BWE/pacer/reassembler, and schedules a fresh roam IDR.
+    pub async fn rebind_network_ex(&self, same_interface: bool) -> Result<(), TransportError> {
         let res = self.conn.rebind_network().await;
+        if same_interface {
+            return res;
+        }
         let now = Instant::now();
         let identity = self.path_identity();
         let new_epoch = self.path_epoch.fetch_add(1, Ordering::AcqRel) + 1;
@@ -4852,6 +5910,10 @@ impl VelaSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_on_roam(now);
+        self.rtc_cwnd_srtt_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let (lost, sent, _, _) = self.conn.stats_snapshot_with_path();
         *self
             .rtc_quic_loss_state
@@ -4899,40 +5961,71 @@ impl VelaSession {
         Ok(())
     }
 
-    /// Receives the next Stream-0 control message.
+    /// Receives the next Stream-0 control message (or urgent synthetic control translated from
+    /// `0x1B InputBundle` discrete edges / `0x1C InputAck` gamepad rumble datagrams).
     ///
     /// Natively cancel-safe: partial header/body bytes read from Stream 0 are preserved inside
     /// `ctrl_recv`, so dropping the returned future inside `tokio::select!` or `tokio::time::timeout`
-    /// never loses bytes or corrupts Stream-0 framing.
+    /// never loses bytes or corrupts Stream-0 framing. Also auto-updates `peer_media_flags` when
+    /// `ControlMessage::MediaCapabilitiesV2` passes through.
     pub async fn recv_control(&self) -> Result<ControlMessage, TransportError> {
-        if let Some(prefetched) = self.prefetched_control.lock().await.take() {
-            return Ok(prefetched);
-        }
-        let mut recv = self.ctrl_recv.lock().await;
-        match recv.read_frame().await {
-            Ok(msg) => Ok(msg),
-            Err(err) => {
-                if let Some((code, reason)) = self.conn.application_close_detail() {
-                    if code == 401 {
-                        return Err(TransportError::Unauthorized(format!(
-                            "host rejected connection (401: {reason})"
-                        )));
-                    }
-                    if code != 0 {
-                        return Err(TransportError::Tls(format!(
-                            "peer closed connection ({code}: {reason})"
-                        )));
+        let msg = if let Some(prefetched) = self.prefetched_control.lock().await.take() {
+            prefetched
+        } else {
+            let mut injected = self.injected_control_rx.lock().await;
+            if let Ok(synth) = injected.try_recv() {
+                synth
+            } else {
+                let mut recv = self.ctrl_recv.lock().await;
+                let mut injected_open = true;
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_synth = injected.recv(), if injected_open => {
+                            match maybe_synth {
+                                Some(synth) => break synth,
+                                None => injected_open = false,
+                            }
+                        }
+                        res = recv.read_frame() => {
+                            match res {
+                                Ok(msg) => break msg,
+                                Err(err) => {
+                                    if let Some((code, reason)) = self.conn.application_close_detail() {
+                                        if code == 401 {
+                                            return Err(TransportError::Unauthorized(format!(
+                                                "host rejected connection (401: {reason})"
+                                            )));
+                                        }
+                                        if code != 0 {
+                                            return Err(TransportError::Tls(format!(
+                                                "peer closed connection ({code}: {reason})"
+                                            )));
+                                        }
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
                     }
                 }
-                Err(err)
             }
+        };
+        if let ControlMessage::MediaCapabilitiesV2 { media_flags, .. } = msg {
+            self.set_peer_media_flags(media_flags);
         }
+        Ok(msg)
     }
 
     /// Sends one encoded video frame either via the path-adaptive `vela-rtc` FEC+pacer datagram
     /// engine (when peer negotiated `RtcMediaCapabilities` and WAN/5G routing is active) or via the
     /// zero-tax QUIC Stream-per-Frame path with GOP-epoch fencing. Returns `Ok(true)` when a PLI
     /// or reference-frame stall requests a fresh keyframe for the active GOP.
+    ///
+    /// Uses the Wave 1A 2-phase lock-free encode pipeline (`snapshot_video_encode_params` under
+    /// brief lock -> `prepare_video_frame_shards` completely outside `rtc_sender` mutex ->
+    /// `enqueue_prepared_video_shards` under brief lock) so RS/SIMD encoding never blocks `0x18`
+    /// TWCC feedback ingestion or pacer polling.
     pub async fn send_video_frame(
         &self,
         header: VideoFrameHeader,
@@ -4943,7 +6036,14 @@ impl VelaSession {
             let rtt = self.conn.rtt();
             let conn_max_dgram = self.conn.max_datagram_size();
             let quic_loss_rate = self.sample_quic_loss_rate(now);
-            let (rtc_result, pacer_delay_ms, cwnd_floor, entered_rtc) = {
+            let srtt_jumped_2x = self
+                .rtc_cwnd_srtt_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe(now, rtt);
+
+            // Phase 1 (brief lock): evaluate mode & snapshot FEC/ULP encode parameters.
+            let phase1 = {
                 let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                 let prev_mode = sender.video_transport_mode();
                 let mode =
@@ -4951,30 +6051,71 @@ impl VelaSession {
                 let entered = prev_mode == rtc::VideoTransportMode::StreamPerFrame
                     && mode == rtc::VideoTransportMode::VelaRtc;
                 if mode == rtc::VideoTransportMode::VelaRtc {
-                    let res = sender.enqueue_video_frame(&header, &payload, now);
-                    let floor = compute_rtc_cwnd_floor_bytes(sender.pacer_rate_bps(), rtt);
-                    (Some(res), sender.pacer_queue_delay_ms(), floor, entered)
+                    let params = sender.snapshot_video_encode_params(&header, payload.len(), now);
+                    Some((params, entered))
                 } else {
-                    (None, 0, 0, false)
+                    None
                 }
             };
-            self.rtc_pacer_queue_delay_ms
-                .store(pacer_delay_ms, Ordering::Relaxed);
-            self.rtc_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
-            if entered_rtc {
-                let mut state = self.send_video_state.lock().await;
-                state.abort_all_for_rtc_handoff();
-            }
-            if let Some(res) = rtc_result {
-                let mut needs_idr = res?;
-                if header.is_keyframe() {
-                    self.pending_stream_roam_idr.store(false, Ordering::Release);
+
+            if let Some((params, entered_rtc)) = phase1 {
+                if entered_rtc {
+                    let mut state = self.send_video_state.lock().await;
+                    state.abort_all_for_rtc_handoff();
                 }
-                if entered_rtc && !header.is_keyframe() {
-                    needs_idr = true;
+                if params.immediate_needs_idr {
+                    return Ok(true);
                 }
-                self.rtc_pacer_notify.notify_one();
-                return Ok(needs_idr);
+
+                // Phase 2 (LOCK-FREE): run SIMD RS FEC & shard packetization outside `rtc_sender`.
+                let shards = if params.skip_obsolete_frame {
+                    Vec::new()
+                } else {
+                    rtc::RtcSenderEngine::prepare_video_frame_shards(&header, &payload, params)?
+                };
+
+                // Phase 3 (brief lock): commit pre-sharded datagrams to pacer & update CWND gate.
+                let commit_now = Instant::now();
+                let (rtc_result, pacer_delay_ms, cwnd_floor) = {
+                    let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+                    if sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc {
+                        let res = sender.enqueue_prepared_video_shards(
+                            &header,
+                            payload.len(),
+                            shards,
+                            commit_now,
+                        );
+                        let tel = sender.telemetry();
+                        let floor = compute_gated_rtc_cwnd_floor_bytes(
+                            true,
+                            sender.pacer_rate_bps(),
+                            rtt,
+                            tel.bandwidth_usage,
+                            tel.observed_loss_rate,
+                            srtt_jumped_2x,
+                        );
+                        (Some(res), sender.pacer_queue_delay_ms(), floor)
+                    } else {
+                        (None, 0, 0)
+                    }
+                };
+                self.rtc_pacer_queue_delay_ms
+                    .store(pacer_delay_ms, Ordering::Relaxed);
+                self.rtc_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
+                if let Some(res) = rtc_result {
+                    let mut needs_idr = res?;
+                    if header.is_keyframe() {
+                        self.pending_stream_roam_idr.store(false, Ordering::Release);
+                    }
+                    if entered_rtc && !header.is_keyframe() {
+                        needs_idr = true;
+                    }
+                    self.rtc_pacer_notify.notify_one();
+                    return Ok(needs_idr);
+                }
+            } else {
+                self.rtc_pacer_queue_delay_ms.store(0, Ordering::Relaxed);
+                self.rtc_cwnd_floor.store(0, Ordering::Relaxed);
             }
         } else {
             self.rtc_pacer_queue_delay_ms.store(0, Ordering::Relaxed);
@@ -5099,8 +6240,78 @@ impl VelaSession {
         Ok(())
     }
 
-    /// Sends one encoded audio packet on its own unidirectional QUIC stream (`0x03`), completely
-    /// independent of video GOP fencing and control locks.
+    fn audio_red_loss_and_burst(&self, is_client_uplink: bool) -> (f64, f64) {
+        let now = Instant::now();
+        let quic_loss = self.sample_quic_loss_rate(now);
+        let (rtc_tx_loss, rtc_tx_burst) = {
+            let sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            (sender.telemetry().observed_loss_rate, sender.burst_mean_len())
+        };
+        if is_client_uplink {
+            let (rx_loss, rx_burst) = {
+                let rx = self.rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
+                let ge = rx.gilbert_elliott_estimate();
+                (rx.observed_loss_rate(), ge.mean_burst_len)
+            };
+            (
+                quic_loss.max(rtc_tx_loss).max(rx_loss),
+                rtc_tx_burst.max(rx_burst),
+            )
+        } else {
+            (quic_loss.max(rtc_tx_loss), rtc_tx_burst)
+        }
+    }
+
+    fn try_send_audio_datagram(
+        &self,
+        kind: DatagramKind,
+        header: AudioFrameHeader,
+        payload: &Bytes,
+    ) -> Result<bool, TransportError> {
+        if (self.peer_media_flags() & MEDIA_CAP_AUDIO_DATAGRAM_V1) == 0
+            || header.codec != AudioCodec::Opus
+            || payload.is_empty()
+            || payload.len() > AudioDatagram::MAX_PRIMARY_ONLY_PAYLOAD
+        {
+            return Ok(false);
+        }
+        let Some(max_dgram) = self.conn.max_datagram_size() else {
+            return Ok(false);
+        };
+        let cap = max_dgram.min(RTC_MAX_DATAGRAM_BYTES);
+        if cap < AudioDatagram::FIXED_HEADER_LEN + payload.len() {
+            return Ok(false);
+        }
+        let is_client_uplink = kind == DatagramKind::ClientAudioFrame;
+        let (loss_rate, mean_burst) = self.audio_red_loss_and_burst(is_client_uplink);
+        let dg = {
+            let red_mutex = if is_client_uplink {
+                &self.client_audio_red_tx
+            } else {
+                &self.audio_red_tx
+            };
+            let mut red_state = red_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            red_state.build_datagram(kind, header, payload.clone(), loss_rate, mean_burst, cap)?
+        };
+        let mut buf = BytesMut::with_capacity(dg.wire_len());
+        dg.encode(&mut buf)?;
+        let wire = buf.freeze();
+        if self.conn.datagram_send_buffer_space() < wire.len() {
+            return Ok(false);
+        }
+        match self.conn.send_datagram(wire) {
+            Ok(()) => Ok(true),
+            Err(err) if self.conn.is_closed() => Err(err),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Sends one encoded audio packet:
+    /// - When `MEDIA_CAP_AUDIO_DATAGRAM_V1` is negotiated and `header.codec == AudioCodec::Opus`
+    ///   with payload `<= 1058 B`, sends via `0x19 AudioDatagram` with adaptive `0x`/`1x`/`2x` RED
+    ///   strictly `<= 1080 B` (zero HOL blocking).
+    /// - Falls back cleanly to unidirectional QUIC stream `0x03` for PCM16, oversized payloads,
+    ///   transiently full datagram buffers, or legacy v0.8.x peers.
     pub async fn send_audio_frame(
         &self,
         header: AudioFrameHeader,
@@ -5110,6 +6321,9 @@ impl VelaSession {
             return Err(TransportError::Protocol(
                 vela_protocol::ProtocolError::MessageTooLarge(payload.len()),
             ));
+        }
+        if self.try_send_audio_datagram(DatagramKind::AudioFrame, header, &payload)? {
+            return Ok(());
         }
         let mut head = BytesMut::with_capacity(1 + AudioFrameHeader::WIRE_LEN);
         header.encode(&mut head);
@@ -5121,8 +6335,10 @@ impl VelaSession {
         Ok(())
     }
 
-    /// Sends one encoded Client -> Host virtual-microphone audio packet on its own high-priority
-    /// unidirectional QUIC stream (`UniStreamKind::ClientAudioFrame = 0x08`).
+    /// Sends one encoded Client -> Host virtual-microphone audio packet:
+    /// - Uses `0x1A ClientAudioFrame` `AudioDatagram` with adaptive `0x`/`1x`/`2x` RED when
+    ///   `MEDIA_CAP_AUDIO_DATAGRAM_V1` is negotiated and Opus payload fits `<= 1058 B`.
+    /// - Falls back cleanly to `UniStreamKind::ClientAudioFrame (0x08)` otherwise.
     pub async fn send_client_audio_frame(
         &self,
         header: AudioFrameHeader,
@@ -5132,6 +6348,9 @@ impl VelaSession {
             return Err(TransportError::Protocol(
                 vela_protocol::ProtocolError::MessageTooLarge(payload.len()),
             ));
+        }
+        if self.try_send_audio_datagram(DatagramKind::ClientAudioFrame, header, &payload)? {
+            return Ok(());
         }
         let mut head = BytesMut::with_capacity(1 + AudioFrameHeader::WIRE_LEN);
         header.encode_client_audio(&mut head);
@@ -5504,6 +6723,287 @@ impl VelaSession {
         ))
     }
 
+    /// Non-blocking lock-free `0x15` QUIC datagram send for eligible idempotent motion packets
+    /// (`PointerMove`, cumulative `PointerDelta`, steady-flag `Stylus`, steady-analog `GamepadState`).
+    ///
+    /// Returns:
+    /// - `Ok(true)` if sent immediately via `conn.send_datagram`.
+    /// - `Ok(false)` if the packet requires the reliable `0x05` stream or datagram space is full
+    ///   (without mutating stylus/gamepad transition state so a subsequent `send_fast_input`
+    ///   fallback classifies it identically).
+    pub fn try_send_fast_input_datagram(
+        &self,
+        mut pkt: FastInputPacket,
+    ) -> Result<bool, TransportError> {
+        if self.conn.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        if self
+            .conn
+            .max_datagram_size()
+            .is_none_or(|max| max < FastInputDatagram::WIRE_LEN)
+            || self.conn.datagram_send_buffer_space() < FastInputDatagram::WIRE_LEN
+        {
+            return Ok(false);
+        }
+
+        let mut pending_gamepad_update: Option<(usize, LastGamepadWireState)> = None;
+        let eligible = match pkt.op_kind() {
+            Ok(FastInputOp::PointerMove) => true,
+            Ok(FastInputOp::PointerDelta) => (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) != 0,
+            Ok(FastInputOp::Stylus) => {
+                let guard = self
+                    .last_stylus_flags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard == Some(pkt.flags)
+            }
+            Ok(FastInputOp::GamepadState) => {
+                let slot = (pkt.flags & GAMEPAD_FLAG_SLOT_MASK) as usize;
+                let force_reliable = (pkt.flags & GAMEPAD_FLAG_RELIABLE_EDGE) != 0;
+                let sanitize = |v: f32| {
+                    if v.is_finite() {
+                        let c = v.clamp(-1.0, 1.0);
+                        if c == 0.0 { 0.0 } else { c }
+                    } else {
+                        0.0
+                    }
+                };
+                let lx = sanitize(pkt.f0);
+                let ly = sanitize(pkt.f1);
+                let rx = sanitize(pkt.f2);
+                let ry = sanitize(pkt.f3);
+                let (lt, rt) = unpack_gamepad_triggers(pkt.f4);
+                let guard = self
+                    .last_gamepad_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(prev) = guard[slot] {
+                    let buttons_same = prev.buttons == pkt.aux;
+                    let returned_to_zero = prev.analog_returned_to_zero(lx, ly, rx, ry, lt, rt);
+                    if !force_reliable && buttons_same && !returned_to_zero {
+                        pkt.flags = (pkt.flags & !GAMEPAD_FLAG_GEN_MASK)
+                            | encode_gamepad_gen(prev.gen_val);
+                        pending_gamepad_update = Some((
+                            slot,
+                            LastGamepadWireState {
+                                buttons: pkt.aux,
+                                lx,
+                                ly,
+                                rx,
+                                ry,
+                                lt,
+                                rt,
+                                gen_val: prev.gen_val,
+                            },
+                        ));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+
+        if !eligible {
+            return Ok(false);
+        }
+
+        let sent = {
+            let mut seq_guard = self
+                .fast_input_dgram_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let seq = *seq_guard;
+            let dg = FastInputDatagram { seq, packet: pkt };
+            let mut wire = [0u8; FastInputDatagram::WIRE_LEN];
+            dg.encode(&mut wire);
+            if self
+                .conn
+                .send_datagram(Bytes::copy_from_slice(&wire))
+                .is_ok()
+            {
+                *seq_guard = seq.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if sent {
+            if let Some((slot, next_state)) = pending_gamepad_update {
+                let mut guard = self
+                    .last_gamepad_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard[slot].is_some_and(|cur| cur.gen_val == next_state.gen_val) {
+                    guard[slot] = Some(next_state);
+                }
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Sends a discrete input edge bundled with optional pointer/gamepad snapshots via
+    /// `0x1B InputBundleDatagram` when `MEDIA_CAP_INPUT_BUNDLE_V1` is negotiated (maintaining a
+    /// K=6 unacked edge ring with 1x immediate + 1x 5ms decorrelated delivery retired on `0x1C`),
+    /// falling back transparently to Stream-0 `ControlMessage::Input` / `send_fast_input` for
+    /// legacy peers.
+    pub async fn send_input_bundle_edge(
+        &self,
+        edge: InputBundleEdge,
+        pointer_state: Option<InputBundlePointerState>,
+        gamepad_state: Option<InputBundleGamepadState>,
+    ) -> Result<(), TransportError> {
+        if (self.peer_media_flags() & MEDIA_CAP_INPUT_BUNDLE_V1) != 0
+            && let Some(max_dgram) = self.conn.max_datagram_size()
+        {
+            let cap = max_dgram.min(RTC_MAX_DATAGRAM_BYTES);
+            let bundle_opt = {
+                let mut tx = self
+                    .input_bundle_tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tx.try_push_edge_and_build(edge, pointer_state, gamepad_state, 0, Instant::now(), cap)
+            };
+            if let Some(bundle) = bundle_opt {
+                let mut buf = BytesMut::with_capacity(bundle.wire_len());
+                bundle.encode(&mut buf)?;
+                let wire = buf.freeze();
+                if self.conn.datagram_send_buffer_space() >= wire.len()
+                    && self.conn.send_datagram(wire).is_ok()
+                {
+                    self.input_bundle_rtx_notify.notify_one();
+                    return Ok(());
+                }
+                if self.conn.is_closed() {
+                    return Err(TransportError::Closed);
+                }
+            }
+        }
+
+        // Legacy peer fallback (MEDIA_CAP_INPUT_BUNDLE_V1 not negotiated).
+        if let Some(p) = pointer_state {
+            let _ = self
+                .send_fast_input(FastInputPacket {
+                    op: FastInputOp::PointerMove as u8,
+                    flags: 0,
+                    aux: p.input_seq,
+                    f0: p.x_norm,
+                    f1: p.y_norm,
+                    f2: 0.0,
+                    f3: 0.0,
+                    f4: 0.0,
+                })
+                .await;
+        }
+        match edge.payload {
+            InputEdgePayload::PointerButton {
+                button,
+                down,
+                use_current_pos,
+                x_norm,
+                y_norm,
+            } => {
+                self.send_control(&ControlMessage::Input(InputEvent::PointerButton {
+                    x_norm,
+                    y_norm,
+                    button,
+                    down,
+                    use_current_pos,
+                }))
+                .await
+            }
+            InputEdgePayload::Key {
+                mac_keycode,
+                modifiers,
+                down,
+            } => {
+                self.send_control(&ControlMessage::Input(InputEvent::Key {
+                    mac_keycode,
+                    modifiers,
+                    down,
+                }))
+                .await
+            }
+            InputEdgePayload::Scroll {
+                x_norm,
+                y_norm,
+                dx,
+                dy,
+                phase,
+            } => {
+                self.send_control(&ControlMessage::Input(InputEvent::Scroll {
+                    x_norm,
+                    y_norm,
+                    dx,
+                    dy,
+                    phase,
+                }))
+                .await
+            }
+            InputEdgePayload::GamepadEdge {
+                slot,
+                buttons,
+                lt,
+                rt,
+                neutral_reset,
+            } => {
+                let mut gp = gamepad_state
+                    .filter(|s| s.slot == slot && !neutral_reset)
+                    .map(|s| s.to_gamepad_state())
+                    .unwrap_or(GamepadState {
+                        slot,
+                        ..Default::default()
+                    });
+                gp.slot = slot;
+                gp.buttons = buttons;
+                gp.lt = lt;
+                gp.rt = rt;
+                self.send_fast_input(gp.to_fast_packet(true)).await
+            }
+        }
+    }
+
+    /// Sends a `0x1C InputAckDatagram` (acknowledging applied `0x1B` edges and optionally
+    /// piggybacking dual-motor gamepad rumble off Stream 0) when `MEDIA_CAP_INPUT_BUNDLE_V1` is
+    /// negotiated; falls back to Stream-0 `ControlMessage::GamepadRumble` for legacy peers.
+    pub async fn send_input_ack_or_rumble(
+        &self,
+        rumble: Option<InputAckRumble>,
+    ) -> Result<(), TransportError> {
+        if (self.peer_media_flags() & MEDIA_CAP_INPUT_BUNDLE_V1) != 0
+            && self
+                .conn
+                .max_datagram_size()
+                .is_some_and(|max| max >= InputAckDatagram::WIRE_LEN)
+        {
+            let ack = self
+                .input_bundle_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ack_snapshot(rumble);
+            let mut wire = [0u8; InputAckDatagram::WIRE_LEN];
+            ack.encode(&mut wire)?;
+            return self.conn.send_datagram(Bytes::copy_from_slice(&wire));
+        }
+        if let Some(r) = rumble {
+            return self
+                .send_control(&ControlMessage::GamepadRumble {
+                    slot: r.slot,
+                    large_motor: r.low_freq,
+                    small_motor: r.high_freq,
+                    duration_ms: r.duration_ms,
+                })
+                .await;
+        }
+        Ok(())
+    }
+
     /// Sends a fixed 24-byte `FastInputPacket`:
     /// - Idempotent high-rate `PointerMove` (absolute), cumulative `PointerDelta` carrying
     ///   `POINTER_DELTA_FLAG_CUMULATIVE` (zero-HOL loss-recovering relative mouse/trackpad motion),
@@ -5690,7 +7190,7 @@ impl VelaSession {
             hdr.x_norm.to_bits(),
             hdr.y_norm.to_bits(),
         );
-        let use_datagram = if png.is_empty() {
+        let (use_datagram, is_settle_anchor) = if png.is_empty() {
             let mut st = self
                 .last_cursor_state
                 .lock()
@@ -5702,14 +7202,22 @@ impl VelaSession {
                         && prev_hash == next_state.2
                         && (prev_x != next_state.3 || prev_y != next_state.4)
                 });
+            let identical_settle =
+                st.is_some_and(|(prev_vis, prev_in_bounds, prev_hash, prev_x, prev_y)| {
+                    prev_vis == next_state.0
+                        && prev_in_bounds == next_state.1
+                        && prev_hash == next_state.2
+                        && prev_x == next_state.3
+                        && prev_y == next_state.4
+                });
             *st = Some(next_state);
-            steady_motion
+            (steady_motion, identical_settle && hdr.visible)
         } else {
             *self
                 .last_cursor_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(next_state);
-            false
+            (false, false)
         };
 
         if use_datagram
@@ -5746,11 +7254,53 @@ impl VelaSession {
             }
         }
 
-        let mut buf = BytesMut::with_capacity(CursorUpdateHeader::WIRE_LEN + png.len());
-        hdr.encode(&mut buf);
-        if !png.is_empty() {
-            buf.extend_from_slice(&png);
+        let mut buf = BytesMut::with_capacity(
+            CursorUpdateHeader::WIRE_LEN + png.len() + CursorUpdateHeader::SPRITE_ECHO_TRAILER_LEN,
+        );
+        if is_settle_anchor {
+            hdr.encode_settle(&mut buf);
+        } else if !png.is_empty() && hdr.input_echo_seq != 0 && self.peer_media_flags() != 0 {
+            hdr.encode_sprite_packet(&png, true, &mut buf)?;
+        } else {
+            hdr.encode(&mut buf);
+            if !png.is_empty() {
+                buf.extend_from_slice(&png);
+            }
         }
+        let mut guard = self.cursor_send.lock().await;
+        if guard.is_none() {
+            let mut uni = self.conn.open_uni().await?;
+            uni.set_priority(i32::MAX);
+            uni.write_all(&[UniStreamKind::CursorUpdate as u8]).await?;
+            *guard = Some(uni);
+        }
+        if let Some(stream) = guard.as_mut()
+            && let Err(e) = stream.write_all(&buf).await
+        {
+            *guard = None;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Explicitly sends a reliable `0x06` position-only settle anchor tagged with
+    /// [`CursorUpdateHeader::META_FLAG_SETTLE`] so Wave 1B receivers accept it immediately via
+    /// causal `input_echo_seq` checking even at `< 45ms` after the last `0x16` motion datagram.
+    pub async fn send_cursor_settle(&self, mut hdr: CursorUpdateHeader) -> Result<(), TransportError> {
+        hdr.img_len = 0;
+        let next_state = (
+            hdr.visible,
+            hdr.in_bounds || hdr.visible,
+            hdr.shape_hash,
+            hdr.x_norm.to_bits(),
+            hdr.y_norm.to_bits(),
+        );
+        *self
+            .last_cursor_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(next_state);
+        let mut buf = BytesMut::with_capacity(CursorUpdateHeader::WIRE_LEN);
+        hdr.encode_settle(&mut buf);
         let mut guard = self.cursor_send.lock().await;
         if guard.is_none() {
             let mut uni = self.conn.open_uni().await?;
@@ -10998,6 +12548,18 @@ mod tests {
             "{direct_dbg}"
         );
         assert!(direct_dbg.contains("initial_rtt: 50ms"), "{direct_dbg}");
+        assert!(
+            direct_dbg.contains("packet_threshold: 3"),
+            "LAN config must keep packet_threshold=3: {direct_dbg}"
+        );
+        assert!(
+            direct_dbg.contains("time_threshold: 1.125"),
+            "LAN config must keep time_threshold=1.125: {direct_dbg}"
+        );
+        assert!(
+            direct_dbg.contains("max_idle_timeout: Some(30000)"),
+            "direct config must align max_idle_timeout to 30s: {direct_dbg}"
+        );
         assert!(direct_dbg.contains("send_window: 16777216"), "{direct_dbg}");
         assert!(
             direct_dbg.contains("receive_window: 16777216"),
@@ -11016,11 +12578,43 @@ mod tests {
             "{direct_dbg}"
         );
 
+        let wan_dbg = format!("{:?}", build_wan_transport_config());
+        assert!(wan_dbg.contains("initial_mtu: 1200"), "{wan_dbg}");
+        assert!(wan_dbg.contains("min_mtu: 1200"), "{wan_dbg}");
+        assert!(
+            wan_dbg.contains("mtu_discovery_config: None"),
+            "{wan_dbg}"
+        );
+        assert!(
+            wan_dbg.contains("packet_threshold: 10"),
+            "WAN config must set packet_threshold=10: {wan_dbg}"
+        );
+        assert!(
+            wan_dbg.contains("time_threshold: 1.625"),
+            "WAN config must set time_threshold=1.625: {wan_dbg}"
+        );
+        assert!(
+            wan_dbg.contains("max_idle_timeout: Some(30000)"),
+            "WAN config must align max_idle_timeout to 30s: {wan_dbg}"
+        );
+
         let p2p_dbg = format!("{:?}", p2p::build_p2p_transport_config());
         assert!(p2p_dbg.contains("initial_mtu: 1200"), "{p2p_dbg}");
         assert!(p2p_dbg.contains("min_mtu: 1200"), "{p2p_dbg}");
         assert!(p2p_dbg.contains("mtu_discovery_config: None"), "{p2p_dbg}");
         assert!(p2p_dbg.contains("initial_rtt: 50ms"), "{p2p_dbg}");
+        assert!(
+            p2p_dbg.contains("packet_threshold: 10"),
+            "P2P config must set packet_threshold=10: {p2p_dbg}"
+        );
+        assert!(
+            p2p_dbg.contains("time_threshold: 1.625"),
+            "P2P config must set time_threshold=1.625: {p2p_dbg}"
+        );
+        assert!(
+            p2p_dbg.contains("max_idle_timeout: Some(30000)"),
+            "P2P config must align max_idle_timeout to 30s: {p2p_dbg}"
+        );
         assert!(p2p_dbg.contains("send_window: 16777216"), "{p2p_dbg}");
         assert!(p2p_dbg.contains("receive_window: 16777216"), "{p2p_dbg}");
         assert!(
@@ -12115,21 +13709,25 @@ mod tests {
             Duration::ZERO
         );
 
-        // DP0: When Tailscale is configured, give it 1,200ms before launching P2P so cellular
-        // DERP-to-WireGuard wake-up is never aborted by an overseas P2P relay at +350ms.
+        // DP0: Give Tailscale 1,200ms ONLY when both a Tailscale candidate is configured AND the
+        // local OS actually has an active Tailscale (`100.x` / `fd7a:115c:a1e0::/48`) route.
         assert_eq!(
-            p2p_launch_delay(true, true, false),
+            p2p_launch_delay(true, true, true, false),
             Some(Duration::from_millis(1_200))
         );
         assert_eq!(
-            p2p_launch_delay(true, false, false),
+            p2p_launch_delay(true, true, false, false),
             Some(Duration::from_millis(350))
         );
         assert_eq!(
-            p2p_launch_delay(false, false, true),
+            p2p_launch_delay(true, false, false, false),
+            Some(Duration::from_millis(350))
+        );
+        assert_eq!(
+            p2p_launch_delay(false, false, false, true),
             Some(Duration::from_millis(60))
         );
-        assert_eq!(p2p_launch_delay(false, false, false), None);
+        assert_eq!(p2p_launch_delay(false, false, false, false), None);
 
         // DP2: Constrained WAN cwnd (<= 64 KiB) caps QUIC 0x17 FIFO to 3 shards (3,240 B).
         assert_eq!(
@@ -12493,5 +14091,360 @@ mod tests {
         server.close();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
         let _ = std::fs::remove_dir_all(&cert_dir);
+    }
+
+    #[test]
+    fn wave1b_audio_red_adaptive_sizing_1080b_trim_and_inorder_gap_recovery() {
+        let mut tx = AudioRedSenderState::default();
+        let mut rx = AudioRedReceiverState::default();
+        let t0 = Instant::now();
+        let hdr = |seq: u32| AudioFrameHeader {
+            seq,
+            pts_us: u64::from(seq) * 20_000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+        };
+
+        // 0% loss -> 0x RED.
+        let dg1 = tx
+            .build_datagram(
+                DatagramKind::AudioFrame,
+                hdr(1),
+                Bytes::from(vec![0x11; 160]),
+                0.0,
+                1.0,
+                RTC_MAX_DATAGRAM_BYTES,
+            )
+            .unwrap();
+        assert_eq!(dg1.red_frames.len(), 0);
+        let out1 = rx.on_datagram(dg1, t0);
+        assert_eq!(out1.len(), 1);
+        assert_eq!(out1[0].0.seq, 1);
+
+        // 1% loss -> 1x RED carrying seq=1.
+        let dg2 = tx
+            .build_datagram(
+                DatagramKind::AudioFrame,
+                hdr(2),
+                Bytes::from(vec![0x22; 160]),
+                0.01,
+                1.0,
+                RTC_MAX_DATAGRAM_BYTES,
+            )
+            .unwrap();
+        assert_eq!(dg2.red_frames.len(), 1);
+        assert_eq!(dg2.red_frames[0].seq_offset, 1);
+
+        // Drop dg2! Build dg3 at 4% loss -> 2x RED carrying seq=2 and seq=1.
+        let dg3 = tx
+            .build_datagram(
+                DatagramKind::AudioFrame,
+                hdr(3),
+                Bytes::from(vec![0x33; 160]),
+                0.04,
+                1.0,
+                RTC_MAX_DATAGRAM_BYTES,
+            )
+            .unwrap();
+        assert_eq!(dg3.red_frames.len(), 2);
+        let out3 = rx.on_datagram(dg3, t0 + Duration::from_millis(40));
+        // seq=1 was already delivered; seq=2 MUST be recovered BEFORE seq=3 in exact order!
+        assert_eq!(out3.len(), 2);
+        assert_eq!(out3[0].0.seq, 2);
+        assert_eq!(out3[0].1.as_ref(), &[0x22; 160]);
+        assert_eq!(out3[1].0.seq, 3);
+        assert_eq!(out3[1].1.as_ref(), &[0x33; 160]);
+
+        // Late arrival of dropped dg2 is deduplicated cleanly.
+        assert!(rx.on_datagram(dg2, t0 + Duration::from_millis(60)).is_empty());
+
+        // Oversized combined RED (> 1080 B) automatically drops oldest RED copy to obey <= 1080 B.
+        let mut big_tx = AudioRedSenderState::default();
+        let _ = big_tx
+            .build_datagram(
+                DatagramKind::AudioFrame,
+                hdr(10),
+                Bytes::from(vec![0xAA; 500]),
+                0.05,
+                2.5,
+                RTC_MAX_DATAGRAM_BYTES,
+            )
+            .unwrap();
+        let _ = big_tx
+            .build_datagram(
+                DatagramKind::AudioFrame,
+                hdr(11),
+                Bytes::from(vec![0xBB; 500]),
+                0.05,
+                2.5,
+                RTC_MAX_DATAGRAM_BYTES,
+            )
+            .unwrap();
+        let dg12 = big_tx
+            .build_datagram(
+                DatagramKind::AudioFrame,
+                hdr(12),
+                Bytes::from(vec![0xCC; 500]),
+                0.05,
+                2.5,
+                RTC_MAX_DATAGRAM_BYTES,
+            )
+            .unwrap();
+        assert!(dg12.wire_len() <= RTC_MAX_DATAGRAM_BYTES);
+        assert_eq!(
+            dg12.red_frames.len(),
+            1,
+            "oldest RED frame must be dropped when 2x RED exceeds 1080B cap"
+        );
+        assert_eq!(dg12.red_frames[0].seq_offset, 1);
+
+        // Bounded capacity-12 audio freshness channel head-drops oldest frames cleanly.
+        let (fresh_tx, mut fresh_rx) = audio_fresh_channel();
+        for seq in 1..=20u32 {
+            fresh_tx
+                .send_fresh((hdr(seq), Bytes::from_static(b"opus")))
+                .unwrap();
+        }
+        let mut drained = Vec::new();
+        while let Ok((h, _)) = fresh_rx.try_recv() {
+            drained.push(h.seq);
+        }
+        assert_eq!(drained, (9..=20u32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn wave1b_input_bundle_k6_ring_ack_retirement_and_selective_dedup() {
+        let t0 = Instant::now();
+        let mut tx = InputBundleTxState::default();
+        let mut rx = InputBundleRxState::default();
+
+        for i in 1..=8u32 {
+            let b = tx.push_edge_and_build(
+                InputBundleEdge {
+                    edge_seq: i,
+                    payload: InputEdgePayload::Key {
+                        mac_keycode: i as u16,
+                        modifiers: 0,
+                        down: true,
+                    },
+                },
+                None,
+                None,
+                0,
+                t0 + Duration::from_millis(u64::from(i)),
+            );
+            assert!(b.edges.len() <= INPUT_BUNDLE_MAX_EDGES);
+            assert!(b.wire_len() <= RTC_MAX_DATAGRAM_BYTES);
+        }
+        assert_eq!(tx.unacked_len(), INPUT_BUNDLE_MAX_EDGES);
+
+        // Decorrelated 5ms copy fires once due, carrying K=6 edges.
+        let due = tx
+            .build_decorrelated_if_due(t0 + Duration::from_millis(20), 0)
+            .expect("decorrelated copy due");
+        assert_eq!(due.edges.len(), INPUT_BUNDLE_MAX_EDGES);
+        assert!(
+            tx.build_decorrelated_if_due(t0 + Duration::from_millis(25), 0)
+                .is_none(),
+            "decorrelated copy fires strictly 1x per edge"
+        );
+
+        // Deliver duplicate copy twice to receiver -> emits each edge strictly ONCE!
+        let (_, ctrl_1, ack_1) = rx.on_bundle(due.clone());
+        assert_eq!(ctrl_1.len(), INPUT_BUNDLE_MAX_EDGES);
+        let ack = ack_1.expect("ack generated");
+        assert_eq!(ack.ack_edge_seq, 8);
+        let (_, ctrl_2, _) = rx.on_bundle(due);
+        assert!(ctrl_2.is_empty(), "duplicate bundle edges must be deduplicated");
+
+        // Applying 0x1C ack retires all 6 edges cleanly.
+        tx.on_ack(&ack);
+        assert_eq!(tx.unacked_len(), 0);
+        assert!(tx.next_deadline().is_none());
+    }
+
+    #[test]
+    fn wave1b_input_bundle_selective_ack_bitmap_preserves_missing_hole_and_respects_mtu_cap() {
+        let t0 = Instant::now();
+        let mut tx = InputBundleTxState::default();
+        let mut rx = InputBundleRxState::default();
+        let key_edge = |seq: u32| InputBundleEdge {
+            edge_seq: seq,
+            payload: InputEdgePayload::Key {
+                mac_keycode: seq as u16,
+                modifiers: 0,
+                down: true,
+            },
+        };
+
+        // 1. Send edges 1, 2, 3 from TX.
+        let b1 = tx.push_edge_and_build(key_edge(1), None, None, 0, t0);
+        let b2 = tx.push_edge_and_build(
+            key_edge(2),
+            None,
+            None,
+            0,
+            t0 + Duration::from_millis(1),
+        );
+        let b3_full = tx.push_edge_and_build(
+            key_edge(3),
+            None,
+            None,
+            0,
+            t0 + Duration::from_millis(2),
+        );
+        assert_eq!(tx.unacked_edge_seqs(), vec![1, 2, 3]);
+
+        // Deliver ONLY edge 1 (clean).
+        let (_, c1, ack1) = rx.on_bundle(b1);
+        assert_eq!(c1.len(), 1);
+        let ack1 = ack1.unwrap();
+        assert_eq!(ack1.ack_edge_seq, 1);
+        assert_eq!(ack1.selective_ack_bitmap, 0);
+
+        // Edge 2 is DROPPED; deliver ONLY edge 3 out-of-order (`diff = 2` -> bit 0 = 0x0001).
+        let b3_only = InputBundleDatagram {
+            edges: vec![key_edge(3)],
+            ..b3_full
+        };
+        let (_, c3, ack3) = rx.on_bundle(b3_only);
+        assert_eq!(c3.len(), 1);
+        let ack3 = ack3.unwrap();
+        assert_eq!(ack3.ack_edge_seq, 1);
+        assert_eq!(
+            ack3.selective_ack_bitmap, 0x0001,
+            "bit 0 must encode ack_edge_seq + 2 (edge 3)"
+        );
+
+        // TX processes `ack3`: MUST retire 1 & 3 while KEEPING lost edge 2 unacked!
+        tx.on_ack(&ack3);
+        assert_eq!(
+            tx.unacked_edge_seqs(),
+            vec![2],
+            "lost edge 2 (ack_edge_seq + 1) must NEVER be retired by bit 0 (edge 3)"
+        );
+
+        // Later arrival of edge 2 fills the hole: emits ONLY edge 2 (no dup 3), advances
+        // `ack_edge_seq` to 3 with `selective_ack_bitmap == 0`, and retires edge 2 on TX!
+        let (_, c2, ack2) = rx.on_bundle(b2);
+        assert_eq!(c2.len(), 1);
+        let ack2 = ack2.unwrap();
+        assert_eq!(ack2.ack_edge_seq, 3);
+        assert_eq!(ack2.selective_ack_bitmap, 0);
+        tx.on_ack(&ack2);
+        assert_eq!(tx.unacked_len(), 0);
+
+        // 2. Verify top bit 15 (`diff = 17`: edge 20 when `contig = 3`) works end-to-end!
+        let b20 = InputBundleDatagram {
+            bundle_seq: 99,
+            ack_feedback_seq: 0,
+            button_mask: 0,
+            pointer_raw_relative: false,
+            pointer_state: None,
+            gamepad_state: None,
+            edges: vec![key_edge(20)],
+        };
+        let (_, c20, ack20) = rx.on_bundle(b20);
+        assert_eq!(c20.len(), 1);
+        let ack20 = ack20.unwrap();
+        assert_eq!(ack20.ack_edge_seq, 3);
+        assert_eq!(ack20.selective_ack_bitmap, 1u16 << 15);
+        let _ = tx.push_edge_and_build(key_edge(4), None, None, 0, t0 + Duration::from_millis(5));
+        let _ = tx.push_edge_and_build(key_edge(20), None, None, 0, t0 + Duration::from_millis(6));
+        tx.on_ack(&ack20);
+        assert_eq!(
+            tx.unacked_edge_seqs(),
+            vec![4],
+            "bit 15 must retire edge 20 (diff=17) while keeping missing edge 4"
+        );
+
+        // 3. Hardening: `try_push_edge_and_build` returns None without mutating state when the
+        //    bundle exceeds peer `max_datagram_size` (caller falls back cleanly to Stream 0).
+        let before = tx.unacked_edge_seqs();
+        assert!(
+            tx.try_push_edge_and_build(
+                key_edge(21),
+                Some(InputBundlePointerState {
+                    x_norm: 0.5,
+                    y_norm: 0.5,
+                    cum_dx: 0.0,
+                    cum_dy: 0.0,
+                    input_seq: 1,
+                }),
+                None,
+                0,
+                t0 + Duration::from_millis(7),
+                32,
+            )
+            .is_none()
+        );
+        assert_eq!(
+            tx.unacked_edge_seqs(),
+            before,
+            "rejected oversized bundle must not mutate unacked ring"
+        );
+    }
+
+    #[test]
+    fn wave1b_rtc_cwnd_floor_gates_to_zero_on_overuse_high_loss_and_2x_srtt_jump() {
+        let t0 = Instant::now();
+        let mut srtt_tracker = RtcCwndFloorSrttTracker::default();
+        assert!(!srtt_tracker.observe(t0, Duration::from_millis(40)));
+        assert!(!srtt_tracker.observe(t0 + Duration::from_millis(100), Duration::from_millis(45)));
+
+        let normal_floor = compute_gated_rtc_cwnd_floor_bytes(
+            true,
+            20_000_000,
+            Duration::from_millis(45),
+            rtc::BandwidthUsage::Normal,
+            0.01,
+            false,
+        );
+        assert!(normal_floor >= DIRECT_QUIC_INITIAL_WINDOW_BYTES);
+
+        // 1. Overusing -> 0
+        assert_eq!(
+            compute_gated_rtc_cwnd_floor_bytes(
+                true,
+                20_000_000,
+                Duration::from_millis(45),
+                rtc::BandwidthUsage::Overusing,
+                0.01,
+                false,
+            ),
+            0
+        );
+        // 2. Loss > 3% -> 0
+        assert_eq!(
+            compute_gated_rtc_cwnd_floor_bytes(
+                true,
+                20_000_000,
+                Duration::from_millis(45),
+                rtc::BandwidthUsage::Normal,
+                0.035,
+                false,
+            ),
+            0
+        );
+        // 3. SRTT jumped > 2x within 1s (40ms -> 90ms) -> 0
+        let jumped = srtt_tracker.observe(t0 + Duration::from_millis(300), Duration::from_millis(90));
+        assert!(jumped, "40ms -> 90ms within 1s must trigger 2x SRTT jump gate");
+        assert_eq!(
+            compute_gated_rtc_cwnd_floor_bytes(
+                true,
+                20_000_000,
+                Duration::from_millis(90),
+                rtc::BandwidthUsage::Normal,
+                0.0,
+                jumped,
+            ),
+            0
+        );
+
+        // Even with `rtc_cwnd_floor == 0`, `DelayBoundState` retains `DIRECT_QUIC_MIN_WINDOW_BYTES` (16 KiB).
+        let floor_atomic = Arc::new(AtomicU64::new(0));
+        let state = DelayBoundState::with_rtc_cwnd_floor(1200, floor_atomic);
+        assert_eq!(state.effective_window(4_096), DIRECT_QUIC_MIN_WINDOW_BYTES);
     }
 }

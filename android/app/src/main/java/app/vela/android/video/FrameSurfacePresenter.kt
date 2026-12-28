@@ -1,5 +1,6 @@
 package app.vela.android.video
 
+import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaCodec
@@ -205,7 +206,67 @@ internal class StillBitmapPoolTracker<B : Any>(capacity: Int = 3) {
             slots[i] = null
         }
     }
+
+    /**
+     * Drops every idle pooled bitmap reference (excluding currently [displayed] and in-flight
+     * [pending] bitmaps) without calling `.recycle()`, safe for HWUI RenderThread.
+     */
+    @Synchronized
+    fun evictUnused(): Int {
+        var evicted = 0
+        for (i in slots.indices) {
+            val candidate = slots[i]
+            if (candidate != null && candidate !== displayed && candidate !== pending) {
+                slots[i] = null
+                evicted += 1
+            }
+        }
+        return evicted
+    }
+
+    /**
+     * When the still overlay is hidden (`stillVisible == false`), drops [displayed] and evicts
+     * every non-pending pooled bitmap reference cleanly without calling `.recycle()`, reclaiming
+     * 62-100 MB of 4K ARGB_8888 still buffers during sustained unlocked NDK streaming or memory trim.
+     */
+    @Synchronized
+    fun evictAllIfNotDisplayed(stillVisible: Boolean): Int {
+        if (stillVisible) {
+            return evictUnused()
+        }
+        displayed = null
+        var evicted = 0
+        for (i in slots.indices) {
+            val candidate = slots[i]
+            if (candidate != null && candidate !== pending) {
+                slots[i] = null
+                evicted += 1
+            }
+        }
+        return evicted
+    }
+
+    @Synchronized
+    fun pooledCount(): Int {
+        var count = 0
+        for (i in slots.indices) {
+            if (slots[i] != null) count += 1
+        }
+        return count
+    }
 }
+
+/**
+ * Pure JVM-testable wakeup gate for Kotlin `MediaCodec` fallback `onOutputBufferAvailable`:
+ * only posts `onVideoFrameRendered` onto the Android Main thread on the first rendered frame,
+ * a resolution/orientation size change, or an active host/display/rotation switch transition —
+ * eliminating 120Hz main-thread Handler posts during steady motion!
+ */
+internal fun shouldPostKotlinFrameRenderedToMain(
+    isFirstFrame: Boolean,
+    sizeChanged: Boolean,
+    transitionActive: Boolean
+): Boolean = isFirstFrame || sizeChanged || transitionActive
 
 /**
  * Pure Kotlin state tracker guarding the 250ms crisp still overlay against stale frames:
@@ -817,6 +878,8 @@ class FrameSurfacePresenter(
         private const val PREVIEW_SNAPSHOT_MAX_WIDTH = 480
         internal const val SURFACE_DRAIN_TIMEOUT_MS = 500L
         private const val MAX_IN_FLIGHT_META = 32
+        private const val NDK_STILL_EVICT_FRAMES = 120
+        private const val NDK_STILL_EVICT_MS = 15_000L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -859,18 +922,68 @@ class FrameSurfacePresenter(
     private val firstFrameTracker = KotlinFirstFrameTracker()
     private val currentVideoGeneration = AtomicLong(0L)
     private val stillOverlayVisible = AtomicBoolean(false)
+    private val transitionActive = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
 
     // Triple-buffered reusable StillFrame bitmap pool protecting both displayed & in-flight pending bitmaps
     private val stillBitmapPool = StillBitmapPoolTracker<Bitmap>(capacity = 3)
+    private val consecutiveNdkHiddenFrames = AtomicInteger(0)
+    private val ndkStillEvictStartedAtMs = AtomicLong(0L)
 
     private val fpsWindowLock = Any()
     private val framesInWindow = AtomicInteger(0)
     private var lastFpsTimestampMs = System.currentTimeMillis()
     private val lastPreviewSavedMs = AtomicLong(0L)
     private val previewCopyInFlight = AtomicBoolean(false)
+    private val previewScratchLock = Any()
+    private var previewScratchBitmap: Bitmap? = null
+    private var previewScratchWidth: Int = 0
+    private var previewScratchHeight: Int = 0
+    @Volatile
+    private var lastPostedFrameWidth: Int = 0
+    @Volatile
+    private var lastPostedFrameHeight: Int = 0
     @Volatile
     private var currentFps = 0
+
+    /**
+     * Marks whether a host/display/rotation switch or first-frame transition currently requires
+     * per-frame `onVideoFrameRendered` Main-thread callbacks on the Kotlin `MediaCodec` fallback path.
+     */
+    fun setTransitionActive(active: Boolean) {
+        transitionActive.set(active)
+    }
+
+    /**
+     * Drops unused StillFrame bitmap pool references (and all pooled bitmaps when the still overlay
+     * is hidden) plus any idle preview scratch bitmap without calling `.recycle()` on HWUI-bound bitmaps.
+     */
+    fun trimStillMemory() {
+        val visible = stillOverlayVisible.get()
+        val evicted = stillBitmapPool.evictAllIfNotDisplayed(stillVisible = visible)
+        if (!visible && evicted > 0) {
+            mainHandler.post {
+                if (!stillOverlayVisible.get() && stillOverlayView.visibility != View.VISIBLE) {
+                    stillOverlayView.setImageDrawable(null)
+                }
+            }
+        }
+        if (!previewCopyInFlight.get()) {
+            synchronized(previewScratchLock) {
+                if (!previewCopyInFlight.get()) {
+                    previewScratchBitmap = null
+                    previewScratchWidth = 0
+                    previewScratchHeight = 0
+                }
+            }
+        }
+    }
+
+    fun onTrimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            trimStillMemory()
+        }
+    }
 
     fun setTargetRefreshHz(refreshHz: Float) {
         val clamped = refreshHz.coerceIn(60f, 120f)
@@ -914,7 +1027,11 @@ class FrameSurfacePresenter(
         }
     }
 
-    fun resetFirstFrameNotification(): Long = firstFrameTracker.resetForNewSession()
+    fun resetFirstFrameNotification(): Long {
+        lastPostedFrameWidth = 0
+        lastPostedFrameHeight = 0
+        return firstFrameTracker.resetForNewSession()
+    }
 
     private fun advanceVideoGeneration(gen: Long) {
         currentVideoGeneration.accumulateAndGet(gen) { cur, next -> if (next > cur) next else cur }
@@ -943,6 +1060,17 @@ class FrameSurfacePresenter(
 
     fun detachSurface() {
         firstFrameTracker.resetForNewSession()
+        lastPostedFrameWidth = 0
+        lastPostedFrameHeight = 0
+        val visible = stillOverlayVisible.get()
+        val evicted = stillBitmapPool.evictAllIfNotDisplayed(stillVisible = visible)
+        if (!visible && evicted > 0) {
+            mainHandler.post {
+                if (!stillOverlayVisible.get() && stillOverlayView.visibility != View.VISIBLE) {
+                    stillOverlayView.setImageDrawable(null)
+                }
+            }
+        }
         if (released.get()) return
         decodeSyncExecutor.runSync(SURFACE_DRAIN_TIMEOUT_MS) {
             releaseCodecLocked()
@@ -1008,6 +1136,27 @@ class FrameSurfacePresenter(
 
         if (renderedFramesDelta > 0) {
             recordDecodedFrames(renderedFramesDelta, effectiveW, effectiveH, stillActive = false)
+            if (!stillOverlayVisible.get() && stillBitmapPool.pooledCount() > 0) {
+                val nowMs = System.currentTimeMillis()
+                ndkStillEvictStartedAtMs.compareAndSet(0L, nowMs)
+                val frames = consecutiveNdkHiddenFrames.addAndGet(renderedFramesDelta)
+                val startedAt = ndkStillEvictStartedAtMs.get()
+                if (frames >= NDK_STILL_EVICT_FRAMES || (startedAt > 0L && nowMs - startedAt >= NDK_STILL_EVICT_MS)) {
+                    consecutiveNdkHiddenFrames.set(0)
+                    ndkStillEvictStartedAtMs.set(0L)
+                    val evicted = stillBitmapPool.evictAllIfNotDisplayed(stillVisible = false)
+                    if (evicted > 0) {
+                        mainHandler.post {
+                            if (!stillOverlayVisible.get() && stillOverlayView.visibility != View.VISIBLE) {
+                                stillOverlayView.setImageDrawable(null)
+                            }
+                        }
+                    }
+                }
+            } else {
+                consecutiveNdkHiddenFrames.set(0)
+                ndkStillEvictStartedAtMs.set(0L)
+            }
         }
     }
 
@@ -1328,10 +1477,29 @@ class FrameSurfacePresenter(
             return
         }
 
-        var bitmap: Bitmap? = null
+        val targetBitmap: Bitmap = try {
+            synchronized(previewScratchLock) {
+                val existing = previewScratchBitmap
+                if (existing != null &&
+                    !existing.isRecycled &&
+                    previewScratchWidth == outW &&
+                    previewScratchHeight == outH
+                ) {
+                    existing
+                } else {
+                    val created = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                    previewScratchBitmap = created
+                    previewScratchWidth = outW
+                    previewScratchHeight = outH
+                    created
+                }
+            }
+        } catch (_: Throwable) {
+            previewCopyInFlight.set(false)
+            return
+        }
+
         try {
-            bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-            val targetBitmap = bitmap
             PixelCopy.request(
                 sv,
                 targetBitmap,
@@ -1350,8 +1518,14 @@ class FrameSurfacePresenter(
                     } catch (_: Throwable) {
                     } finally {
                         previewCopyInFlight.set(false)
-                        if (!targetBitmap.isRecycled) {
-                            targetBitmap.recycle()
+                        if (released.get()) {
+                            synchronized(previewScratchLock) {
+                                if (previewScratchBitmap === targetBitmap) {
+                                    previewScratchBitmap = null
+                                    previewScratchWidth = 0
+                                    previewScratchHeight = 0
+                                }
+                            }
                         }
                     }
                 },
@@ -1359,12 +1533,6 @@ class FrameSurfacePresenter(
             )
         } catch (_: Throwable) {
             previewCopyInFlight.set(false)
-            try {
-                if (bitmap != null && !bitmap.isRecycled) {
-                    bitmap.recycle()
-                }
-            } catch (_: Throwable) {
-            }
         }
     }
 
@@ -1460,7 +1628,11 @@ class FrameSurfacePresenter(
                                             hideStillOverlayIfVisible()
                                             val renderedEpoch = meta?.renderEpoch ?: firstFrameTracker.currentEpoch
                                             if (firstFrameTracker.isEpochCurrent(renderedEpoch)) {
-                                                if (firstFrameTracker.tryMarkRendered(renderedEpoch, outputActuallyRendered = true)) {
+                                                val isFirstFrame = firstFrameTracker.tryMarkRendered(
+                                                    renderedEpoch,
+                                                    outputActuallyRendered = true
+                                                )
+                                                if (isFirstFrame) {
                                                     onFirstFrameRendered?.let { cb ->
                                                         mainHandler.post {
                                                             if (!released.get() && firstFrameTracker.isEpochCurrent(renderedEpoch)) {
@@ -1469,13 +1641,26 @@ class FrameSurfacePresenter(
                                                         }
                                                     }
                                                 }
-                                                onVideoFrameRendered?.let { cb ->
-                                                    val gop = meta?.gopId ?: -1
-                                                    val fid = meta?.frameId ?: -1
-                                                    val kf = meta?.isKeyframe ?: false
-                                                    mainHandler.post {
-                                                        if (!released.get() && firstFrameTracker.isEpochCurrent(renderedEpoch)) {
-                                                            cb(w, h, gop, fid, kf)
+                                                val sizeChanged = w > 0 && h > 0 &&
+                                                    (w != lastPostedFrameWidth || h != lastPostedFrameHeight)
+                                                if (w > 0 && h > 0) {
+                                                    lastPostedFrameWidth = w
+                                                    lastPostedFrameHeight = h
+                                                }
+                                                if (shouldPostKotlinFrameRenderedToMain(
+                                                        isFirstFrame = isFirstFrame,
+                                                        sizeChanged = sizeChanged,
+                                                        transitionActive = transitionActive.get()
+                                                    )
+                                                ) {
+                                                    onVideoFrameRendered?.let { cb ->
+                                                        val gop = meta?.gopId ?: -1
+                                                        val fid = meta?.frameId ?: -1
+                                                        val kf = meta?.isKeyframe ?: false
+                                                        mainHandler.post {
+                                                            if (!released.get() && firstFrameTracker.isEpochCurrent(renderedEpoch)) {
+                                                                cb(w, h, gop, fid, kf)
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -1605,12 +1790,19 @@ class FrameSurfacePresenter(
         }
         codec = null
         configuredKey = null
+        lastPostedFrameWidth = 0
+        lastPostedFrameHeight = 0
         advanceVideoGeneration(stillGuard.onCodecReleased())
     }
 
     fun release() {
         if (!released.compareAndSet(false, true)) return
         stillExecutor.shutdownNow()
+        synchronized(previewScratchLock) {
+            previewScratchBitmap = null
+            previewScratchWidth = 0
+            previewScratchHeight = 0
+        }
         mainHandler.post {
             stillOverlayView.setImageDrawable(null)
             // Drop pool references without synchronous recycle() so HWUI never draws a recycled bitmap.

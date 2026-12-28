@@ -472,6 +472,7 @@ pub struct CursorEchoState {
     last_motion_at: Option<Instant>,
     consecutive_idle_ticks: u32,
     has_pending_reliable_settle: bool,
+    last_emitted_was_settle: bool,
     last_os_cursor_showing: bool,
     relative_mode: bool,
 }
@@ -496,6 +497,7 @@ impl CursorEchoState {
             last_motion_at: None,
             consecutive_idle_ticks: 0,
             has_pending_reliable_settle: false,
+            last_emitted_was_settle: false,
             last_os_cursor_showing: true,
             relative_mode: false,
         }
@@ -507,6 +509,12 @@ impl CursorEchoState {
 
     pub fn consecutive_idle_ticks(&self) -> u32 {
         self.consecutive_idle_ticks
+    }
+
+    /// Returns `true` iff the most recently emitted packet was a reliable post-motion settle
+    /// anchor (`~25ms` after motion stops) that should carry `CursorUpdateHeader::META_FLAG_SETTLE`.
+    pub fn last_emitted_was_settle(&self) -> bool {
+        self.last_emitted_was_settle
     }
 
     /// Updates whether the input pipeline is currently injecting in Relative Game Mode.
@@ -587,6 +595,7 @@ impl CursorEchoState {
         monitor_bounds: (i32, i32, i32, i32),
         shape: Option<&CursorShapeMeta>,
     ) -> Option<(CursorUpdateHeader, Bytes)> {
+        self.last_emitted_was_settle = false;
         if is_newer_input_seq(input_seq, self.last_applied_input_seq) {
             self.last_applied_input_seq = input_seq;
         }
@@ -634,6 +643,7 @@ impl CursorEchoState {
         monitor_bounds: (i32, i32, i32, i32),
         shape: Option<&CursorShapeMeta>,
     ) -> Option<(CursorUpdateHeader, Bytes)> {
+        self.last_emitted_was_settle = false;
         self.last_os_cursor_showing = cursor_showing;
         let effective_showing = cursor_showing && !self.relative_mode;
         let elapsed_synthetic = self
@@ -692,9 +702,29 @@ impl CursorEchoState {
             && visible
         {
             self.has_pending_reliable_settle = false;
+            self.last_emitted_was_settle = true;
             return Some(self.build_packet(true, in_bounds, x_norm, y_norm, shape, false));
         }
         None
+    }
+}
+
+/// Encodes a `0x06` cursor header + optional PNG payload, explicitly setting
+/// [`CursorUpdateHeader::META_FLAG_SETTLE`] (`0x04`) via [`CursorUpdateHeader::encode_settle`]
+/// when `is_settle && png.is_empty()` so transport causality checks accept 25ms settle anchors.
+pub fn encode_cursor_wire_frame(
+    hdr: &CursorUpdateHeader,
+    png: &[u8],
+    is_settle: bool,
+    dst: &mut bytes::BytesMut,
+) {
+    if is_settle && png.is_empty() {
+        hdr.encode_settle(dst);
+    } else {
+        hdr.encode(dst);
+        if !png.is_empty() {
+            dst.extend_from_slice(png);
+        }
     }
 }
 
@@ -1773,7 +1803,14 @@ mod tests {
             .expect("one reliable settle anchor expected");
         assert!(settle.visible);
         assert!(settle.in_bounds);
+        assert!(state.last_emitted_was_settle());
         assert_eq!(settle.input_echo_seq, 7);
+        let mut settle_wire = bytes::BytesMut::new();
+        encode_cursor_wire_frame(&settle, &settle_png, state.last_emitted_was_settle(), &mut settle_wire);
+        let (decoded_settle, settle_meta) =
+            CursorUpdateHeader::decode_body_with_meta(&settle_wire).unwrap();
+        assert!(settle_meta.is_settle, "25ms settle anchor must carry META_FLAG_SETTLE (0x04)");
+        assert_eq!(decoded_settle.input_echo_seq, 7);
         assert!((settle.x_norm - (1000.5 / 1920.0)).abs() < 1e-6);
         assert!((settle.y_norm - (540.5 / 1080.0)).abs() < 1e-6);
         assert!(settle_png.is_empty());

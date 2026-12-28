@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
@@ -210,11 +210,26 @@ impl FastInputSender {
         dst.flags = incoming.flags;
     }
 
-    pub(crate) fn enqueue(&self, mut pkt: FastInputPacket) -> bool {
-        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.receiver_closed {
-            return false;
+    fn stamp_pointer_delta_locked(inner: &mut FastInputQueueInner, pkt: &mut FastInputPacket) {
+        if pkt.op != FastInputOp::PointerDelta as u8 {
+            return;
         }
+        let dx = if pkt.f0.is_finite() { pkt.f0 } else { 0.0 };
+        let dy = if pkt.f1.is_finite() { pkt.f1 } else { 0.0 };
+        inner.pointer_delta_cum_x += f64::from(dx);
+        inner.pointer_delta_cum_y += f64::from(dy);
+        let seq = Self::next_pointer_delta_seq(inner, pkt.aux);
+        pkt.flags = (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
+            | POINTER_DELTA_FLAG_CUMULATIVE
+            | (pkt.flags & !(POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE));
+        pkt.aux = seq;
+        pkt.f0 = dx;
+        pkt.f1 = dy;
+        pkt.f2 = inner.pointer_delta_cum_x as f32;
+        pkt.f3 = inner.pointer_delta_cum_y as f32;
+    }
+
+    fn enqueue_stamped_locked(inner: &mut FastInputQueueInner, pkt: FastInputPacket) -> bool {
         let coalescable_limit = inner.capacity.saturating_sub(FAST_INPUT_RELIABLE_RESERVE);
 
         // Flush any previously overflow-coalesced PointerDelta into FIFO order as soon as space opens.
@@ -225,26 +240,10 @@ impl FastInputSender {
         }
 
         if pkt.op == FastInputOp::PointerDelta as u8 {
-            let dx = if pkt.f0.is_finite() { pkt.f0 } else { 0.0 };
-            let dy = if pkt.f1.is_finite() { pkt.f1 } else { 0.0 };
-            inner.pointer_delta_cum_x += f64::from(dx);
-            inner.pointer_delta_cum_y += f64::from(dy);
-            let seq = Self::next_pointer_delta_seq(&mut inner, pkt.aux);
-            pkt.flags = (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
-                | POINTER_DELTA_FLAG_CUMULATIVE
-                | (pkt.flags & !(POINTER_DELTA_FLAG_RAW_RELATIVE | POINTER_DELTA_FLAG_CUMULATIVE));
-            pkt.aux = seq;
-            pkt.f0 = dx;
-            pkt.f1 = dy;
-            pkt.f2 = inner.pointer_delta_cum_x as f32;
-            pkt.f3 = inner.pointer_delta_cum_y as f32;
-
             // If an overflow PointerDelta is still pending, coalesce directly into it so
             // PointerDelta sequence numbers stay strictly monotonic.
             if let Some(ref mut pending) = inner.overflow_pointer_delta {
                 Self::coalesce_pointer_delta(pending, &pkt);
-                drop(inner);
-                self.shared.notify.notify_one();
                 return true;
             }
 
@@ -255,8 +254,6 @@ impl FastInputSender {
             } else {
                 inner.overflow_pointer_delta = Some(pkt);
             }
-            drop(inner);
-            self.shared.notify.notify_one();
             return true;
         }
 
@@ -267,9 +264,51 @@ impl FastInputSender {
             return false;
         }
         inner.push_queue_back(pkt);
-        drop(inner);
-        self.shared.notify.notify_one();
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enqueue(&self, mut pkt: FastInputPacket) -> bool {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.receiver_closed {
+            return false;
+        }
+        Self::stamp_pointer_delta_locked(&mut inner, &mut pkt);
+        let ok = Self::enqueue_stamped_locked(&mut inner, pkt);
+        drop(inner);
+        if ok {
+            self.shared.notify.notify_one();
+        }
+        ok
+    }
+
+    /// Attempts a non-blocking lock-free `0x15` datagram send directly on the caller thread
+    /// whenever the fallback queue is empty (preserving strict FIFO ordering and monotonic
+    /// cumulative `PointerDelta` stamping with zero Tokio pump hop). Falls back to
+    /// [`FastInputQueueShared`] when the queue is non-empty or `try_direct` returns `Ok(false)`
+    /// (reliable `0x05` edge or full datagram send space).
+    pub(crate) fn send_or_enqueue<E, F>(&self, mut pkt: FastInputPacket, try_direct: F) -> bool
+    where
+        F: FnOnce(FastInputPacket) -> Result<bool, E>,
+    {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.receiver_closed {
+            return false;
+        }
+        Self::stamp_pointer_delta_locked(&mut inner, &mut pkt);
+        if inner.queue.is_empty() && inner.overflow_pointer_delta.is_none() {
+            match try_direct(pkt) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+        }
+        let ok = Self::enqueue_stamped_locked(&mut inner, pkt);
+        drop(inner);
+        if ok {
+            self.shared.notify.notify_one();
+        }
+        ok
     }
 }
 
@@ -330,6 +369,7 @@ impl Drop for FastInputReceiver {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn enqueue_fast_input(tx: &FastInputSender, pkt: FastInputPacket) -> bool {
     tx.enqueue(pkt)
 }
@@ -883,6 +923,7 @@ struct ActiveSessionSlot {
     asset_tx: mpsc::Sender<(AssetFrameHeader, Bytes)>,
     authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>>,
     direct_endpoints_pushed: Arc<AtomicBool>,
+    peer_permission_tier: Arc<AtomicU8>,
 }
 
 const MAX_DIRECT_ENDPOINTS_JSON_BYTES: usize = 16 * 1024;
@@ -1358,6 +1399,12 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     }
                     let last_abr_emitted = Arc::new(Mutex::new(None::<AbrAction>));
                     let direct_endpoints_pushed = Arc::new(AtomicBool::new(false));
+                    let initial_perm_tier = session
+                        .peer_auth_id()
+                        .map(|pid| fast_srv.peer_permission_tier(pid))
+                        .unwrap_or(ClientPermissionTier::FullControl);
+                    let peer_permission_tier = Arc::new(AtomicU8::new(initial_perm_tier.as_u8()));
+                    drop(fast_srv);
                     let host_ctrl_tx = control_tx.clone();
                     {
                         let mut guard = sess_slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1374,6 +1421,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                             asset_tx,
                             authorized_file_transfers,
                             direct_endpoints_pushed: direct_endpoints_pushed.clone(),
+                            peer_permission_tier: peer_permission_tier.clone(),
                         });
                     }
                     cb.emit(VELA_EVENT_CLIENT_CONNECTED, remote.as_bytes());
@@ -1586,14 +1634,15 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     // High-rate zero-JSON binary FastInput receive loop (uni-stream + QUIC datagrams)
                     let fast_sess = session.clone();
                     let fast_cb = cb.clone();
+                    let fast_perm_tier = peer_permission_tier.clone();
                     let fast_input_handle = tokio::spawn(async move {
                         let mut wire = [0u8; FastInputPacket::WIRE_LEN];
                         while let Ok(pkt) = fast_sess.recv_fast_input().await {
                             // Hard host boundary: drop all FastInput datagrams/streams when the
-                            // verified peer is restricted to `ObserveOnly`.
-                            if let Some(peer_id) = fast_sess.peer_auth_id()
-                                && fast_srv.peer_permission_tier(peer_id)
-                                    == ClientPermissionTier::ObserveOnly
+                            // verified peer is restricted to `ObserveOnly` (lock-free AtomicU8
+                            // cache updated on connect and `vela_server_set_peer_permission_tier`).
+                            if fast_perm_tier.load(Ordering::Acquire)
+                                == ClientPermissionTier::ObserveOnly.as_u8()
                             {
                                 continue;
                             }
@@ -1926,15 +1975,18 @@ pub unsafe extern "C" fn vela_server_active_client_permission_tier(
         let Some(h) = lookup_server_handle(handle) else {
             return ClientPermissionTier::FullControl.as_u8();
         };
-        let peer_id = {
+        let active = {
             let guard = h.active_session.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .as_ref()
-                .and_then(|slot| slot.session.peer_auth_id().map(str::to_string))
+            guard.as_ref().map(|slot| {
+                (
+                    slot.peer_permission_tier.clone(),
+                    slot.session.peer_auth_id().map(str::to_string),
+                )
+            })
         };
-        match peer_id {
-            Some(pid) => h.server.peer_permission_tier(&pid).as_u8(),
-            None => ClientPermissionTier::FullControl.as_u8(),
+        match active {
+            Some((cached_tier, Some(_))) => cached_tier.load(Ordering::Acquire),
+            _ => ClientPermissionTier::FullControl.as_u8(),
         }
     })
 }
@@ -1993,9 +2045,20 @@ pub unsafe extern "C" fn vela_server_set_peer_permission_tier(
         let Some(parsed_tier) = ClientPermissionTier::from_u8(tier) else {
             return false;
         };
-        h.server
+        let updated = h
+            .server
             .set_peer_permission_tier(pid, parsed_tier)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if updated {
+            let guard = h.active_session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = guard.as_ref()
+                && slot.session.peer_auth_id() == Some(pid)
+            {
+                slot.peer_permission_tier
+                    .store(parsed_tier.as_u8(), Ordering::Release);
+            }
+        }
+        updated
     })
 }
 
@@ -3308,7 +3371,23 @@ pub unsafe extern "C" fn vela_client_send_fast_input_ex(
             f3,
             f4,
         };
-        enqueue_fast_input(&h.fast_input_tx, pkt)
+        h.fast_input_tx
+            .send_or_enqueue(pkt, |p| h.session.try_send_fast_input_datagram(p))
+    })
+}
+
+/// Returns the live QUIC transport smoothed RTT in milliseconds for an active client handle,
+/// or `0` if `handle` is null or disconnected.
+///
+/// # Safety
+/// `handle` must be null or a live client handle returned by `vela_client_connect*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_client_rtt_ms(handle: *const VelaClientHandle) -> u32 {
+    ffi_guard(0, || {
+        let Some(h) = lookup_client_c_handle(handle) else {
+            return 0;
+        };
+        h.session.live_rtt_ms()
     })
 }
 
@@ -7572,6 +7651,9 @@ mod tests {
                 asset_tx,
                 authorized_file_transfers: Arc::new(Mutex::new(HashMap::new())),
                 direct_endpoints_pushed: Arc::new(AtomicBool::new(false)),
+                peer_permission_tier: Arc::new(AtomicU8::new(
+                    ClientPermissionTier::FullControl.as_u8(),
+                )),
             })));
 
             // Close the real QUIC transport and drive the exact production `run_video_pump`
@@ -8421,5 +8503,273 @@ mod tests {
         assert!((raw_pds[0].f0 - 15.0).abs() < 1e-5 && (raw_pds[0].f1 - 26.0).abs() < 1e-5);
         assert_eq!(desk_pds.len(), 1);
         assert!((desk_pds[0].f0 - 9.0).abs() < 1e-5 && (desk_pds[0].f1 - 9.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fast_input_send_or_enqueue_preserves_direct_fallback_and_fifo_without_double_stamp() {
+        let (tx, mut rx) = fast_input_channel(FAST_INPUT_RELIABLE_RESERVE + 8);
+        let mk_pd = |dx: f32, dy: f32, aux: u16| FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: 0,
+            aux,
+            f0: dx,
+            f1: dy,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        let scroll = FastInputPacket {
+            op: FastInputOp::Scroll as u8,
+            flags: 1,
+            aux: 7,
+            f0: 0.5,
+            f1: 0.5,
+            f2: 0.0,
+            f3: -2.0,
+            f4: 0.0,
+        };
+
+        // 1. Empty queue + direct Ok(true): sent immediately with cumulative stamp and ZERO queue enqueue.
+        let mut direct_seen = Vec::new();
+        assert!(tx.send_or_enqueue(mk_pd(3.0, -2.0, 10), |p| -> Result<bool, ()> {
+            direct_seen.push(p);
+            Ok(true)
+        }));
+        assert_eq!(direct_seen.len(), 1);
+        assert_eq!(direct_seen[0].aux, 10);
+        assert_ne!(direct_seen[0].flags & POINTER_DELTA_FLAG_CUMULATIVE, 0);
+        assert!((direct_seen[0].f2 - 3.0).abs() < 1e-5);
+        assert!((direct_seen[0].f3 - (-2.0)).abs() < 1e-5);
+        assert!(rx.try_recv().is_none(), "direct send must skip fallback queue");
+
+        // 2. Empty queue + direct Ok(false) (datagram full / reliable edge): falls back to queue
+        //    WITHOUT double-stamping cumulative (f2, f3) or aux!
+        assert!(tx.send_or_enqueue(mk_pd(4.0, 5.0, 11), |_| -> Result<bool, ()> {
+            Ok(false)
+        }));
+
+        // 3. Non-empty queue: MUST NOT call try_direct (strict FIFO!) and stamps cleanly in order.
+        let mut direct_called_while_queued = false;
+        assert!(tx.send_or_enqueue(scroll, |_| -> Result<bool, ()> {
+            direct_called_while_queued = true;
+            Ok(true)
+        }));
+        assert!(
+            !direct_called_while_queued,
+            "non-empty fallback queue must bypass try_direct to preserve FIFO order"
+        );
+        assert!(tx.send_or_enqueue(mk_pd(1.0, 1.0, 12), |_| -> Result<bool, ()> {
+            direct_called_while_queued = true;
+            Ok(true)
+        }));
+        assert!(!direct_called_while_queued);
+
+        let q0 = rx.try_recv().unwrap();
+        assert_eq!(q0.op, FastInputOp::PointerDelta as u8);
+        assert_eq!(q0.aux, 11);
+        assert!((q0.f0 - 4.0).abs() < 1e-5 && (q0.f1 - 5.0).abs() < 1e-5);
+        assert!((q0.f2 - 7.0).abs() < 1e-5 && (q0.f3 - 3.0).abs() < 1e-5);
+
+        let q1 = rx.try_recv().unwrap();
+        assert_eq!(q1.op, FastInputOp::Scroll as u8);
+        assert_eq!(q1.aux, 7);
+
+        let q2 = rx.try_recv().unwrap();
+        assert_eq!(q2.op, FastInputOp::PointerDelta as u8);
+        assert_eq!(q2.aux, 12);
+        assert!((q2.f2 - 8.0).abs() < 1e-5 && (q2.f3 - 4.0).abs() < 1e-5);
+        assert!(rx.try_recv().is_none());
+
+        // 4. Transport error from direct send returns false cleanly without queueing.
+        assert!(!tx.send_or_enqueue(mk_pd(2.0, 0.0, 13), |_| -> Result<bool, ()> {
+            Err(())
+        }));
+        assert!(rx.try_recv().is_none());
+    }
+
+    #[test]
+    fn ffi_server_cached_permission_tier_updates_live_and_client_rtt_ms_works() {
+        use std::ffi::CString;
+
+        assert_eq!(
+            unsafe { vela_client_rtt_ms(std::ptr::null()) },
+            0,
+            "null client handle must return 0 RTT"
+        );
+
+        struct SrvState {
+            connected: AtomicBool,
+            fast_inputs: AtomicUsize,
+        }
+        extern "C" fn srv_cb(ud: *mut c_void, kind: u32, _data: *const u8, _len: usize) {
+            if ud.is_null() {
+                return;
+            }
+            let st = unsafe { &*(ud as *const SrvState) };
+            match kind {
+                VELA_EVENT_CLIENT_CONNECTED => st.connected.store(true, Ordering::SeqCst),
+                VELA_EVENT_FAST_INPUT => {
+                    st.fast_inputs.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+        extern "C" fn cli_cb(_ud: *mut c_void, _kind: u32, _data: *const u8, _len: usize) {}
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vela_ffi_perm_cache_{}_{}",
+            std::process::id(),
+            NEXT_SERVER_HANDLE_ID.load(Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let data_dir_c = CString::new(tmp.to_string_lossy().as_ref()).unwrap();
+        let bind_c = CString::new("127.0.0.1:0").unwrap();
+
+        let srv_state = Box::new(SrvState {
+            connected: AtomicBool::new(false),
+            fast_inputs: AtomicUsize::new(0),
+        });
+        let srv_handle = unsafe {
+            vela_server_start(
+                bind_c.as_ptr(),
+                data_dir_c.as_ptr(),
+                Some(srv_cb),
+                &*srv_state as *const SrvState as *mut c_void,
+            )
+        };
+        assert!(!srv_handle.is_null());
+
+        let port = unsafe { vela_server_port(srv_handle) };
+        let mut fp_buf = [0u8; 128];
+        let fp_len = unsafe {
+            vela_server_fingerprint(srv_handle, fp_buf.as_mut_ptr().cast(), fp_buf.len())
+        };
+        let fp = std::str::from_utf8(&fp_buf[..fp_len]).unwrap().to_string();
+        let mut tok_buf = [0u8; 128];
+        let tok_len = unsafe {
+            vela_server_pairing_token(srv_handle, tok_buf.as_mut_ptr().cast(), tok_buf.len())
+        };
+        let token = std::str::from_utf8(&tok_buf[..tok_len]).unwrap().to_string();
+
+        let ep = CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let fp_c = CString::new(fp).unwrap();
+        let cli_handle = unsafe {
+            vela_client_connect(
+                ep.as_ptr(),
+                fp_c.as_ptr(),
+                std::ptr::null(),
+                Some(cli_cb),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!cli_handle.is_null());
+
+        // Authenticate via Hello carrying pairing_token + client_id so peer_auth_id() is enrolled.
+        let hello = ControlMessage::Hello {
+            protocol_version: vela_protocol::PROTOCOL_VERSION,
+            client_name: "PermTest".into(),
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            orientation: vela_protocol::Orientation::Landscape,
+            prefer_codec: VideoCodec::Hevc,
+            pairing_token: Some(token),
+            client_id: Some("perm-cache-test".into()),
+        };
+        let hello_json = serde_json::to_vec(&hello).unwrap();
+        assert!(unsafe {
+            vela_client_send_control_json(cli_handle, hello_json.as_ptr(), hello_json.len())
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !srv_state.connected.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(srv_state.connected.load(Ordering::SeqCst));
+
+        // Verify live peer_id & cached initial FullControl permission tier.
+        let mut peer_buf = [0u8; 128];
+        let peer_len = unsafe {
+            vela_server_active_client_peer_id(
+                srv_handle,
+                peer_buf.as_mut_ptr().cast(),
+                peer_buf.len(),
+            )
+        };
+        assert!(peer_len > 0);
+        let peer_id = std::str::from_utf8(&peer_buf[..peer_len]).unwrap().to_string();
+        assert_eq!(
+            unsafe { vela_server_active_client_permission_tier(srv_handle) },
+            ClientPermissionTier::FullControl.as_u8()
+        );
+
+        // Live RTT getter on loopback QUIC must succeed and report a sane sub-second RTT.
+        let rtt_ms = unsafe { vela_client_rtt_ms(cli_handle) };
+        assert!(rtt_ms < 1_000, "loopback QUIC RTT must be < 1000ms, got {rtt_ms}");
+
+        // Live FastInput flows under FullControl (exercising direct 0x15 send_or_enqueue!).
+        assert!(unsafe {
+            vela_client_send_fast_input_ex(
+                cli_handle,
+                FastInputOp::PointerDelta as u8,
+                0,
+                1,
+                5.0,
+                -3.0,
+                0.0,
+                0.0,
+                0.0,
+            )
+        });
+        let fast_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while srv_state.fast_inputs.load(Ordering::SeqCst) == 0
+            && std::time::Instant::now() < fast_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(srv_state.fast_inputs.load(Ordering::SeqCst) >= 1);
+
+        // Downgrade active peer live to ObserveOnly -> cached AtomicU8 updates immediately & drops FastInput!
+        let peer_c = CString::new(peer_id).unwrap();
+        assert!(unsafe {
+            vela_server_set_peer_permission_tier(
+                srv_handle,
+                peer_c.as_ptr(),
+                ClientPermissionTier::ObserveOnly.as_u8(),
+            )
+        });
+        assert_eq!(
+            unsafe { vela_server_active_client_permission_tier(srv_handle) },
+            ClientPermissionTier::ObserveOnly.as_u8()
+        );
+        let count_before_observe = srv_state.fast_inputs.load(Ordering::SeqCst);
+        for seq in 2..=6 {
+            assert!(unsafe {
+                vela_client_send_fast_input_ex(
+                    cli_handle,
+                    FastInputOp::PointerDelta as u8,
+                    0,
+                    seq,
+                    2.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                )
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            srv_state.fast_inputs.load(Ordering::SeqCst),
+            count_before_observe,
+            "ObserveOnly cached AtomicU8 tier must drop all FastInput packets"
+        );
+
+        unsafe {
+            vela_client_disconnect(cli_handle);
+            vela_server_stop(srv_handle);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
