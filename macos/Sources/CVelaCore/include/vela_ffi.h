@@ -63,6 +63,21 @@ typedef void (*VelaClientEventCallback)(
     size_t len
 );
 
+/// Zero-concat split-slice video callback passing header fields by value alongside a direct
+/// borrowed pointer to the Annex-B bitstream payload.
+typedef void (*VelaClientVideoSplitCallback)(
+    void *userdata,
+    uint32_t gop_id,
+    uint32_t frame_id,
+    uint64_t pts_us,
+    uint16_t width,
+    uint16_t height,
+    uint8_t codec,
+    uint8_t flags,
+    const uint8_t *payload,
+    size_t payload_len
+);
+
 /// Starts the QUIC server on `bind_addr` (e.g. "0.0.0.0:47890") with persistent cert in `cert_dir`.
 /// When `cert_dir` is non-NULL and non-empty, mutual peer authentication (`authorized_clients.json`
 /// + `Hello.pairing_token`) is enforced by default.
@@ -341,6 +356,14 @@ VelaClientHandle *vela_client_connect(
     const char *pinned_fp_hex,
     const char *p2p_endpoint_id,
     VelaClientEventCallback cb,
+    void *userdata
+);
+
+/// Registers (or clears when `cb` is NULL) a zero-concat split-slice video callback on a live
+/// client handle, avoiding intermediate header+payload concatenation copies on video receive.
+bool vela_client_set_video_split_callback(
+    const VelaClientHandle *handle,
+    VelaClientVideoSplitCallback cb,
     void *userdata
 );
 

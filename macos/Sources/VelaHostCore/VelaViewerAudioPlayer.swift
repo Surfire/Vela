@@ -83,6 +83,10 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
     private static let statusNoMoreDataNow: OSStatus = 0x5645_4C41 // 'VELA'
     internal static let maxQueuedBuffers: Int = 7 // 7 * 20ms = 140ms hard ceiling
     private static let maxOpusOutputFrames: Int = 5760 // 120ms at 48kHz upper bound
+    internal static let maxReorderWindow: Int = 6
+    private static let maxReorderHoldFrames: Int = 2
+    private static let maxPlcConcealmentFrames: Int = 2
+    private static let fadeRampFrames: Int = 64
 
     internal typealias BackendFactory = @Sendable (AVAudioFormat, Float) -> any VelaAudioPlaybackBackend
 
@@ -95,6 +99,16 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
     private var converterSampleRate: UInt32 = 0
     private var converterChannels: UInt8 = 0
     private var pcmScratch: [Float] = [Float](repeating: 0, count: 5760 * 2)
+    private var lastTailScratch: [Float] = [Float](repeating: 0, count: 960 * 2)
+    private var lastTailSampleCount: Int = 0
+    private var lastTailChannels: Int = 2
+    private var needsRecoveryFadeIn: Bool = false
+
+    // Compact sequence reorder state (serialized strictly on `queue`).
+    private var expectedSeq: UInt32?
+    private var reorderBuffer: [UInt32: VelaDecodedAudioFrame] = [:]
+    private var reorderedFrameCount: UInt64 = 0
+    private var plcFrameCount: UInt64 = 0
 
     // Audio-queue-owned playback state (serialized strictly on `queue`).
     private var backend: (any VelaAudioPlaybackBackend)?
@@ -211,51 +225,234 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
 
             // 2. Hard latency ceiling: drop incoming frame only when a healthy running engine is backed up.
             if self.queuedBufferCount >= Self.maxQueuedBuffers {
+                self.needsRecoveryFadeIn = true
                 return
             }
 
-            guard let interleaved = self.decodeToInterleavedFloat32Locked(
+            self.ingestWithReorderAndPlcLocked(
                 frame: frame,
+                activeBackend: activeBackend,
                 sampleRate: sampleRate,
                 channels: channels
-            ), !interleaved.isEmpty else {
-                return
-            }
+            )
+        }
+    }
 
-            let format = activeBackend.format
-            let chCount = Int(channels)
-            let frameCount = interleaved.count / chCount
-            guard frameCount > 0,
-                  let pcmBuffer = AVAudioPCMBuffer(
-                      pcmFormat: format,
-                      frameCapacity: AVAudioFrameCount(frameCount)
-                  )
-            else { return }
-            pcmBuffer.frameLength = AVAudioFrameCount(frameCount)
+    private func ingestWithReorderAndPlcLocked(
+        frame: VelaDecodedAudioFrame,
+        activeBackend: any VelaAudioPlaybackBackend,
+        sampleRate: UInt32,
+        channels: UInt8
+    ) {
+        // Unsequenced frames (seq == 0 when no sequence tracking has started) play straight through.
+        if expectedSeq == nil && frame.seq == 0 && reorderBuffer.isEmpty {
+            decodeAndScheduleIntoBackendLocked(
+                frame: frame,
+                activeBackend: activeBackend,
+                sampleRate: sampleRate,
+                channels: channels
+            )
+            return
+        }
 
-            guard let channelData = pcmBuffer.floatChannelData else { return }
-            if chCount == 1 {
-                interleaved.withUnsafeBufferPointer { src in
-                    guard let base = src.baseAddress else { return }
-                    channelData[0].update(from: base, count: frameCount)
+        let seq = frame.seq
+        if expectedSeq == nil {
+            expectedSeq = seq
+        }
+        guard var exp = expectedSeq else { return }
+
+        let diff = Int32(bitPattern: seq &- exp)
+        if diff < 0 {
+            // Late duplicate or already-concealed packet behind playout cursor; drop cleanly.
+            return
+        }
+        if diff == 0 {
+            decodeAndScheduleIntoBackendLocked(
+                frame: frame,
+                activeBackend: activeBackend,
+                sampleRate: sampleRate,
+                channels: channels
+            )
+            exp = exp &+ 1
+            while let buffered = reorderBuffer.removeValue(forKey: exp) {
+                reorderedFrameCount &+= 1
+                if queuedBufferCount < Self.maxQueuedBuffers {
+                    let sr = buffered.sampleRate > 0 ? buffered.sampleRate : sampleRate
+                    let ch = max(UInt8(1), min(UInt8(2), buffered.channels))
+                    decodeAndScheduleIntoBackendLocked(
+                        frame: buffered,
+                        activeBackend: activeBackend,
+                        sampleRate: sr,
+                        channels: ch
+                    )
                 }
-            } else {
-                let left = channelData[0]
-                let right = channelData[1]
-                for i in 0..<frameCount {
-                    left[i] = interleaved[i * 2]
-                    right[i] = interleaved[i * 2 + 1]
+                exp = exp &+ 1
+            }
+            expectedSeq = exp
+            return
+        }
+
+        // Future packet (out-of-order or small gap): buffer in compact reorder window.
+        if diff > Int32(Self.maxReorderWindow) {
+            // Large jump (e.g. host pause/resume or reconnect): drain and re-anchor cleanly.
+            reorderBuffer.removeAll(keepingCapacity: true)
+            needsRecoveryFadeIn = true
+            decodeAndScheduleIntoBackendLocked(
+                frame: frame,
+                activeBackend: activeBackend,
+                sampleRate: sampleRate,
+                channels: channels
+            )
+            expectedSeq = seq &+ 1
+            return
+        }
+
+        reorderBuffer[seq] = frame
+        // Hold briefly for 1 missing packet; once window accumulates >= maxReorderHoldFrames,
+        // emit gentle PLC concealment for the gap and flush ordered frames without hard clicks!
+        if reorderBuffer.count >= Self.maxReorderHoldFrames {
+            var concealed = 0
+            while reorderBuffer[exp] == nil {
+                if concealed < Self.maxPlcConcealmentFrames && queuedBufferCount < Self.maxQueuedBuffers {
+                    emitGentlePlcFrameLocked(
+                        attempt: concealed,
+                        activeBackend: activeBackend,
+                        channels: Int(channels)
+                    )
+                    concealed += 1
+                }
+                exp = exp &+ 1
+                if exp == seq { break }
+            }
+            if concealed > 0 {
+                needsRecoveryFadeIn = true
+            }
+            while let buffered = reorderBuffer.removeValue(forKey: exp) {
+                reorderedFrameCount &+= 1
+                if queuedBufferCount < Self.maxQueuedBuffers {
+                    let sr = buffered.sampleRate > 0 ? buffered.sampleRate : sampleRate
+                    let ch = max(UInt8(1), min(UInt8(2), buffered.channels))
+                    decodeAndScheduleIntoBackendLocked(
+                        frame: buffered,
+                        activeBackend: activeBackend,
+                        sampleRate: sr,
+                        channels: ch
+                    )
+                }
+                exp = exp &+ 1
+            }
+            expectedSeq = exp
+        }
+    }
+
+    private func decodeAndScheduleIntoBackendLocked(
+        frame: VelaDecodedAudioFrame,
+        activeBackend: any VelaAudioPlaybackBackend,
+        sampleRate: UInt32,
+        channels: UInt8
+    ) {
+        let sampleCount = decodeIntoScratchLocked(
+            frame: frame,
+            sampleRate: sampleRate,
+            channels: channels
+        )
+        let chCount = Int(channels)
+        let frameCount = sampleCount / chCount
+        guard sampleCount > 0, frameCount > 0 else { return }
+
+        // Apply gentle 64-frame fade-in after PLC concealment or queue-cap recovery to avoid clicks.
+        if needsRecoveryFadeIn {
+            let ramp = min(Self.fadeRampFrames, frameCount)
+            for i in 0..<ramp {
+                let gain = Float(i) / Float(max(1, ramp))
+                for c in 0..<chCount {
+                    pcmScratch[i * chCount + c] *= gain
                 }
             }
+            needsRecoveryFadeIn = false
+        }
 
-            let scheduledGeneration = self.bufferGeneration
-            self.queuedBufferCount += 1
-            if !activeBackend.isPlaying {
-                activeBackend.play()
+        // Save tail snapshot into pre-allocated `lastTailScratch` for zero-alloc PLC concealment.
+        if lastTailScratch.count < sampleCount {
+            lastTailScratch = [Float](repeating: 0, count: sampleCount)
+        }
+        for i in 0..<sampleCount {
+            lastTailScratch[i] = pcmScratch[i]
+        }
+        lastTailSampleCount = sampleCount
+        lastTailChannels = chCount
+
+        scheduleScratchSamplesLocked(
+            sampleCount: sampleCount,
+            channels: chCount,
+            activeBackend: activeBackend
+        )
+    }
+
+    private func emitGentlePlcFrameLocked(
+        attempt: Int,
+        activeBackend: any VelaAudioPlaybackBackend,
+        channels: Int
+    ) {
+        guard lastTailSampleCount > 0, lastTailChannels == channels else { return }
+        let sampleCount = min(lastTailSampleCount, pcmScratch.count)
+        let frameCount = sampleCount / channels
+        guard frameCount > 0 else { return }
+
+        let startGain: Float = (attempt == 0) ? 0.65 : 0.30
+        let endGain: Float = (attempt == 0) ? 0.30 : 0.0
+        for i in 0..<frameCount {
+            let t = Float(i) / Float(max(1, frameCount - 1))
+            let gain = startGain + (endGain - startGain) * t
+            for c in 0..<channels {
+                pcmScratch[i * channels + c] = lastTailScratch[i * channels + c] * gain
             }
-            activeBackend.scheduleBuffer(pcmBuffer) { [weak self] in
-                self?.handleBufferPlayedBack(generation: scheduledGeneration)
+        }
+        plcFrameCount &+= 1
+        scheduleScratchSamplesLocked(
+            sampleCount: sampleCount,
+            channels: channels,
+            activeBackend: activeBackend
+        )
+    }
+
+    private func scheduleScratchSamplesLocked(
+        sampleCount: Int,
+        channels chCount: Int,
+        activeBackend: any VelaAudioPlaybackBackend
+    ) {
+        let format = activeBackend.format
+        let frameCount = sampleCount / chCount
+        guard frameCount > 0,
+              let pcmBuffer = AVAudioPCMBuffer(
+                  pcmFormat: format,
+                  frameCapacity: AVAudioFrameCount(frameCount)
+              )
+        else { return }
+        pcmBuffer.frameLength = AVAudioFrameCount(frameCount)
+
+        guard let channelData = pcmBuffer.floatChannelData else { return }
+        if chCount == 1 {
+            pcmScratch.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                channelData[0].update(from: base, count: frameCount)
             }
+        } else {
+            let left = channelData[0]
+            let right = channelData[1]
+            for i in 0..<frameCount {
+                left[i] = pcmScratch[i * 2]
+                right[i] = pcmScratch[i * 2 + 1]
+            }
+        }
+
+        let scheduledGeneration = self.bufferGeneration
+        self.queuedBufferCount += 1
+        if !activeBackend.isPlaying {
+            activeBackend.play()
+        }
+        activeBackend.scheduleBuffer(pcmBuffer) { [weak self] in
+            self?.handleBufferPlayedBack(generation: scheduledGeneration)
         }
     }
 
@@ -301,6 +498,16 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
         }
     }
 
+    internal var debugReorderPlcSnapshotForTesting: (
+        reorderedFrameCount: UInt64,
+        plcFrameCount: UInt64,
+        bufferedCount: Int
+    ) {
+        queue.sync {
+            (reorderedFrameCount, plcFrameCount, reorderBuffer.count)
+        }
+    }
+
     // MARK: - Private Decoder & Engine
 
     private func handleBufferPlayedBack(generation: UInt64) {
@@ -324,6 +531,10 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
         // observer stays active across host switches.
         bufferGeneration &+= 1
         queuedBufferCount = 0
+        expectedSeq = nil
+        reorderBuffer.removeAll(keepingCapacity: true)
+        lastTailSampleCount = 0
+        needsRecoveryFadeIn = false
         if let activeBackend = backend {
             activeBackend.flushPlayer()
             if !activeBackend.isRunning {
@@ -346,6 +557,10 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
         backend?.stopAll()
         backend = nil
         queuedBufferCount = 0
+        expectedSeq = nil
+        reorderBuffer.removeAll(keepingCapacity: true)
+        lastTailSampleCount = 0
+        needsRecoveryFadeIn = false
         if resetConverter, let conv = converter {
             AudioConverterReset(conv)
             opusConverterResetCount += 1
@@ -357,11 +572,25 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
         sampleRate: UInt32,
         channels: UInt8
     ) -> [Float]? {
-        guard !frame.payload.isEmpty else { return nil }
+        let count = decodeIntoScratchLocked(frame: frame, sampleRate: sampleRate, channels: channels)
+        guard count > 0, count <= pcmScratch.count else { return nil }
+        return Array(pcmScratch.prefix(count))
+    }
+
+    /// Zero-allocation decode directly into pre-allocated `pcmScratch`, returning total interleaved
+    /// Float32 samples written (0 on failure).
+    private func decodeIntoScratchLocked(
+        frame: VelaDecodedAudioFrame,
+        sampleRate: UInt32,
+        channels: UInt8
+    ) -> Int {
+        guard !frame.payload.isEmpty else { return 0 }
         if frame.codec == VelaAudioCodec.pcm16.rawValue {
             let sampleCount = frame.payload.count / 2
-            guard sampleCount > 0 else { return nil }
-            var out = [Float](repeating: 0, count: sampleCount)
+            guard sampleCount > 0 else { return 0 }
+            if pcmScratch.count < sampleCount {
+                pcmScratch = [Float](repeating: 0, count: sampleCount)
+            }
             let scale: Float = 1.0 / 32768.0
             frame.payload.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
@@ -369,15 +598,15 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
                     let lo = UInt16(base[i * 2])
                     let hi = UInt16(base[i * 2 + 1])
                     let signed = Int16(bitPattern: lo | (hi << 8))
-                    out[i] = Float(signed) * scale
+                    pcmScratch[i] = Float(signed) * scale
                 }
             }
-            return out
+            return sampleCount
         }
 
-        guard frame.codec == VelaAudioCodec.opus.rawValue else { return nil }
+        guard frame.codec == VelaAudioCodec.opus.rawValue else { return 0 }
         ensureOpusConverterLocked(sampleRate: sampleRate, channels: channels)
-        guard let conv = converter else { return nil }
+        guard let conv = converter else { return 0 }
 
         let chCount = Int(channels)
         let neededFloats = Self.maxOpusOutputFrames * chCount
@@ -385,27 +614,14 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
             pcmScratch = [Float](repeating: 0, count: neededFloats)
         }
 
-        final class OpusInputState {
-            var consumed = false
-            let data: Data
-            let channels: UInt32
-            var packetDesc: AudioStreamPacketDescription
-
-            init(data: Data, channels: UInt32) {
-                self.data = data
-                self.channels = channels
-                self.packetDesc = AudioStreamPacketDescription(
-                    mStartOffset: 0,
-                    mVariableFramesInPacket: 0,
-                    mDataByteSize: UInt32(data.count)
-                )
-            }
-        }
-
-        let inputState = OpusInputState(data: frame.payload, channels: UInt32(channels))
         var ioOutputFrames: UInt32 = UInt32(Self.maxOpusOutputFrames)
+        let packetDesc = AudioStreamPacketDescription(
+            mStartOffset: 0,
+            mVariableFramesInPacket: 0,
+            mDataByteSize: UInt32(frame.payload.count)
+        )
 
-        let status: OSStatus = inputState.data.withUnsafeBytes { inRaw in
+        let status: OSStatus = frame.payload.withUnsafeBytes { inRaw in
             guard let inBase = inRaw.baseAddress else { return -1 }
             return pcmScratch.withUnsafeMutableBytes { outRaw in
                 guard let outBase = outRaw.baseAddress else { return -1 }
@@ -423,7 +639,7 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
                     count: inRaw.count,
                     channels: UInt32(channels),
                     consumed: false,
-                    packetDesc: inputState.packetDesc
+                    packetDesc: packetDesc
                 )
 
                 return withUnsafeMutablePointer(to: &ctx) { ctxPtr in
@@ -465,11 +681,11 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
         }
 
         guard (status == noErr || status == Self.statusNoMoreDataNow), ioOutputFrames > 0 else {
-            return nil
+            return 0
         }
         let sampleCount = Int(ioOutputFrames) * chCount
-        guard sampleCount <= pcmScratch.count else { return nil }
-        return Array(pcmScratch.prefix(sampleCount))
+        guard sampleCount <= pcmScratch.count else { return 0 }
+        return sampleCount
     }
 
     private func ensureOpusConverterLocked(sampleRate: UInt32, channels: UInt8) {

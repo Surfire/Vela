@@ -27,11 +27,14 @@ public enum VelaVideoDecodeOutcome {
 ///    into VideoToolbox — we request an IDR immediately and recover in ~1 RTT.
 /// 2. Synchronous per-frame `OSStatus` visibility (`-12909` etc.) with instant error recovery
 ///    and structured `os.Logger` diagnostics.
-/// 3. Outputs zero-copy `IOSurface`-backed `CVPixelBuffer` (`32BGRA` for 8-bit SDR, `P010` for
-///    10-bit HDR) so `CALayer.contents = IOSurface` displays every decoded frame with zero
-///    `FigVideoQueue` / `IQ-CA` buffering or frame eviction.
+/// 3. Outputs zero-copy `IOSurface`-backed `CVPixelBuffer` (`420f` bi-planar full-range YUV for
+///    8-bit SDR = 2.67x less VRAM bandwidth than `32BGRA`, `P010` for 10-bit HDR) so
+///    `CALayer.contents = IOSurface` displays every decoded frame with zero `FigVideoQueue` lag.
 public final class VelaHardwareVideoDecoder {
     private static let logger = Logger(subsystem: "app.vela.host", category: "viewer-video")
+
+    /// Output pixel format for 8-bit SDR hardware decoding (`420f` = 12bpp vs 32bpp `32BGRA`).
+    public static let sdrOutputPixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
 
     private var formatDescription: CMVideoFormatDescription?
     private var decompressionSession: VTDecompressionSession?
@@ -41,6 +44,16 @@ public final class VelaHardwareVideoDecoder {
     private var vps: Data?
     private var sps: Data?
     private var pps: Data?
+
+    private final class ReusableSyncDecodeSlot: @unchecked Sendable {
+        var status: OSStatus = noErr
+        var pixelBuffer: CVPixelBuffer?
+    }
+
+    // Single reusable synchronous decode output slot (zero per-frame heap `SyncDecodeBox` allocation).
+    private let syncDecodeSlot = ReusableSyncDecodeSlot()
+    private var reusableNalRanges: [Range<Int>] = []
+    private var reusableVclRanges: [Range<Int>] = []
 
     // Strict IPPP GOP continuity state.
     private var hasDecodedFrame: Bool = false
@@ -76,31 +89,53 @@ public final class VelaHardwareVideoDecoder {
 
     /// Decodes a single `VelaDecodedVideoFrame` synchronously on the caller's dedicated video queue.
     public func decode(_ frame: VelaDecodedVideoFrame) -> VelaVideoDecodeOutcome {
-        if activeCodec != frame.codec || activeTenBit != frame.isTenBit {
+        let header = VelaBorrowedVideoFrameHeader(
+            gopId: frame.gopId,
+            frameId: frame.frameId,
+            ptsUs: frame.ptsUs,
+            width: frame.width,
+            height: frame.height,
+            codec: frame.codec,
+            flags: frame.flags
+        )
+        return frame.annexB.withUnsafeBytes { raw in
+            let buf = raw.bindMemory(to: UInt8.self)
+            return decode(header: header, annexB: buf)
+        }
+    }
+
+    /// 1-copy direct decode path: scans borrowed `annexB` bytes straight into a length-prefixed
+    /// `CMBlockBuffer` with zero intermediate `Data` copies, zero happy-path `nalTypes` allocations,
+    /// and zero per-frame `SyncDecodeBox` heap allocations.
+    public func decode(
+        header: VelaBorrowedVideoFrameHeader,
+        annexB: UnsafeBufferPointer<UInt8>
+    ) -> VelaVideoDecodeOutcome {
+        if activeCodec != header.codec || activeTenBit != header.isTenBit {
             let oldCodec = activeCodec
             reset()
-            activeCodec = frame.codec
-            activeTenBit = frame.isTenBit
+            activeCodec = header.codec
+            activeTenBit = header.isTenBit
             if oldCodec != nil {
-                Self.logger.info("Decoder mode changed -> codec=\(frame.codec.rawValue, privacy: .public) tenBit=\(frame.isTenBit)")
+                Self.logger.info("Decoder mode changed -> codec=\(header.codec.rawValue, privacy: .public) tenBit=\(header.isTenBit)")
             }
         }
 
         // 1. Strict IPPP GOP continuity guard BEFORE touching VideoToolbox.
-        if !frame.isKeyframe {
+        if !header.isKeyframe {
             if awaitingKeyframe || !hasDecodedFrame {
                 return .needsKeyframe(reason: "awaiting-idr")
             }
-            if frame.gopId != lastDecodedGopId {
+            if header.gopId != lastDecodedGopId {
                 continuityGapCount &+= 1
                 awaitingKeyframe = true
                 hasDecodedFrame = false
                 Self.logger.warning(
-                    "GOP jump without IDR: prev=(\(self.lastDecodedGopId),\(self.lastDecodedFrameId)) got=(\(frame.gopId),\(frame.frameId))"
+                    "GOP jump without IDR: prev=(\(self.lastDecodedGopId),\(self.lastDecodedFrameId)) got=(\(header.gopId),\(header.frameId))"
                 )
                 return .needsKeyframe(reason: "gop-jump")
             }
-            let delta = frame.frameId &- lastDecodedFrameId
+            let delta = header.frameId &- lastDecodedFrameId
             if delta == 0 {
                 return .ignored
             }
@@ -109,65 +144,101 @@ public final class VelaHardwareVideoDecoder {
                 awaitingKeyframe = true
                 hasDecodedFrame = false
                 Self.logger.warning(
-                    "Reference frame gap detected: gop=\(frame.gopId) prev=\(self.lastDecodedFrameId) got=\(frame.frameId) missing=\(delta &- 1)"
+                    "Reference frame gap detected: gop=\(header.gopId) prev=\(self.lastDecodedFrameId) got=\(header.frameId) missing=\(delta &- 1)"
                 )
                 return .needsKeyframe(reason: "frame-gap-\(delta &- 1)")
             }
         }
 
-        // 2. Zero-copy Annex-B NAL scan and parameter-set extraction.
-        let ranges = VelaAnnexBParser.nalUnitRanges(in: frame.annexB)
-        guard !ranges.isEmpty else { return .ignored }
+        // 2. Zero-copy Annex-B NAL scan directly over borrowed buffer (no intermediate Data or nalTypes alloc).
+        let count = annexB.count
+        guard count >= 4, let base = annexB.baseAddress else { return .ignored }
 
-        var vclRanges: [Range<Int>] = []
-        vclRanges.reserveCapacity(ranges.count)
-        var nalTypes: [UInt8] = []
-        nalTypes.reserveCapacity(ranges.count)
+        reusableNalRanges.removeAll(keepingCapacity: true)
+        var i = 0
+        var nalStart = -1
+        while i < count {
+            if base[i] != 0 {
+                i += 1
+                continue
+            }
+            let is4Byte = (i + 3 < count) && base[i + 1] == 0 && base[i + 2] == 0 && base[i + 3] == 1
+            let is3Byte = !is4Byte && (i + 2 < count) && base[i + 1] == 0 && base[i + 2] == 1
+            if is4Byte || is3Byte {
+                if nalStart >= 0 && i > nalStart {
+                    reusableNalRanges.append(nalStart..<i)
+                }
+                i += is4Byte ? 4 : 3
+                nalStart = i
+            } else {
+                i += 1
+            }
+        }
+        if nalStart >= 0 && nalStart < count {
+            reusableNalRanges.append(nalStart..<count)
+        }
+        guard !reusableNalRanges.isEmpty else { return .ignored }
+
+        reusableVclRanges.removeAll(keepingCapacity: true)
         var paramsUpdated = false
 
-        frame.annexB.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for range in ranges where !range.isEmpty {
-                let firstByte = base[range.lowerBound]
-                if frame.codec == .hevc {
-                    let nalType = (firstByte >> 1) & 0x3F
-                    nalTypes.append(nalType)
-                    switch nalType {
-                    case 32: // VPS
-                        let d = Data(bytes: base.advanced(by: range.lowerBound), count: range.count)
-                        if vps != d { vps = d; paramsUpdated = true }
-                    case 33: // SPS
-                        let d = Data(bytes: base.advanced(by: range.lowerBound), count: range.count)
-                        if sps != d { sps = d; paramsUpdated = true }
-                    case 34: // PPS
-                        let d = Data(bytes: base.advanced(by: range.lowerBound), count: range.count)
-                        if pps != d { pps = d; paramsUpdated = true }
-                    case 35, 36, 37, 38: // AUD, EOS, EOB, FD (Annex-B delimiters/filler)
-                        break
-                    default:
-                        vclRanges.append(range)
+        @inline(__always)
+        func paramSetEquals(_ existing: Data?, start: Int, len: Int) -> Bool {
+            guard let existing, existing.count == len else { return false }
+            return existing.withUnsafeBytes { raw in
+                guard let ptr = raw.baseAddress else { return false }
+                return memcmp(ptr, base.advanced(by: start), len) == 0
+            }
+        }
+
+        for range in reusableNalRanges where !range.isEmpty {
+            let firstByte = base[range.lowerBound]
+            if header.codec == .hevc {
+                let nalType = (firstByte >> 1) & 0x3F
+                switch nalType {
+                case 32: // VPS
+                    if !paramSetEquals(vps, start: range.lowerBound, len: range.count) {
+                        vps = Data(bytes: base.advanced(by: range.lowerBound), count: range.count)
+                        paramsUpdated = true
                     }
-                } else {
-                    let nalType = firstByte & 0x1F
-                    nalTypes.append(nalType)
-                    switch nalType {
-                    case 7: // SPS
-                        let d = Data(bytes: base.advanced(by: range.lowerBound), count: range.count)
-                        if sps != d { sps = d; paramsUpdated = true }
-                    case 8: // PPS
-                        let d = Data(bytes: base.advanced(by: range.lowerBound), count: range.count)
-                        if pps != d { pps = d; paramsUpdated = true }
-                    case 9, 10, 11, 12: // AUD, End-of-Seq, End-of-Stream, Filler
-                        break
-                    default:
-                        vclRanges.append(range)
+                case 33: // SPS
+                    if !paramSetEquals(sps, start: range.lowerBound, len: range.count) {
+                        sps = Data(bytes: base.advanced(by: range.lowerBound), count: range.count)
+                        paramsUpdated = true
                     }
+                case 34: // PPS
+                    if !paramSetEquals(pps, start: range.lowerBound, len: range.count) {
+                        pps = Data(bytes: base.advanced(by: range.lowerBound), count: range.count)
+                        paramsUpdated = true
+                    }
+                case 35, 36, 37, 38: // AUD, EOS, EOB, FD (Annex-B delimiters/filler)
+                    break
+                default:
+                    reusableVclRanges.append(range)
+                }
+            } else {
+                let nalType = firstByte & 0x1F
+                switch nalType {
+                case 7: // SPS
+                    if !paramSetEquals(sps, start: range.lowerBound, len: range.count) {
+                        sps = Data(bytes: base.advanced(by: range.lowerBound), count: range.count)
+                        paramsUpdated = true
+                    }
+                case 8: // PPS
+                    if !paramSetEquals(pps, start: range.lowerBound, len: range.count) {
+                        pps = Data(bytes: base.advanced(by: range.lowerBound), count: range.count)
+                        paramsUpdated = true
+                    }
+                case 9, 10, 11, 12: // AUD, End-of-Seq, End-of-Stream, Filler
+                    break
+                default:
+                    reusableVclRanges.append(range)
                 }
             }
         }
 
         if paramsUpdated || formatDescription == nil || decompressionSession == nil {
-            rebuildFormatAndSession(for: frame.codec, isTenBit: frame.isTenBit)
+            rebuildFormatAndSession(for: header.codec, isTenBit: header.isTenBit)
         }
 
         guard let fmt = formatDescription, let session = decompressionSession else {
@@ -175,13 +246,13 @@ public final class VelaHardwareVideoDecoder {
             hasDecodedFrame = false
             return .needsKeyframe(reason: "missing-param-sets")
         }
-        guard !vclRanges.isEmpty else {
+        guard !reusableVclRanges.isEmpty else {
             return .ignored
         }
 
-        // 3. Write 4-byte length-prefixed AVCC/HVCC directly into CMBlockBuffer memory.
+        // 3. Single copy: write 4-byte length-prefixed AVCC/HVCC directly from borrowed pointer into CMBlockBuffer.
         var totalBytes = 0
-        for r in vclRanges {
+        for r in reusableVclRanges {
             totalBytes += 4 + r.count
         }
         guard totalBytes > 0 else { return .ignored }
@@ -215,12 +286,20 @@ public final class VelaHardwareVideoDecoder {
             return .decodeError(ptrStatus, reason: "block-buffer-ptr")
         }
 
-        let written = VelaAnnexBParser.writeLengthPrefixed(
-            from: frame.annexB,
-            ranges: vclRanges,
-            into: UnsafeMutableRawPointer(dataPtr),
-            capacity: totalBytes
-        )
+        let dstBase = UnsafeMutableRawPointer(dataPtr).assumingMemoryBound(to: UInt8.self)
+        var written = 0
+        for range in reusableVclRanges {
+            let len = range.count
+            guard len > 0, written + 4 + len <= totalBytes else { continue }
+            let u32 = UInt32(len)
+            dstBase[written] = UInt8((u32 >> 24) & 0xFF)
+            dstBase[written + 1] = UInt8((u32 >> 16) & 0xFF)
+            dstBase[written + 2] = UInt8((u32 >> 8) & 0xFF)
+            dstBase[written + 3] = UInt8(u32 & 0xFF)
+            written += 4
+            memcpy(dstBase.advanced(by: written), base.advanced(by: range.lowerBound), len)
+            written += len
+        }
         guard written == totalBytes else {
             return .decodeError(-1, reason: "avcc-write-short")
         }
@@ -228,7 +307,7 @@ public final class VelaHardwareVideoDecoder {
         var sampleSize = totalBytes
         var timing = CMSampleTimingInfo(
             duration: .invalid,
-            presentationTimeStamp: CMTime(value: CMTimeValue(frame.ptsUs), timescale: 1_000_000),
+            presentationTimeStamp: CMTime(value: CMTimeValue(header.ptsUs), timescale: 1_000_000),
             decodeTimeStamp: .invalid
         )
         var sampleBuffer: CMSampleBuffer?
@@ -247,31 +326,37 @@ public final class VelaHardwareVideoDecoder {
             return .decodeError(sbStatus, reason: "sample-buffer-create")
         }
 
-        // 4. Synchronous hardware decode (~2ms on Apple Silicon) with instant OSStatus check.
-        final class SyncDecodeBox: @unchecked Sendable {
-            var status: OSStatus = noErr
-            var pixelBuffer: CVPixelBuffer?
-        }
-        let resultBox = SyncDecodeBox()
+        // 4. Synchronous hardware decode (~2ms on Apple Silicon) with zero per-frame SyncDecodeBox alloc.
+        let slot = syncDecodeSlot
+        slot.status = noErr
+        slot.pixelBuffer = nil
         let decodeStatus = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
             flags: [],
             infoFlagsOut: nil
         ) { status, _, imageBuffer, _, _ in
-            resultBox.status = status
+            slot.status = status
             if status == noErr, let imageBuffer {
-                resultBox.pixelBuffer = imageBuffer
+                slot.pixelBuffer = imageBuffer
             }
         }
 
-        let finalStatus = (decodeStatus != noErr) ? decodeStatus : resultBox.status
-        guard finalStatus == noErr, let pixelBuffer = resultBox.pixelBuffer else {
+        let finalStatus = (decodeStatus != noErr) ? decodeStatus : slot.status
+        let decodedPb = slot.pixelBuffer
+        slot.pixelBuffer = nil
+        guard finalStatus == noErr, let pixelBuffer = decodedPb else {
             decodeErrorCount &+= 1
             awaitingKeyframe = true
             hasDecodedFrame = false
+            // Only allocate `nalTypes` on the error path!
+            let nalTypes: [UInt8] = reusableNalRanges.compactMap { r in
+                guard !r.isEmpty else { return nil }
+                let b = base[r.lowerBound]
+                return header.codec == .hevc ? ((b >> 1) & 0x3F) : (b & 0x1F)
+            }
             Self.logger.error(
-                "VTDecompression failed status=\(finalStatus) gop=\(frame.gopId) fid=\(frame.frameId) kf=\(frame.isKeyframe) bytes=\(frame.annexB.count) nals=\(nalTypes.description, privacy: .public)"
+                "VTDecompression failed status=\(finalStatus) gop=\(header.gopId) fid=\(header.frameId) kf=\(header.isKeyframe) bytes=\(count) nals=\(nalTypes.description, privacy: .public)"
             )
             // Recreate session if VideoToolbox invalidated or malfunctioned (e.g. sleep/wake/GPU reset).
             if finalStatus == kVTInvalidSessionErr
@@ -285,9 +370,9 @@ public final class VelaHardwareVideoDecoder {
         decodedFrameCount &+= 1
         hasDecodedFrame = true
         awaitingKeyframe = false
-        lastDecodedGopId = frame.gopId
-        lastDecodedFrameId = frame.frameId
-        return .decoded(pixelBuffer, isTenBit: frame.isTenBit)
+        lastDecodedGopId = header.gopId
+        lastDecodedFrameId = header.frameId
+        return .decoded(pixelBuffer, isTenBit: header.isTenBit)
     }
 
     // MARK: - Private Session Setup
@@ -365,12 +450,12 @@ public final class VelaHardwareVideoDecoder {
         let decoderSpec: [CFString: Any] = [
             kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue as Any
         ]
-        // 8-bit SDR -> hardware-converted 32BGRA IOSurface (displays directly on CALayer.contents
-        // with zero FigVideoQueue / IQ-CA buffering or eviction).
+        // 8-bit SDR -> 420f bi-planar full-range IOSurface (12bpp vs 32bpp 32BGRA = 2.67x less VRAM
+        // bandwidth, natively scanned out by Apple Silicon CoreAnimation CALayer.contents!).
         // 10-bit HDR -> P010 10-bit IOSurface (routed cleanly through uncompressed display layer).
         let pixelFormat: OSType = isTenBit
             ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            : kCVPixelFormatType_32BGRA
+            : Self.sdrOutputPixelFormat
         let imageBufferAttrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: pixelFormat,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,

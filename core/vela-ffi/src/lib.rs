@@ -8,6 +8,7 @@
 //! - Per-session bounded ordered FIFO `mpsc` pumps (`control_tx`, `audio_tx`, `video_tx`,
 //!   `still_tx`, `cursor_tx`) replace per-message `rt.spawn` calls.
 
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 mod android_aaudio;
 #[cfg(target_os = "android")]
 mod android_jni;
@@ -423,6 +424,22 @@ pub type VelaHostEventCallback = Option<VelaHostEventCallbackFn>;
 pub type VelaClientEventCallbackFn =
     extern "C" fn(userdata: *mut c_void, event_kind: u32, data: *const u8, len: usize);
 pub type VelaClientEventCallback = Option<VelaClientEventCallbackFn>;
+
+/// Zero-concat split-slice video callback passing decoded `VideoFrameHeader` fields by value
+/// alongside a direct borrowed slice into the incoming Annex-B payload bytes.
+pub type VelaClientVideoSplitCallbackFn = extern "C" fn(
+    userdata: *mut c_void,
+    gop_id: u32,
+    frame_id: u32,
+    pts_us: u64,
+    width: u16,
+    height: u16,
+    codec: u8,
+    flags: u8,
+    payload: *const u8,
+    payload_len: usize,
+);
+pub type VelaClientVideoSplitCallback = Option<VelaClientVideoSplitCallbackFn>;
 
 /// Opaque C handle type. Actual values are sequential non-zero IDs stored in `SERVER_HANDLES`,
 /// NEVER dereferenced as raw pointers.
@@ -2925,6 +2942,7 @@ struct VelaClientInner {
     client_audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
     asset_tx: mpsc::Sender<(AssetFrameHeader, Bytes)>,
     barrier: Arc<CallbackBarrier>,
+    video_split_cb: Arc<Mutex<Option<(VelaClientVideoSplitCallbackFn, usize)>>>,
 }
 
 static NEXT_CLIENT_C_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
@@ -3132,15 +3150,36 @@ pub unsafe extern "C" fn vela_client_connect(
         // Media receive loop (Video 0x01, Still 0x02, Audio 0x03)
         let media_sess = session.clone();
         let media_cb = cb_ctx.clone();
+        let video_split_cb: Arc<Mutex<Option<(VelaClientVideoSplitCallbackFn, usize)>>> =
+            Arc::new(Mutex::new(None));
+        let media_split_cb = video_split_cb.clone();
         let media_handle = rt.spawn(async move {
             while let Ok(item) = media_sess.recv_media().await {
                 match item {
                     ReceivedMedia::Video { header, payload } => {
-                        let mut buf =
-                            BytesMut::with_capacity(VideoFrameHeader::WIRE_LEN + payload.len());
-                        header.encode_body(&mut buf);
-                        buf.extend_from_slice(&payload);
-                        media_cb.emit(VELA_CLIENT_EVENT_VIDEO_FRAME, &buf);
+                        let split = *media_split_cb.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((cb_fn, ud)) = split {
+                            media_cb.barrier.run(|| {
+                                cb_fn(
+                                    ud as *mut c_void,
+                                    header.gop_id,
+                                    header.frame_id,
+                                    header.pts_us,
+                                    header.width,
+                                    header.height,
+                                    header.codec as u8,
+                                    header.flags,
+                                    payload.as_ptr(),
+                                    payload.len(),
+                                );
+                            });
+                        } else {
+                            let mut buf =
+                                BytesMut::with_capacity(VideoFrameHeader::WIRE_LEN + payload.len());
+                            header.encode_body(&mut buf);
+                            buf.extend_from_slice(&payload);
+                            media_cb.emit(VELA_CLIENT_EVENT_VIDEO_FRAME, &buf);
+                        }
                     }
                     ReceivedMedia::Still { header, payload } => {
                         let mut buf =
@@ -3267,7 +3306,31 @@ pub unsafe extern "C" fn vela_client_connect(
             client_audio_tx,
             asset_tx,
             barrier,
+            video_split_cb,
         }))
+    })
+}
+
+/// Registers (or clears when `cb` is NULL) a zero-concat split-slice video callback on a live
+/// client handle so macOS/native viewers receive decoded header fields + borrowed Annex-B bytes
+/// directly without intermediate header+payload concatenation copies.
+///
+/// # Safety
+/// `handle` must be null or a live client handle returned by `vela_client_connect`.
+/// `userdata` must remain valid until cleared or `vela_client_disconnect` returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_client_set_video_split_callback(
+    handle: *const VelaClientHandle,
+    cb: VelaClientVideoSplitCallback,
+    userdata: *mut c_void,
+) -> bool {
+    ffi_guard(false, || {
+        let Some(h) = lookup_client_c_handle(handle) else {
+            return false;
+        };
+        let mut guard = h.video_split_cb.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = cb.map(|f| (f, userdata as usize));
+        true
     })
 }
 
@@ -3283,6 +3346,7 @@ pub unsafe extern "C" fn vela_client_disconnect(handle: *mut VelaClientHandle) {
         let Some(h) = remove_client_c_handle(handle) else {
             return;
         };
+        *h.video_split_cb.lock().unwrap_or_else(|e| e.into_inner()) = None;
         h.barrier.mark_stopped();
         h.session.close();
         h.barrier.drain();

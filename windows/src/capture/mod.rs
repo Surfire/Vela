@@ -552,14 +552,14 @@ pub fn compute_encode_dimensions(
     )
 }
 
-/// Sustained congestion duration (`15s`) required before stepping encode resolution down one rung
-/// so transient cellular/WAN spikes never trigger back-to-back multi-second MFT restarts.
-pub const RESOLUTION_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(15);
-/// Sustained healthy duration (`8s`) required before stepping encode resolution up one rung.
-pub const RESOLUTION_UPSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
-/// Minimum cooldown (`45s`) between consecutive MFT full-pipeline resolution restarts so 3D games
-/// never suffer back-to-back mid-game encoder re-initialization blackouts.
-pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(45);
+/// Fast BPP-driven downscale hold duration (`2.5s`) replacing the old `15s` congestion delay so
+/// starved WAN links adapt smoothly before visual artifacts linger.
+pub const RESOLUTION_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_millis(2_500);
+/// Conservative healthy hold duration (`12s`) required before stepping encode resolution up one rung.
+pub const RESOLUTION_UPSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(12);
+/// Compact cooldown (`3s`) between consecutive MFT resolution restarts (replacing the old `45s`
+/// cooldown that caused a `15s + 45s + 45s = 105s` multi-rung bottleneck).
+pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Minimum relative bitrate delta (`8%`) that triggers an in-place dynamic encoder bitrate update.
 pub const DYNAMIC_BITRATE_UPDATE_MIN_PCT: u32 = 8;
@@ -581,9 +581,13 @@ pub fn should_apply_dynamic_bitrate_update(last_kbps: u32, desired_kbps: u32) ->
     delta_pct >= DYNAMIC_BITRATE_UPDATE_MIN_PCT
 }
 
-/// Pure encoder-only resolution hysteresis ladder (`base -> 1920 -> 1600 -> 1280`).
+/// Pure encoder-only BPP-driven resolution hysteresis ladder (`base -> 1920 -> 1600 -> 1280`).
+///
+/// Integrates shared [`vela_transport::rate_control::BppDrsController`] (`>= 0.035 BPP` target,
+/// `2.5s` fast downscale / `12s` conservative upscale) while keeping `on_sample` compatible with
+/// session telemetry ticks and allowing low-BPP downscales without waiting for `loss >= 3%`.
 /// Never alters physical display settings or virtual display driver modes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct EncodeResolutionLadder {
     base_width: u16,
     base_height: u16,
@@ -592,10 +596,16 @@ pub struct EncodeResolutionLadder {
     congested_since: Option<std::time::Instant>,
     healthy_since: Option<std::time::Instant>,
     last_step_at: Option<std::time::Instant>,
+    bpp_drs: vela_transport::rate_control::BppDrsController,
+    last_bpp_advice: Option<vela_transport::rate_control::BppDrsAdvice>,
 }
 
 impl EncodeResolutionLadder {
     pub fn new(base_width: u16, base_height: u16) -> Self {
+        Self::with_base_fps(base_width, base_height, 60)
+    }
+
+    pub fn with_base_fps(base_width: u16, base_height: u16, base_fps: u32) -> Self {
         let bw = base_width.max(2) & !1;
         let bh = base_height.max(2) & !1;
         let base_long = bw.max(bh);
@@ -613,6 +623,12 @@ impl EncodeResolutionLadder {
             congested_since: None,
             healthy_since: None,
             last_step_at: None,
+            bpp_drs: vela_transport::rate_control::BppDrsController::new(
+                u32::from(bw),
+                u32::from(bh),
+                base_fps,
+            ),
+            last_bpp_advice: None,
         }
     }
 
@@ -640,17 +656,68 @@ impl EncodeResolutionLadder {
         self.rung_index > 0
     }
 
-    pub fn reset_base(&mut self, base_width: u16, base_height: u16) {
-        *self = Self::new(base_width, base_height);
+    pub fn last_bpp_advice(&self) -> Option<vela_transport::rate_control::BppDrsAdvice> {
+        self.last_bpp_advice
     }
 
-    /// Evaluates one telemetry tick.
+    pub fn set_base_fps(&mut self, base_fps: u32) {
+        self.bpp_drs
+            .set_base_geometry(u32::from(self.base_width), u32::from(self.base_height), base_fps);
+    }
+
+    pub fn reset_base(&mut self, base_width: u16, base_height: u16) {
+        let (_, _, fps) = self.bpp_drs.base_geometry();
+        *self = Self::with_base_fps(base_width, base_height, fps);
+    }
+
+    /// Evaluates one direct Bits-Per-Pixel (BPP) DRS tick using shared
+    /// [`vela_transport::rate_control::BppDrsController`], stepping temporal FPS (`120 -> 60 -> 30`)
+    /// before spatial rungs (`base -> 1920 -> 1600 -> 1280`) with `2.5s` downscale / `12s` upscale
+    /// hysteresis and zero downscaling when `is_static_text == true`.
     ///
-    /// - Enforces [`RESOLUTION_RESTART_COOLDOWN`] (`45s`) between consecutive MFT restarts.
-    /// - Returns `Some((new_w, new_h, true))` after sustained congestion (`>= 15s`) while bitrate
-    ///   has already been reduced, stepping down one rung at a time.
-    /// - Returns `Some((new_w, new_h, false))` after sustained healthy ticks (`>= 8s`), stepping
-    ///   back up one rung at a time toward the negotiated base dimensions.
+    /// Returns `Some((new_w, new_h, advice, stepped_down))` whenever spatial resolution changes.
+    pub fn on_bpp_sample(
+        &mut self,
+        now: std::time::Instant,
+        bitrate_kbps: u32,
+        is_static_text: bool,
+    ) -> Option<(u16, u16, vela_transport::rate_control::BppDrsAdvice, bool)> {
+        let advice = self.bpp_drs.update(bitrate_kbps, is_static_text, now);
+        self.last_bpp_advice = Some(advice);
+
+        let desired_long = u16::try_from(advice.max_long_edge).unwrap_or(u16::MAX);
+        let desired_idx = self
+            .rungs
+            .iter()
+            .position(|&r| r <= desired_long)
+            .unwrap_or(self.rungs.len().saturating_sub(1));
+
+        if desired_idx == self.rung_index {
+            return None;
+        }
+        let in_restart_cooldown = self
+            .last_step_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < RESOLUTION_RESTART_COOLDOWN);
+        if in_restart_cooldown {
+            return None;
+        }
+
+        let stepped_down = desired_idx > self.rung_index;
+        self.rung_index = desired_idx;
+        self.congested_since = None;
+        self.healthy_since = None;
+        self.last_step_at = Some(now);
+        let (w, h) = self.current_dimensions();
+        Some((w, h, advice, stepped_down))
+    }
+
+    /// Evaluates one telemetry tick with fast BPP-aligned hysteresis (`2.5s` downscale / `12s`
+    /// upscale / `3s` restart cooldown).
+    ///
+    /// - Downscales when `bitrate_reduced && (congested || !healthy)` persists for `>= 2.5s`,
+    ///   allowing low-BPP starved WAN links to downscale cleanly WITHOUT waiting for `loss >= 3%`
+    ///   while keeping healthy LAN/WAN streams (`healthy == true` or `!bitrate_reduced`) native.
+    /// - Upscales one rung at a time after `>= 12s` of sustained healthy ticks.
     pub fn on_sample(
         &mut self,
         now: std::time::Instant,
@@ -661,7 +728,8 @@ impl EncodeResolutionLadder {
         let in_restart_cooldown = self
             .last_step_at
             .is_some_and(|prev| now.saturating_duration_since(prev) < RESOLUTION_RESTART_COOLDOWN);
-        if congested && bitrate_reduced {
+        let should_downscale = bitrate_reduced && (congested || !healthy);
+        if should_downscale {
             self.healthy_since = None;
             let since = *self.congested_since.get_or_insert(now);
             if !in_restart_cooldown
@@ -2004,6 +2072,7 @@ mod windows_pipeline {
     };
     use super::mf_encoder::win32::{MfEncoderSession, ensure_mf_platform_started};
     use super::mf_encoder::{apply_video_color_flags, make_video_header};
+    use super::sources::DirtyRect;
     use super::sources::win32::{
         AcquireTextureOutcome, CaptureSource, open_capture_source,
         resolve_target_hmonitor_with_rebind,
@@ -2011,7 +2080,7 @@ mod windows_pipeline {
     use super::still_worker;
     use super::{
         CaptureConfig, CaptureExtras, EncodedVideoFrame, compute_encode_dimensions,
-        fallback_mft_encode_dimensions,
+        compute_snapshot_dimensions, fallback_mft_encode_dimensions,
     };
     use anyhow::{Context, Result, anyhow};
     use bytes::Bytes;
@@ -2025,6 +2094,7 @@ mod windows_pipeline {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
     };
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
     use windows::core::Interface;
@@ -2033,6 +2103,101 @@ mod windows_pipeline {
     /// lock tax during steady-state frame capture) so a detached teardown can never overlap with
     /// a newly spawned NVENC/DXGI pipeline initialization.
     static PIPELINE_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Live D3D11 capture snapshot anchor allowing `capture_display_jpeg_in_memory` to scale on
+    /// GPU via [`GpuBgraScaler`] BEFORE PCIe readback while capture is active (falling back to GDI
+    /// cleanly when idle or targeting a different monitor).
+    struct ActiveGpuSnapshotAnchor {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        monitor_bounds: (i32, i32, i32, i32),
+        latest_tex: Option<ID3D11Texture2D>,
+    }
+    // SAFETY: `ID3D11Device`/`ID3D11DeviceContext` are created with `SetMultithreadProtected(true)`
+    // in `create_d3d11_device*`, and `ID3D11Texture2D` is a ref-counted COM interface protected by
+    // the same multithread device lock.
+    unsafe impl Send for ActiveGpuSnapshotAnchor {}
+
+    static ACTIVE_GPU_SNAPSHOT: Mutex<Option<ActiveGpuSnapshotAnchor>> = Mutex::new(None);
+
+    pub(crate) fn try_capture_display_gpu_scaled_bgra_win32(
+        monitor_bounds: (i32, i32, i32, i32),
+        max_width: u16,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let (device, context, src_tex) = {
+            let guard = ACTIVE_GPU_SNAPSHOT.try_lock().ok()?;
+            let anchor = guard.as_ref()?;
+            if anchor.monitor_bounds != monitor_bounds {
+                return None;
+            }
+            let tex = anchor.latest_tex.as_ref()?.clone();
+            (anchor.device.clone(), anchor.context.clone(), tex)
+        };
+
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_tex.GetDesc(&mut desc) };
+        if desc.Width < 16 || desc.Height < 16 {
+            return None;
+        }
+        let src_is_fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let (dst_w, dst_h) = compute_snapshot_dimensions(desc.Width, desc.Height, max_width);
+        let dst_w_u32 = u32::from(dst_w);
+        let dst_h_u32 = u32::from(dst_h);
+
+        let scaled_tex = if src_is_fp16
+            || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            || dst_w_u32 < desc.Width
+            || dst_h_u32 < desc.Height
+        {
+            let mut scaler = GpuBgraScaler::create(
+                &device,
+                &context,
+                desc.Width,
+                desc.Height,
+                dst_w_u32,
+                dst_h_u32,
+                src_is_fp16,
+            )
+            .ok()?;
+            scaler.scale(&src_tex).ok()?
+        } else {
+            src_tex
+        };
+
+        let mut sdesc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { scaled_tex.GetDesc(&mut sdesc) };
+        sdesc.Usage = D3D11_USAGE_STAGING;
+        sdesc.BindFlags = 0;
+        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        sdesc.MiscFlags = 0;
+        let mut staging_opt: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&sdesc, None, Some(&mut staging_opt)) }.ok()?;
+        let staging = staging_opt?;
+
+        unsafe { context.CopyResource(&staging, &scaled_tex) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.ok()?;
+        let row_pitch = mapped.RowPitch as usize;
+        let out_w = sdesc.Width as usize;
+        let out_h = sdesc.Height as usize;
+        let dst_stride = out_w * 4;
+        let mut bgra = vec![0u8; dst_stride.saturating_mul(out_h)];
+        if !mapped.pData.is_null() {
+            let src_slice = unsafe {
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), row_pitch.saturating_mul(out_h))
+            };
+            for y in 0..out_h {
+                let s0 = y * row_pitch;
+                let d0 = y * dst_stride;
+                bgra[d0..d0 + dst_stride].copy_from_slice(&src_slice[s0..s0 + dst_stride]);
+            }
+        }
+        unsafe { context.Unmap(&staging, 0) };
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Some((sdesc.Width, sdesc.Height, bgra))
+    }
 
     /// Holds every COM, WinRT/WGC, D3D11, DXGI, and Media Foundation object inside an explicit
     /// inner struct so `WgcMfPipeline::drop` releases ALL interfaces cleanly BEFORE invoking
@@ -2105,6 +2270,23 @@ mod windows_pipeline {
                 .context(
                     "WGC/DXGI capture start failed (if this Windows host is in a disconnected RDP session 'WinDisc', re-attach the desktop/console or install an IddCx Virtual Display Driver)",
                 )?;
+            let monitor_bounds = {
+                let mut mi = MONITORINFOEXW::default();
+                mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                if unsafe {
+                    GetMonitorInfoW(hmonitor, &mut mi.monitorInfo as *mut _ as *mut _).as_bool()
+                } {
+                    let r = mi.monitorInfo.rcMonitor;
+                    (
+                        r.left,
+                        r.top,
+                        (r.right - r.left).max(2),
+                        (r.bottom - r.top).max(2),
+                    )
+                } else {
+                    (0, 0, i32::from(opened.mon_w), i32::from(opened.mon_h))
+                }
+            };
 
             let (mut enc_width, mut enc_height) =
                 compute_encode_dimensions(opened.mon_w, opened.mon_h, config.width, config.height);
@@ -2169,6 +2351,15 @@ mod windows_pipeline {
             let color_profile = encoder.color_profile;
             let active_codec = encoder.codec;
 
+            if let Ok(mut slot) = ACTIVE_GPU_SNAPSHOT.lock() {
+                *slot = Some(ActiveGpuSnapshotAnchor {
+                    device: opened.device.clone(),
+                    context: opened.context.clone(),
+                    monitor_bounds,
+                    latest_tex: None,
+                });
+            }
+
             let resources = WgcMfResources {
                 encoder,
                 still_scaler: None,
@@ -2220,7 +2411,16 @@ mod windows_pipeline {
             }
         }
 
-        fn convert_src_texture(&mut self, src_tex: &ID3D11Texture2D) -> Result<()> {
+        fn convert_src_texture(
+            &mut self,
+            src_tex: &ID3D11Texture2D,
+            dirty_union: Option<DirtyRect>,
+        ) -> Result<()> {
+            if let Ok(mut slot) = ACTIVE_GPU_SNAPSHOT.try_lock()
+                && let Some(anchor) = slot.as_mut()
+            {
+                anchor.latest_tex = Some(src_tex.clone());
+            }
             let dxgi_zero_copy = self.dxgi_zero_copy;
             let (readback_info, need_cpu_fallback) = {
                 let res = self.res_mut()?;
@@ -2244,7 +2444,7 @@ mod windows_pipeline {
                         *conv = rebuilt;
                         rebuilt_conv = true;
                     }
-                    let yuv_tex = conv.convert(src_tex)?.clone();
+                    let yuv_tex = conv.convert_with_dirty(src_tex, dirty_union)?.clone();
                     let is_p010 = conv.is_p010();
                     ((!dxgi_zero_copy).then_some((yuv_tex, is_p010)), false)
                 } else {
@@ -2324,8 +2524,11 @@ mod windows_pipeline {
             let work_start = Instant::now();
 
             let (got_new_frame, waited_in_kernel) = match acquire_outcome {
-                AcquireTextureOutcome::Frame(tex) => {
-                    self.convert_src_texture(&tex)?;
+                AcquireTextureOutcome::Frame {
+                    texture,
+                    dirty_union,
+                } => {
+                    self.convert_src_texture(&texture, dirty_union)?;
                     (true, false)
                 }
                 AcquireTextureOutcome::TimedOutAfterWait => (false, true),
@@ -2453,7 +2656,7 @@ mod windows_pipeline {
                 }
                 match res
                     .still_scaler
-                    .as_ref()
+                    .as_mut()
                     .and_then(|s| s.scale(&src_tex).ok())
                 {
                     Some(scaled_tex) => scaled_tex,
@@ -2630,6 +2833,9 @@ mod windows_pipeline {
             let _lifecycle_guard = PIPELINE_LIFECYCLE_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut slot) = ACTIVE_GPU_SNAPSHOT.lock() {
+                *slot = None;
+            }
             if let Some(mut res) = self.resources.take() {
                 res.encoder.shutdown();
                 res.source.close_wgc();
@@ -2647,7 +2853,96 @@ mod windows_pipeline {
     }
 }
 
-/// Nearest-neighbor BGRA scaler for snapshot/live thumbnail frames.
+/// Shared 16.16 fixed-point nearest-neighbor BGRA8 scaler (zero per-pixel `u64` division!)
+/// used by both `capture::resize_bgra_nearest` and `still_worker::downscale_bgra_if_needed`.
+pub fn scale_bgra_nearest_fixed16(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+    force_opaque_alpha: bool,
+) -> Result<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        anyhow::bail!("scale_bgra_nearest_fixed16 requires non-zero source and destination dimensions");
+    }
+    let src_row_bytes = (src_w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("source BGRA row byte overflow"))?;
+    if src_stride < src_row_bytes {
+        anyhow::bail!("source BGRA stride {src_stride} smaller than width*4 ({src_row_bytes})");
+    }
+    let required_src = (src_h as usize - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(src_row_bytes))
+        .ok_or_else(|| anyhow::anyhow!("source BGRA dimensions overflow"))?;
+    if bgra.len() < required_src {
+        anyhow::bail!(
+            "source BGRA buffer too small: got {} bytes, expected at least {}",
+            bgra.len(),
+            required_src
+        );
+    }
+    let dst_stride = (dst_w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("destination BGRA row byte overflow"))?;
+    let out_len = dst_stride
+        .checked_mul(dst_h as usize)
+        .ok_or_else(|| anyhow::anyhow!("destination BGRA dimensions overflow"))?;
+
+    if src_w == dst_w && src_h == dst_h && src_stride == src_row_bytes && !force_opaque_alpha {
+        return Ok(bgra[..out_len].to_vec());
+    }
+
+    let mut out = vec![0u8; out_len];
+    if src_w == dst_w && src_h == dst_h {
+        for y in 0..(dst_h as usize) {
+            let src_row = &bgra[y * src_stride..y * src_stride + src_row_bytes];
+            let dst_row = &mut out[y * dst_stride..(y + 1) * dst_stride];
+            dst_row.copy_from_slice(src_row);
+            if force_opaque_alpha {
+                for px in dst_row.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    // 16.16 fixed-point steps computed ONCE outside the pixel loops (zero per-pixel division).
+    let step_x: u64 = (u64::from(src_w) << 16) / u64::from(dst_w);
+    let step_y: u64 = (u64::from(src_h) << 16) / u64::from(dst_h);
+    let max_sx = (src_w - 1) as usize;
+    let max_sy = (src_h - 1) as usize;
+
+    let mut y_fp: u64 = 0;
+    for dy in 0..(dst_h as usize) {
+        let sy = ((y_fp >> 16) as usize).min(max_sy);
+        y_fp = y_fp.wrapping_add(step_y);
+        let src_row = &bgra[sy * src_stride..sy * src_stride + src_row_bytes];
+        let dst_row = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
+        let mut x_fp: u64 = 0;
+        for dx in 0..(dst_w as usize) {
+            let sx = ((x_fp >> 16) as usize).min(max_sx);
+            x_fp = x_fp.wrapping_add(step_x);
+            let s = sx * 4;
+            let d = dx * 4;
+            dst_row[d] = src_row[s];
+            dst_row[d + 1] = src_row[s + 1];
+            dst_row[d + 2] = src_row[s + 2];
+            dst_row[d + 3] = if force_opaque_alpha {
+                255
+            } else {
+                src_row[s + 3]
+            };
+        }
+    }
+    Ok(out)
+}
+
+/// Nearest-neighbor BGRA scaler for snapshot/live thumbnail frames (backed by shared 16.16
+/// fixed-point helper [`scale_bgra_nearest_fixed16`]).
 pub fn resize_bgra_nearest(
     bgra: &[u8],
     src_w: u32,
@@ -2658,43 +2953,55 @@ pub fn resize_bgra_nearest(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         anyhow::bail!("resize_bgra_nearest requires non-zero source and destination dimensions");
     }
-    let expected_src = (src_w as usize)
-        .checked_mul(src_h as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| anyhow::anyhow!("source BGRA dimensions overflow"))?;
-    if bgra.len() < expected_src {
-        anyhow::bail!(
-            "source BGRA buffer too small: got {} bytes, expected at least {}",
-            bgra.len(),
-            expected_src
-        );
-    }
-    let out_len = (dst_w as usize)
-        .checked_mul(dst_h as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| anyhow::anyhow!("destination BGRA dimensions overflow"))?;
-    if src_w == dst_w && src_h == dst_h {
-        return Ok(bgra[..out_len].to_vec());
-    }
-    let src_stride = (src_w as usize) * 4;
-    let dst_stride = (dst_w as usize) * 4;
-    let mut out = vec![0u8; out_len];
-    for dy in 0..(dst_h as usize) {
-        let sy = ((dy as u64) * (src_h as u64) / (dst_h as u64)).min((src_h - 1) as u64) as usize;
-        let src_row = sy * src_stride;
-        let dst_row = dy * dst_stride;
-        for dx in 0..(dst_w as usize) {
-            let sx =
-                ((dx as u64) * (src_w as u64) / (dst_w as u64)).min((src_w - 1) as u64) as usize;
-            let s = src_row + sx * 4;
-            let d = dst_row + dx * 4;
-            out[d] = bgra[s];
-            out[d + 1] = bgra[s + 1];
-            out[d + 2] = bgra[s + 2];
-            out[d + 3] = 255;
+    scale_bgra_nearest_fixed16(bgra, src_w, src_h, (src_w as usize) * 4, dst_w, dst_h, true)
+}
+
+/// Testable display JPEG capture pipeline preferring an already GPU-scaled BGRA frame (e.g. from
+/// an active D3D11 `GpuBgraScaler`) before falling back to CPU GDI capture + 16.16 fixed-point resize.
+pub fn capture_display_jpeg_with_gpu_preferred<G, C, E>(
+    monitor_bounds: (i32, i32, i32, i32),
+    max_width: u16,
+    quality: f32,
+    gpu_scaled_fn: G,
+    gdi_capture_fn: C,
+    mut encode_fn: E,
+) -> Result<(u16, u16, Vec<u8>)>
+where
+    G: FnOnce((i32, i32, i32, i32), u16) -> Option<(u32, u32, Vec<u8>)>,
+    C: FnOnce((i32, i32, i32, i32)) -> Result<(u32, u32, Vec<u8>)>,
+    E: FnMut(&[u8], u32, u32, usize, f32) -> Result<Vec<u8>>,
+{
+    let effective_max_w = if max_width == 0 {
+        1280
+    } else {
+        max_width.clamp(64, 3840)
+    };
+    let clamped_quality = crate::png_util::clamp_jpeg_quality(quality);
+    if let Some((gw, gh, gbgra)) = gpu_scaled_fn(monitor_bounds, effective_max_w) {
+        let (dst_w, dst_h) = compute_snapshot_dimensions(gw, gh, effective_max_w);
+        let encoded = if u32::from(dst_w) != gw || u32::from(dst_h) != gh {
+            let scaled = resize_bgra_nearest(&gbgra, gw, gh, u32::from(dst_w), u32::from(dst_h))?;
+            encode_fn(
+                &scaled,
+                u32::from(dst_w),
+                u32::from(dst_h),
+                usize::from(dst_w) * 4,
+                clamped_quality,
+            )?
+        } else {
+            encode_fn(&gbgra, gw, gh, (gw as usize) * 4, clamped_quality)?
+        };
+        if !encoded.is_empty() {
+            return Ok((dst_w, dst_h, encoded));
         }
     }
-    Ok(out)
+    capture_display_jpeg_with(
+        monitor_bounds,
+        effective_max_w,
+        clamped_quality,
+        gdi_capture_fn,
+        encode_fn,
+    )
 }
 
 /// Testable display JPEG capture pipeline accepting pluggable BGRA capture and JPEG encoder closures.
@@ -2735,7 +3042,9 @@ where
     Ok((dst_w, dst_h, encoded))
 }
 
-/// Captures a bounded JPEG screenshot of `monitor_bounds` directly in memory.
+/// Captures a bounded JPEG screenshot of `monitor_bounds` directly in memory, preferring GPU
+/// `GpuBgraScaler` downscale before PCIe readback whenever a live D3D11 capture pipeline owns
+/// `monitor_bounds` and falling back cleanly to GDI when idle.
 pub fn capture_display_jpeg_in_memory(
     monitor_bounds: (i32, i32, i32, i32),
     max_width: u16,
@@ -2743,10 +3052,11 @@ pub fn capture_display_jpeg_in_memory(
 ) -> Result<(u16, u16, Vec<u8>)> {
     #[cfg(windows)]
     {
-        capture_display_jpeg_with(
+        capture_display_jpeg_with_gpu_preferred(
             monitor_bounds,
             max_width,
             quality,
+            windows_pipeline::try_capture_display_gpu_scaled_bgra_win32,
             |bounds| capture_region_or_window_bgra_win32(bounds, None),
             crate::png_util::encode_bgra_to_jpeg,
         )
@@ -4279,72 +4589,90 @@ mod tests {
     }
 
     #[test]
-    fn encode_resolution_ladder_steps_down_15s_with_45s_cooldown_and_recovers_8s() {
+    fn encode_resolution_ladder_fast_bpp_hysteresis_downscales_without_loss_and_recovers_12s() {
         let mut ladder = EncodeResolutionLadder::new(2560, 1600);
         assert_eq!(ladder.rungs(), &[2560, 1920, 1600, 1280]);
         assert_eq!(ladder.current_dimensions(), (2560, 1600));
 
         let t0 = std::time::Instant::now();
+        // Healthy link with bitrate_reduced == true must NOT downscale.
+        assert!(ladder.on_sample(t0, false, true, true).is_none());
+        assert!(
+            ladder
+                .on_sample(t0 + std::time::Duration::from_secs(10), false, true, true)
+                .is_none()
+        );
         // Congestion without reduced bitrate must NOT downscale.
         assert!(ladder.on_sample(t0, true, false, false).is_none());
         assert!(
             ladder
-                .on_sample(t0 + std::time::Duration::from_secs(20), true, false, false)
+                .on_sample(t0 + std::time::Duration::from_secs(10), true, false, false)
                 .is_none()
         );
         assert_eq!(ladder.current_dimensions(), (2560, 1600));
 
-        // Transient < 15s congestion (e.g. 2s..14.9s cellular burst) must NOT downscale.
-        assert!(ladder.on_sample(t0, true, true, false).is_none());
+        // Low-BPP starved link (bitrate_reduced=true, healthy=false) downscales in 2.5s WITHOUT
+        // waiting for loss >= 3% (`congested == false`)!
+        assert!(ladder.on_sample(t0, false, true, false).is_none());
         assert!(
             ladder
                 .on_sample(
-                    t0 + std::time::Duration::from_millis(14_900),
-                    true,
+                    t0 + std::time::Duration::from_millis(2_400),
+                    false,
                     true,
                     false
                 )
                 .is_none()
         );
-        let step1 = ladder.on_sample(t0 + std::time::Duration::from_secs(15), true, true, false);
+        let step1 = ladder.on_sample(
+            t0 + std::time::Duration::from_millis(2_500),
+            false,
+            true,
+            false,
+        );
         assert_eq!(step1, Some((1920, 1200, true)));
         assert_eq!(ladder.current_long_edge(), 1920);
 
-        // Cooldown (45s) blocks back-to-back MFT restarts even if congestion persists >= 15s.
-        let t1 = t0 + std::time::Duration::from_secs(15);
+        // Compact 3s cooldown replaces old 45s bottleneck (full 3-rung drop takes ~8.5s, not 105s!).
+        let t1 = t0 + std::time::Duration::from_millis(2_500);
         assert!(ladder.on_sample(t1, true, true, false).is_none());
         assert!(
             ladder
-                .on_sample(t1 + std::time::Duration::from_secs(44), true, true, false)
+                .on_sample(
+                    t1 + std::time::Duration::from_millis(2_900),
+                    true,
+                    true,
+                    false
+                )
                 .is_none(),
-            "45s MFT restart cooldown must suppress back-to-back downscales"
+            "3s restart cooldown prevents immediate back-to-back restarts"
         );
         assert_eq!(
-            ladder.on_sample(t1 + std::time::Duration::from_secs(45), true, true, false),
+            ladder.on_sample(t1 + std::time::Duration::from_secs(3), true, true, false),
             Some((1600, 1000, true))
         );
 
-        let t2 = t1 + std::time::Duration::from_secs(45);
+        let t2 = t1 + std::time::Duration::from_secs(3);
         assert!(ladder.on_sample(t2, true, true, false).is_none());
         assert_eq!(
-            ladder.on_sample(t2 + std::time::Duration::from_secs(45), true, true, false),
+            ladder.on_sample(t2 + std::time::Duration::from_secs(3), true, true, false),
             Some((1280, 800, true))
         );
         // Floor holds at 1280.
-        let t3 = t2 + std::time::Duration::from_secs(45);
+        let t3 = t2 + std::time::Duration::from_secs(3);
         assert!(
             ladder
-                .on_sample(t3 + std::time::Duration::from_secs(50), true, true, false)
+                .on_sample(t3 + std::time::Duration::from_secs(10), true, true, false)
                 .is_none()
         );
 
-        // Healthy recovery respects both >= 8s hold AND 45s restart cooldown.
-        let th = t3 + std::time::Duration::from_secs(37);
+        // Conservative 12s upscale hysteresis prevents oscillation on flaky links.
+        let th = t3 + std::time::Duration::from_secs(4);
         assert!(ladder.on_sample(th, false, false, true).is_none());
         assert!(
             ladder
                 .on_sample(
-                    th + std::time::Duration::from_millis(7_900),
+                    th + std::time::Duration::from_millis(11_900),
                     false,
                     false,
                     true
@@ -4352,26 +4680,103 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            ladder.on_sample(th + std::time::Duration::from_secs(8), false, false, true),
+            ladder.on_sample(th + std::time::Duration::from_secs(12), false, false, true),
             Some((1600, 1000, false))
         );
-        let th2 = th + std::time::Duration::from_secs(8);
-        assert!(ladder.on_sample(th2, false, false, true).is_none());
+
+        // Direct BppDrsController integration: steps FPS 60 -> 30 BEFORE spatial 2560 -> 1920,
+        // and never downscales static text!
+        ladder.reset_base(2560, 1600);
+        ladder.set_base_fps(60);
+        let tb = std::time::Instant::now();
+        // Static text at 1500 kbps stays native 2560x1600.
+        assert!(ladder.on_bpp_sample(tb, 1_500, true).is_none());
         assert!(
             ladder
-                .on_sample(th2 + std::time::Duration::from_secs(44), false, false, true)
+                .on_bpp_sample(tb + std::time::Duration::from_secs(10), 1_500, true)
                 .is_none()
         );
-        assert_eq!(
-            ladder.on_sample(th2 + std::time::Duration::from_secs(45), false, false, true),
-            Some((1920, 1200, false))
-        );
+        assert_eq!(ladder.current_dimensions(), (2560, 1600));
 
-        // reset_base cleanly replaces orientation/base dims (e.g. Portrait -> Landscape SetOrientation).
+        // Active motion at 2_000 kbps: 2.5s drops FPS 60 -> 30 (native res), +3s drops 2560 -> 1920!
+        assert!(ladder.on_bpp_sample(tb, 2_000, false).is_none());
+        let fps_step = ladder.on_bpp_sample(
+            tb + std::time::Duration::from_millis(2_500),
+            2_000,
+            false,
+        );
+        assert!(fps_step.is_none(), "first BPP step drops FPS 60->30 before spatial");
+        assert_eq!(ladder.last_bpp_advice().unwrap().target_fps, 30);
+        let spatial_step = ladder.on_bpp_sample(
+            tb + std::time::Duration::from_millis(5_000),
+            2_000,
+            false,
+        );
+        assert!(spatial_step.is_some());
+        let (nw, nh, adv, stepped_down) = spatial_step.unwrap();
+        assert_eq!((nw, nh), (1920, 1200));
+        assert_eq!(adv.target_fps, 30);
+        assert!(stepped_down);
+
+        // reset_base cleanly replaces orientation/base dims.
         ladder.reset_base(2240, 1034);
         assert_eq!(ladder.base_dimensions(), (2240, 1034));
         assert_eq!(ladder.current_dimensions(), (2240, 1034));
         assert!(!ladder.is_downscaled());
+    }
+
+    #[test]
+    fn scale_bgra_nearest_fixed16_and_gpu_preferred_jpeg_fallback_behave_cleanly() {
+        // 4x2 BGRA with padded stride (20 bytes/row) downscaled to 2x1 via 16.16 fixed-point.
+        let mut src = vec![0u8; 20 * 2];
+        // Pixel (0,0) = [10, 20, 30, 128], Pixel (2,0) = [40, 50, 60, 200]
+        src[0..4].copy_from_slice(&[10, 20, 30, 128]);
+        src[8..12].copy_from_slice(&[40, 50, 60, 200]);
+
+        let preserve_a = scale_bgra_nearest_fixed16(&src, 4, 2, 20, 2, 1, false).unwrap();
+        assert_eq!(preserve_a, vec![10, 20, 30, 128, 40, 50, 60, 200]);
+
+        let opaque_a = scale_bgra_nearest_fixed16(&src, 4, 2, 20, 2, 1, true).unwrap();
+        assert_eq!(opaque_a, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        // GPU-preferred JPEG capture skips GDI completely when GPU scaler succeeds.
+        let (gw, gh, gbytes) = capture_display_jpeg_with_gpu_preferred(
+            (0, 0, 3840, 2160),
+            1280,
+            0.8,
+            |_bounds, max_w| {
+                assert_eq!(max_w, 1280);
+                Some((1280, 720, vec![0x55; 1280 * 720 * 4]))
+            },
+            |_bounds| panic!("GDI fallback must not run when GPU scaler succeeded"),
+            |_buf, w, h, _, _| {
+                assert_eq!((w, h), (1280, 720));
+                Ok(vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9])
+            },
+        )
+        .unwrap();
+        assert_eq!((gw, gh), (1280, 720));
+        assert_eq!(gbytes, vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9]);
+
+        // Falls back cleanly to GDI when idle (GPU returns None).
+        let mut gdi_called = false;
+        let (fw, fh, _) = capture_display_jpeg_with_gpu_preferred(
+            (0, 0, 1920, 1080),
+            1280,
+            0.8,
+            |_, _| None,
+            |_bounds| {
+                gdi_called = true;
+                Ok((1920, 1080, vec![0x22; 1920 * 1080 * 4]))
+            },
+            |_buf, w, h, _, _| {
+                assert_eq!((w, h), (1280, 720));
+                Ok(vec![0xFF, 0xD8, 0x02, 0xFF, 0xD9])
+            },
+        )
+        .unwrap();
+        assert!(gdi_called);
+        assert_eq!((fw, fh), (1280, 720));
     }
 
     #[test]

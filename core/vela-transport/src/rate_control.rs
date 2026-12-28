@@ -38,6 +38,234 @@ pub const STARTUP_GOOD_WAN_MAX_RTT: Duration = Duration::from_millis(60);
 /// Observed RTT threshold above which even direct paths start conservatively at 4 Mbps / 30 fps.
 pub const STARTUP_HIGH_RTT_THRESHOLD: Duration = Duration::from_millis(120);
 
+/// Target minimum Bits-Per-Pixel (0.035 BPP = 35 millibits/px) on active motion before
+/// stepping down FPS / spatial resolution via [`BppDrsController`].
+pub const BPP_DRS_TARGET_MILLIBITS: u32 = 35;
+/// Minimum Bits-Per-Pixel on the next higher rung (0.040 BPP = 40 millibits/px) required to
+/// begin upscaling, providing deadband against boundary oscillation.
+pub const BPP_DRS_UPSCALE_MIN_MILLIBITS: u32 = 40;
+/// Fast downscale hysteresis hold duration (2.5s) on sustained sub-0.035 BPP active motion.
+pub const BPP_DRS_DOWNSCALE_HOLD: Duration = Duration::from_millis(2_500);
+/// Conservative upscale hysteresis hold duration (12s) before stepping back up in quality.
+pub const BPP_DRS_UPSCALE_HOLD: Duration = Duration::from_secs(12);
+/// Standard descending FPS ladder rungs evaluated BEFORE any spatial downscaling.
+pub const BPP_DRS_FPS_RUNGS: [u32; 3] = [120, 60, 30];
+/// Standard descending spatial long-edge rungs evaluated ONLY AFTER FPS reaches 30fps.
+pub const BPP_DRS_SPATIAL_RUNGS: [u32; 3] = [1920, 1600, 1280];
+
+/// Output advice produced by [`BppDrsController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BppDrsAdvice {
+    pub target_fps: u32,
+    pub max_long_edge: u32,
+    pub bpp_millibits: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BppDrsRung {
+    fps: u32,
+    max_long_edge: u32,
+    scaled_w: u32,
+    scaled_h: u32,
+}
+
+/// Bits-Per-Pixel Dynamic Resolution & Frame-Rate Scaling (BPP DRS) controller.
+///
+/// Targets `>= 0.035 BPP` (`35` millibits/px) on active motion by stepping temporal FPS
+/// (`120 -> 60 -> 30`) strictly BEFORE spatial rungs (`base -> 1920 -> 1600 -> 1280`), with
+/// fast `2.5s` downscale hysteresis and conservative `12s` upscale hysteresis. Never downscales
+/// resolution while `is_static_text == true` so app-limited static desktop text stays crisp at
+/// native resolution.
+#[derive(Debug, Clone)]
+pub struct BppDrsController {
+    base_w: u32,
+    base_h: u32,
+    base_fps: u32,
+    rungs: Vec<BppDrsRung>,
+    max_native_res_rung: usize,
+    rung_index: usize,
+    downscale_since: Option<Instant>,
+    upscale_since: Option<Instant>,
+}
+
+impl BppDrsController {
+    pub fn new(base_w: u32, base_h: u32, base_fps: u32) -> Self {
+        let (norm_w, norm_h, norm_fps) = Self::normalize_geometry(base_w, base_h, base_fps);
+        let (rungs, max_native_res_rung) = Self::build_ladder(norm_w, norm_h, norm_fps);
+        Self {
+            base_w: norm_w,
+            base_h: norm_h,
+            base_fps: norm_fps,
+            rungs,
+            max_native_res_rung,
+            rung_index: 0,
+            downscale_since: None,
+            upscale_since: None,
+        }
+    }
+
+    /// Updates the native base display geometry `(base_w, base_h, base_fps)`.
+    /// No-op when normalized geometry is unchanged so periodic caller refreshes preserve
+    /// hysteresis state; rebuilds the ladder and resets to native quality on genuine geometry change.
+    pub fn set_base_geometry(&mut self, base_w: u32, base_h: u32, base_fps: u32) {
+        let (norm_w, norm_h, norm_fps) = Self::normalize_geometry(base_w, base_h, base_fps);
+        if norm_w == self.base_w && norm_h == self.base_h && norm_fps == self.base_fps {
+            return;
+        }
+        let (rungs, max_native_res_rung) = Self::build_ladder(norm_w, norm_h, norm_fps);
+        self.base_w = norm_w;
+        self.base_h = norm_h;
+        self.base_fps = norm_fps;
+        self.rungs = rungs;
+        self.max_native_res_rung = max_native_res_rung;
+        self.rung_index = 0;
+        self.downscale_since = None;
+        self.upscale_since = None;
+    }
+
+    /// Evaluates one bitrate/content tick and returns the current `(target_fps, max_long_edge, bpp_millibits)` advice.
+    pub fn update(&mut self, bitrate_kbps: u32, is_static_text: bool, now: Instant) -> BppDrsAdvice {
+        let current_bpp = self.bpp_for_rung(self.rung_index, bitrate_kbps);
+
+        if is_static_text {
+            // Static desktop text is frequently app-limited and requires native pixel sharpness:
+            // never downscale resolution (and clear any pending downscale timer).
+            self.downscale_since = None;
+            self.maybe_upscale(bitrate_kbps, now);
+        } else if current_bpp < BPP_DRS_TARGET_MILLIBITS && self.rung_index + 1 < self.rungs.len() {
+            self.upscale_since = None;
+            let since = *self.downscale_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= BPP_DRS_DOWNSCALE_HOLD {
+                self.rung_index += 1;
+                let after_bpp = self.bpp_for_rung(self.rung_index, bitrate_kbps);
+                self.downscale_since = if after_bpp < BPP_DRS_TARGET_MILLIBITS
+                    && self.rung_index + 1 < self.rungs.len()
+                {
+                    Some(now)
+                } else {
+                    None
+                };
+            }
+        } else {
+            self.downscale_since = None;
+            self.maybe_upscale(bitrate_kbps, now);
+        }
+
+        self.current_advice(bitrate_kbps)
+    }
+
+    pub fn current_advice(&self, bitrate_kbps: u32) -> BppDrsAdvice {
+        let rung = self.rungs[self.rung_index];
+        BppDrsAdvice {
+            target_fps: rung.fps,
+            max_long_edge: rung.max_long_edge,
+            bpp_millibits: self.bpp_for_rung(self.rung_index, bitrate_kbps),
+        }
+    }
+
+    pub fn base_geometry(&self) -> (u32, u32, u32) {
+        (self.base_w, self.base_h, self.base_fps)
+    }
+
+    pub fn is_spatially_downscaled(&self) -> bool {
+        self.rung_index > self.max_native_res_rung
+    }
+
+    pub fn scaled_dimensions_for_long_edge(
+        base_w: u32,
+        base_h: u32,
+        max_long_edge: u32,
+    ) -> (u32, u32) {
+        let bw = base_w.max(2) & !1;
+        let bh = base_h.max(2) & !1;
+        let base_long = bw.max(bh);
+        if max_long_edge >= base_long {
+            return (bw, bh);
+        }
+        let target = max_long_edge.max(2);
+        let scaled_w = ((u64::from(bw) * u64::from(target) + u64::from(base_long) / 2)
+            / u64::from(base_long)) as u32;
+        let scaled_h = ((u64::from(bh) * u64::from(target) + u64::from(base_long) / 2)
+            / u64::from(base_long)) as u32;
+        ((scaled_w & !1).clamp(2, bw), (scaled_h & !1).clamp(2, bh))
+    }
+
+    fn maybe_upscale(&mut self, bitrate_kbps: u32, now: Instant) {
+        if self.rung_index == 0 {
+            self.upscale_since = None;
+            return;
+        }
+        let higher_idx = self.rung_index - 1;
+        let higher_bpp = self.bpp_for_rung(higher_idx, bitrate_kbps);
+        if higher_bpp >= BPP_DRS_UPSCALE_MIN_MILLIBITS {
+            let since = *self.upscale_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= BPP_DRS_UPSCALE_HOLD {
+                self.rung_index = higher_idx;
+                self.upscale_since = if self.rung_index > 0
+                    && self.bpp_for_rung(self.rung_index - 1, bitrate_kbps)
+                        >= BPP_DRS_UPSCALE_MIN_MILLIBITS
+                {
+                    Some(now)
+                } else {
+                    None
+                };
+            }
+        } else {
+            self.upscale_since = None;
+        }
+    }
+
+    fn bpp_for_rung(&self, index: usize, bitrate_kbps: u32) -> u32 {
+        let rung = self.rungs[index];
+        let pixels_per_sec = u128::from(rung.scaled_w)
+            .saturating_mul(u128::from(rung.scaled_h))
+            .saturating_mul(u128::from(rung.fps.max(1)));
+        let bits_per_sec_millibits = u128::from(bitrate_kbps).saturating_mul(1_000_000);
+        (bits_per_sec_millibits / pixels_per_sec.max(1)).min(u128::from(u32::MAX)) as u32
+    }
+
+    fn normalize_geometry(base_w: u32, base_h: u32, base_fps: u32) -> (u32, u32, u32) {
+        let bw = base_w.max(2) & !1;
+        let bh = base_h.max(2) & !1;
+        let bfps = base_fps.clamp(u32::from(ABR_MIN_FPS), u32::from(ABR_HARD_MAX_FPS));
+        (bw, bh, bfps)
+    }
+
+    fn build_ladder(base_w: u32, base_h: u32, base_fps: u32) -> (Vec<BppDrsRung>, usize) {
+        let base_long = base_w.max(base_h);
+        let mut fps_tiers = vec![base_fps];
+        for cand in BPP_DRS_FPS_RUNGS {
+            if cand < base_fps {
+                fps_tiers.push(cand);
+            }
+        }
+        let mut rungs = Vec::with_capacity(fps_tiers.len() + BPP_DRS_SPATIAL_RUNGS.len());
+        for &fps in &fps_tiers {
+            rungs.push(BppDrsRung {
+                fps,
+                max_long_edge: base_long,
+                scaled_w: base_w,
+                scaled_h: base_h,
+            });
+        }
+        let max_native_res_rung = rungs.len() - 1;
+        let min_fps = *fps_tiers.last().unwrap_or(&30);
+        for cand_edge in BPP_DRS_SPATIAL_RUNGS {
+            if cand_edge < base_long {
+                let (scaled_w, scaled_h) =
+                    Self::scaled_dimensions_for_long_edge(base_w, base_h, cand_edge);
+                rungs.push(BppDrsRung {
+                    fps: min_fps,
+                    max_long_edge: cand_edge,
+                    scaled_w,
+                    scaled_h,
+                });
+            }
+        }
+        (rungs, max_native_res_rung)
+    }
+}
+
 /// Verified transport path classification derived strictly from live transport provenance
 /// (`UsbBridgeServer`, `iroh` selected path type, direct socket address, and observed RTT) —
 /// never from formatted display strings or blind private-IP guesses.

@@ -7,6 +7,7 @@
 
 pub mod abr;
 pub mod p2p;
+pub mod playout_pacer;
 pub mod rate_control;
 pub mod rtc;
 pub mod tls;
@@ -47,7 +48,14 @@ pub use abr::{
     ABR_DEFAULT_MAX_FPS, ABR_DEFAULT_MAX_KBPS, AbrAction, AbrController, TransportStatsSample,
 };
 pub use p2p::VELA_P2P_ALPN;
+pub use playout_pacer::{
+    AdaptivePlayoutPacer, PLAYOUT_IDLE_RESET_GAP_NS, PLAYOUT_JITTER_ACTIVATION_NS,
+    PLAYOUT_JITTER_HALF_LIFE_NS, PLAYOUT_MAX_CADENCE_FPS, PLAYOUT_MAX_DELAY_NS,
+    PLAYOUT_MAX_SCHEDULE_AHEAD_NS, PLAYOUT_MIN_CADENCE_FPS,
+};
 pub use rate_control::{
+    BPP_DRS_DOWNSCALE_HOLD, BPP_DRS_FPS_RUNGS, BPP_DRS_SPATIAL_RUNGS, BPP_DRS_TARGET_MILLIBITS,
+    BPP_DRS_UPSCALE_HOLD, BPP_DRS_UPSCALE_MIN_MILLIBITS, BppDrsAdvice, BppDrsController,
     InitialVideoCapabilities, InitialVideoPolicy, PathIdentity, STARTUP_AUDIO_RESERVE_KBPS,
     STARTUP_GOOD_WAN_MAX_RTT, STARTUP_HIGH_RTT_THRESHOLD, STARTUP_LAN_KBPS,
     STARTUP_RELAY_OR_UNKNOWN_KBPS, STARTUP_USB_KBPS, STARTUP_WAN_DEFAULT_KBPS,
@@ -55,7 +63,8 @@ pub use rate_control::{
 };
 pub use tls::{
     AuthorizedClientRecord, AuthorizedClientsStore, ClientIdentity, ClientPermissionTier,
-    HostAuthManager, HostIdentity, client_identity_dir, default_client_identity,
+    HostAuthManager, HostIdentity, clear_client_session_cache,
+    clear_client_session_cache_for_host, client_identity_dir, default_client_identity,
     format_fingerprint_hex, parse_fingerprint_hex, set_client_identity_dir, sha256_fingerprint,
 };
 pub use usb_bridge::{
@@ -3155,34 +3164,72 @@ async fn connect_single_with_identity(
         _ => addr,
     };
     let connecting = endpoint.connect(dial_addr, "vela.local")?;
-    let conn = tokio::time::timeout(timeout, connecting)
-        .await
-        .map_err(|_| TransportError::Tls("QUIC handshake timed out".into()))??;
+    // Strictly attempt TLS 1.3 0-RTT session resumption ONLY for pinned-fingerprint reconnects
+    // (never TOFU/unpinned). Await `zero_rtt_accepted` before opening Stream-0 so callers never
+    // send non-idempotent mutations in replayable 0-RTT and never hit `ZeroRttRejected` errors
+    // on Stream-0 if the host restarted and discarded its in-memory ticket store.
+    let (conn, zero_rtt_resumed) = if pinned.is_some() {
+        match connecting.into_0rtt() {
+            Ok((conn, accepted_fut)) => {
+                let accepted = tokio::time::timeout(timeout, accepted_fut)
+                    .await
+                    .map_err(|_| {
+                        conn.close(0u32.into(), b"handshake_timeout");
+                        TransportError::Tls("QUIC 0-RTT handshake timed out".into())
+                    })?;
+                if let Some(close_err) = conn.close_reason() {
+                    return Err(TransportError::Connection(close_err));
+                }
+                (conn, accepted)
+            }
+            Err(connecting) => {
+                let c = tokio::time::timeout(timeout, connecting)
+                    .await
+                    .map_err(|_| TransportError::Tls("QUIC handshake timed out".into()))??;
+                (c, false)
+            }
+        }
+    } else {
+        let c = tokio::time::timeout(timeout, connecting)
+            .await
+            .map_err(|_| TransportError::Tls("QUIC handshake timed out".into()))??;
+        (c, false)
+    };
+
+    // On TLS 1.3 PSK resumption, `verify_server_cert` is not re-invoked because rustls binds
+    // the previously verified server cert chain into the ticket and restores `peer_identity()`.
+    // Always check the live connection's `peer_identity()` first and re-confirm against `pinned`.
+    let verified_server_fp = tls::extract_peer_cert_fingerprint(&conn)
+        .or_else(|| *observed_fp.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(expected) = pinned
+        && verified_server_fp != Some(expected)
+    {
+        conn.close(401u32.into(), b"pinned_fingerprint_mismatch");
+        return Err(TransportError::Tls(
+            "resumed session server fingerprint mismatch".into(),
+        ));
+    }
+    let fp_hex = verified_server_fp
+        .map(|b| format_fingerprint_hex(&b))
+        .unwrap_or_default();
 
     let qconn = QuicConn::Direct {
         conn,
         client_endpoint: Some(endpoint),
     };
     let (ctrl_send, ctrl_recv) = qconn.open_bi().await?;
-    let fp_hex = observed_fp
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .map(|b| format_fingerprint_hex(&b))
-        .unwrap_or_default();
 
     let peer_auth_id = qconn.peer_auth_id();
-    Ok((
-        VelaSession::new(
-            qconn,
-            ctrl_send,
-            ctrl_recv,
-            None,
-            peer_auth_id,
-            rtc_cwnd_floor,
-        ),
-        addr,
-        fp_hex,
-    ))
+    let mut session = VelaSession::new(
+        qconn,
+        ctrl_send,
+        ctrl_recv,
+        None,
+        peer_auth_id,
+        rtc_cwnd_floor,
+    );
+    session.zero_rtt_resumed = zero_rtt_resumed;
+    Ok((session, addr, fp_hex))
 }
 
 async fn connect_single_p2p(
@@ -4506,6 +4553,7 @@ pub struct VelaSession {
     usb_eof_task: Option<tokio::task::AbortHandle>,
     _usb_bridge: Option<UsbBridgeClient>,
     server_usb_bridge_peers: Option<UsbBridgePeerTracker>,
+    zero_rtt_resumed: bool,
 }
 
 impl Drop for VelaSession {
@@ -5409,6 +5457,7 @@ impl VelaSession {
             usb_eof_task: None,
             _usb_bridge: None,
             server_usb_bridge_peers: None,
+            zero_rtt_resumed: false,
         }
     }
 
@@ -5435,6 +5484,12 @@ impl VelaSession {
     /// Returns the live QUIC smoothed RTT in milliseconds (clamped to `u32::MAX`).
     pub fn live_rtt_ms(&self) -> u32 {
         self.conn.rtt().as_millis().min(u32::MAX as u128) as u32
+    }
+
+    /// Returns `true` if this direct QUIC session resumed via TLS 1.3 0-RTT early data against a
+    /// pinned host fingerprint.
+    pub fn is_zero_rtt_resumed(&self) -> bool {
+        self.zero_rtt_resumed
     }
 
     /// Stores negotiated peer `MediaCapabilitiesV2.media_flags` bitmask (`0x01` Audio RED,
@@ -6862,7 +6917,9 @@ impl VelaSession {
         if (self.peer_media_flags() & MEDIA_CAP_INPUT_BUNDLE_V1) != 0
             && let Some(max_dgram) = self.conn.max_datagram_size()
         {
-            let cap = max_dgram.min(RTC_MAX_DATAGRAM_BYTES);
+            let cap = max_dgram
+                .min(RTC_MAX_DATAGRAM_BYTES)
+                .min(self.conn.datagram_send_buffer_space());
             let bundle_opt = {
                 let mut tx = self
                     .input_bundle_tx
@@ -14384,6 +14441,32 @@ mod tests {
             before,
             "rejected oversized bundle must not mutate unacked ring"
         );
+
+        // 4. Wave 2 hardening: clamping `cap` with transient `datagram_send_buffer_space()`
+        //    prevents mutating `unacked_edges` / `button_mask` when the datagram send buffer is
+        //    transiently saturated (< bundle wire_len) prior to Stream-0 fallback.
+        let max_dgram = 1200usize;
+        let saturated_buffer_space = 20usize;
+        let clamped_cap = max_dgram
+            .min(RTC_MAX_DATAGRAM_BYTES)
+            .min(saturated_buffer_space);
+        let btn_edge = InputBundleEdge {
+            edge_seq: 22,
+            payload: InputEdgePayload::PointerButton {
+                button: MouseButton::Left,
+                down: true,
+                use_current_pos: false,
+                x_norm: 0.5,
+                y_norm: 0.5,
+            },
+        };
+        assert!(
+            tx.try_push_edge_and_build(btn_edge, None, None, 0, t0 + Duration::from_millis(8), clamped_cap)
+                .is_none(),
+            "saturated datagram buffer cap must reject bundle before mutating tx state"
+        );
+        assert_eq!(tx.unacked_edge_seqs(), before);
+        assert_eq!(tx.button_mask, 0);
     }
 
     #[test]

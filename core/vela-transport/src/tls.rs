@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1324,9 +1324,109 @@ impl ClientCertVerifier for VelaClientCertVerifier {
     }
 }
 
-/// Extracts the SHA-256 fingerprint `[u8; 32]` of the cryptographically verified TLS 1.3 client
-/// certificate from an accepted `quinn::Connection`.
-pub fn extract_peer_client_fingerprint(conn: &quinn::Connection) -> Option<[u8; 32]> {
+/// Maximum distinct `(pinned_server_fp, client_identity_fp)` pairs retained in the bounded
+/// in-memory TLS 1.3 client session cache for pinned mTLS 0-RTT resumption.
+pub const CLIENT_SESSION_CACHE_MAX_PEERS: usize = 32;
+/// Maximum TLS 1.3 tickets stored per `(pinned_server_fp, client_identity_fp)` entry.
+pub const CLIENT_SESSION_TICKETS_PER_PEER: usize = 8;
+/// Maximum stateful single-use TLS 1.3 session entries stored on the host server for 0-RTT
+/// resumption with RFC 8446 §8.1 anti-replay protection.
+pub const SERVER_SESSION_CACHE_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PinnedSessionCacheKey {
+    server_fp: [u8; 32],
+    client_fp: [u8; 32],
+}
+
+struct CachedPinnedClientCrypto {
+    quic_cfg: Arc<quinn::crypto::rustls::QuicClientConfig>,
+    observed_fp: ObservedFingerprint,
+}
+
+#[derive(Default)]
+struct PinnedClientSessionRegistry {
+    entries: VecDeque<(PinnedSessionCacheKey, CachedPinnedClientCrypto)>,
+}
+
+impl PinnedClientSessionRegistry {
+    fn get_or_try_insert<F>(
+        &mut self,
+        key: PinnedSessionCacheKey,
+        build: F,
+    ) -> Result<(Arc<quinn::crypto::rustls::QuicClientConfig>, ObservedFingerprint), TransportError>
+    where
+        F: FnOnce() -> Result<CachedPinnedClientCrypto, TransportError>,
+    {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let entry = self.entries.remove(pos).expect("position in bounds");
+            let quic_cfg = entry.1.quic_cfg.clone();
+            let observed_fp = entry.1.observed_fp.clone();
+            self.entries.push_back(entry);
+            return Ok((quic_cfg, observed_fp));
+        }
+        let built = build()?;
+        let quic_cfg = built.quic_cfg.clone();
+        let observed_fp = built.observed_fp.clone();
+        while self.entries.len() >= CLIENT_SESSION_CACHE_MAX_PEERS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, built));
+        Ok((quic_cfg, observed_fp))
+    }
+
+    fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+
+    fn clear_host(&mut self, server_fp: [u8; 32]) {
+        self.entries.retain(|(k, _)| k.server_fp != server_fp);
+    }
+}
+
+static PINNED_CLIENT_SESSIONS: LazyLock<Mutex<PinnedClientSessionRegistry>> =
+    LazyLock::new(|| Mutex::new(PinnedClientSessionRegistry::default()));
+
+fn cached_pinned_client_crypto<F>(
+    server_fp: [u8; 32],
+    client_fp: [u8; 32],
+    build: F,
+) -> Result<(Arc<quinn::crypto::rustls::QuicClientConfig>, ObservedFingerprint), TransportError>
+where
+    F: FnOnce() -> Result<CachedPinnedClientCrypto, TransportError>,
+{
+    PINNED_CLIENT_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_try_insert(
+            PinnedSessionCacheKey {
+                server_fp,
+                client_fp,
+            },
+            build,
+        )
+}
+
+/// Clears all cached TLS 1.3 client resumption tickets across all pinned hosts.
+pub fn clear_client_session_cache() {
+    PINNED_CLIENT_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_all();
+}
+
+/// Clears cached TLS 1.3 client resumption tickets for a specific pinned host fingerprint.
+pub fn clear_client_session_cache_for_host(server_fp: [u8; 32]) {
+    PINNED_CLIENT_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_host(server_fp);
+}
+
+/// Extracts the SHA-256 fingerprint `[u8; 32]` of the cryptographically verified TLS 1.3 peer
+/// end-entity certificate from a `quinn::Connection` (works on both full and PSK-resumed
+/// connections because `rustls` preserves `peer_certificates` inside stateful session tickets).
+pub fn extract_peer_cert_fingerprint(conn: &quinn::Connection) -> Option<[u8; 32]> {
     let identity = conn.peer_identity()?;
     let certs = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     let end_entity = certs.first()?;
@@ -1334,6 +1434,12 @@ pub fn extract_peer_client_fingerprint(conn: &quinn::Connection) -> Option<[u8; 
         return None;
     }
     Some(sha256_fingerprint(end_entity.as_ref()))
+}
+
+/// Extracts the SHA-256 fingerprint `[u8; 32]` of the cryptographically verified TLS 1.3 client
+/// certificate from an accepted `quinn::Connection`.
+pub fn extract_peer_client_fingerprint(conn: &quinn::Connection) -> Option<[u8; 32]> {
+    extract_peer_cert_fingerprint(conn)
 }
 
 /// Extracts the 32-byte Ed25519 public key from the cryptographically verified TLS 1.3 client
@@ -1357,6 +1463,21 @@ pub fn build_server_config(identity: &HostIdentity) -> Result<quinn::ServerConfi
         .with_single_cert(vec![cert], key)
         .map_err(|e| TransportError::Tls(e.to_string()))?;
     crypto.alpn_protocols = vec![b"vela/1".to_vec()];
+    // Configure bounded stateful single-use TLS 1.3 session resumption + QUIC 0-RTT early data.
+    // Security invariants:
+    // - Per RFC 8446 §8.1 and rustls 0.23 (`server/tls13.rs`), 0-RTT early data is accepted
+    //   strictly with stateful single-use `ServerSessionMemoryCache` (each ticket is consumed via
+    //   `take()` on first use to prevent replay; stateless `Ticketer` disables 0-RTT in rustls).
+    // - Per RFC 9001 §4.6.1, QUIC requires `max_early_data_size` to be `u32::MAX`.
+    // - `rustls` binds the verified mTLS `client_cert_chain` inside the stateful session record
+    //   and restores `peer_certificates` on resumption, while `send_half_rtt_data = false` and
+    //   `IncomingClient::accept()` still enforce full TLS completion + `AuthorizedClientsStore`
+    //   membership BEFORE admitting any session or processing control messages.
+    crypto.session_storage =
+        rustls::server::ServerSessionMemoryCache::new(SERVER_SESSION_CACHE_CAPACITY);
+    crypto.max_early_data_size = u32::MAX;
+    crypto.send_tls13_tickets = 2;
+    crypto.send_half_rtt_data = false;
 
     let quic_cfg = quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
         .map_err(|e| TransportError::Tls(e.to_string()))?;
@@ -1419,10 +1540,33 @@ impl ServerCertVerifier for PinnedCertVerifier {
 pub type ObservedFingerprint = Arc<Mutex<Option<[u8; 32]>>>;
 
 /// Builds a QUIC client config with explicit Ed25519 mTLS client identity and optional server pinning.
+///
+/// For pinned hosts (`pinned = Some(expected_fp)`), reuses a bounded per-`(expected_fp, client_fp)`
+/// `Arc<QuicClientConfig>` backed by a dedicated `ClientSessionMemoryCache` with
+/// `enable_early_data = true`. Preserving the same `ServerCertVerifier` and `ResolvesClientCert`
+/// `Arc` identities satisfies `rustls 0.23`'s `ClientSessionCommon::compatible_config` check so
+/// TLS 1.3 PSK / 0-RTT resumption works on reconnect while isolating tickets strictly per host
+/// and client identity. Unpinned TOFU (`pinned = None`) disables resumption and 0-RTT completely.
 pub fn build_client_config_with_identity(
     pinned: Option<[u8; 32]>,
     client_identity: &ClientIdentity,
 ) -> Result<(quinn::ClientConfig, ObservedFingerprint), TransportError> {
+    if let Some(expected_fp) = pinned {
+        let (quic_cfg, observed) =
+            cached_pinned_client_crypto(expected_fp, client_identity.fingerprint, || {
+                build_client_crypto_inner(Some(expected_fp), client_identity)
+            })?;
+        return Ok((quinn::ClientConfig::new(quic_cfg), observed));
+    }
+
+    let built = build_client_crypto_inner(None, client_identity)?;
+    Ok((quinn::ClientConfig::new(built.quic_cfg), built.observed_fp))
+}
+
+fn build_client_crypto_inner(
+    pinned: Option<[u8; 32]>,
+    client_identity: &ClientIdentity,
+) -> Result<CachedPinnedClientCrypto, TransportError> {
     let observed = Arc::new(Mutex::new(None));
     #[allow(deprecated)]
     let supported = rustls::crypto::ring::default_provider().signature_verification_algorithms;
@@ -1441,10 +1585,24 @@ pub fn build_client_config_with_identity(
         .with_client_auth_cert(vec![client_cert], client_key)
         .map_err(|e| TransportError::Tls(format!("client auth cert config failed: {e}")))?;
     crypto.alpn_protocols = vec![b"vela/1".to_vec()];
+    if pinned.is_some() {
+        let store = Arc::new(rustls::client::ClientSessionMemoryCache::new(
+            CLIENT_SESSION_TICKETS_PER_PEER,
+        ));
+        crypto.resumption = rustls::client::Resumption::store(store);
+        crypto.enable_early_data = true;
+    } else {
+        // Never resume sessions or attempt 0-RTT on unpinned / TOFU first-pair connections.
+        crypto.resumption = rustls::client::Resumption::disabled();
+        crypto.enable_early_data = false;
+    }
 
     let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
         .map_err(|e| TransportError::Tls(e.to_string()))?;
-    Ok((quinn::ClientConfig::new(Arc::new(quic_cfg)), observed))
+    Ok(CachedPinnedClientCrypto {
+        quic_cfg: Arc::new(quic_cfg),
+        observed_fp: observed,
+    })
 }
 
 /// Builds a QUIC client config using the configured persistent (or ephemeral) Ed25519 client identity.
@@ -1876,5 +2034,76 @@ mod tests {
         assert!(reloaded3.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_client_session_registry_is_bounded_and_scoped_per_host_and_client() {
+        install_crypto_provider();
+        let mut reg = PinnedClientSessionRegistry::default();
+        let id_a = ClientIdentity::generate_ephemeral().unwrap();
+        let id_b = ClientIdentity::generate_ephemeral().unwrap();
+        let host_0 = [0x01; 32];
+
+        let (s_a0, _) = reg
+            .get_or_try_insert(
+                PinnedSessionCacheKey {
+                    server_fp: host_0,
+                    client_fp: id_a.fingerprint,
+                },
+                || build_client_crypto_inner(Some(host_0), &id_a),
+            )
+            .unwrap();
+        let (s_a0_again, _) = reg
+            .get_or_try_insert(
+                PinnedSessionCacheKey {
+                    server_fp: host_0,
+                    client_fp: id_a.fingerprint,
+                },
+                || build_client_crypto_inner(Some(host_0), &id_a),
+            )
+            .unwrap();
+        let (s_b0, _) = reg
+            .get_or_try_insert(
+                PinnedSessionCacheKey {
+                    server_fp: host_0,
+                    client_fp: id_b.fingerprint,
+                },
+                || build_client_crypto_inner(Some(host_0), &id_b),
+            )
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&s_a0, &s_a0_again),
+            "same (host, client) pair must share one QuicClientConfig + ClientSessionMemoryCache"
+        );
+        assert!(
+            !Arc::ptr_eq(&s_a0, &s_b0),
+            "distinct client identities must never share resumption tickets"
+        );
+
+        // Insert beyond CLIENT_SESSION_CACHE_MAX_PEERS to verify strict bounded LRU eviction.
+        for i in 0..(CLIENT_SESSION_CACHE_MAX_PEERS + 10) {
+            let mut host = [0u8; 32];
+            host[0] = (i & 0xFF) as u8;
+            host[1] = ((i >> 8) & 0xFF) as u8;
+            let _ = reg
+                .get_or_try_insert(
+                    PinnedSessionCacheKey {
+                        server_fp: host,
+                        client_fp: id_a.fingerprint,
+                    },
+                    || build_client_crypto_inner(Some(host), &id_a),
+                )
+                .unwrap();
+        }
+        assert_eq!(reg.entries.len(), CLIENT_SESSION_CACHE_MAX_PEERS);
+
+        // Clearing a specific host removes only its entries.
+        let mut target_host = [0u8; 32];
+        target_host[0] = (CLIENT_SESSION_CACHE_MAX_PEERS + 9) as u8;
+        reg.clear_host(target_host);
+        assert_eq!(reg.entries.len(), CLIENT_SESSION_CACHE_MAX_PEERS - 1);
+
+        reg.clear_all();
+        assert!(reg.entries.is_empty());
     }
 }

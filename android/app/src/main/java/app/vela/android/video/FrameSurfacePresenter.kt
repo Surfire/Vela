@@ -100,6 +100,30 @@ internal data class VideoCodecConfigKey(
     val colorStandard: Int = VideoColorSpaceSpec.COLOR_STANDARD_BT709,
     val colorTransfer: Int = VideoColorSpaceSpec.COLOR_TRANSFER_SDR_VIDEO
 ) {
+    /**
+     * Returns `true` when an already-configured `MediaCodec` can decode [other] in place without
+     * teardown & black-screen flash (adaptive playback configured with `KEY_MAX_WIDTH` /
+     * `KEY_MAX_HEIGHT` allows seamless DRS resolution changes while `(w,h) <= (maxW,maxH)`).
+     */
+    fun matchesActiveCodec(
+        other: VideoCodecConfigKey,
+        adaptiveMaxWidth: Int = 0,
+        adaptiveMaxHeight: Int = 0
+    ): Boolean {
+        if (codecId != other.codecId ||
+            isTenBit != other.isTenBit ||
+            isChroma444 != other.isChroma444 ||
+            colorStandard != other.colorStandard ||
+            colorTransfer != other.colorTransfer
+        ) {
+            return false
+        }
+        if (adaptiveMaxWidth > 0 && adaptiveMaxHeight > 0) {
+            return other.width in 1..adaptiveMaxWidth && other.height in 1..adaptiveMaxHeight
+        }
+        return width == other.width && height == other.height
+    }
+
     companion object {
         const val VIDEO_FLAG_KEYFRAME: Int = 0x01
         const val VIDEO_FLAG_DISPOSABLE: Int = 0x02
@@ -813,26 +837,72 @@ internal fun computePreviewSnapshotSize(
 }
 
 /**
+ * Quantizes requested stream cadence onto discrete LTPO OLED refresh buckets (`30/60/90/120Hz`),
+ * or `0f` to release surface frame-rate pinning on static/idle frames so LTPO panels drop cleanly
+ * without judder.
+ */
+internal fun quantizeSurfaceFrameRateHz(refreshHz: Float): Float {
+    if (!refreshHz.isFinite() || refreshHz <= 0f) return 0f
+    return when {
+        refreshHz <= 36f -> 30f
+        refreshHz <= 72f -> 60f
+        refreshHz <= 100f -> 90f
+        else -> 120f
+    }
+}
+
+/**
+ * Computes safe `KEY_MAX_WIDTH` / `KEY_MAX_HEIGHT` bounds for Android MediaCodec Adaptive Playback
+ * so in-place DRS resolution scaling never tears down & blackouts the hardware decoder.
+ */
+internal fun computeAdaptiveMaxDimensions(width: Int, height: Int): Pair<Int, Int> {
+    val maxW = maxOf(width.coerceAtLeast(16), 1920)
+    val maxH = maxOf(height.coerceAtLeast(16), 1080)
+    return maxW to maxH
+}
+
+/**
  * API 29-safe helper applying refresh rate hint to a Surface:
- * - API 31+ (Android 12+): uses `CHANGE_FRAME_RATE_ALWAYS` for crisp 60/120Hz switches.
+ * - `refreshHz <= 0f`: releases pinning (`0f / FRAME_RATE_COMPATIBILITY_DEFAULT`) on idle so LTPO OLEDs
+ *   drop refresh rate cleanly without judder.
+ * - `refreshHz > 0f`: aligns with real stream cadence (`30/60/90/120Hz`) instead of clamping to `[60, 120]`.
+ * - API 31+ (Android 12+): uses `CHANGE_FRAME_RATE_ALWAYS` for active cadence, `CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS` on idle release.
  * - API 30 (Android 11): uses 2-arg `Surface.setFrameRate`.
  * - API 29 (Android 10): no-op (window `preferredDisplayModeId` / `preferredRefreshRate` handles it).
  */
 internal fun applySurfaceFrameRate(surface: Surface?, refreshHz: Float) {
     if (surface == null || !surface.isValid) return
-    val clamped = refreshHz.coerceIn(60f, 120f)
+    val quantized = quantizeSurfaceFrameRateHz(refreshHz)
     try {
+        if (quantized <= 0f) {
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                    surface.setFrameRate(
+                        0f,
+                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                    )
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                    surface.setFrameRate(
+                        0f,
+                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+                    )
+                }
+            }
+            return
+        }
         when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
                 surface.setFrameRate(
-                    clamped,
+                    quantized,
                     Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                     Surface.CHANGE_FRAME_RATE_ALWAYS
                 )
             }
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
                 surface.setFrameRate(
-                    clamped,
+                    quantized,
                     Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
                 )
             }
@@ -880,6 +950,7 @@ class FrameSurfacePresenter(
         private const val MAX_IN_FLIGHT_META = 32
         private const val NDK_STILL_EVICT_FRAMES = 120
         private const val NDK_STILL_EVICT_MS = 15_000L
+        private const val LTPO_IDLE_RELEASE_MS = 1_500L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -901,15 +972,27 @@ class FrameSurfacePresenter(
     @Volatile
     private var surface: Surface? = null
     @Volatile
-    private var targetRefreshHz: Float = initialTargetRefreshHz.coerceIn(60f, 120f)
+    private var targetRefreshHz: Float = quantizeSurfaceFrameRateHz(initialTargetRefreshHz.coerceIn(30f, 120f))
+    @Volatile
+    private var appliedSurfaceFrameRateHz: Float = -1f
     @Volatile
     private var negotiatedColorSpace: VideoColorSpaceSpec = VideoColorSpaceSpec()
     @Volatile
     private var codec: MediaCodec? = null
     private var codecSessionId: Long = 0L
     private var configuredKey: VideoCodecConfigKey? = null
+    private var configuredAdaptiveMaxWidth: Int = 0
+    private var configuredAdaptiveMaxHeight: Int = 0
     private val continuityGate = KotlinVideoContinuityGate()
-    private val playoutPacer = AdaptivePlayoutPacer()
+    private val playoutPacer = AdaptivePlayoutPacer(initialTargetRefreshHz.roundToInt())
+    private val ltpoIdleReleaseRunnable = Runnable {
+        if (released.get()) return@Runnable
+        val s = surface
+        if (s != null && s.isValid && appliedSurfaceFrameRateHz != 0f) {
+            appliedSurfaceFrameRateHz = 0f
+            applySurfaceFrameRate(s, 0f)
+        }
+    }
     private val videoSizeLock = Any()
     private var lastReportedVideoWidth = 0
     private var lastReportedVideoHeight = 0
@@ -985,13 +1068,38 @@ class FrameSurfacePresenter(
         }
     }
 
+    private fun applySurfaceFrameRateIfChangedLocked(targetSurface: Surface?, hz: Float) {
+        val quantized = quantizeSurfaceFrameRateHz(hz)
+        if (targetSurface == null || !targetSurface.isValid) return
+        if (appliedSurfaceFrameRateHz != quantized) {
+            appliedSurfaceFrameRateHz = quantized
+            applySurfaceFrameRate(targetSurface, quantized)
+        }
+    }
+
+    private fun armLtpoIdleReleaseLocked() {
+        decodeHandler.removeCallbacks(ltpoIdleReleaseRunnable)
+        decodeHandler.postDelayed(ltpoIdleReleaseRunnable, LTPO_IDLE_RELEASE_MS)
+    }
+
     fun setTargetRefreshHz(refreshHz: Float) {
-        val clamped = refreshHz.coerceIn(60f, 120f)
-        targetRefreshHz = clamped
+        val quantized = if (refreshHz <= 0f) 0f else quantizeSurfaceFrameRateHz(refreshHz.coerceIn(30f, 120f))
+        if (quantized > 0f) {
+            targetRefreshHz = quantized
+        }
         if (released.get()) return
         decodeHandler.post {
             if (released.get()) return@post
-            applySurfaceFrameRate(surface, clamped)
+            applySurfaceFrameRateIfChangedLocked(surface, quantized)
+        }
+    }
+
+    fun releaseSurfaceFrameRateForIdle() {
+        if (released.get()) return
+        decodeHandler.post {
+            if (released.get()) return@post
+            decodeHandler.removeCallbacks(ltpoIdleReleaseRunnable)
+            applySurfaceFrameRateIfChangedLocked(surface, 0f)
         }
     }
 
@@ -1009,7 +1117,8 @@ class FrameSurfacePresenter(
             if (released.get()) return@post
             val sameSurface = (surface === newSurface)
             surface = newSurface
-            applySurfaceFrameRate(newSurface, targetRefreshHz)
+            appliedSurfaceFrameRateHz = -1f
+            applySurfaceFrameRateIfChangedLocked(newSurface, targetRefreshHz)
             if (!sameSurface) {
                 if (codec != null) {
                     releaseCodecLocked()
@@ -1090,7 +1199,8 @@ class FrameSurfacePresenter(
             if (released.get()) return@runSync
             releaseCodecLocked()
             surface = externalSurface
-            applySurfaceFrameRate(externalSurface, targetRefreshHz)
+            appliedSurfaceFrameRateHz = -1f
+            applySurfaceFrameRateIfChangedLocked(externalSurface, targetRefreshHz)
         }
     }
 
@@ -1174,6 +1284,17 @@ class FrameSurfacePresenter(
         synchronized(fpsWindowLock) {
             currentFps = clampedFps
         }
+        if (clampedFps == 0) {
+            releaseSurfaceFrameRateForIdle()
+        } else {
+            val alignedHz = quantizeSurfaceFrameRateHz(minOf(targetRefreshHz, clampedFps.toFloat()))
+            decodeHandler.post {
+                if (!released.get()) {
+                    applySurfaceFrameRateIfChangedLocked(surface, alignedHz)
+                    armLtpoIdleReleaseLocked()
+                }
+            }
+        }
         val stillNow = stillOverlayVisible.get()
         mainHandler.post { onStatsUpdate(clampedFps, effectiveW, effectiveH, stillNow) }
         if (clampedFps > 0 && effectiveW > 0 && effectiveH > 0) {
@@ -1201,7 +1322,17 @@ class FrameSurfacePresenter(
             val isKeyframe = (flags and VideoCodecConfigKey.VIDEO_FLAG_KEYFRAME) != 0
             val isDisposable = (flags and VideoCodecConfigKey.VIDEO_FLAG_DISPOSABLE) != 0
             val desiredKey = VideoCodecConfigKey.fromFrame(width, height, codecId, flags, negotiatedColorSpace)
-            if (codec == null || configuredKey != desiredKey) {
+            val canReuseActive = codec != null &&
+                configuredKey?.matchesActiveCodec(
+                    desiredKey,
+                    adaptiveMaxWidth = configuredAdaptiveMaxWidth,
+                    adaptiveMaxHeight = configuredAdaptiveMaxHeight
+                ) == true
+            if (canReuseActive) {
+                if (configuredKey != desiredKey) {
+                    configuredKey = desiredKey
+                }
+            } else {
                 if (!isKeyframe) {
                     if (!continuityGate.isWaitingForKeyframe) {
                         continuityGate.reset()
@@ -1540,8 +1671,9 @@ class FrameSurfacePresenter(
         releaseCodecLocked()
         val mime = if (key.codecId == 2) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val sessionId = ++codecSessionId
-        val targetFpsInt = targetRefreshHz.roundToInt().coerceIn(60, 120)
-        val buildFormat = { includeOperatingRate: Boolean, includeProfileHint: Boolean ->
+        val targetFpsInt = targetRefreshHz.roundToInt().coerceIn(30, 120)
+        val (adaptiveMaxW, adaptiveMaxH) = computeAdaptiveMaxDimensions(key.width, key.height)
+        val buildFormat = { includeOperatingRate: Boolean, includeProfileHint: Boolean, includeVendorKeys: Boolean, includeAdaptiveMax: Boolean ->
             MediaFormat.createVideoFormat(mime, key.width, key.height).apply {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -1553,10 +1685,16 @@ class FrameSurfacePresenter(
                     setInteger(MediaFormat.KEY_OPERATING_RATE, maxOf(120, targetFpsInt))
                 }
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
-                // Vendor low-latency hints (Qualcomm / MediaTek / Dimensity)
-                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
-                setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(key.width * key.height, 2 * 1024 * 1024))
+                if (includeVendorKeys) {
+                    // Vendor low-latency hints (Qualcomm / MediaTek / Dimensity)
+                    setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                    setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                }
+                if (includeAdaptiveMax) {
+                    setInteger(MediaFormat.KEY_MAX_WIDTH, adaptiveMaxW)
+                    setInteger(MediaFormat.KEY_MAX_HEIGHT, adaptiveMaxH)
+                }
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(adaptiveMaxW * adaptiveMaxH, 2 * 1024 * 1024))
                 if (includeProfileHint && key.codecId == 2) {
                     when {
                         key.isChroma444 && key.isTenBit -> setInteger(MediaFormat.KEY_PROFILE, 0x20000)
@@ -1583,6 +1721,7 @@ class FrameSurfacePresenter(
             }
         }
         var configMode = "full"
+        var usedAdaptiveMax = false
         var lastReconfigErr: Throwable? = null
         val startedCodec = configureAndStartCodecWithCleanup(
             create = {
@@ -1606,17 +1745,22 @@ class FrameSurfacePresenter(
                                         val shouldRender = info.size > 0 &&
                                             (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                                         if (shouldRender) {
-                                            val targetIntervalNs = (1_000_000_000.0 / targetRefreshHz.coerceIn(60f, 120f)).toLong()
+                                            val fallbackFps = targetRefreshHz.roundToInt().coerceIn(30, 120)
                                             val renderTsNs = playoutPacer.computeRenderTimestampNs(
                                                 System.nanoTime(),
                                                 info.presentationTimeUs,
-                                                targetIntervalNs
+                                                fallbackFps
                                             )
                                             if (renderTsNs != null) {
                                                 activeCodec.releaseOutputBuffer(index, renderTsNs)
                                             } else {
                                                 activeCodec.releaseOutputBuffer(index, true)
                                             }
+                                            val activeCadenceHz = quantizeSurfaceFrameRateHz(
+                                                minOf(targetRefreshHz, playoutPacer.estimatedCadenceFps().toFloat())
+                                            )
+                                            applySurfaceFrameRateIfChangedLocked(surface, activeCadenceHz)
+                                            armLtpoIdleReleaseLocked()
                                         } else {
                                             activeCodec.releaseOutputBuffer(index, false)
                                         }
@@ -1701,20 +1845,28 @@ class FrameSurfacePresenter(
                     throw t
                 }
             },
-            attemptCount = 3,
+            attemptCount = 4,
             configureAttempt = { mc, attempt ->
                 val format = when (attempt) {
                     0 -> {
                         configMode = "full"
-                        buildFormat(true, key.isTenBit || key.isChroma444)
+                        usedAdaptiveMax = true
+                        buildFormat(true, key.isTenBit || key.isChroma444, true, true)
                     }
                     1 -> {
                         configMode = "no-profile-hint"
-                        buildFormat(true, false)
+                        usedAdaptiveMax = true
+                        buildFormat(true, false, true, true)
+                    }
+                    2 -> {
+                        configMode = "minimal"
+                        usedAdaptiveMax = true
+                        buildFormat(false, false, true, true)
                     }
                     else -> {
-                        configMode = "minimal"
-                        buildFormat(false, false)
+                        configMode = "bare"
+                        usedAdaptiveMax = false
+                        buildFormat(false, false, false, false)
                     }
                 }
                 try {
@@ -1731,6 +1883,11 @@ class FrameSurfacePresenter(
                         VelaDiagnosticLog.w(
                             "MediaCodec",
                             "configure no-profile failed mime=$mime ${key.width}x${key.height} retrying minimal format: ${t.javaClass.simpleName}: ${t.message}"
+                        )
+                    } else if (attempt == 2) {
+                        VelaDiagnosticLog.w(
+                            "MediaCodec",
+                            "configure minimal failed mime=$mime ${key.width}x${key.height} retrying bare format without vendor keys: ${t.javaClass.simpleName}: ${t.message}"
                         )
                     }
                     throw t
@@ -1766,14 +1923,17 @@ class FrameSurfacePresenter(
         }
         codec = startedCodec
         configuredKey = key
+        configuredAdaptiveMaxWidth = if (usedAdaptiveMax) adaptiveMaxW else 0
+        configuredAdaptiveMaxHeight = if (usedAdaptiveMax) adaptiveMaxH else 0
         VelaDiagnosticLog.i(
             "MediaCodec",
-            "configured session=$sessionId mime=$mime ${key.width}x${key.height} mode=$configMode tenBit=${key.isTenBit} chroma444=${key.isChroma444} std=${key.colorStandard} xfer=${key.colorTransfer}"
+            "configured session=$sessionId mime=$mime ${key.width}x${key.height} mode=$configMode adaptiveMax=${configuredAdaptiveMaxWidth}x${configuredAdaptiveMaxHeight} tenBit=${key.isTenBit} chroma444=${key.isChroma444} std=${key.colorStandard} xfer=${key.colorTransfer}"
         )
         return true
     }
 
     private fun releaseCodecLocked() {
+        decodeHandler.removeCallbacks(ltpoIdleReleaseRunnable)
         codecSessionId += 1L
         pendingFrames.clear()
         availableInputIndices.clear()
@@ -1790,6 +1950,9 @@ class FrameSurfacePresenter(
         }
         codec = null
         configuredKey = null
+        configuredAdaptiveMaxWidth = 0
+        configuredAdaptiveMaxHeight = 0
+        appliedSurfaceFrameRateHz = -1f
         lastPostedFrameWidth = 0
         lastPostedFrameHeight = 0
         advanceVideoGeneration(stillGuard.onCodecReleased())

@@ -90,20 +90,8 @@ fn downscale_bgra_if_needed<'a>(
     }
 
     let out_stride = (out_w as usize) * 4;
-    let mut scaled = vec![0u8; out_stride * (out_h as usize)];
-    for dy in 0..out_h {
-        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(out_h)).min(u64::from(src_h - 1))
-            as usize;
-        let src_row = &bgra[sy * stride..sy * stride + src_row_bytes];
-        let dst_row = &mut scaled[(dy as usize) * out_stride..(dy as usize + 1) * out_stride];
-        for dx in 0..out_w {
-            let sx = ((u64::from(dx) * u64::from(src_w)) / u64::from(out_w))
-                .min(u64::from(src_w - 1)) as usize;
-            let s0 = sx * 4;
-            let d0 = (dx as usize) * 4;
-            dst_row[d0..d0 + 4].copy_from_slice(&src_row[s0..s0 + 4]);
-        }
-    }
+    let scaled =
+        super::scale_bgra_nearest_fixed16(bgra, src_w, src_h, stride, out_w, out_h, false)?;
     Ok((Cow::Owned(scaled), out_w, out_h, out_stride))
 }
 
@@ -503,7 +491,7 @@ mod tests {
             (w, h, unfiltered)
         } else {
             let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
-            for rgb in unfiltered.chunks_exact(3) {
+            for rgb in unfiltered.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
             (w, h, rgba)
