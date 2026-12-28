@@ -74,8 +74,8 @@ use tracing::{info, warn};
 use vela_protocol::{
     AppIconEntry, AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader,
     DisplayThumbnailEntry, FastInputPacket, GamepadKind, GuideAnnotation, InputEvent, Orientation,
-    PROTOCOL_VERSION, StillFormat, VideoCodec, WindowInfo, WindowLocationEntry,
-    WindowThumbnailEntry,
+    PROTOCOL_EXTENSION_VERSION_V2, PROTOCOL_VERSION, StillFormat, VideoCodec, WindowInfo,
+    WindowLocationEntry, WindowThumbnailEntry,
 };
 use vela_transport::abr::{ABR_HARD_MAX_KBPS, AbrAction, TransportStatsSample};
 use vela_transport::rtc::VideoTransportMode;
@@ -1363,6 +1363,7 @@ struct ActiveVideoHandles {
     desktop_coordinator: Arc<DesktopCoordinator>,
     keyframe_unfrozen_tx: mpsc::Sender<u64>,
     peer_ext_caps: Arc<Mutex<(bool, bool)>>,
+    peer_supports_unlocked_still_overlay: Arc<AtomicBool>,
     is_wan_flag: Arc<AtomicBool>,
 }
 
@@ -1372,6 +1373,7 @@ impl ActiveVideoHandles {
         desktop_coordinator: Arc<DesktopCoordinator>,
         keyframe_unfrozen_tx: mpsc::Sender<u64>,
         peer_ext_caps: Arc<Mutex<(bool, bool)>>,
+        peer_supports_unlocked_still_overlay: Arc<AtomicBool>,
         is_wan_flag: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -1386,7 +1388,20 @@ impl ActiveVideoHandles {
             desktop_coordinator,
             keyframe_unfrozen_tx,
             peer_ext_caps,
+            peer_supports_unlocked_still_overlay,
             is_wan_flag,
+        }
+    }
+
+    fn set_unlocked_still_overlay_enabled(&mut self, enabled: bool) {
+        self.peer_supports_unlocked_still_overlay
+            .store(enabled, Ordering::Release);
+        if !enabled {
+            // Abort `still_pump` immediately so `s_rx` drops and `StillFrameWorker` sees
+            // `still_tx.is_closed() == true`, skipping both CPU PNG encoding and QUIC upload.
+            if let Some(task) = self.still_pump.take() {
+                task.abort();
+            }
         }
     }
 
@@ -1455,12 +1470,20 @@ impl ActiveVideoHandles {
             display_color_metadata_for_profile(color_profile);
 
         let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(VIDEO_FRAME_CHANNEL_CAPACITY);
-        let (s_tx, mut s_rx) = mpsc::channel::<EncodedStillFrame>(2);
+        let allow_unlocked_still = self
+            .peer_supports_unlocked_still_overlay
+            .load(Ordering::Acquire);
+        let (still_tx_opt, still_rx_opt) = if allow_unlocked_still {
+            let (s_tx, s_rx) = mpsc::channel::<EncodedStillFrame>(2);
+            (Some(s_tx), Some(s_rx))
+        } else {
+            (None, None)
+        };
         let is_wan = self.is_wan_flag.load(Ordering::Acquire);
         crate::capture::set_session_wan_hint(is_wan);
         let target_dev_v = req.target_device_name.clone();
         info!(
-            "Restarting capture pipeline: {}x{} @ {}fps {}kbps codec={:?} color={:?} hide_cursor={} wan={} target={:?}",
+            "Restarting capture pipeline: {}x{} @ {}fps {}kbps codec={:?} color={:?} hide_cursor={} wan={} unlocked_still={} target={:?}",
             req.width,
             req.height,
             req.fps,
@@ -1469,10 +1492,11 @@ impl ActiveVideoHandles {
             req.color_mode,
             req.hide_cursor,
             is_wan,
+            allow_unlocked_still,
             req.target_device_name
         );
         if let Some(started) =
-            platform.start_video_session_with_events(req, v_tx, Some(s_tx), target_event_tx)
+            platform.start_video_session_with_events(req, v_tx, still_tx_opt, target_event_tx)
         {
             started.control.set_is_wan(is_wan);
             {
@@ -1640,26 +1664,31 @@ impl ActiveVideoHandles {
                 }
             }));
 
-            let sess_s = Arc::clone(session);
-            let paused_s = Arc::clone(&self.video_paused_flag);
-            let coord_s = Arc::clone(&self.desktop_coordinator);
-            self.still_pump = Some(tokio::spawn(async move {
-                while let Some(mut still) = s_rx.recv().await {
-                    if paused_s.load(Ordering::Acquire) || !coord_s.can_publish_video(capture_epoch)
-                    {
-                        continue;
+            self.still_pump = still_rx_opt.map(|mut s_rx| {
+                let sess_s = Arc::clone(session);
+                let paused_s = Arc::clone(&self.video_paused_flag);
+                let coord_s = Arc::clone(&self.desktop_coordinator);
+                let allow_still_s = Arc::clone(&self.peer_supports_unlocked_still_overlay);
+                tokio::spawn(async move {
+                    while let Some(mut still) = s_rx.recv().await {
+                        if paused_s.load(Ordering::Acquire)
+                            || !allow_still_s.load(Ordering::Acquire)
+                            || !coord_s.can_publish_video(capture_epoch)
+                        {
+                            continue;
+                        }
+                        still.header.gop_id = still.header.gop_id.saturating_add(base_gop);
+                        still.header.frame_id = still.header.frame_id.saturating_add(base_frame);
+                        if sess_s
+                            .send_still_frame(still.header, still.payload)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                    still.header.gop_id = still.header.gop_id.saturating_add(base_gop);
-                    still.header.frame_id = still.header.frame_id.saturating_add(base_frame);
-                    if sess_s
-                        .send_still_frame(still.header, still.payload)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }));
+                })
+            });
 
             self.active_sig = Some(sig);
             self.started = Some(started);
@@ -1877,7 +1906,9 @@ async fn handle_session_with_options(
     platform.set_desktop_epoch(desktop_coordinator.epoch());
     let is_locked_flag = Arc::new(AtomicBool::new(initial_probe_lock.locked));
     let peer_ext_caps = Arc::new(Mutex::new((false, false)));
+    let peer_supports_unlocked_still_overlay = Arc::new(AtomicBool::new(true));
     let mut sent_ext_caps_ack = false;
+    let mut sent_media_caps_v2 = false;
     let (desktop_rebuild_tx, mut desktop_rebuild_rx) = mpsc::channel::<u64>(8);
     let (keyframe_unfrozen_tx, mut keyframe_unfrozen_rx) = mpsc::channel::<u64>(8);
     let last_remote_input_ms = Arc::new(AtomicU64::new(0));
@@ -2115,6 +2146,7 @@ async fn handle_session_with_options(
         Arc::clone(&desktop_coordinator),
         keyframe_unfrozen_tx.clone(),
         Arc::clone(&peer_ext_caps),
+        Arc::clone(&peer_supports_unlocked_still_overlay),
         Arc::clone(&is_wan_flag),
     );
     let abr_task = {
@@ -3469,12 +3501,21 @@ async fn handle_session_with_options(
                     if !sent_ext_caps_ack {
                         session
                             .send_control(&ControlMessage::ProtocolExtensionCapabilities {
-                                version: 1,
+                                version: PROTOCOL_EXTENSION_VERSION_V2,
                                 supports_desktop_state_v2: true,
                                 supports_display_geometry_v2: true,
                             })
                             .await?;
                         sent_ext_caps_ack = true;
+                    }
+                    if version >= PROTOCOL_EXTENSION_VERSION_V2 && !sent_media_caps_v2 {
+                        session
+                            .send_control(&ControlMessage::MediaCapabilitiesV2 {
+                                supports_unlocked_still_overlay: None,
+                                color_range: Some("limited".to_string()),
+                            })
+                            .await?;
+                        sent_media_caps_v2 = true;
                     }
                     if supports_desktop_state_v2 {
                         session
@@ -3488,6 +3529,18 @@ async fn handle_session_with_options(
                     }
                     info!(
                         "Negotiated ProtocolExtensionCapabilities: v{version}, desktop_v2={supports_desktop_state_v2}, geometry_v2={supports_display_geometry_v2}"
+                    );
+                }
+                ControlMessage::MediaCapabilitiesV2 {
+                    supports_unlocked_still_overlay,
+                    color_range,
+                } => {
+                    if let Some(allow_still) = supports_unlocked_still_overlay {
+                        video_handles.set_unlocked_still_overlay_enabled(allow_still);
+                    }
+                    info!(
+                        "Negotiated MediaCapabilitiesV2: unlocked_still={:?}, color_range={:?}",
+                        supports_unlocked_still_overlay, color_range
                     );
                 }
                 ControlMessage::RtcMediaCapabilities {
@@ -6898,13 +6951,15 @@ mod tests {
             })
             .await
             .unwrap();
+        // On an SDR desktop (`desktop_is_hdr == false`), 10-bit HEVC resolves to Main10 SDR BT.709
+        // (`Sdr10Bit420Bt709`) rather than falsely tagging an SDR monitor as BT.2020 PQ HDR.
         assert!(matches!(
             client.recv_control().await.unwrap(),
             ControlMessage::DisplayChanged {
                 color_primaries: Some(ref p),
                 color_transfer: Some(ref t),
                 ..
-            } if p == "bt2020" && t == "pq"
+            } if p == "bt709" && t == "sdr"
         ));
         let ten_bit_video = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
@@ -8414,7 +8469,7 @@ mod tests {
                 color_primaries: Some(ref p),
                 color_transfer: Some(ref t),
                 ..
-            } if p == "bt2020" && t == "pq"
+            } if p == "bt709" && t == "sdr"
         ));
         assert_eq!(
             platform.video_requests.lock().unwrap().len(),
@@ -9465,8 +9520,9 @@ mod tests {
             })
             .await
             .unwrap();
-        // Drain HelloAck, HostCapabilities, HostDisplaysUpdate, ScreenLockState, DisplayChanged (HDR)
-        for _ in 0..5 {
+        // Drain HelloAck, HostCapabilities, HostDisplaysUpdate, ScreenLockState
+        // (restored 10bit_420 on an SDR desktop resolves to Main10 SDR BT.709, not HDR PQ).
+        for _ in 0..4 {
             let _ = client.recv_control().await.unwrap();
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
@@ -12552,6 +12608,134 @@ mod tests {
         assert_eq!(server_session.audio_bitrate_kbps(), 0);
 
         drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[tokio::test]
+    async fn media_capabilities_v2_disables_unlocked_still_uploads_and_advertises_limited_range() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        platform.emit_synthetic_still.store(true, Ordering::SeqCst);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let plat_srv = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let conn = Arc::new(server.accept().await.unwrap());
+            handle_session(conn, plat_srv, status_tx).await
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Android-NDK-Client".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+        // Drain initial video + unlocked still emitted before MediaCapabilitiesV2 arrives.
+        let mut saw_initial_still = false;
+        for _ in 0..2 {
+            if let Ok(Ok(ReceivedMedia::Still { .. })) =
+                tokio::time::timeout(Duration::from_millis(500), client.recv_media()).await
+            {
+                saw_initial_still = true;
+            }
+        }
+        assert!(
+            saw_initial_still,
+            "legacy default before MediaCapabilitiesV2 must still emit unlocked still frames"
+        );
+
+        // Negotiate ProtocolExtensionCapabilities v2 -> host advertises MediaCapabilitiesV2(color_range="limited").
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: PROTOCOL_EXTENSION_VERSION_V2,
+                supports_desktop_state_v2: false,
+                supports_display_geometry_v2: false,
+            })
+            .await
+            .unwrap();
+        let mut saw_ext_v2 = false;
+        let mut saw_limited_range = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(saw_ext_v2 && saw_limited_range) && Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ControlMessage::ProtocolExtensionCapabilities { version, .. }
+                    if version >= PROTOCOL_EXTENSION_VERSION_V2 =>
+                {
+                    saw_ext_v2 = true;
+                }
+                ControlMessage::MediaCapabilitiesV2 {
+                    color_range: Some(ref r),
+                    ..
+                } if r == "limited" => {
+                    saw_limited_range = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_ext_v2 && saw_limited_range);
+
+        // Client advertises NDK active -> supports_unlocked_still_overlay = false.
+        client
+            .send_control(&ControlMessage::MediaCapabilitiesV2 {
+                supports_unlocked_still_overlay: Some(false),
+                color_range: None,
+            })
+            .await
+            .unwrap();
+        // Trigger a fresh capture restart (resolution/orientation change) and assert video arrives
+        // with ZERO unlocked StillFrame PNGs.
+        client
+            .send_control(&ControlMessage::SetOrientation {
+                orientation: Orientation::Portrait,
+                width: 1080,
+                height: 1920,
+                scale: 1,
+            })
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let first_after = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(first_after, ReceivedMedia::Video { .. }),
+            "expected video frame after restart, got {first_after:?}"
+        );
+        let unexpected_still =
+            tokio::time::timeout(Duration::from_millis(250), client.recv_media()).await;
+        assert!(
+            !matches!(unexpected_still, Ok(Ok(ReceivedMedia::Still { .. }))),
+            "unlocked desktop StillFrame PNG MUST NOT be sent when supports_unlocked_still_overlay == false"
+        );
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
     }
 }

@@ -1361,6 +1361,8 @@ class SessionActivity : FragmentActivity() {
     private val videoDecodeRoute = VideoDecodeRouteState<Surface>()
     @Volatile
     private var ndkFallbackLatchedForConnection: Boolean = false
+    private val hostSupportsMediaCapsV2 = ConcurrentHashMap<String, Boolean>()
+    private val hostNegotiatedColorRange = ConcurrentHashMap<String, String>()
     private var remoteVideoWidth: Int = 0
     private var remoteVideoHeight: Int = 0
     @Volatile
@@ -5486,17 +5488,33 @@ class SessionActivity : FragmentActivity() {
         return if (snap.thermalThrottled) minOf(base, 60) else base
     }
 
+    private fun syncUnlockedStillOverlayCapability(hostId: String, targetClient: VelaNativeClient) {
+        if (hostSupportsMediaCapsV2[hostId] != true) return
+        val allowUnlockedStill = !videoDecodeRoute.ndkActive
+        targetClient.sendMediaCapabilitiesV2(supportsUnlockedStillOverlay = allowUnlockedStill)
+    }
+
     private fun syncNdkVideoConfig(
         targetHz: Int = effectiveTargetRefreshHz(),
         colorMode: String = sessionStore.current.videoColorMode,
         colorPrimaries: String? = sessionStore.current.negotiatedColorPrimaries,
         colorTransfer: String? = sessionStore.current.negotiatedColorTransfer
     ) {
-        val colorSpec = VideoColorSpaceSpec.fromProtocol(
+        val baseSpec = VideoColorSpaceSpec.fromProtocol(
             colorPrimaries = colorPrimaries,
             colorTransfer = colorTransfer,
             colorMode = colorMode
         )
+        val activeRangeOverride = sessionHub.activeSlot?.hostId?.let { hostNegotiatedColorRange[it] }
+        val colorSpec = if (!baseSpec.isHdr && activeRangeOverride != null) {
+            when (activeRangeOverride) {
+                "full" -> baseSpec.copy(colorRange = VideoColorSpaceSpec.COLOR_RANGE_FULL)
+                "limited" -> baseSpec.copy(colorRange = VideoColorSpaceSpec.COLOR_RANGE_LIMITED)
+                else -> baseSpec
+            }
+        } else {
+            baseSpec
+        }
         presenter?.setNegotiatedColorSpace(colorSpec)
         client.setNdkVideoConfig(
             targetFps = targetHz.coerceIn(30, 120),
@@ -5581,6 +5599,9 @@ class SessionActivity : FragmentActivity() {
         )
         if (attachedNdk) {
             syncNdkVideoConfig()
+            if (activeHostId != null) {
+                activeSlot?.nativeClient?.let { syncUnlockedStillOverlayCapability(activeHostId, it) }
+            }
             if (!alreadyAttachedNdk) {
                 presenter?.bindExternalSurfaceForTelemetry(surface)
                 startNdkTelemetryPolling()
@@ -9253,8 +9274,11 @@ class SessionActivity : FragmentActivity() {
                             slot.remoteVideoHeight = h
                         }
                         slot.remoteScale = ackScale
+                        hostSupportsMediaCapsV2.remove(hostId)
+                        hostNegotiatedColorRange.remove(hostId)
                         sendCurrentClientCapabilities(slotClient)
                         slotClient.sendProtocolExtensionCapabilities(
+                            version = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V2,
                             supportsDesktopStateV2 = false,
                             supportsDisplayGeometryV2 = true
                         )
@@ -9424,9 +9448,37 @@ class SessionActivity : FragmentActivity() {
                         val o = root.getJSONObject("ProtocolExtensionCapabilities")
                         val caps = SessionControlParser.parseProtocolExtensionCapabilities(o)
                         slot.supportsDisplayGeometryV2 = caps.supportsDisplayGeometryV2
+                        val supportsMediaV2 = caps.version >= VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V2
+                        hostSupportsMediaCapsV2[hostId] = supportsMediaV2
+                        if (supportsMediaV2) {
+                            syncUnlockedStillOverlayCapability(hostId, slotClient)
+                        }
                         VelaDiagnosticLog.i(
                             "Display",
-                            "ProtocolExtensionCapabilities host=$hostId v=${caps.version} desktopV2=${caps.supportsDesktopStateV2} geometryV2=${caps.supportsDisplayGeometryV2}"
+                            "ProtocolExtensionCapabilities host=$hostId v=${caps.version} desktopV2=${caps.supportsDesktopStateV2} geometryV2=${caps.supportsDisplayGeometryV2} mediaV2=$supportsMediaV2"
+                        )
+                    }
+                    root.has("MediaCapabilitiesV2") -> {
+                        val o = root.getJSONObject("MediaCapabilitiesV2")
+                        val rawRange = if (o.has("color_range") && !o.isNull("color_range")) {
+                            o.optString("color_range", "").trim().lowercase()
+                        } else {
+                            ""
+                        }
+                        val normalizedRange = when (rawRange) {
+                            "full", "pc", "jpeg" -> "full"
+                            "limited", "studio", "tv", "mpeg" -> "limited"
+                            else -> null
+                        }
+                        if (normalizedRange != null) {
+                            hostNegotiatedColorRange[hostId] = normalizedRange
+                            if (isActive) {
+                                syncNdkVideoConfig()
+                            }
+                        }
+                        VelaDiagnosticLog.i(
+                            "Display",
+                            "MediaCapabilitiesV2 host=$hostId colorRange=${normalizedRange ?: "unspecified"}"
                         )
                     }
                     root.has("DisplayGeometryV2") -> {
@@ -9462,6 +9514,7 @@ class SessionActivity : FragmentActivity() {
                             // Request a fresh DisplayGeometryV2 snapshot whenever active display or
                             // virtual display orientation changes so fractional DPI stays authoritative.
                             slotClient.sendProtocolExtensionCapabilities(
+                                version = VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V2,
                                 supportsDesktopStateV2 = false,
                                 supportsDisplayGeometryV2 = true
                             )
@@ -11163,6 +11216,9 @@ class SessionActivity : FragmentActivity() {
         val fallback = videoDecodeRoute.onKotlinVideoFrame { it.isValid }
         if (fallback.shouldDetachNdk) {
             ndkFallbackLatchedForConnection = true
+            sessionHub.getSlot(hostId)?.nativeClient?.let {
+                syncUnlockedStillOverlayCapability(hostId, it)
+            }
             android.util.Log.w("Vela", "NDK video decoder fell back to Kotlin MediaCodec; re-attaching surface")
             VelaDiagnosticLog.w(
                 "Video",

@@ -161,9 +161,12 @@ impl CaptureColorProfile {
 /// Resolves the target [`CaptureColorProfile`] from negotiated codec, requested [`VideoColorMode`],
 /// and live desktop HDR state (`IDXGIOutput6::GetDesc1()`).
 ///
-/// - When `VideoColorMode::Hdr10Bit420` is requested with HEVC (or `VideoColorMode::Auto` on an
-///   active HDR desktop with HEVC), selects [`CaptureColorProfile::Hdr10Bit420PqBt2020`] (FP16
-///   linear scRGB capture -> BT.2020 PQ P010).
+/// - When `VideoColorMode::Hdr10Bit420` is requested with HEVC on an active HDR desktop (or
+///   `VideoColorMode::Auto` on an active HDR desktop with HEVC), selects
+///   [`CaptureColorProfile::Hdr10Bit420PqBt2020`] (FP16 linear scRGB capture -> BT.2020 PQ P010).
+/// - When `VideoColorMode::Hdr10Bit420` is requested with HEVC on an SDR desktop, selects
+///   [`CaptureColorProfile::Sdr10Bit420Bt709`] (HEVC Main10 P010 BT.709 Studio-Range, eliminating
+///   8-bit gradient banding without falsely tagging an SDR desktop as BT.2020 PQ HDR).
 /// - When `VideoColorMode::Chroma444` is requested on Windows MF NV12/P010, honestly resolves to
 ///   [`CaptureColorProfile::Sdr8Bit420Bt709`] (4:2:0) rather than misreporting 4:4:4 flags.
 /// - H.264 always resolves to [`CaptureColorProfile::Sdr8Bit420Bt709`].
@@ -176,7 +179,8 @@ pub fn resolve_capture_color_profile(
         return CaptureColorProfile::Sdr8Bit420Bt709;
     }
     match requested {
-        VideoColorMode::Hdr10Bit420 => CaptureColorProfile::Hdr10Bit420PqBt2020,
+        VideoColorMode::Hdr10Bit420 if desktop_is_hdr => CaptureColorProfile::Hdr10Bit420PqBt2020,
+        VideoColorMode::Hdr10Bit420 => CaptureColorProfile::Sdr10Bit420Bt709,
         VideoColorMode::Auto if desktop_is_hdr => CaptureColorProfile::Hdr10Bit420PqBt2020,
         VideoColorMode::Auto | VideoColorMode::Sdr8Bit420 | VideoColorMode::Chroma444 => {
             CaptureColorProfile::Sdr8Bit420Bt709
@@ -1766,15 +1770,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn color_profile_negotiation_handles_hdr_desktop_and_honest_420_reporting() {
-        // Explicit 10-bit HDR request on HEVC -> true 10-bit HDR PQ BT.2020.
-        let hdr =
+    fn color_profile_negotiation_handles_hdr_desktop_sdr_main10_and_honest_420_reporting() {
+        // Explicit 10-bit request on SDR desktop with HEVC -> 10-bit Main10 SDR BT.709 (P010, not fake PQ).
+        let sdr10 =
             resolve_capture_color_profile(VideoCodec::Hevc, VideoColorMode::Hdr10Bit420, false);
+        assert_eq!(sdr10, CaptureColorProfile::Sdr10Bit420Bt709);
+        assert!(sdr10.is_ten_bit());
+        assert!(!sdr10.is_hdr_pq());
+        assert!(!sdr10.is_chroma_444());
+        assert!(!sdr10.wants_fp16_capture());
+        assert!(wants_p010_hevc(VideoCodec::Hevc, VideoColorMode::Hdr10Bit420));
+        assert!(!wants_fp16_surface_capture(
+            VideoCodec::Hevc,
+            VideoColorMode::Hdr10Bit420,
+            false
+        ));
+
+        // Explicit 10-bit request on HDR desktop with HEVC -> true 10-bit HDR PQ BT.2020.
+        let hdr =
+            resolve_capture_color_profile(VideoCodec::Hevc, VideoColorMode::Hdr10Bit420, true);
         assert_eq!(hdr, CaptureColorProfile::Hdr10Bit420PqBt2020);
         assert!(hdr.is_ten_bit());
         assert!(hdr.is_hdr_pq());
         assert!(!hdr.is_chroma_444());
         assert!(hdr.wants_fp16_capture());
+        assert!(wants_fp16_surface_capture(
+            VideoCodec::Hevc,
+            VideoColorMode::Hdr10Bit420,
+            true
+        ));
 
         // Auto on HDR desktop with HEVC -> automatically activates 10-bit HDR PQ BT.2020.
         assert_eq!(
@@ -1802,6 +1826,12 @@ mod tests {
         assert!(hdr_plan.input_is_scrgb_g10);
         assert!(hdr_plan.output_is_p010);
         assert!(hdr_plan.output_is_pq_bt2020);
+
+        let sdr10_plan = plan_video_processor_colors(CaptureColorProfile::Sdr10Bit420Bt709, false);
+        assert!(!sdr10_plan.input_is_fp16);
+        assert!(!sdr10_plan.input_is_scrgb_g10);
+        assert!(sdr10_plan.output_is_p010);
+        assert!(!sdr10_plan.output_is_pq_bt2020);
 
         let sdr_plan = plan_video_processor_colors(CaptureColorProfile::Sdr8Bit420Bt709, false);
         assert!(!sdr_plan.input_is_fp16);

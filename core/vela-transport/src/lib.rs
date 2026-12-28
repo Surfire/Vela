@@ -4129,18 +4129,30 @@ impl VelaSession {
                     Ok(DatagramKind::VideoShard) => {
                         let now = Instant::now();
                         *dgram_last_shard.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
-                        let (reassembled, fb_dgram) = {
+                        let (reassembled, prepared_fb) = {
                             let mut rx =
                                 dgram_rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
                             let frame = rx.on_shard_bytes(dgram, now).ok().flatten();
                             let fb = rx
-                                .poll_feedback_datagram(now, dgram_conn.rtt())
+                                .prepare_feedback_datagram(now, dgram_conn.rtt())
                                 .ok()
                                 .flatten();
                             (frame, fb)
                         };
-                        if let Some(fb) = fb_dgram {
-                            let _ = dgram_conn.send_datagram(fb);
+                        if let Some(prepared) = prepared_fb {
+                            match dgram_conn.send_datagram(prepared.bytes) {
+                                Ok(()) => {
+                                    let mut rx = dgram_rtc_receiver
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    rx.commit_feedback(prepared.token);
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        "vela-rtc 0x18 feedback send_datagram failed; preserving NACK/PLI state: {err}"
+                                    );
+                                }
+                            }
                         }
                         dgram_fb_notify.notify_one();
                         if let Some(frame) = reassembled {
@@ -4272,7 +4284,11 @@ impl VelaSession {
                 let is_active = fb_last_shard
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+                    || fb_receiver
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .has_pending_pli_retry();
                 if !is_active {
                     fb_notify.notified().await;
                     continue;
@@ -4284,14 +4300,24 @@ impl VelaSession {
                 if fb_conn.is_closed() {
                     break;
                 }
-                let fb_dgram = {
+                let prepared_fb = {
                     let mut rx = fb_receiver.lock().unwrap_or_else(|e| e.into_inner());
-                    rx.poll_feedback_datagram(Instant::now(), fb_conn.rtt())
+                    rx.prepare_feedback_datagram(Instant::now(), fb_conn.rtt())
                         .ok()
                         .flatten()
                 };
-                if let Some(fb) = fb_dgram {
-                    let _ = fb_conn.send_datagram(fb);
+                if let Some(prepared) = prepared_fb {
+                    match fb_conn.send_datagram(prepared.bytes) {
+                        Ok(()) => {
+                            let mut rx = fb_receiver.lock().unwrap_or_else(|e| e.into_inner());
+                            rx.commit_feedback(prepared.token);
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                "vela-rtc periodic 0x18 feedback send_datagram failed; preserving NACK/PLI state: {err}"
+                            );
+                        }
+                    }
                 }
             }
         });

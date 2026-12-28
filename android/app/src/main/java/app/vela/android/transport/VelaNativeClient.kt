@@ -1236,6 +1236,21 @@ class VelaNativeClient internal constructor(
         return sendControlJson(JSONObject().put("ProtocolExtensionCapabilities", body).toString())
     }
 
+    fun sendMediaCapabilitiesV2(
+        supportsUnlockedStillOverlay: Boolean? = null,
+        colorRange: String? = null
+    ): Boolean {
+        val body = JSONObject().apply {
+            if (supportsUnlockedStillOverlay != null) {
+                put("supports_unlocked_still_overlay", supportsUnlockedStillOverlay)
+            }
+            if (!colorRange.isNullOrBlank()) {
+                put("color_range", colorRange.trim())
+            }
+        }
+        return sendControlJson(JSONObject().put("MediaCapabilitiesV2", body).toString())
+    }
+
     fun sendDisconnect() = sendControlJson("\"Disconnect\"")
 
     private object JniNativeBridge : VelaNativeBridge {
@@ -1402,6 +1417,7 @@ class VelaNativeClient internal constructor(
         const val FAST_INPUT_OP_GAMEPAD_STATE = 5
 
         const val POINTER_DELTA_FLAG_RAW_RELATIVE = 0x01
+        const val PROTOCOL_EXTENSION_VERSION_V2 = 2
 
         private val nativeLoaded: Boolean by lazy {
             System.loadLibrary("vela_ffi")

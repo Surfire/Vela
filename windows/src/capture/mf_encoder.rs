@@ -1476,6 +1476,7 @@ pub(crate) mod win32 {
         pub(crate) enc_width: u16,
         pub(crate) enc_height: u16,
         pub(crate) fps: u32,
+        applied_is_wan: std::sync::atomic::AtomicBool,
         is_shutdown: bool,
     }
 
@@ -1682,11 +1683,37 @@ pub(crate) mod win32 {
                 enc_width,
                 enc_height,
                 fps,
+                applied_is_wan: std::sync::atomic::AtomicBool::new(is_wan),
                 is_shutdown: false,
             })
         }
 
+        /// Live-updates `CODECAPI_AVEncMPVGOPSize` whenever the session roams between LAN/USB
+        /// (3s GOP) and WAN/cellular (30s GOP) without tearing down the active MFT encoder.
+        pub(crate) fn set_is_wan(&self, is_wan: bool) {
+            let prev = self
+                .applied_is_wan
+                .load(std::sync::atomic::Ordering::Acquire);
+            if let Some(gop_frames) = super::compute_live_gop_update(prev, is_wan, self.fps) {
+                self.applied_is_wan
+                    .store(is_wan, std::sync::atomic::Ordering::Release);
+                if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
+                    let v_gop = VARIANT::from(gop_frames);
+                    let ok = unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop) }.is_ok();
+                    tracing::info!(
+                        "[vela-win-capture] Live MFT GOP update on path roam: wan={}->{} gop={}fps={} ok={}",
+                        prev,
+                        is_wan,
+                        gop_frames,
+                        self.fps,
+                        ok
+                    );
+                }
+            }
+        }
+
         pub(crate) fn set_bitrate_kbps(&self, kbps: u32) {
+            self.set_is_wan(crate::capture::session_wan_hint());
             if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
                 let bps = kbps.saturating_mul(1000).clamp(500_000, 60_000_000);
                 let (mean_bps, max_bps, vbv_bytes) = super::compute_mf_vbv_caps(bps);
@@ -1834,6 +1861,7 @@ pub(crate) mod win32 {
             input_pts_us: u64,
             async_timeout_ms: u32,
         ) -> Result<Option<(Bytes, u64)>> {
+            self.set_is_wan(crate::capture::session_wan_hint());
             self.pipeline
                 .submit_and_poll(&mut self.backend, sample, input_pts_us, async_timeout_ms)
         }
@@ -2182,8 +2210,27 @@ pub fn compute_mf_gop_frames(fps: u32, is_wan: bool) -> u32 {
     }
 }
 
+/// Target maximum size for a single low-bitrate desktop IDR frame (~120 KiB) so VBV sizing
+/// preserves `1.5x` headroom (`180 KiB` floor) instead of crushing single IDRs at 64 KiB.
+pub const MF_TARGET_MAX_IDR_BYTES: u32 = 120 * 1024;
+/// Minimum Media Foundation VBV buffer size (`1.5 * MF_TARGET_MAX_IDR_BYTES = 180 KiB`).
+pub const MF_MIN_VBV_BUFFER_BYTES: u32 = MF_TARGET_MAX_IDR_BYTES * 3 / 2;
+/// Maximum Media Foundation VBV buffer size (`2 MiB`).
+pub const MF_MAX_VBV_BUFFER_BYTES: u32 = 2 * 1024 * 1024;
+
+/// Returns `Some(new_gop_frames)` when the live path class (`LAN/USB <-> WAN`) changed since
+/// the last applied `CODECAPI_AVEncMPVGOPSize`, or `None` when unchanged.
+pub fn compute_live_gop_update(applied_is_wan: bool, live_is_wan: bool, fps: u32) -> Option<u32> {
+    if applied_is_wan == live_is_wan {
+        None
+    } else {
+        Some(compute_mf_gop_frames(fps, live_is_wan))
+    }
+}
+
 /// Computes bounded Media Foundation bitrate + VBV caps `(mean_bps, max_bps, vbv_buffer_bytes)`
-/// to prevent unguarded IDR/scene-change bursts from flooding LAN Wi-Fi AP rings or WAN links.
+/// to prevent unguarded IDR/scene-change bursts from flooding LAN Wi-Fi AP rings or WAN links
+/// while preserving `>= 1.5 * target_max_idr_bytes` (`180 KiB`) VBV headroom on 2 Mbps WAN links.
 pub fn compute_mf_vbv_caps(bitrate_bps: u32) -> (u32, u32, u32) {
     let mean_bps = bitrate_bps.clamp(500_000, 60_000_000);
     // 1.15x peak cap (capped at 55 Mbps for <=55 Mbps targets, or mean_bps above) leaves clean
@@ -2193,8 +2240,8 @@ pub fn compute_mf_vbv_caps(bitrate_bps: u32) -> (u32, u32, u32) {
         .saturating_mul(23)
         .saturating_div(20)
         .clamp(mean_bps, max_cap);
-    // 0.25 s VBV buffer in bytes (mean_bps / 32), bounded to [64 KiB, 2 MiB].
-    let vbv_bytes = (mean_bps / 32).clamp(64 * 1024, 2 * 1024 * 1024);
+    // max(0.25s VBV = mean_bps / 32, 1.5 * target_max_idr_bytes = 180 KiB), capped at 2 MiB.
+    let vbv_bytes = (mean_bps / 32).clamp(MF_MIN_VBV_BUFFER_BYTES, MF_MAX_VBV_BUFFER_BYTES);
     (mean_bps, max_bps, vbv_bytes)
 }
 
@@ -2223,7 +2270,18 @@ mod tests {
         let (mean_low, max_low, vbv_low) = compute_mf_vbv_caps(100_000);
         assert_eq!(mean_low, 500_000);
         assert_eq!(max_low, 575_000);
-        assert_eq!(vbv_low, 64 * 1024);
+        assert_eq!(vbv_low, MF_MIN_VBV_BUFFER_BYTES);
+        assert_eq!(vbv_low, 180 * 1024);
+
+        // 2 Mbps WAN must preserve >= 1.5 * 120 KiB (180 KiB) instead of crushing single IDRs at 64 KiB.
+        let (mean_2m, max_2m, vbv_2m) = compute_mf_vbv_caps(2_000_000);
+        assert_eq!(mean_2m, 2_000_000);
+        assert_eq!(max_2m, 2_300_000);
+        assert_eq!(vbv_2m, 180 * 1024);
+
+        // 6 Mbps smoothly exceeds the 180 KiB floor using 0.25s = 187,500 B.
+        let (_, _, vbv_6m) = compute_mf_vbv_caps(6_000_000);
+        assert_eq!(vbv_6m, 187_500);
 
         let (mean_mid, max_mid, vbv_mid) = compute_mf_vbv_caps(16_000_000);
         assert_eq!(mean_mid, 16_000_000);
@@ -2239,6 +2297,18 @@ mod tests {
         assert_eq!(mean_high, 60_000_000);
         assert_eq!(max_high, 60_000_000);
         assert_eq!(vbv_high, 1_875_000);
+    }
+
+    #[test]
+    fn compute_live_gop_update_triggers_on_lan_wan_roam_and_skips_steady_state() {
+        assert_eq!(compute_live_gop_update(false, false, 60), None);
+        assert_eq!(compute_live_gop_update(true, true, 60), None);
+        // LAN -> WAN roam switches 3s GOP (180) to 30s GOP (1800) live.
+        assert_eq!(compute_live_gop_update(false, true, 60), Some(1_800));
+        // WAN -> LAN roam switches 30s GOP (1800) back to 3s GOP (180) live.
+        assert_eq!(compute_live_gop_update(true, false, 60), Some(180));
+        assert_eq!(compute_live_gop_update(false, true, 120), Some(3_600));
+        assert_eq!(compute_live_gop_update(true, false, 30), Some(90));
     }
 
     #[test]
@@ -2276,6 +2346,13 @@ mod tests {
         assert!(hdr.bt2020_pq);
         assert!(hdr.studio_range);
         assert!(hdr.hevc_main10_profile);
+
+        let sdr10 =
+            vui_descriptor_for_profile(VideoCodec::Hevc, CaptureColorProfile::Sdr10Bit420Bt709);
+        assert!(sdr10.is_p010);
+        assert!(!sdr10.bt2020_pq);
+        assert!(sdr10.studio_range);
+        assert!(sdr10.hevc_main10_profile);
 
         let sdr =
             vui_descriptor_for_profile(VideoCodec::Hevc, CaptureColorProfile::Sdr8Bit420Bt709);

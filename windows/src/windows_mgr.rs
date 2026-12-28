@@ -3267,6 +3267,8 @@ mod tests {
         #[cfg(not(windows))]
         {
             assert_eq!(&decoded[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+            // Opaque PNG fallback emits PNG color type 2 (RGB24, 3 B/px).
+            assert_eq!(decoded[25], 2, "expected RGB24 color type 2 for opaque PNG");
             let idat_offset = 8 + 4 + 4 + 13 + 4;
             let idat_len =
                 u32::from_be_bytes(decoded[idat_offset..idat_offset + 4].try_into().unwrap())
@@ -3275,9 +3277,9 @@ mod tests {
             ZlibDecoder::new(&decoded[idat_offset + 8..idat_offset + 8 + idat_len])
                 .read_to_end(&mut raw)
                 .unwrap();
-            assert_eq!(raw.len(), 600 * (1 + 960 * 4));
-            // Filter byte 1 (Sub) followed by first pixel RGBA [0x30, 0x20, 0x10, 0xFF].
-            assert_eq!(&raw[1..5], &[0x30, 0x20, 0x10, 0xFF]);
+            assert_eq!(raw.len(), 600 * (1 + 960 * 3));
+            // Filter byte 1 (Sub) followed by first pixel RGB [0x30, 0x20, 0x10].
+            assert_eq!(&raw[1..4], &[0x30, 0x20, 0x10]);
         }
 
         // Also verify secondary physical ID mapping when all monitors succeed at 384x240.

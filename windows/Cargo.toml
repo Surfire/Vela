@@ -15,7 +15,7 @@ vela-transport = { path = "../core/vela-transport" }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1.10"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 mdns-sd = "0.13"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rusty-opus = "1.2.1"
@@ -90,3 +90,8 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

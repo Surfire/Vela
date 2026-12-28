@@ -4,6 +4,7 @@
 //! bidirectional Win32 clipboard sync.
 
 use crate::viewer::input_map::{ViewerShortcut, match_viewer_shortcut};
+use crate::viewer::renderer::VideoColorRange;
 use crate::viewer::saved_hosts::{SavedHost, SavedHostsStore};
 use crate::viewer::session_pool::{ViewerHostSlotState, ViewerSessionPool, ViewerSlotCommand};
 use bytes::Bytes;
@@ -44,6 +45,7 @@ pub enum ViewerMediaCmd {
     },
     SetColorSpace {
         is_hdr_pq: bool,
+        color_range: VideoColorRange,
     },
     Resize(u32, u32),
     Reset,
@@ -67,7 +69,7 @@ enum QueuedMediaItem {
 struct MediaQueueState {
     frames: VecDeque<QueuedMediaItem>,
     pending_resize: Option<(u32, u32)>,
-    pending_color_space: Option<bool>,
+    pending_color_space: Option<(bool, VideoColorRange)>,
     pending_reset: bool,
     shutdown: bool,
     shutdown_delivered: bool,
@@ -187,11 +189,11 @@ impl ViewerMediaQueue {
         }
     }
 
-    pub fn send_color_space(&self, is_hdr_pq: bool) {
+    pub fn send_color_space(&self, is_hdr_pq: bool, color_range: VideoColorRange) {
         let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !g.shutdown {
-            g.pending_color_space = Some(is_hdr_pq);
+            g.pending_color_space = Some((is_hdr_pq, color_range));
             cvar.notify_one();
         }
     }
@@ -242,8 +244,11 @@ impl ViewerMediaQueue {
             if let Some((w, h)) = g.pending_resize.take() {
                 return Some(ViewerMediaCmd::Resize(w, h));
             }
-            if let Some(is_hdr_pq) = g.pending_color_space.take() {
-                return Some(ViewerMediaCmd::SetColorSpace { is_hdr_pq });
+            if let Some((is_hdr_pq, color_range)) = g.pending_color_space.take() {
+                return Some(ViewerMediaCmd::SetColorSpace {
+                    is_hdr_pq,
+                    color_range,
+                });
             }
             if let Some(item) = g.frames.pop_front() {
                 return Some(match item {
@@ -289,6 +294,7 @@ struct MediaStatsMsg {
 #[cfg_attr(not(windows), allow(dead_code))]
 struct MediaWorkerState {
     is_hdr_pq: bool,
+    color_range: VideoColorRange,
     frame_count: u32,
     first_frame_reported: bool,
     last_stats: Instant,
@@ -300,6 +306,7 @@ impl MediaWorkerState {
     fn new(now: Instant) -> Self {
         Self {
             is_hdr_pq: false,
+            color_range: VideoColorRange::Limited,
             frame_count: 0,
             first_frame_reported: false,
             last_stats: now,
@@ -309,18 +316,24 @@ impl MediaWorkerState {
 
     fn on_reset(&mut self, now: Instant) {
         self.is_hdr_pq = false;
+        self.color_range = VideoColorRange::Limited;
         self.frame_count = 0;
         self.first_frame_reported = false;
         self.last_stats = now;
         self.latest_anchor = (0, 0);
     }
 
-    fn on_set_color_space(&mut self, is_hdr_pq: bool) {
+    fn on_set_color_space(&mut self, is_hdr_pq: bool, color_range: VideoColorRange) {
         self.is_hdr_pq = is_hdr_pq;
+        self.color_range = color_range;
     }
 
     fn is_hdr_pq(&self) -> bool {
         self.is_hdr_pq
+    }
+
+    fn color_range(&self) -> VideoColorRange {
+        self.color_range
     }
 
     fn should_accept_still(&self, gop_id: u32, frame_id: u32) -> bool {
@@ -1289,7 +1302,7 @@ mod win32 {
         PointerCoalescer, VideoDestRect, ViewerShortcut, build_vela_modifiers,
         normalize_wheel_delta, vk_to_mac_keycode,
     };
-    use crate::viewer::renderer::is_hdr_pq_color_space;
+    use crate::viewer::renderer::{VideoColorRange, is_hdr_pq_color_space};
     use crate::viewer::renderer::win32::{
         D3d11ViewerRenderer, RemoteCursorCache, decode_image_to_bgra,
     };
@@ -1529,12 +1542,17 @@ mod win32 {
                             ViewerMediaCmd::Resize(w, h) => {
                                 renderer.resize(w, h);
                             }
-                            ViewerMediaCmd::SetColorSpace { is_hdr_pq } => {
-                                worker_state.on_set_color_space(is_hdr_pq);
+                            ViewerMediaCmd::SetColorSpace {
+                                is_hdr_pq,
+                                color_range,
+                            } => {
+                                worker_state.on_set_color_space(is_hdr_pq, color_range);
+                                renderer.set_color_range(color_range);
                             }
                             ViewerMediaCmd::Reset => {
                                 decoder.hard_reset();
                                 worker_state.on_reset(Instant::now());
+                                renderer.set_color_range(VideoColorRange::Limited);
                                 renderer.clear_black();
                             }
                             ViewerMediaCmd::StillFrame {
@@ -1586,13 +1604,14 @@ mod win32 {
                                         if active_conn_gen.load(Ordering::Acquire) != conn_gen {
                                             continue;
                                         }
-                                        let _ = renderer.present_video_texture(
+                                        let _ = renderer.present_video_texture_with_range(
                                             &frame.texture,
                                             frame.subresource,
                                             frame.width,
                                             frame.height,
                                             frame.is_p010,
                                             worker_state.is_hdr_pq(),
+                                            worker_state.color_range(),
                                         );
                                         if let Some(msg) = worker_state.on_video_presented(
                                             conn_gen,
@@ -1651,8 +1670,8 @@ mod win32 {
             self.queue.send_resize(w, h);
         }
 
-        fn set_color_space(&self, is_hdr_pq: bool) {
-            self.queue.send_color_space(is_hdr_pq);
+        fn set_color_space(&self, is_hdr_pq: bool, color_range: VideoColorRange) {
+            self.queue.send_color_space(is_hdr_pq, color_range);
         }
 
         fn reset(&self) {
@@ -2315,7 +2334,7 @@ mod win32 {
             if let Some(slot) = self.pool.active_slot()
                 && let Some(ref media) = *self.media.borrow()
             {
-                media.set_color_space(slot.color_is_hdr_pq);
+                media.set_color_space(slot.color_is_hdr_pq, slot.color_range);
             }
             self.execute_slot_commands(cmds);
             self.sync_active_kf_handle();
@@ -2655,6 +2674,11 @@ mod win32 {
                             h.send_control(ControlMessage::RefreshRateControl { target_hz });
                         }
                         self.maybe_auto_correct_dpi(slot_id, display_width, display_height, scale);
+                        if is_active
+                            && let Some(ref media) = *self.media.borrow()
+                        {
+                            media.set_color_space(slot.color_is_hdr_pq, slot.color_range);
+                        }
                     }
                     if is_active {
                         self.repaint_toolbar();
@@ -2670,12 +2694,15 @@ mod win32 {
                     let mut saved_update = None;
                     let mut should_replan = false;
                     let mut normalized_host_os = String::new();
+                    let mut slot_color = (false, VideoColorRange::Limited);
                     self.pool.update_slot(slot_id, |s| {
                         let prev_os = s.host_os.clone();
                         s.host_os = host_os.to_ascii_lowercase();
                         normalized_host_os = s.host_os.clone();
                         s.host_audio_supported = audio_supported;
                         s.saved_host.host_os = s.host_os.clone();
+                        let range = s.refresh_color_range();
+                        slot_color = (s.color_is_hdr_pq, range);
                         if !p2p_endpoint_id.trim().is_empty() {
                             s.saved_host.p2p_endpoint_id = p2p_endpoint_id.clone();
                         }
@@ -2691,6 +2718,9 @@ mod win32 {
                         let _ = self.saved_store.upsert(su);
                     }
                     if is_active {
+                        if let Some(ref media) = *self.media.borrow() {
+                            media.set_color_space(slot_color.0, slot_color.1);
+                        }
                         self.apply_local_audio_state();
                         if should_replan {
                             self.apply_display_target_to_remote(false);
@@ -2698,6 +2728,20 @@ mod win32 {
                         self.repaint_toolbar();
                     }
                     self.notify_slots_changed();
+                }
+                ControlMessage::MediaCapabilitiesV2 { color_range, .. } => {
+                    let mut slot_color = None;
+                    self.pool.update_slot(slot_id, |s| {
+                        s.negotiated_color_range = color_range.clone();
+                        let resolved = s.refresh_color_range();
+                        slot_color = Some((s.color_is_hdr_pq, resolved));
+                    });
+                    if is_active
+                        && let Some((is_hdr_pq, resolved_range)) = slot_color
+                        && let Some(ref media) = *self.media.borrow()
+                    {
+                        media.set_color_space(is_hdr_pq, resolved_range);
+                    }
                 }
                 ControlMessage::HostDisplaysUpdate {
                     displays,
@@ -2728,10 +2772,12 @@ mod win32 {
                         color_transfer.as_deref(),
                     );
                     let mut scale_changed = false;
+                    let mut color_range = VideoColorRange::Limited;
                     self.pool.update_slot(slot_id, |s| {
                         scale_changed = s.remote_resolved_scale != scale;
                         s.remote_resolved_scale = scale;
                         s.color_is_hdr_pq = is_hdr_pq;
+                        color_range = s.color_range;
                         if width > 0 && height > 0 {
                             s.remote_video_size = (u32::from(width), u32::from(height));
                             s.remote_resolution_text = format!("{width}x{height}");
@@ -2740,7 +2786,7 @@ mod win32 {
                     self.maybe_auto_correct_dpi(slot_id, width, height, scale);
                     if is_active {
                         if let Some(ref media) = *self.media.borrow() {
-                            media.set_color_space(is_hdr_pq);
+                            media.set_color_space(is_hdr_pq, color_range);
                         }
                         if scale_changed {
                             self.reapply_active_cursor_for_scale();
@@ -6111,7 +6157,7 @@ mod host_tests {
         let q = ViewerMediaQueue::new();
         let negotiated_hdr = is_hdr_pq_color_space(Some("bt2020"), Some("pq"));
         assert!(negotiated_hdr);
-        q.send_color_space(negotiated_hdr);
+        q.send_color_space(negotiated_hdr, VideoColorRange::Limited);
         assert_eq!(
             q.push_video(
                 make_video_hdr(1, 1, VIDEO_FLAG_KEYFRAME),
@@ -6123,18 +6169,23 @@ mod host_tests {
         let t0 = Instant::now();
         let mut worker = MediaWorkerState::new(t0);
         match q.recv().unwrap() {
-            ViewerMediaCmd::SetColorSpace { is_hdr_pq } => worker.on_set_color_space(is_hdr_pq),
+            ViewerMediaCmd::SetColorSpace {
+                is_hdr_pq,
+                color_range,
+            } => worker.on_set_color_space(is_hdr_pq, color_range),
             other => panic!("expected SetColorSpace first, got {other:?}"),
         }
         assert!(worker.is_hdr_pq());
+        assert_eq!(worker.color_range(), VideoColorRange::Limited);
         assert!(select_video_input_is_hdr_pq(true, worker.is_hdr_pq()));
         assert!(matches!(q.recv(), Some(ViewerMediaCmd::VideoFrame { .. })));
 
-        // Reset clears HDR flag and first_frame_reported.
+        // Reset clears HDR flag, color_range, and first_frame_reported.
         q.send_reset();
         assert!(matches!(q.recv(), Some(ViewerMediaCmd::Reset)));
         worker.on_reset(t0);
         assert!(!worker.is_hdr_pq());
+        assert_eq!(worker.color_range(), VideoColorRange::Limited);
 
         // 2. Lock-screen StillFrame-only sequence emits MediaStatsMsg so canvas_hwnd shows!
         let pool = ViewerSessionPool::new();
@@ -6183,6 +6234,122 @@ mod host_tests {
         assert!(
             should_show_viewer_canvas(Some(&slot)),
             "canvas_hwnd must become SW_SHOW after lock-screen StillFrame renders"
+        );
+    }
+
+    #[test]
+    fn color_range_media_caps_v2_and_legacy_macos_fallback_flow_to_renderer_input_cs() {
+        use crate::viewer::display_planner::ViewerDisplayMode;
+        use crate::viewer::renderer::{
+            VideoColorRange, VideoInputColorSpace, select_video_input_color_space,
+        };
+        use crate::viewer::session_pool::ViewerSessionPool;
+
+        let q = ViewerMediaQueue::new();
+        let mut worker = MediaWorkerState::new(Instant::now());
+        let pool = ViewerSessionPool::new();
+
+        // 1. Explicit MediaCapabilitiesV2 { color_range: Some("full") } on a host -> YCbCrFullBt709.
+        let host = SavedHost {
+            id: "mac-v2".into(),
+            name: "Mac Studio".into(),
+            host_os: "unknown".into(),
+            lan_ip: "192.168.1.50".into(),
+            tailscale_ip: String::new(),
+            port: 47890,
+            fingerprint: "aa".repeat(32),
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: true,
+            preferred_display_target: None,
+            last_connected_at: 1,
+        };
+        let _ = pool.open_slot(host);
+        let mut negotiated_range = VideoColorRange::Limited;
+        pool.update_slot("mac-v2", |s| {
+            s.negotiated_color_range = Some("full".to_string());
+            negotiated_range = s.refresh_color_range();
+        });
+        assert_eq!(negotiated_range, VideoColorRange::Full);
+        q.send_color_space(false, negotiated_range);
+        match q.recv().unwrap() {
+            ViewerMediaCmd::SetColorSpace {
+                is_hdr_pq,
+                color_range,
+            } => worker.on_set_color_space(is_hdr_pq, color_range),
+            other => panic!("expected SetColorSpace, got {other:?}"),
+        }
+        assert_eq!(worker.color_range(), VideoColorRange::Full);
+        assert_eq!(
+            select_video_input_color_space(false, worker.is_hdr_pq(), worker.color_range()),
+            VideoInputColorSpace::YCbCrFullBt709
+        );
+
+        // 2. Legacy v0.8.x macOS host (no MediaCapabilitiesV2; HostCapabilities sets host_os="macos")
+        //    falls back cleanly to VideoColorRange::Full -> YCbCrFullBt709.
+        let legacy_mac = SavedHost {
+            id: "mac-legacy".into(),
+            name: "Legacy Mac".into(),
+            host_os: "unknown".into(),
+            lan_ip: "192.168.1.51".into(),
+            tailscale_ip: String::new(),
+            port: 47890,
+            fingerprint: "bb".repeat(32),
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: true,
+            preferred_display_target: None,
+            last_connected_at: 2,
+        };
+        let _ = pool.open_slot(legacy_mac);
+        let mut fallback_range = VideoColorRange::Limited;
+        pool.update_slot("mac-legacy", |s| {
+            s.host_os = "macos".to_string();
+            fallback_range = s.refresh_color_range();
+        });
+        assert_eq!(fallback_range, VideoColorRange::Full);
+        q.send_color_space(false, fallback_range);
+        match q.recv().unwrap() {
+            ViewerMediaCmd::SetColorSpace {
+                is_hdr_pq,
+                color_range,
+            } => worker.on_set_color_space(is_hdr_pq, color_range),
+            other => panic!("expected SetColorSpace, got {other:?}"),
+        }
+        assert_eq!(
+            select_video_input_color_space(false, worker.is_hdr_pq(), worker.color_range()),
+            VideoInputColorSpace::YCbCrFullBt709
+        );
+
+        // 3. Explicit MediaCapabilitiesV2 { color_range: Some("limited") } selects Studio BT.709,
+        //    and HDR10 PQ (P010 + is_hdr_pq) always selects Studio PQ BT.2020.
+        q.send_color_space(false, VideoColorRange::Limited);
+        match q.recv().unwrap() {
+            ViewerMediaCmd::SetColorSpace {
+                is_hdr_pq,
+                color_range,
+            } => worker.on_set_color_space(is_hdr_pq, color_range),
+            other => panic!("expected SetColorSpace, got {other:?}"),
+        }
+        assert_eq!(
+            select_video_input_color_space(false, worker.is_hdr_pq(), worker.color_range()),
+            VideoInputColorSpace::YCbCrStudioBt709
+        );
+        q.send_color_space(true, VideoColorRange::Full);
+        match q.recv().unwrap() {
+            ViewerMediaCmd::SetColorSpace {
+                is_hdr_pq,
+                color_range,
+            } => worker.on_set_color_space(is_hdr_pq, color_range),
+            other => panic!("expected SetColorSpace, got {other:?}"),
+        }
+        assert_eq!(
+            select_video_input_color_space(true, worker.is_hdr_pq(), worker.color_range()),
+            VideoInputColorSpace::YCbCrStudioPqBt2020
         );
     }
 

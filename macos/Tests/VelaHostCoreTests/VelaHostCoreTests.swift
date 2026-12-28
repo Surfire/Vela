@@ -1253,19 +1253,37 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(lowRateLimits[0].intValue, 115_000)
         XCTAssertEqual(lowRateLimits[1].doubleValue, 0.20, accuracy: 0.001)
 
-        // Verify WAN encoder 0.85x motion headroom & 1.00x/1.65x post-scroll settle profile
+        // Verify WAN encoder 1.00x passthrough (no redundant 0.85x haircut) & <=120ms post-scroll settle cap
         let lanProfile = CapturePipeline.encoderBitrateProfile(forEffectiveBitrateKbps: 20_000, isPostScrollSettle: false)
         XCTAssertEqual(lanProfile.averageBitrateKbps, 20_000)
         XCTAssertEqual(lanProfile.dataRateLimits[0].intValue, 1_687_500)
 
         let wanMotion = CapturePipeline.encoderBitrateProfile(forEffectiveBitrateKbps: 10_000, isPostScrollSettle: false)
-        XCTAssertEqual(wanMotion.averageBitrateKbps, 8_500)
-        XCTAssertEqual(wanMotion.dataRateLimits[0].intValue, 717_188)
+        XCTAssertEqual(wanMotion.averageBitrateKbps, 10_000)
+        XCTAssertEqual(wanMotion.dataRateLimits[0].intValue, 843_750)
+        XCTAssertEqual(wanMotion.dataRateLimits[1].doubleValue, 0.5, accuracy: 0.001)
 
-        let wanSettle = CapturePipeline.encoderBitrateProfile(forEffectiveBitrateKbps: 10_000, isPostScrollSettle: true)
-        XCTAssertEqual(wanSettle.averageBitrateKbps, 10_000)
-        XCTAssertEqual(wanSettle.dataRateLimits[0].intValue, 1_031_250)
-        XCTAssertEqual(wanSettle.dataRateLimits[1].doubleValue, 0.5, accuracy: 0.001)
+        // At 60fps & 10 Mbps: 2.0 * frame_budget = 2 * (1_250_000 / 60) = 41_667 B (33.3ms wire drain <= 120ms)
+        let wanSettle60 = CapturePipeline.encoderBitrateProfile(
+            forEffectiveBitrateKbps: 10_000,
+            isPostScrollSettle: true,
+            targetFps: 60
+        )
+        XCTAssertEqual(wanSettle60.averageBitrateKbps, 10_000)
+        XCTAssertEqual(wanSettle60.dataRateLimits[0].intValue, 41_667)
+        XCTAssertLessThanOrEqual(wanSettle60.dataRateLimits[1].doubleValue, 0.12)
+        let drainSec60 = Double(wanSettle60.dataRateLimits[0].intValue) / (10_000.0 * 1000.0 / 8.0)
+        XCTAssertLessThanOrEqual(drainSec60, 0.12 + 0.0001)
+
+        // At 15fps & 10 Mbps: 2.0 * frame_budget (133ms) is capped to 0.12s * bitrate = 150_000 B (120ms exact)
+        let wanSettle15 = CapturePipeline.encoderBitrateProfile(
+            forEffectiveBitrateKbps: 10_000,
+            isPostScrollSettle: true,
+            targetFps: 15
+        )
+        XCTAssertEqual(wanSettle15.averageBitrateKbps, 10_000)
+        XCTAssertEqual(wanSettle15.dataRateLimits[0].intValue, 150_000)
+        XCTAssertLessThanOrEqual(wanSettle15.dataRateLimits[1].doubleValue, 0.12)
 
         // Verify bitrate clamping floor (2_000) and ceiling (25_000)
         XCTAssertEqual(CapturePipeline.clampBitrateKbps(500), 2_000)
@@ -7161,6 +7179,41 @@ final class VelaHostCoreTests: XCTestCase {
         }
         XCTAssertEqual(cprim, "display_p3")
         XCTAssertEqual(cxfer, "srgb")
+        XCTAssertEqual(ctrl.resolvedColorSpaceMetadata().range, "full")
+
+        // When client supports BOTH 4:4:4 and 10-bit at <=60Hz in .auto mode, prefer 4:4:4 for desktop text clarity.
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testProcessControlSync(.clientCapabilities(
+            maxRefreshHz: 60,
+            formFactor: "tablet",
+            displayPlacement: "right",
+            supportsHevc10Bit: true,
+            supportsHevc444: true,
+            supportsClientCursor: true,
+            supportsStylus: false,
+            supportsClientMic: false,
+            colorPrimaries: "display_p3",
+            colorTransfer: "pq"
+        ))
+        XCTAssertEqual(ctrl.testSessionSnapshot.resolvedColorMode, .chroma444)
+
+        // ProtocolExtensionCapabilities v2 triggers MediaCapabilitiesV2(colorRange: "full") advertisement.
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testProcessControlSync(.protocolExtensionCapabilities(
+            version: ProtocolCodec.protocolExtensionVersionV2,
+            supportsDesktopStateV2: false,
+            supportsDisplayGeometryV2: true
+        ))
+        let negotiatedMsgs = box.lock.withLock { box.sentControls }
+            .compactMap { ProtocolCodec.decodeControl($0) }
+        XCTAssertTrue(negotiatedMsgs.contains {
+            if case let .protocolExtensionCapabilities(v, _, _) = $0 { return v >= 2 }
+            return false
+        })
+        XCTAssertTrue(negotiatedMsgs.contains {
+            if case let .mediaCapabilitiesV2(_, range) = $0 { return range == "full" }
+            return false
+        })
     }
 
     func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {

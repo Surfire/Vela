@@ -37,7 +37,9 @@ pub use packet::{
     BlockGeometry, PreparedShard, compute_block_count, compute_block_geometry,
     deserialize_frame_envelope, serialize_frame_envelope, shard_frame_with_fec,
 };
-pub use reassembler::{FrameReassembler, ReassembledFrame, ReassemblerStats};
+pub use reassembler::{
+    FeedbackCommitToken, FrameReassembler, PreparedFeedback, ReassembledFrame, ReassemblerStats,
+};
 pub use router::{AdaptiveVideoRouter, RtcRoutingPolicy, VideoTransportMode};
 
 /// Point-in-time telemetry snapshot from [`RtcSenderEngine`].
@@ -1194,6 +1196,14 @@ impl RtcSenderEngine {
     }
 }
 
+/// Wire-encoded `0x18` feedback datagram paired with its commit token so callers only consume
+/// NACK/PLI/TWCC state after local `send_datagram` succeeds.
+#[derive(Debug, Clone)]
+pub struct PreparedFeedbackDatagram {
+    pub bytes: Bytes,
+    pub token: FeedbackCommitToken,
+}
+
 /// Cohesive, clock-injectable receiver-side `vela-rtc` engine wrapping [`FrameReassembler`]
 /// with live `recv_ts_us` stamping and `0x18` feedback datagram serialization.
 pub struct RtcReceiverEngine {
@@ -1238,18 +1248,45 @@ impl RtcReceiverEngine {
         self.reassembler.on_shard(header, payload, now, recv_ts_us)
     }
 
+    /// Prepares a wire-encoded `0x18` feedback datagram without consuming NACK/PLI/TWCC state.
+    /// Call [`Self::commit_feedback`] strictly after `send_datagram` returns `Ok(())`.
+    pub fn prepare_feedback_datagram(
+        &mut self,
+        now: Instant,
+        rtt: Duration,
+    ) -> Result<Option<PreparedFeedbackDatagram>, ProtocolError> {
+        let Some(prepared) = self.reassembler.prepare_feedback(now, rtt) else {
+            return Ok(None);
+        };
+        let mut buf = BytesMut::with_capacity(prepared.datagram.wire_len());
+        prepared.datagram.encode(&mut buf)?;
+        Ok(Some(PreparedFeedbackDatagram {
+            bytes: buf.freeze(),
+            token: prepared.token,
+        }))
+    }
+
+    /// Commits a prepared feedback datagram after local `send_datagram` succeeded.
+    pub fn commit_feedback(&mut self, token: FeedbackCommitToken) {
+        if self.reassembler.commit_feedback(token) {
+            self.feedback_sent = self.feedback_sent.saturating_add(1);
+        }
+    }
+
     pub fn poll_feedback_datagram(
         &mut self,
         now: Instant,
         rtt: Duration,
     ) -> Result<Option<Bytes>, ProtocolError> {
-        let Some(fb) = self.reassembler.poll_feedback(now, rtt) else {
+        let Some(prepared) = self.prepare_feedback_datagram(now, rtt)? else {
             return Ok(None);
         };
-        let mut buf = BytesMut::with_capacity(fb.wire_len());
-        fb.encode(&mut buf)?;
-        self.feedback_sent = self.feedback_sent.saturating_add(1);
-        Ok(Some(buf.freeze()))
+        self.commit_feedback(prepared.token);
+        Ok(Some(prepared.bytes))
+    }
+
+    pub fn has_pending_pli_retry(&self) -> bool {
+        self.reassembler.has_pending_pli_retry()
     }
 
     pub fn reset_on_roam(&mut self, _now: Instant) {

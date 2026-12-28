@@ -649,11 +649,21 @@ public enum IncomingControl: Sendable {
         fecSchemes: UInt8,
         adaptiveEnabled: Bool
     )
+    case protocolExtensionCapabilities(
+        version: UInt16,
+        supportsDesktopStateV2: Bool,
+        supportsDisplayGeometryV2: Bool
+    )
+    case mediaCapabilitiesV2(
+        supportsUnlockedStillOverlay: Bool?,
+        colorRange: String?
+    )
     case ping(tsUs: UInt64)
     case disconnect
 }
 
 public enum ProtocolCodec {
+    public static let protocolExtensionVersionV2: UInt16 = 2
     public static func decodeControl(_ data: Data) -> IncomingControl? {
         guard let raw = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return nil }
         if let str = raw as? String {
@@ -1008,6 +1018,21 @@ public enum ProtocolCodec {
                 maxDatagramBytes: maxDatagramBytes,
                 fecSchemes: fecSchemes,
                 adaptiveEnabled: adaptiveEnabled
+            )
+
+        case "ProtocolExtensionCapabilities":
+            guard let o = val as? [String: Any] else { return nil }
+            return .protocolExtensionCapabilities(
+                version: clampedUInt16(o["version"], default: 1),
+                supportsDesktopStateV2: (o["supports_desktop_state_v2"] as? Bool) ?? false,
+                supportsDisplayGeometryV2: (o["supports_display_geometry_v2"] as? Bool) ?? false
+            )
+
+        case "MediaCapabilitiesV2":
+            guard let o = val as? [String: Any] else { return nil }
+            return .mediaCapabilitiesV2(
+                supportsUnlockedStillOverlay: o["supports_unlocked_still_overlay"] as? Bool,
+                colorRange: o["color_range"] as? String
             )
 
         case "Ping":
@@ -1715,6 +1740,34 @@ public enum ProtocolCodec {
                 "adaptive_enabled": adaptiveEnabled,
             ]
         ])
+    }
+
+    public static func protocolExtensionCapabilitiesJSON(
+        version: UInt16 = protocolExtensionVersionV2,
+        supportsDesktopStateV2: Bool = false,
+        supportsDisplayGeometryV2: Bool = false
+    ) -> Data? {
+        encodeJSON([
+            "ProtocolExtensionCapabilities": [
+                "version": version,
+                "supports_desktop_state_v2": supportsDesktopStateV2,
+                "supports_display_geometry_v2": supportsDisplayGeometryV2,
+            ]
+        ])
+    }
+
+    public static func mediaCapabilitiesV2JSON(
+        supportsUnlockedStillOverlay: Bool? = nil,
+        colorRange: String? = nil
+    ) -> Data? {
+        var body: [String: Any] = [:]
+        if let supportsUnlockedStillOverlay {
+            body["supports_unlocked_still_overlay"] = supportsUnlockedStillOverlay
+        }
+        if let colorRange, !colorRange.isEmpty {
+            body["color_range"] = colorRange
+        }
+        return encodeJSON(["MediaCapabilitiesV2": body])
     }
 
     public static func pong(tsUs: UInt64, rttUs: UInt32, fps: UInt8, bitrateKbps: UInt32) -> Data? {

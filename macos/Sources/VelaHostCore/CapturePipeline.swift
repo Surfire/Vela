@@ -389,36 +389,36 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     public static let wanEncoderHeadroomThresholdKbps: UInt32 = 18_000
-    public static let wanEncoderHeadroomMultiplier: Double = 0.85
+    public static let wanEncoderHeadroomMultiplier: Double = 1.0
     public static let postScrollSettleGapNs: UInt64 = 80_000_000
-    public static let postScrollSettleBurstMultiplier: Double = 1.65
+    public static let postScrollSettleFrameBurstMultiplier: Double = 2.0
+    public static let postScrollSettleMaxWireDrainSeconds: Double = 0.12
 
     /// Computes closed-loop VideoToolbox `(averageBitrateKbps, dataRateLimits)`:
-    /// - `>= 18 Mbps` (LAN / high-bandwidth): zero-tax passthrough.
-    /// - `< 18 Mbps` active motion: `0.85x` headroom so FEC + pacer never blow narrow 5G/WAN policers.
-    /// - `< 18 Mbps` post-scroll settle (`>= 80ms` quiet gap): full `1.00x` with `1.65x` 0.5s burst
-    ///   so macOS SCStream's native settle frame converges text cleanly with zero `replayd` calls.
+    /// - `UnifiedRateController` already accounts for FEC/pacer overhead on WAN links, so active
+    ///   motion passes `effectiveBitrateKbps` straight through (`1.0x`, no redundant `0.85x` cut).
+    /// - `< 18 Mbps` post-scroll settle (`>= 80ms` quiet gap): caps the settle burst window to
+    ///   `min(2.0 * frame_budget, 0.12s * bitrate)` (`<= 120ms` wire drain) so text converges
+    ///   cleanly without slamming `FramePacer` with an 825ms backlog spike.
     public static func encoderBitrateProfile(
         forEffectiveBitrateKbps kbps: UInt32,
-        isPostScrollSettle: Bool
+        isPostScrollSettle: Bool,
+        targetFps: Int = 60
     ) -> (averageBitrateKbps: UInt32, dataRateLimits: [NSNumber]) {
         let clamped = max(AdaptiveEncoderRateGovernor.minEffectiveBitrateKbps, kbps)
         if clamped >= wanEncoderHeadroomThresholdKbps {
             return (clamped, dataRateLimits(forEffectiveBitrateKbps: clamped))
         }
         if isPostScrollSettle {
-            let windowSec = dataRateLimitWindowSeconds
-            let bytesPerWindow = max(
-                1,
-                Int((Double(clamped) * 1000.0 / 8.0 * postScrollSettleBurstMultiplier * windowSec).rounded())
-            )
+            let safeFps = Double(max(AdaptiveEncoderRateGovernor.minGovernedFps, min(120, targetFps)))
+            let bytesPerSec = Double(clamped) * 1000.0 / 8.0
+            let twoFrameBudget = (bytesPerSec / safeFps) * postScrollSettleFrameBurstMultiplier
+            let maxDrainBudget = bytesPerSec * postScrollSettleMaxWireDrainSeconds
+            let bytesPerWindow = max(1, Int(min(twoFrameBudget, maxDrainBudget).rounded()))
+            let windowSec = min(postScrollSettleMaxWireDrainSeconds, 1.0 / safeFps)
             return (clamped, [NSNumber(value: bytesPerWindow), NSNumber(value: windowSec)])
         }
-        let motionKbps = max(
-            AdaptiveEncoderRateGovernor.minEffectiveBitrateKbps,
-            UInt32((Double(clamped) * wanEncoderHeadroomMultiplier).rounded())
-        )
-        return (motionKbps, dataRateLimits(forEffectiveBitrateKbps: motionKbps))
+        return (clamped, dataRateLimits(forEffectiveBitrateKbps: clamped))
     }
 
     /// Computes VideoToolbox `DataRateLimits` for a governor-scaled effective bitrate (allowing
@@ -1755,7 +1755,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 applyEncoderBitrateProperties(
                     to: session,
                     effectiveBitrateKbps: decision.effectiveBitrateKbps,
-                    isPostScrollSettle: settleForApply
+                    isPostScrollSettle: settleForApply,
+                    targetFps: decision.effectiveFps
                 )
             }
             if fpsChanged {
@@ -1768,11 +1769,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private func applyEncoderBitrateProperties(
         to session: VTCompressionSession,
         effectiveBitrateKbps: UInt32,
-        isPostScrollSettle: Bool = false
+        isPostScrollSettle: Bool = false,
+        targetFps: Int? = nil
     ) {
+        let resolvedFps = targetFps ?? stateLock.withLock { self.targetFps }
         let profile = Self.encoderBitrateProfile(
             forEffectiveBitrateKbps: effectiveBitrateKbps,
-            isPostScrollSettle: isPostScrollSettle
+            isPostScrollSettle: isPostScrollSettle,
+            targetFps: resolvedFps
         )
         let bps = Int(profile.averageBitrateKbps) * 1000
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
@@ -2256,6 +2260,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let desiredSettle = appliedEncoderBitrateKbps < Self.wanEncoderHeadroomThresholdKbps
             && sinceLastEncodedNs != UInt64.max
             && sinceLastEncodedNs >= Self.postScrollSettleGapNs
+        let settleTargetFps = targetFps
         let settleUpdateBitrateKbps: UInt32?
         if desiredSettle != appliedPostScrollSettle {
             appliedPostScrollSettle = desiredSettle
@@ -2269,7 +2274,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             applyEncoderBitrateProperties(
                 to: session,
                 effectiveBitrateKbps: settleKbps,
-                isPostScrollSettle: desiredSettle
+                isPostScrollSettle: desiredSettle,
+                targetFps: settleTargetFps
             )
         }
 

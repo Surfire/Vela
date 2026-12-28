@@ -2197,3 +2197,680 @@ async fn phase2_gate_c_wifi_120fps_idle_scroll_and_lossy_5g_cursor_monotonicity(
     client.close();
     srv.close();
 }
+
+#[test]
+fn dropped_uplink_pli_retries_with_backoff_and_recovers_stream() {
+    // Regression for P0 60-second single-shot PLI freeze bomb:
+    // Drop the first two uplink `0x18` feedback datagrams carrying `RTC_FEEDBACK_FLAG_PLI`.
+    // Verify receiver retries PLI with exponential backoff (`max(1.25 * rtt, 120ms)` -> `2x`),
+    // sender receives Attempt #3 PLI, emits GOP 2 IDR, and receiver recovers cleanly within < 1.0s
+    // without emitting Attempt #4 after GOP 2 IDR arrives.
+    let t0 = Instant::now();
+    let rtt = Duration::from_millis(80); // base PLI retry backoff = max(100ms, 120ms) = 120ms
+    let one_way = rtt / 2;
+
+    let mut sender = RtcSenderEngine::new(
+        20_000,
+        50_000,
+        60,
+        RtcRoutingPolicy::ForceRtcIfNegotiated,
+        t0,
+    );
+    sender.set_peer_capabilities(
+        RTC_PROTOCOL_VERSION,
+        RTC_MAX_DATAGRAM_BYTES as u16,
+        RTC_FEC_XOR | RTC_FEC_RS_GF256,
+        true,
+    );
+    assert_eq!(
+        sender.evaluate_mode(t0, rtt, 0.0, Some(1150)),
+        VideoTransportMode::VelaRtc
+    );
+    let mut receiver = RtcReceiverEngine::new(t0);
+
+    let mut fwd_q: BinaryHeap<Reverse<InFlightPacket>> = BinaryHeap::new();
+    let mut rev_q: BinaryHeap<Reverse<InFlightPacket>> = BinaryHeap::new();
+    let mut wire_order = 0u64;
+
+    let mut now = t0;
+    let sim_end = t0 + Duration::from_secs(3);
+    let frame_interval = Duration::from_millis(16);
+    let mut next_frame_at = t0;
+    let mut next_fb_poll = t0 + Duration::from_millis(10);
+
+    let mut gop_id = 1u32;
+    let mut frame_id = 0u32;
+    let mut force_next_idr = true;
+    let mut sent_payloads: HashMap<(u32, u32), (VideoFrameHeader, Vec<u8>)> = HashMap::new();
+
+    let mut pli_emit_times: Vec<Instant> = Vec::new();
+    let mut dropped_uplink_plis = 0u32;
+    let mut gop2_idr_assembled_at: Option<Instant> = None;
+
+    loop {
+        let mut made_progress = false;
+
+        while next_frame_at <= now && next_frame_at < sim_end {
+            made_progress = true;
+            let is_idr = force_next_idr;
+            if is_idr && frame_id > 0 {
+                gop_id = gop_id.wrapping_add(1);
+            }
+            force_next_idr = false;
+            let payload_len = if is_idr { 12_000 } else { 6_000 };
+            let hdr = VideoFrameHeader {
+                gop_id,
+                frame_id,
+                pts_us: now.saturating_duration_since(t0).as_micros() as u64,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                flags: if is_idr { VIDEO_FLAG_KEYFRAME } else { 0 },
+            };
+            let payload = build_frame_payload(gop_id, frame_id, payload_len);
+            if sender
+                .enqueue_video_frame(&hdr, &payload, now)
+                .expect("enqueue")
+            {
+                force_next_idr = true;
+            }
+            sent_payloads.insert((gop_id, frame_id), (hdr, payload));
+            frame_id += 1;
+            next_frame_at += frame_interval;
+        }
+
+        while let Some(dg) = sender.poll_next_datagram(now).expect("poll") {
+            made_progress = true;
+            let (sh, _) = VideoShardHeader::decode_datagram(&dg).expect("decode shard");
+            // Corrupt GOP 1 frame 1 permanently (deliver only shard 0, drop all remaining shards
+            // and retransmits) so frame 1 expires past the delivery deadline and triggers PLI.
+            if sh.gop_id == 1 && sh.frame_id == 1 && (sh.shard_idx > 0 || sh.is_retransmit()) {
+                continue;
+            }
+            wire_order += 1;
+            fwd_q.push(Reverse(InFlightPacket {
+                deliver_at: now + one_way,
+                order_seq: wire_order,
+                bytes: dg,
+            }));
+        }
+
+        let mut handle_feedback = |fb_bytes: Bytes, now: Instant| {
+            let fb = VideoFeedbackDatagram::decode(&fb_bytes).expect("decode fb");
+            if fb.is_pli() {
+                pli_emit_times.push(now);
+                if dropped_uplink_plis < 2 {
+                    dropped_uplink_plis += 1;
+                    return; // Simulate uplink drop of PLI attempts #1 and #2!
+                }
+            }
+            wire_order += 1;
+            rev_q.push(Reverse(InFlightPacket {
+                deliver_at: now + one_way,
+                order_seq: wire_order,
+                bytes: fb_bytes,
+            }));
+        };
+
+        while fwd_q.peek().is_some_and(|p| p.0.deliver_at <= now) {
+            made_progress = true;
+            let pkt = fwd_q.pop().unwrap().0;
+            if let Some(frame) = receiver.on_shard_bytes(pkt.bytes, now).expect("recv") {
+                let key = (frame.header.gop_id, frame.header.frame_id);
+                let (exp_hdr, exp_pay) = sent_payloads.get(&key).expect("sent frame");
+                assert_eq!(&frame.header, exp_hdr);
+                assert_eq!(frame.payload.as_ref(), exp_pay.as_slice());
+                if frame.header.gop_id == 2 && frame.header.is_keyframe() {
+                    gop2_idr_assembled_at.get_or_insert(now);
+                }
+            }
+            if let Some(fb) = receiver.poll_feedback_datagram(now, rtt).expect("fb") {
+                handle_feedback(fb, now);
+            }
+        }
+
+        if next_fb_poll <= now {
+            made_progress = true;
+            if let Some(fb) = receiver.poll_feedback_datagram(now, rtt).expect("periodic") {
+                handle_feedback(fb, now);
+            }
+            next_fb_poll = now + Duration::from_millis(10);
+        }
+
+        while rev_q.peek().is_some_and(|p| p.0.deliver_at <= now) {
+            made_progress = true;
+            let pkt = rev_q.pop().unwrap().0;
+            let fb = VideoFeedbackDatagram::decode(&pkt.bytes).expect("decode rev fb");
+            let _ = sender.on_feedback(&fb, now, rtt);
+        }
+
+        let mut next_event: Option<Instant> = None;
+        let mut consider = |ts: Instant| {
+            next_event = Some(match next_event {
+                Some(cur) => cur.min(ts),
+                None => ts,
+            });
+        };
+        if next_frame_at < sim_end {
+            consider(next_frame_at);
+        }
+        if let Some(d) = sender.next_send_deadline() {
+            consider(d);
+        }
+        if let Some(p) = fwd_q.peek() {
+            consider(p.0.deliver_at);
+        }
+        if let Some(p) = rev_q.peek() {
+            consider(p.0.deliver_at);
+        }
+        if next_fb_poll <= sim_end {
+            consider(next_fb_poll);
+        }
+        match next_event {
+            Some(ts) if ts <= sim_end => {
+                if ts > now {
+                    now = ts;
+                } else if !made_progress {
+                    now += Duration::from_micros(250);
+                }
+            }
+            _ => break,
+        }
+    }
+
+    assert_eq!(dropped_uplink_plis, 2, "must drop first 2 uplink PLIs");
+    assert_eq!(
+        pli_emit_times.len(),
+        3,
+        "must emit exactly 3 PLIs (2 dropped + 1 delivered) and stop once GOP 2 IDR arrives, got {:?}",
+        pli_emit_times
+    );
+    let gap_1_to_2 = pli_emit_times[1].saturating_duration_since(pli_emit_times[0]);
+    let gap_2_to_3 = pli_emit_times[2].saturating_duration_since(pli_emit_times[1]);
+    assert!(
+        gap_1_to_2 >= Duration::from_millis(120),
+        "PLI retry #1->#2 backoff must be >= 120ms, got {gap_1_to_2:?}"
+    );
+    assert!(
+        gap_2_to_3 >= Duration::from_millis(240),
+        "PLI retry #2->#3 exponential backoff must be >= 240ms, got {gap_2_to_3:?}"
+    );
+    assert_eq!(sender.telemetry().pli_received, 1);
+    let recovered_at = gop2_idr_assembled_at
+        .expect("stream must recover via GOP 2 IDR instead of freezing for 60s");
+    let recovery_dur = recovered_at.saturating_duration_since(pli_emit_times[0]);
+    assert!(
+        recovery_dur < Duration::from_secs(1),
+        "GOP 2 IDR recovery after 2 dropped uplink PLIs took too long: {recovery_dur:?}"
+    );
+    assert!(
+        !receiver.has_pending_pli_retry(),
+        "PLI retry state must clear immediately upon GOP 2 IDR arrival"
+    );
+}
+
+/// Deterministic 2-state Gilbert-Elliott correlated burst-loss Markov channel:
+/// - Good state: 0% packet loss, transitions to Bad with probability `p = r * mean_loss / (1 - mean_loss)`
+/// - Bad state: 100% packet loss, transitions to Good with probability `r = 1 / mean_burst`
+///
+/// Stationary average packet loss equals `mean_loss` and expected consecutive burst length equals `mean_burst`.
+struct GilbertElliottChannel {
+    rng: SplitMix64,
+    p_good_to_bad: f64,
+    p_bad_to_good: f64,
+    in_bad_state: bool,
+    total_packets: u64,
+    dropped_packets: u64,
+    burst_count: u64,
+    current_burst_len: u64,
+    max_burst_len: u64,
+}
+
+impl GilbertElliottChannel {
+    fn new(mean_loss: f64, mean_burst: f64, seed: u64) -> Self {
+        assert!((0.0..1.0).contains(&mean_loss));
+        assert!(mean_burst >= 1.0);
+        let r = 1.0 / mean_burst;
+        let p = (r * mean_loss) / (1.0 - mean_loss);
+        Self {
+            rng: SplitMix64::new(seed),
+            p_good_to_bad: p.clamp(0.0, 1.0),
+            p_bad_to_good: r.clamp(0.0, 1.0),
+            in_bad_state: false,
+            total_packets: 0,
+            dropped_packets: 0,
+            burst_count: 0,
+            current_burst_len: 0,
+            max_burst_len: 0,
+        }
+    }
+
+    fn should_drop(&mut self) -> bool {
+        self.total_packets += 1;
+        let u = self.rng.next_f64();
+        if self.in_bad_state {
+            if u < self.p_bad_to_good {
+                self.in_bad_state = false;
+                self.current_burst_len = 0;
+            }
+        } else if u < self.p_good_to_bad {
+            self.in_bad_state = true;
+            self.burst_count += 1;
+            self.current_burst_len = 0;
+        }
+
+        if self.in_bad_state {
+            self.dropped_packets += 1;
+            self.current_burst_len += 1;
+            self.max_burst_len = self.max_burst_len.max(self.current_burst_len);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn observed_loss_rate(&self) -> f64 {
+        if self.total_packets == 0 {
+            0.0
+        } else {
+            self.dropped_packets as f64 / self.total_packets as f64
+        }
+    }
+
+    fn observed_mean_burst(&self) -> f64 {
+        if self.burst_count == 0 {
+            0.0
+        } else {
+            self.dropped_packets as f64 / self.burst_count as f64
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GilbertElliottReport {
+    mean_burst_target: f64,
+    observed_loss_pct: f64,
+    observed_mean_burst: f64,
+    max_burst: u64,
+    burst_count: u64,
+    report: ChaosProfileReport,
+}
+
+fn run_gilbert_elliott_profile(
+    mean_burst: f64,
+    mean_loss: f64,
+    base_rtt_ms: u64,
+    seed: u64,
+) -> GilbertElliottReport {
+    let t0 = Instant::now();
+    let fps = 60u32;
+    let warmup_secs = 1.5;
+    let measure_secs = 6.0;
+    let warmup_end = t0 + Duration::from_secs_f64(warmup_secs);
+    let sim_end = warmup_end + Duration::from_secs_f64(measure_secs);
+    let drain_end = sim_end + Duration::from_millis(base_rtt_ms.saturating_mul(2).max(250));
+    let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let rtt = Duration::from_millis(base_rtt_ms);
+    let base_owd_us = (base_rtt_ms * 1000) / 2;
+
+    let mut sender = RtcSenderEngine::new(
+        20_000,
+        50_000,
+        fps as u8,
+        RtcRoutingPolicy::ForceRtcIfNegotiated,
+        t0,
+    );
+    sender.set_peer_capabilities(
+        RTC_PROTOCOL_VERSION,
+        RTC_MAX_DATAGRAM_BYTES as u16,
+        RTC_FEC_XOR | RTC_FEC_RS_GF256,
+        true,
+    );
+    assert_eq!(
+        sender.evaluate_mode(t0, rtt, mean_loss, Some(1150)),
+        VideoTransportMode::VelaRtc
+    );
+    let mut receiver = RtcReceiverEngine::new(t0);
+
+    let mut fwd_ge = GilbertElliottChannel::new(mean_loss, mean_burst, seed);
+    let mut rev_rng = SplitMix64::new(seed ^ 0x55AA_55AA_9999_1111);
+    let mut fwd_q: BinaryHeap<Reverse<InFlightPacket>> = BinaryHeap::new();
+    let mut rev_q: BinaryHeap<Reverse<InFlightPacket>> = BinaryHeap::new();
+    let mut wire_order = 0u64;
+
+    let mut now = t0;
+    let mut next_frame_at = t0;
+    let mut next_fb_poll = t0 + Duration::from_millis(10);
+
+    let mut gop_id = 1u32;
+    let mut frame_id = 0u32;
+    let mut frames_in_gop = 0u32;
+    let mut force_next_idr = true;
+
+    let mut sent_payloads: HashMap<(u32, u32), (VideoFrameHeader, Vec<u8>)> = HashMap::new();
+    let mut measured_sent_keys: HashSet<(u32, u32)> = HashSet::new();
+    let mut measured_data_loss_keys: HashSet<(u32, u32)> = HashSet::new();
+    let mut delivered_keys: HashSet<(u32, u32)> = HashSet::new();
+
+    let mut fec_0rtt_recovered = 0u64;
+    let mut nack_recovered = 0u64;
+    let mut idr_triggers = 0u64;
+    let mut freezes_gt_200ms = 0u64;
+    let mut last_measured_delivery: Option<Instant> = None;
+    let mut gcc_min_kbps = 20_000u32;
+    let mut gcc_final_kbps = 20_000u32;
+    let mut max_wire_bytes = 0usize;
+
+    let mut warmup_snapshot_taken = false;
+    let mut warmup_shards = 0u64;
+    let mut warmup_parity = 0u64;
+
+    loop {
+        let mut made_progress = false;
+        if !warmup_snapshot_taken && now >= warmup_end {
+            let tel = sender.telemetry();
+            warmup_shards = tel.shards_enqueued;
+            warmup_parity = tel.parity_shards_enqueued;
+            warmup_snapshot_taken = true;
+        }
+
+        while next_frame_at <= now && next_frame_at < sim_end {
+            made_progress = true;
+            let is_idr = force_next_idr || frames_in_gop >= 120;
+            if is_idr && frame_id > 0 {
+                gop_id = gop_id.wrapping_add(1);
+                frames_in_gop = 0;
+            }
+            force_next_idr = false;
+
+            let payload_len = if is_idr { 55_000 } else { 12_000 };
+            let header = VideoFrameHeader {
+                gop_id,
+                frame_id,
+                pts_us: now.saturating_duration_since(t0).as_micros() as u64,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                flags: if is_idr { VIDEO_FLAG_KEYFRAME } else { 0 },
+            };
+            let payload = build_frame_payload(gop_id, frame_id, payload_len);
+            if sender
+                .enqueue_video_frame(&header, &payload, now)
+                .expect("ge enqueue")
+            {
+                if now >= warmup_end {
+                    idr_triggers += 1;
+                }
+                force_next_idr = true;
+            }
+            let key = (gop_id, frame_id);
+            sent_payloads.insert(key, (header, payload));
+            if now >= warmup_end {
+                measured_sent_keys.insert(key);
+            }
+            frame_id = frame_id.wrapping_add(1);
+            frames_in_gop += 1;
+            next_frame_at += frame_interval;
+        }
+
+        while let Some(dgram) = sender.poll_next_datagram(now).expect("ge poll") {
+            made_progress = true;
+            max_wire_bytes = max_wire_bytes.max(dgram.len());
+            assert!(dgram.len() <= RTC_MAX_DATAGRAM_BYTES);
+
+            let (hdr, _) = VideoShardHeader::decode_datagram(&dgram).expect("ge shard");
+            if fwd_ge.should_drop() {
+                let key = (hdr.gop_id, hdr.frame_id);
+                if measured_sent_keys.contains(&key) && !hdr.is_parity() && !hdr.is_retransmit() {
+                    measured_data_loss_keys.insert(key);
+                }
+                continue;
+            }
+            wire_order += 1;
+            fwd_q.push(Reverse(InFlightPacket {
+                deliver_at: now + Duration::from_micros(base_owd_us.max(200)),
+                order_seq: wire_order,
+                bytes: dgram,
+            }));
+        }
+
+        while fwd_q.peek().is_some_and(|p| p.0.deliver_at <= now) {
+            made_progress = true;
+            let pkt = fwd_q.pop().unwrap().0;
+            if let Some(frame) = receiver.on_shard_bytes(pkt.bytes, now).expect("ge recv") {
+                let key = (frame.header.gop_id, frame.header.frame_id);
+                let (exp_hdr, exp_pay) = sent_payloads.get(&key).expect("ge sent frame");
+                assert_eq!(&frame.header, exp_hdr);
+                assert_eq!(frame.payload.as_ref(), exp_pay.as_slice());
+
+                if measured_sent_keys.contains(&key) && delivered_keys.insert(key) {
+                    if let Some(prev_t) = last_measured_delivery
+                        && now.saturating_duration_since(prev_t) > Duration::from_millis(200)
+                    {
+                        freezes_gt_200ms += 1;
+                    }
+                    last_measured_delivery = Some(now);
+                    if measured_data_loss_keys.contains(&key) {
+                        if frame.recovered_by_nack {
+                            nack_recovered += 1;
+                        } else if frame.recovered_by_fec {
+                            fec_0rtt_recovered += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(fb) = receiver.poll_feedback_datagram(now, rtt).expect("ge fb") {
+                max_wire_bytes = max_wire_bytes.max(fb.len());
+                assert!(fb.len() <= RTC_MAX_DATAGRAM_BYTES);
+                if rev_rng.next_f64() >= 0.02 {
+                    wire_order += 1;
+                    rev_q.push(Reverse(InFlightPacket {
+                        deliver_at: now + Duration::from_micros(base_owd_us.max(200)),
+                        order_seq: wire_order,
+                        bytes: fb,
+                    }));
+                }
+            }
+        }
+
+        if next_fb_poll <= now {
+            made_progress = true;
+            if let Some(fb) = receiver
+                .poll_feedback_datagram(now, rtt)
+                .expect("ge periodic fb")
+            {
+                max_wire_bytes = max_wire_bytes.max(fb.len());
+                assert!(fb.len() <= RTC_MAX_DATAGRAM_BYTES);
+                if rev_rng.next_f64() >= 0.02 {
+                    wire_order += 1;
+                    rev_q.push(Reverse(InFlightPacket {
+                        deliver_at: now + Duration::from_micros(base_owd_us.max(200)),
+                        order_seq: wire_order,
+                        bytes: fb,
+                    }));
+                }
+            }
+            next_fb_poll = now + Duration::from_millis(10);
+        }
+
+        while rev_q.peek().is_some_and(|p| p.0.deliver_at <= now) {
+            made_progress = true;
+            let pkt = rev_q.pop().unwrap().0;
+            let fb = VideoFeedbackDatagram::decode(&pkt.bytes).expect("ge decode fb");
+            let act = sender.on_feedback(&fb, now, rtt);
+            if now >= warmup_end {
+                gcc_min_kbps = gcc_min_kbps.min(act.target_bitrate_kbps);
+                gcc_final_kbps = act.target_bitrate_kbps;
+            }
+        }
+
+        let mut next_event: Option<Instant> = None;
+        let mut consider = |ts: Instant| {
+            next_event = Some(match next_event {
+                Some(cur) => cur.min(ts),
+                None => ts,
+            });
+        };
+        if next_frame_at < sim_end {
+            consider(next_frame_at);
+        }
+        if let Some(due) = sender.next_send_deadline() {
+            consider(due);
+        }
+        if let Some(p) = fwd_q.peek() {
+            consider(p.0.deliver_at);
+        }
+        if let Some(p) = rev_q.peek() {
+            consider(p.0.deliver_at);
+        }
+        if now < drain_end {
+            consider(next_fb_poll);
+        }
+        match next_event {
+            Some(ts) if ts <= drain_end => {
+                if ts > now {
+                    now = ts;
+                } else if !made_progress {
+                    now += Duration::from_micros(100);
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let tel = sender.telemetry();
+    let total_shards_measured = tel.shards_enqueued.saturating_sub(warmup_shards);
+    let parity_shards_measured = tel.parity_shards_enqueued.saturating_sub(warmup_parity);
+    let data_shards_measured = total_shards_measured.saturating_sub(parity_shards_measured);
+    let fec_overhead_pct = if data_shards_measured > 0 {
+        (parity_shards_measured as f64 / data_shards_measured as f64) * 100.0
+    } else {
+        0.0
+    };
+    let frames_sent_measured = measured_sent_keys.len() as u64;
+    let frames_delivered_measured = delivered_keys.len() as u64;
+    let delivered_fps = frames_delivered_measured as f64 / measure_secs;
+    let frame_drop_pct = if frames_sent_measured > 0 {
+        (frames_sent_measured.saturating_sub(frames_delivered_measured) as f64
+            / frames_sent_measured as f64)
+            * 100.0
+    } else {
+        0.0
+    };
+    let frames_with_data_loss = measured_data_loss_keys.len() as u64;
+    let fec_0rtt_recovery_rate = if frames_with_data_loss > 0 {
+        fec_0rtt_recovered as f64 / frames_with_data_loss as f64
+    } else {
+        1.0
+    };
+    let combined_recovery_rate = if frames_with_data_loss > 0 {
+        (fec_0rtt_recovered + nack_recovered) as f64 / frames_with_data_loss as f64
+    } else {
+        1.0
+    };
+
+    let report = ChaosProfileReport {
+        frames_sent_measured,
+        frames_delivered_measured,
+        delivered_fps,
+        frame_drop_pct,
+        frames_with_data_loss,
+        fec_0rtt_recovered,
+        nack_recovered,
+        fec_0rtt_recovery_rate,
+        combined_recovery_rate,
+        freezes_gt_200ms,
+        idr_triggers,
+        fec_overhead_pct,
+        parity_shards_measured,
+        gcc_min_kbps,
+        gcc_final_kbps,
+        max_wire_bytes,
+    };
+
+    let ge_report = GilbertElliottReport {
+        mean_burst_target: mean_burst,
+        observed_loss_pct: fwd_ge.observed_loss_rate() * 100.0,
+        observed_mean_burst: fwd_ge.observed_mean_burst(),
+        max_burst: fwd_ge.max_burst_len,
+        burst_count: fwd_ge.burst_count,
+        report,
+    };
+
+    println!(
+        "[GE Burst B={:.0} (100ms WAN, 3% avg)] obs_loss={:.2}% bursts={} mean_burst={:.2} max_burst={} delivered_fps={:.2}/60 drop_pct={:.2}% loss_frames={} fec_0rtt={}({:.1}%) nack_rec={} combined_rec={:.1}% freezes_gt_200ms={} idr_triggers={} fec_overhead={:.1}% gcc_min={}kbps gcc_final={}kbps pending_pacer={} rx_pli={} rx_unrec={} max_wire={}B",
+        ge_report.mean_burst_target,
+        ge_report.observed_loss_pct,
+        ge_report.burst_count,
+        ge_report.observed_mean_burst,
+        ge_report.max_burst,
+        ge_report.report.delivered_fps,
+        ge_report.report.frame_drop_pct,
+        ge_report.report.frames_with_data_loss,
+        ge_report.report.fec_0rtt_recovered,
+        ge_report.report.fec_0rtt_recovery_rate * 100.0,
+        ge_report.report.nack_recovered,
+        ge_report.report.combined_recovery_rate * 100.0,
+        ge_report.report.freezes_gt_200ms,
+        ge_report.report.idr_triggers,
+        ge_report.report.fec_overhead_pct,
+        ge_report.report.gcc_min_kbps,
+        ge_report.report.gcc_final_kbps,
+        tel.pending_pacer_shards,
+        receiver.stats().pli_requests_emitted,
+        receiver.stats().unrecoverable_frames,
+        ge_report.report.max_wire_bytes,
+    );
+
+    ge_report
+}
+
+#[test]
+fn gilbert_elliott_correlated_burst_loss_baseline_b3_b6_b12() {
+    // Deterministic correlated burst-loss benchmark profiles (mean burst B = 3, 6, 12 at 3% avg
+    // loss, 100ms WAN RTT, 2% reverse loss) establishing the Wave 0 baseline so Wave 1 burst-aware
+    // FEC can prove measurable gains in 0-RTT FEC recovery and freeze reduction.
+    let r_b3 = run_gilbert_elliott_profile(3.0, 0.03, 100, 0x6E00_0003);
+    let r_b6 = run_gilbert_elliott_profile(6.0, 0.03, 100, 0x6E00_0006);
+    let r_b12 = run_gilbert_elliott_profile(12.0, 0.03, 100, 0x6E00_0012);
+
+    for r in [&r_b3, &r_b6, &r_b12] {
+        assert!(
+            r.report.max_wire_bytes <= RTC_MAX_DATAGRAM_BYTES,
+            "B={:.0} exceeded 1080B wire cap: {}",
+            r.mean_burst_target,
+            r.report.max_wire_bytes
+        );
+        assert!(
+            r.burst_count >= 3 && r.max_burst >= 3,
+            "B={:.0} must exercise real multi-packet correlated bursts: bursts={} max_burst={}",
+            r.mean_burst_target,
+            r.burst_count,
+            r.max_burst
+        );
+        assert!(
+            r.report.frames_with_data_loss >= 5,
+            "B={:.0} must impact multiple measured frames: loss_frames={}",
+            r.mean_burst_target,
+            r.report.frames_with_data_loss
+        );
+        let min_fps = if r.mean_burst_target >= 12.0 {
+            30.0
+        } else {
+            55.0
+        };
+        assert!(
+            r.report.delivered_fps >= min_fps,
+            "B={:.0} must survive burst loss without freezing: delivered_fps={:.2} < {min_fps:.1}",
+            r.mean_burst_target,
+            r.report.delivered_fps
+        );
+    }
+
+    assert!(
+        r_b12.observed_mean_burst > r_b3.observed_mean_burst,
+        "B=12 profile must exhibit longer correlated bursts than B=3 ({:.2} vs {:.2})",
+        r_b12.observed_mean_burst,
+        r_b3.observed_mean_burst
+    );
+}

@@ -23,11 +23,70 @@ pub fn is_hdr_pq_color_space(color_primaries: Option<&str>, color_transfer: Opti
     }
 }
 
+/// Negotiated YCbCr color range for SDR BT.709 video decoding in the Windows Viewer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoColorRange {
+    /// Studio / Limited range (`Y: 16..=235`, `Cb/Cr: 16..=240`) — Windows Media Foundation default.
+    #[default]
+    Limited,
+    /// Full / PC range (`Y/Cb/Cr: 0..=255`) — macOS VideoToolbox full-range output.
+    Full,
+}
+
+/// Pure-Rust classification of the D3D11 `ID3D11VideoProcessor` input color space selected for
+/// `(is_p010, negotiated_hdr_pq, color_range)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoInputColorSpace {
+    YCbCrStudioBt709,
+    YCbCrFullBt709,
+    YCbCrStudioPqBt2020,
+}
+
+/// Resolves [`VideoColorRange`] from explicit negotiated `color_range` wire metadata (`"full"` vs
+/// `"limited"`), falling back to host OS (`"macos"` -> `Full`, Windows/unknown -> `Limited`) when
+/// connected to legacy peers that do not send `MediaCapabilitiesV2`.
+pub fn resolve_video_color_range(
+    negotiated_color_range: Option<&str>,
+    host_os: Option<&str>,
+) -> VideoColorRange {
+    if let Some(norm) = vela_protocol::normalize_color_range(negotiated_color_range) {
+        return match norm {
+            "full" => VideoColorRange::Full,
+            _ => VideoColorRange::Limited,
+        };
+    }
+    if host_os.is_some_and(|os| {
+        let lower = os.trim().to_ascii_lowercase();
+        lower == "macos" || lower == "darwin" || lower.starts_with("mac")
+    }) {
+        return VideoColorRange::Full;
+    }
+    VideoColorRange::Limited
+}
+
 /// Returns `true` when the D3D11 `ID3D11VideoProcessor` input color space must be configured as
 /// `DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020`.
 #[inline]
 pub fn select_video_input_is_hdr_pq(is_p010: bool, negotiated_hdr_pq: bool) -> bool {
     is_p010 && negotiated_hdr_pq
+}
+
+/// Selects the exact D3D11 VideoProcessor input color space (HDR10 PQ BT.2020 Studio vs SDR BT.709
+/// Full-Range vs SDR BT.709 Studio-Range) so macOS Full-Range hosts never suffer 14% black/white
+/// crushing on Windows viewers.
+#[inline]
+pub fn select_video_input_color_space(
+    is_p010: bool,
+    negotiated_hdr_pq: bool,
+    color_range: VideoColorRange,
+) -> VideoInputColorSpace {
+    if select_video_input_is_hdr_pq(is_p010, negotiated_hdr_pq) {
+        VideoInputColorSpace::YCbCrStudioPqBt2020
+    } else if color_range == VideoColorRange::Full {
+        VideoInputColorSpace::YCbCrFullBt709
+    } else {
+        VideoInputColorSpace::YCbCrStudioBt709
+    }
 }
 
 /// Rescaled BGRA8 cursor bitmap + hotspot ready for native `HCURSOR` creation.
@@ -391,7 +450,10 @@ impl<H: Copy + PartialEq> RemoteCursorCacheCore<H> {
 
 #[cfg(windows)]
 pub(crate) mod win32 {
-    use super::{RemoteCursorCacheCore, ScaledCursorBitmap, select_video_input_is_hdr_pq};
+    use super::{
+        RemoteCursorCacheCore, ScaledCursorBitmap, VideoColorRange, VideoInputColorSpace,
+        select_video_input_color_space,
+    };
     use crate::viewer::input_map::VideoDestRect;
     use anyhow::{Context, Result, anyhow};
     use std::mem::ManuallyDrop;
@@ -416,7 +478,7 @@ pub(crate) mod win32 {
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+        DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
         DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
         DXGI_SAMPLE_DESC,
     };
@@ -561,6 +623,7 @@ pub(crate) mod win32 {
         offscreen_rt: Option<ID3D11Texture2D>,
         canvas_w: u32,
         canvas_h: u32,
+        color_range: VideoColorRange,
         vp: Option<VideoProcState>,
     }
 
@@ -629,6 +692,7 @@ pub(crate) mod win32 {
                 offscreen_rt: None,
                 canvas_w: cw,
                 canvas_h: ch,
+                color_range: VideoColorRange::Limited,
                 vp: None,
             })
         }
@@ -647,8 +711,17 @@ pub(crate) mod win32 {
                 offscreen_rt: Some(rt),
                 canvas_w: cw,
                 canvas_h: ch,
+                color_range: VideoColorRange::Limited,
                 vp: None,
             })
+        }
+
+        pub fn set_color_range(&mut self, range: VideoColorRange) {
+            self.color_range = range;
+        }
+
+        pub fn color_range(&self) -> VideoColorRange {
+            self.color_range
         }
 
         pub fn device(&self) -> ID3D11Device {
@@ -706,7 +779,8 @@ pub(crate) mod win32 {
         }
 
         /// Converts GPU NV12 / P010 `src_tex` directly into the SwapChain backbuffer via
-        /// `ID3D11VideoProcessor` with aspect-fitted letterboxing and presents immediately.
+        /// `ID3D11VideoProcessor` with aspect-fitted letterboxing and presents immediately,
+        /// using the renderer's configured [`VideoColorRange`].
         pub fn present_video_texture(
             &mut self,
             src_tex: &ID3D11Texture2D,
@@ -715,6 +789,31 @@ pub(crate) mod win32 {
             src_h: u32,
             is_p010: bool,
             is_hdr_pq: bool,
+        ) -> Result<()> {
+            self.present_video_texture_with_range(
+                src_tex,
+                subresource,
+                src_w,
+                src_h,
+                is_p010,
+                is_hdr_pq,
+                self.color_range,
+            )
+        }
+
+        /// Converts GPU NV12 / P010 `src_tex` directly into the SwapChain backbuffer via
+        /// `ID3D11VideoProcessor` with explicit [`VideoColorRange`] (`Full` vs `Limited`) so
+        /// macOS Full-Range and Windows Studio-Range streams both map accurately to sRGB output.
+        #[allow(clippy::too_many_arguments)]
+        pub fn present_video_texture_with_range(
+            &mut self,
+            src_tex: &ID3D11Texture2D,
+            subresource: u32,
+            src_w: u32,
+            src_h: u32,
+            is_p010: bool,
+            is_hdr_pq: bool,
+            color_range: VideoColorRange,
         ) -> Result<()> {
             let backbuf = self.target_texture()?;
             self.ensure_video_processor(src_w, src_h)?;
@@ -814,11 +913,18 @@ pub(crate) mod win32 {
                 vp.video_ctx
                     .VideoProcessorSetOutputBackgroundColor(&vp.processor, false, &black);
 
+                let input_cs = select_video_input_color_space(is_p010, is_hdr_pq, color_range);
                 if let Ok(vc1) = vp.video_ctx.cast::<ID3D11VideoContext1>() {
-                    let in_cs = if select_video_input_is_hdr_pq(is_p010, is_hdr_pq) {
-                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
-                    } else {
-                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                    let in_cs = match input_cs {
+                        VideoInputColorSpace::YCbCrStudioPqBt2020 => {
+                            DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+                        }
+                        VideoInputColorSpace::YCbCrFullBt709 => {
+                            DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                        }
+                        VideoInputColorSpace::YCbCrStudioBt709 => {
+                            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                        }
                     };
                     vc1.VideoProcessorSetStreamColorSpace1(&vp.processor, 0, in_cs);
                     vc1.VideoProcessorSetOutputColorSpace1(
@@ -826,8 +932,15 @@ pub(crate) mod win32 {
                         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                     );
                 } else {
+                    // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bitfield:
+                    // bit 2 = YCbCr_Matrix (1 = BT.709), bits 4..5 = Nominal_Range (1 = 16..235 studio, 2 = 0..255 full).
+                    let nominal_bits = match input_cs {
+                        VideoInputColorSpace::YCbCrFullBt709 => 2 << 4,
+                        VideoInputColorSpace::YCbCrStudioBt709
+                        | VideoInputColorSpace::YCbCrStudioPqBt2020 => 1 << 4,
+                    };
                     let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                        _bitfield: 1 << 2, // BT.709 YCbCr studio range
+                        _bitfield: (1 << 2) | nominal_bits,
                     };
                     vp.video_ctx
                         .VideoProcessorSetStreamColorSpace(&vp.processor, 0, &in_cs);
@@ -1273,6 +1386,46 @@ mod tests {
         assert!(select_video_input_is_hdr_pq(true, true));
         assert!(!select_video_input_is_hdr_pq(false, true));
         assert!(!select_video_input_is_hdr_pq(true, false));
+
+        // Explicit color_range negotiation switches between Full (macOS) and Studio (Windows) BT.709.
+        assert_eq!(
+            resolve_video_color_range(Some("full"), Some("windows")),
+            VideoColorRange::Full
+        );
+        assert_eq!(
+            resolve_video_color_range(Some("limited"), Some("macos")),
+            VideoColorRange::Limited
+        );
+        assert_eq!(
+            resolve_video_color_range(None, Some("macOS")),
+            VideoColorRange::Full
+        );
+        assert_eq!(
+            resolve_video_color_range(None, Some("windows")),
+            VideoColorRange::Limited
+        );
+        assert_eq!(
+            resolve_video_color_range(None, None),
+            VideoColorRange::Limited
+        );
+
+        assert_eq!(
+            select_video_input_color_space(false, false, VideoColorRange::Full),
+            VideoInputColorSpace::YCbCrFullBt709
+        );
+        assert_eq!(
+            select_video_input_color_space(true, false, VideoColorRange::Full),
+            VideoInputColorSpace::YCbCrFullBt709
+        );
+        assert_eq!(
+            select_video_input_color_space(false, false, VideoColorRange::Limited),
+            VideoInputColorSpace::YCbCrStudioBt709
+        );
+        // HDR10 PQ always uses BT.2020 PQ Studio regardless of SDR color_range hint.
+        assert_eq!(
+            select_video_input_color_space(true, true, VideoColorRange::Full),
+            VideoInputColorSpace::YCbCrStudioPqBt2020
+        );
     }
 
     #[test]

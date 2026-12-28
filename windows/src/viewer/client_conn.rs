@@ -18,8 +18,8 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc};
 use vela_protocol::{
-    AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket, PROTOCOL_VERSION,
-    StillFrameHeader, VideoFrameHeader,
+    AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket,
+    PROTOCOL_EXTENSION_VERSION_V2, PROTOCOL_VERSION, StillFrameHeader, VideoFrameHeader,
 };
 use vela_transport::{ReceivedMedia, VelaSession};
 
@@ -488,6 +488,12 @@ where
             color_transfer: Some("srgb".to_string()),
         };
         let _ = session.send_control(&caps).await;
+        let ext_caps = ControlMessage::ProtocolExtensionCapabilities {
+            version: PROTOCOL_EXTENSION_VERSION_V2,
+            supports_desktop_state_v2: false,
+            supports_display_geometry_v2: false,
+        };
+        let _ = session.send_control(&ext_caps).await;
 
         // Flush any outbound commands buffered while waiting for `HelloAck` in FIFO order.
         while let Some(cmd) = pending_outbound.pop_front() {
@@ -925,7 +931,7 @@ mod tests {
                     })
                     .await;
                 let mut seen = Vec::new();
-                for _ in 0..4 {
+                for _ in 0..6 {
                     match tokio::time::timeout(Duration::from_secs(3), sess.recv_control()).await {
                         Ok(Ok(msg)) => {
                             let stop = matches!(msg, ControlMessage::AudioControl { .. });
@@ -986,6 +992,16 @@ mod tests {
             seen.iter()
                 .any(|m| matches!(m, ControlMessage::ClientCapabilities { .. })),
             "expected ClientCapabilities first, got {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|m| matches!(
+                m,
+                ControlMessage::ProtocolExtensionCapabilities {
+                    version: PROTOCOL_EXTENSION_VERSION_V2,
+                    ..
+                }
+            )),
+            "expected ProtocolExtensionCapabilities v2 after ClientCapabilities, got {seen:?}"
         );
         let kf_idx = seen
             .iter()

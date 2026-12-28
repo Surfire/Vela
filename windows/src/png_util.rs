@@ -74,7 +74,7 @@ pub fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) -> 
     Ok(())
 }
 
-fn assemble_rgba_png(width: u32, height: u32, idat: &[u8]) -> Result<Vec<u8>> {
+fn assemble_png(width: u32, height: u32, color_type: u8, idat: &[u8]) -> Result<Vec<u8>> {
     let mut png = Vec::with_capacity(PNG_SIGNATURE.len() + 25 + 12 + idat.len() + 12);
     png.extend_from_slice(&PNG_SIGNATURE);
 
@@ -82,7 +82,7 @@ fn assemble_rgba_png(width: u32, height: u32, idat: &[u8]) -> Result<Vec<u8>> {
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());
     ihdr[4..8].copy_from_slice(&height.to_be_bytes());
     ihdr[8] = 8; // bit depth: 8 bits/channel
-    ihdr[9] = 6; // color type: Truecolor with alpha (RGBA)
+    ihdr[9] = color_type; // 2 = Truecolor (RGB24), 6 = Truecolor with alpha (RGBA32)
     ihdr[10] = 0; // compression method: deflate
     ihdr[11] = 0; // filter method: adaptive
     ihdr[12] = 0; // interlace: none
@@ -92,8 +92,12 @@ fn assemble_rgba_png(width: u32, height: u32, idat: &[u8]) -> Result<Vec<u8>> {
     Ok(png)
 }
 
-/// Encodes a top-down BGRA8 pixel buffer into a lossless RGBA8 PNG byte stream using
-/// PNG `Sub` scanline filtering (filter type 1, 4 bpp) and `flate2` `Compression::fast()`.
+/// Encodes a top-down BGRA8 pixel buffer into a lossless PNG byte stream using
+/// PNG `Sub` scanline filtering (filter type 1) and `flate2` `Compression::fast()`.
+///
+/// - When `force_opaque_alpha == true`, emits PNG color type 2 (Truecolor RGB24, 3 B/px),
+///   dropping the redundant opaque alpha byte to cut raw scanline bytes and deflate CPU by 25%.
+/// - When `force_opaque_alpha == false`, emits PNG color type 6 (Truecolor + alpha RGBA32, 4 B/px).
 ///
 /// Streams one scanline at a time (`O(width)` scratch memory).
 pub fn encode_bgra_to_png(
@@ -108,13 +112,13 @@ pub fn encode_bgra_to_png(
     }
     let w = usize::try_from(width).context("width overflow")?;
     let h = usize::try_from(height).context("height overflow")?;
-    let row_bytes = w.checked_mul(4).context("row byte size overflow")?;
-    if stride < row_bytes {
-        bail!("BGRA stride {stride} is smaller than width*4 ({row_bytes})");
+    let src_row_bytes = w.checked_mul(4).context("row byte size overflow")?;
+    if stride < src_row_bytes {
+        bail!("BGRA stride {stride} is smaller than width*4 ({src_row_bytes})");
     }
     let required = (h - 1)
         .checked_mul(stride)
-        .and_then(|v| v.checked_add(row_bytes))
+        .and_then(|v| v.checked_add(src_row_bytes))
         .context("BGRA buffer size overflow")?;
     if bgra.len() < required {
         bail!(
@@ -123,17 +127,64 @@ pub fn encode_bgra_to_png(
         );
     }
 
-    let raw_total = h.saturating_mul(1 + row_bytes);
+    if force_opaque_alpha {
+        let dst_row_bytes = w.checked_mul(3).context("RGB24 row byte size overflow")?;
+        let raw_total = h.saturating_mul(1 + dst_row_bytes);
+        let mut encoder = ZlibEncoder::new(
+            Vec::with_capacity(raw_total / 8 + 1024),
+            Compression::fast(),
+        );
+
+        let mut filtered_row = vec![0u8; 1 + dst_row_bytes];
+        filtered_row[0] = 1; // PNG Filter Type 1: Sub (bpp = 3)
+
+        for y in 0..h {
+            let src_row = &bgra[y * stride..y * stride + src_row_bytes];
+            let mut prev_r = 0u8;
+            let mut prev_g = 0u8;
+            let mut prev_b = 0u8;
+
+            let dst = &mut filtered_row[1..];
+            for (src_px, dst_px) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<3>().0.iter_mut())
+            {
+                let b = src_px[0];
+                let g = src_px[1];
+                let r = src_px[2];
+
+                dst_px[0] = r.wrapping_sub(prev_r);
+                dst_px[1] = g.wrapping_sub(prev_g);
+                dst_px[2] = b.wrapping_sub(prev_b);
+
+                prev_r = r;
+                prev_g = g;
+                prev_b = b;
+            }
+
+            encoder
+                .write_all(&filtered_row)
+                .context("zlib deflate RGB24 scanline write failed")?;
+        }
+
+        let idat = encoder.finish().context("zlib deflate finish failed")?;
+        let png = assemble_png(width, height, 2, &idat)?;
+        return Ok(Bytes::from(png));
+    }
+
+    let raw_total = h.saturating_mul(1 + src_row_bytes);
     let mut encoder = ZlibEncoder::new(
         Vec::with_capacity(raw_total / 8 + 1024),
         Compression::fast(),
     );
 
-    let mut filtered_row = vec![0u8; 1 + row_bytes];
+    let mut filtered_row = vec![0u8; 1 + src_row_bytes];
     filtered_row[0] = 1; // PNG Filter Type 1: Sub (bpp = 4)
 
     for y in 0..h {
-        let src_row = &bgra[y * stride..y * stride + row_bytes];
+        let src_row = &bgra[y * stride..y * stride + src_row_bytes];
         let mut prev_r = 0u8;
         let mut prev_g = 0u8;
         let mut prev_b = 0u8;
@@ -149,7 +200,7 @@ pub fn encode_bgra_to_png(
             let b = src_px[0];
             let g = src_px[1];
             let r = src_px[2];
-            let a = if force_opaque_alpha { 255 } else { src_px[3] };
+            let a = src_px[3];
 
             dst_px[0] = r.wrapping_sub(prev_r);
             dst_px[1] = g.wrapping_sub(prev_g);
@@ -168,7 +219,7 @@ pub fn encode_bgra_to_png(
     }
 
     let idat = encoder.finish().context("zlib deflate finish failed")?;
-    let png = assemble_rgba_png(width, height, &idat)?;
+    let png = assemble_png(width, height, 6, &idat)?;
     Ok(Bytes::from(png))
 }
 
@@ -229,7 +280,7 @@ pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8
     }
 
     let idat = encoder.finish().context("zlib deflate finish failed")?;
-    assemble_rgba_png(width, height, &idat)
+    assemble_png(width, height, 6, &idat)
 }
 
 /// Returns `true` when `bytes` starts with a valid JPEG SOI (`0xFF 0xD8 0xFF`) and ends with EOI
@@ -540,6 +591,81 @@ mod tests {
         assert_eq!(raw.len(), 2 * (1 + 8));
         assert_eq!(raw[0], 1); // Sub filter
         assert_eq!(&raw[1..5], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn force_opaque_alpha_emits_valid_rgb24_png_with_exact_sub_unfiltered_pixels() {
+        // 3x2 BGRA buffer with padded stride (16 bytes/row vs 12 bytes active) and varied alpha.
+        let bgra: [u8; 32] = [
+            // row 0: (R=10,G=20,B=30,A=0), (R=250,G=10,B=5,A=128), (R=12,G=240,B=200,A=255), pad
+            30, 20, 10, 0, 5, 10, 250, 128, 200, 240, 12, 255, 99, 99, 99, 99,
+            // row 1: (R=0,G=128,B=255,A=17), (R=128,G=128,B=128,A=0), (R=255,G=0,B=1,A=255), pad
+            255, 128, 0, 17, 128, 128, 128, 0, 1, 0, 255, 255, 88, 88, 88, 88,
+        ];
+
+        let png = encode_bgra_to_png(&bgra, 3, 2, 16, true).unwrap();
+        assert_eq!(&png[..8], &PNG_SIGNATURE);
+
+        // Parse & CRC-verify all PNG chunks (IHDR, IDAT, IEND).
+        let mut off = 8usize;
+        let mut ihdr_data: Option<&[u8]> = None;
+        let mut idat_data = Vec::new();
+        let mut saw_iend = false;
+        while off < png.len() {
+            let len = u32::from_be_bytes(png[off..off + 4].try_into().unwrap()) as usize;
+            let ctype: [u8; 4] = png[off + 4..off + 8].try_into().unwrap();
+            let payload = &png[off + 8..off + 8 + len];
+            let crc = u32::from_be_bytes(
+                png[off + 8 + len..off + 12 + len].try_into().unwrap(),
+            );
+            assert_eq!(crc, crc32_png(&ctype, payload), "CRC mismatch on {ctype:?}");
+            match &ctype {
+                b"IHDR" => ihdr_data = Some(payload),
+                b"IDAT" => idat_data.extend_from_slice(payload),
+                b"IEND" => {
+                    assert_eq!(len, 0);
+                    saw_iend = true;
+                }
+                _ => panic!("unexpected PNG chunk {ctype:?}"),
+            }
+            off += 12 + len;
+        }
+        assert!(saw_iend);
+        let ihdr = ihdr_data.expect("missing IHDR");
+        assert_eq!(u32::from_be_bytes(ihdr[0..4].try_into().unwrap()), 3);
+        assert_eq!(u32::from_be_bytes(ihdr[4..8].try_into().unwrap()), 2);
+        assert_eq!(ihdr[8], 8, "bit depth must be 8");
+        assert_eq!(ihdr[9], 2, "force_opaque_alpha must emit PNG color type 2 (RGB24)");
+        assert_eq!(&ihdr[10..13], &[0, 0, 0]);
+
+        // Inflate IDAT and undo PNG Sub filter (bpp = 3).
+        let mut raw = Vec::new();
+        ZlibDecoder::new(idat_data.as_slice())
+            .read_to_end(&mut raw)
+            .unwrap();
+        let row_len = 1 + 3 * 3;
+        assert_eq!(raw.len(), 2 * row_len, "RGB24 scanlines must be 3 B/px (+1 filter byte)");
+
+        let mut decoded_rgb = Vec::with_capacity(3 * 2 * 3);
+        for y in 0..2 {
+            let row = &raw[y * row_len..(y + 1) * row_len];
+            assert_eq!(row[0], 1, "Sub filter expected");
+            let mut prev = [0u8; 3];
+            for px in row[1..].chunks_exact(3) {
+                let r = px[0].wrapping_add(prev[0]);
+                let g = px[1].wrapping_add(prev[1]);
+                let b = px[2].wrapping_add(prev[2]);
+                decoded_rgb.extend_from_slice(&[r, g, b]);
+                prev = [r, g, b];
+            }
+        }
+        assert_eq!(
+            decoded_rgb,
+            vec![
+                10, 20, 30, 250, 10, 5, 12, 240, 200, // row 0 RGB
+                0, 128, 255, 128, 128, 128, 255, 0, 1, // row 1 RGB
+            ]
+        );
     }
 
     #[test]

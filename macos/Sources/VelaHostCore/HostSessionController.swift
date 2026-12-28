@@ -195,6 +195,8 @@ public final class HostSessionController: @unchecked Sendable {
     private var clientSupportsHevc10Bit: Bool = false
     private var clientSupportsHevc444: Bool = false
     private var clientSupportsCursor: Bool = false
+    private var sentProtocolExtCapsAck: Bool = false
+    private var sentMediaCapsV2: Bool = false
     private let workQueue = DispatchQueue(label: "app.vela.host.ctrl", qos: .userInitiated)
     private let inputFastQueue = DispatchQueue(label: "app.vela.host.input.fast", qos: .userInteractive)
     private let fastControlQueue = DispatchQueue(label: "app.vela.host.ctrl.fast", qos: .userInteractive)
@@ -1439,6 +1441,8 @@ public final class HostSessionController: @unchecked Sendable {
                 self.clientSupportsHevc10Bit = false
                 self.clientSupportsHevc444 = false
                 self.clientSupportsCursor = false
+                self.sentProtocolExtCapsAck = false
+                self.sentMediaCapsV2 = false
                 self.currentClientDeviceKey = nil
                 self.restoredSavedWorkspaceProfile = false
                 self.activeDisplayTargetId = "virtual"
@@ -1671,26 +1675,28 @@ public final class HostSessionController: @unchecked Sendable {
             // OMX.qcom) stay comfortably under the 8.33ms frame budget (~28% less memory bandwidth than
             // 10-bit P010); explicit 10-bit / 4:4:4 selection in the More sheet is always honored.
             if targetRefreshHz > 60 { return .sdr8Bit420 }
-            if clientSupportsHevc10Bit { return .hdr10Bit420 }
+            // At <=60Hz desktop streaming, prefer crisp chroma 4:4:4 over 10-bit 4:2:0 for sharp UI/code text.
             if clientSupportsHevc444 { return .chroma444 }
+            if clientSupportsHevc10Bit { return .hdr10Bit420 }
             return .sdr8Bit420
         }
     }
 
-    /// Returns the wire `color_primaries` and `color_transfer` metadata matching `CapturePipeline`'s
-    /// active ScreenCaptureKit & VideoToolbox color configuration (`display_p3`/`srgb` for HEVC wide-gamut
-    /// 10-bit / 4:4:4 modes; `bt709`/`bt709` for SDR 8-bit 4:2:0 or H.264).
+    /// Returns the wire `color_primaries`, `color_transfer`, and `color_range` metadata matching
+    /// `CapturePipeline`'s active ScreenCaptureKit & VideoToolbox color configuration
+    /// (`display_p3`/`srgb` for HEVC wide-gamut 10-bit / 4:4:4 modes; `bt709`/`bt709` for SDR
+    /// 8-bit 4:2:0 or H.264; always `"full"` range for macOS VideoToolbox full-range pixel formats).
     internal func resolvedColorSpaceMetadata(
         colorMode: VelaVideoColorMode? = nil,
         codec: VelaVideoCodec? = nil
-    ) -> (primaries: String, transfer: String) {
+    ) -> (primaries: String, transfer: String, range: String) {
         let mode = colorMode ?? resolvedVideoColorMode()
         let activeCodec = codec ?? currentCodec
         let isWideGamut = (activeCodec == .hevc) && (mode == .hdr10Bit420 || mode == .chroma444)
         if isWideGamut {
-            return ("display_p3", "srgb")
+            return ("display_p3", "srgb", "full")
         }
-        return ("bt709", "bt709")
+        return ("bt709", "bt709", "full")
     }
 
     private func emitDisplayChanged(
@@ -2796,6 +2802,32 @@ public final class HostSessionController: @unchecked Sendable {
         case let .rtcMediaCapabilities(version, maxDatagramBytes, fecSchemes, adaptiveEnabled):
             // Transport-layer `vela-transport` handles RtcMediaCapabilities negotiation natively.
             print("[vela-host] Peer RtcMediaCapabilities v\(version) maxDatagram=\(maxDatagramBytes)B fec=0x\(String(fecSchemes, radix: 16)) adaptive=\(adaptiveEnabled)")
+
+        case let .protocolExtensionCapabilities(version, supportsDesktopStateV2, supportsDisplayGeometryV2):
+            if !sentProtocolExtCapsAck {
+                if let ack = ProtocolCodec.protocolExtensionCapabilitiesJSON(
+                    version: ProtocolCodec.protocolExtensionVersionV2,
+                    supportsDesktopStateV2: false,
+                    supportsDisplayGeometryV2: false
+                ) {
+                    sendControl(ack)
+                }
+                sentProtocolExtCapsAck = true
+            }
+            if version >= ProtocolCodec.protocolExtensionVersionV2 && !sentMediaCapsV2 {
+                let color = resolvedColorSpaceMetadata()
+                if let mediaCaps = ProtocolCodec.mediaCapabilitiesV2JSON(
+                    supportsUnlockedStillOverlay: nil,
+                    colorRange: color.range
+                ) {
+                    sendControl(mediaCaps)
+                }
+                sentMediaCapsV2 = true
+            }
+            print("[vela-host] Negotiated ProtocolExtensionCapabilities v\(version) desktopV2=\(supportsDesktopStateV2) geometryV2=\(supportsDisplayGeometryV2)")
+
+        case let .mediaCapabilitiesV2(supportsUnlockedStillOverlay, colorRange):
+            print("[vela-host] Peer MediaCapabilitiesV2 unlockedStill=\(String(describing: supportsUnlockedStillOverlay)) colorRange=\(colorRange ?? "none")")
 
         case let .ping(tsUs):
             let currentKbps = capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps

@@ -8,6 +8,22 @@ use thiserror::Error;
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const DEFAULT_PORT: u16 = 47890;
 
+/// Protocol extension negotiation version advertising support for `MediaCapabilitiesV2` (`64`).
+pub const PROTOCOL_EXTENSION_VERSION_V2: u16 = 2;
+
+/// Normalizes an optional wire `color_range` string into canonical `"full"` or `"limited"`.
+pub fn normalize_color_range(raw: Option<&str>) -> Option<&'static str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "full" | "pc" | "jpeg" => Some("full"),
+        "limited" | "studio" | "tv" | "mpeg" => Some("limited"),
+        _ => None,
+    }
+}
+
 /// RFC 9000 §14 minimum QUIC UDP payload floor (1200 B).
 ///
 /// Both `quinn-proto` and `noq-proto` clamp `initial_mtu` and `min_mtu` up to `1200`.
@@ -2153,14 +2169,32 @@ pub enum ControlMessage {
         target_reselect_required: bool,
     },
     /// Discriminant 63 — Bidirectional: explicit capability negotiation for v0.9+ trailing
-    /// protocol extensions (`DesktopStateV2`, `DisplayGeometryV2`). Older clients never send this
-    /// variant, guaranteeing zero unsolicited trailing discriminants on legacy sessions.
+    /// protocol extensions (`DesktopStateV2`, `DisplayGeometryV2`, and `MediaCapabilitiesV2` when
+    /// `version >= PROTOCOL_EXTENSION_VERSION_V2`). Older clients never send this variant,
+    /// guaranteeing zero unsolicited trailing discriminants on legacy sessions.
     ProtocolExtensionCapabilities {
         version: u16,
         #[serde(default)]
         supports_desktop_state_v2: bool,
         #[serde(default)]
         supports_display_geometry_v2: bool,
+    },
+    /// Discriminant 64 — Bidirectional: optional media/rendering capability & video color-range
+    /// metadata. Sent ONLY after both peers negotiate `ProtocolExtensionCapabilities` (`63`) with
+    /// `version >= PROTOCOL_EXTENSION_VERSION_V2` (`2`), keeping frozen postcard variants `0..=63`
+    /// byte-for-byte compatible with v0.1..v0.8.x peers.
+    MediaCapabilitiesV2 {
+        /// Client -> Host: whether the client renders unlocked-desktop StillFrame PNG overlays
+        /// (`Some(false)` on Android NDK zero-GC SurfaceView; `None` / `Some(true)` preserves
+        /// legacy unlocked-still overlays). Locked-screen Winlogon GDI preview stills remain
+        /// permitted regardless of this flag.
+        #[serde(default)]
+        supports_unlocked_still_overlay: Option<bool>,
+        /// Host -> Client: explicit encoded YCbCr color range (`Some("full")` for macOS
+        /// VideoToolbox Full-Range; `Some("limited")` for Windows Media Foundation Studio-Range;
+        /// `None` preserves legacy peer heuristic).
+        #[serde(default)]
+        color_range: Option<String>,
     },
 }
 
@@ -3602,6 +3636,94 @@ mod tests {
             trailing.push(0x00);
             assert!(decode_control(&trailing).is_err());
         }
+    }
+
+    #[test]
+    fn v09_trailing_media_capabilities_v2_discriminant_64_roundtrip_and_compat() {
+        // ProtocolExtensionCapabilities with version=2 keeps exact 3-field 4-byte wire layout.
+        let caps_v2 = ControlMessage::ProtocolExtensionCapabilities {
+            version: PROTOCOL_EXTENSION_VERSION_V2,
+            supports_desktop_state_v2: false,
+            supports_display_geometry_v2: true,
+        };
+        let caps_v2_wire = encode_control(&caps_v2).unwrap();
+        assert_eq!(&caps_v2_wire[4..], &[63, 2, 0, 1]);
+        assert_eq!(decode_control(&caps_v2_wire[4..]).unwrap(), caps_v2);
+
+        // Client -> Host: disable unlocked still overlay on Android NDK.
+        let client_media = ControlMessage::MediaCapabilitiesV2 {
+            supports_unlocked_still_overlay: Some(false),
+            color_range: None,
+        };
+        let client_wire = encode_control(&client_media).unwrap();
+        assert_eq!(
+            &client_wire[4..],
+            &[64, 1, 0, 0],
+            "MediaCapabilitiesV2 MUST be discriminant 64"
+        );
+        assert_eq!(decode_control(&client_wire[4..]).unwrap(), client_media);
+
+        // Host -> Client: macOS full-range / Windows limited-range advertisement.
+        let host_full = ControlMessage::MediaCapabilitiesV2 {
+            supports_unlocked_still_overlay: None,
+            color_range: Some("full".into()),
+        };
+        let host_full_wire = encode_control(&host_full).unwrap();
+        assert_eq!(
+            &host_full_wire[4..],
+            &[64, 0, 1, 4, b'f', b'u', b'l', b'l']
+        );
+        assert_eq!(decode_control(&host_full_wire[4..]).unwrap(), host_full);
+
+        let host_limited = ControlMessage::MediaCapabilitiesV2 {
+            supports_unlocked_still_overlay: Some(true),
+            color_range: Some("limited".into()),
+        };
+        let host_limited_wire = encode_control(&host_limited).unwrap();
+        assert_eq!(host_limited_wire[4], 64);
+        assert_eq!(
+            decode_control(&host_limited_wire[4..]).unwrap(),
+            host_limited
+        );
+
+        // Truncated postcard & trailing garbage fail closed.
+        for wire in [&client_wire, &host_full_wire, &host_limited_wire] {
+            assert!(decode_control(&wire[4..wire.len() - 1]).is_err());
+            let mut trailing = wire[4..].to_vec();
+            trailing.push(0x00);
+            assert!(decode_control(&trailing).is_err());
+        }
+
+        // JSON bridge partial-field defaults work cleanly for both directions.
+        let parsed_client: ControlMessage =
+            serde_json::from_str(r#"{"MediaCapabilitiesV2":{"supports_unlocked_still_overlay":false}}"#)
+                .unwrap();
+        assert_eq!(parsed_client, client_media);
+
+        let parsed_host: ControlMessage =
+            serde_json::from_str(r#"{"MediaCapabilitiesV2":{"color_range":"full"}}"#).unwrap();
+        assert_eq!(parsed_host, host_full);
+
+        let parsed_empty: ControlMessage =
+            serde_json::from_str(r#"{"MediaCapabilitiesV2":{}}"#).unwrap();
+        assert_eq!(
+            parsed_empty,
+            ControlMessage::MediaCapabilitiesV2 {
+                supports_unlocked_still_overlay: None,
+                color_range: None,
+            }
+        );
+
+        // Canonical color_range normalization.
+        assert_eq!(normalize_color_range(Some("full")), Some("full"));
+        assert_eq!(normalize_color_range(Some(" FULL ")), Some("full"));
+        assert_eq!(normalize_color_range(Some("pc")), Some("full"));
+        assert_eq!(normalize_color_range(Some("limited")), Some("limited"));
+        assert_eq!(normalize_color_range(Some("studio")), Some("limited"));
+        assert_eq!(normalize_color_range(Some("tv")), Some("limited"));
+        assert_eq!(normalize_color_range(Some("")), None);
+        assert_eq!(normalize_color_range(Some("unknown")), None);
+        assert_eq!(normalize_color_range(None), None);
     }
 
     #[test]
