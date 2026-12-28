@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -39,7 +38,7 @@ use crate::android_aaudio::{AaudioPcmSink, DirectAudioOutcome, PCM16_RING_CAPACI
 use crate::android_ndk_codec::{
     NdkCallbacks, NdkDecoderSlot, NdkTelemetry, NdkVideoConfig, NdkVideoDecoder, SubmitOutcome,
 };
-use crate::{CallbackBarrier, SafeRuntime, parse_usb_transport_priority};
+use crate::{CallbackBarrier, HandleTable, SafeRuntime, parse_usb_transport_priority};
 
 fn jni_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
@@ -243,49 +242,19 @@ struct AndroidClientHandle {
     cb_ids: NativeCallbackIds,
 }
 
-static NEXT_CLIENT_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
-static CLIENT_HANDLES: LazyLock<RwLock<HashMap<usize, Arc<AndroidClientHandle>>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
-
-fn allocate_id(counter: &AtomicUsize) -> usize {
-    loop {
-        let id = counter.fetch_add(1, Ordering::Relaxed);
-        if id != 0 {
-            return id;
-        }
-    }
-}
+static CLIENT_HANDLES: LazyLock<HandleTable<AndroidClientHandle>> =
+    LazyLock::new(HandleTable::new);
 
 fn register_client_handle(h: Arc<AndroidClientHandle>) -> jlong {
-    let id = allocate_id(&NEXT_CLIENT_HANDLE_ID);
-    CLIENT_HANDLES
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, h);
-    id as jlong
+    CLIENT_HANDLES.insert_jlong(h)
 }
 
 fn lookup_client_handle(handle: jlong) -> Option<Arc<AndroidClientHandle>> {
-    if handle <= 0 {
-        return None;
-    }
-    let id = handle as usize;
-    CLIENT_HANDLES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&id)
-        .cloned()
+    CLIENT_HANDLES.get_jlong(handle)
 }
 
 fn remove_client_handle(handle: jlong) -> Option<Arc<AndroidClientHandle>> {
-    if handle <= 0 {
-        return None;
-    }
-    let id = handle as usize;
-    CLIENT_HANDLES
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&id)
+    CLIENT_HANDLES.remove_jlong(handle)
 }
 
 fn read_jstring_opt(env: &mut JNIEnv, jstr: &JString) -> String {
@@ -1808,40 +1777,18 @@ struct AndroidRfbHandle {
     barrier: Arc<CallbackBarrier>,
 }
 
-static NEXT_RFB_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
-static RFB_HANDLES: LazyLock<RwLock<HashMap<usize, Arc<AndroidRfbHandle>>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static RFB_HANDLES: LazyLock<HandleTable<AndroidRfbHandle>> = LazyLock::new(HandleTable::new);
 
 fn register_rfb_handle(h: Arc<AndroidRfbHandle>) -> jlong {
-    let id = allocate_id(&NEXT_RFB_HANDLE_ID);
-    RFB_HANDLES
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, h);
-    id as jlong
+    RFB_HANDLES.insert_jlong(h)
 }
 
 fn lookup_rfb_handle(handle: jlong) -> Option<Arc<AndroidRfbHandle>> {
-    if handle <= 0 {
-        return None;
-    }
-    let id = handle as usize;
-    RFB_HANDLES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&id)
-        .cloned()
+    RFB_HANDLES.get_jlong(handle)
 }
 
 fn remove_rfb_handle(handle: jlong) -> Option<Arc<AndroidRfbHandle>> {
-    if handle <= 0 {
-        return None;
-    }
-    let id = handle as usize;
-    RFB_HANDLES
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&id)
+    RFB_HANDLES.remove_jlong(handle)
 }
 
 #[unsafe(no_mangle)]
@@ -2159,40 +2106,18 @@ fn emit_rfb_disconnected(
 // Native Android AAudio Low-Latency PCM16 Sink (`app.vela.android.audio.VelaNativeAudio`)
 // ============================================================================
 
-static NEXT_AAUDIO_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
-static AAUDIO_HANDLES: LazyLock<RwLock<HashMap<usize, Arc<AaudioPcmSink>>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static AAUDIO_HANDLES: LazyLock<HandleTable<AaudioPcmSink>> = LazyLock::new(HandleTable::new);
 
 fn register_aaudio_handle(sink: Arc<AaudioPcmSink>) -> jlong {
-    let id = allocate_id(&NEXT_AAUDIO_HANDLE_ID);
-    AAUDIO_HANDLES
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, sink);
-    id as jlong
+    AAUDIO_HANDLES.insert_jlong(sink)
 }
 
 fn lookup_aaudio_handle(handle: jlong) -> Option<Arc<AaudioPcmSink>> {
-    if handle <= 0 {
-        return None;
-    }
-    let id = handle as usize;
-    AAUDIO_HANDLES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&id)
-        .cloned()
+    AAUDIO_HANDLES.get_jlong(handle)
 }
 
 fn remove_aaudio_handle(handle: jlong) -> Option<Arc<AaudioPcmSink>> {
-    if handle <= 0 {
-        return None;
-    }
-    let id = handle as usize;
-    AAUDIO_HANDLES
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&id)
+    AAUDIO_HANDLES.remove_jlong(handle)
 }
 
 #[unsafe(no_mangle)]
@@ -2333,4 +2258,129 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeAt
     jni_guard(JNI_FALSE, || {
         attach_audio_direct_impl(client_handle, aaudio_handle)
     })
+}
+
+// ============================================================================
+// Shared `vela-domain::updater` JNI Bindings (`app.vela.android.update.VelaUpdateChecker`)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_update_VelaUpdateChecker_nativePlanFeedUrls(
+    mut env: JNIEnv,
+    _cls: JClass,
+    channel: JString,
+    platform: JString,
+    mirror_prefixes_json: JString,
+) -> jstring {
+    jni_guard(std::ptr::null_mut(), || {
+        let ch = read_jstring_opt(&mut env, &channel);
+        let plat = read_jstring_opt(&mut env, &platform);
+        let mirrors_raw = read_jstring_opt(&mut env, &mirror_prefixes_json);
+        let mirrors = (!mirrors_raw.trim().is_empty()).then_some(mirrors_raw.as_str());
+        let Ok(urls) = vela_domain::plan_feed_urls(&ch, &plat, mirrors) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(json) = serde_json::to_string(&urls) else {
+            return std::ptr::null_mut();
+        };
+        match env.new_string(json) {
+            Ok(s) => s.into_raw(),
+            Err(_) => {
+                clear_jni_exception(&mut env);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_update_VelaUpdateChecker_nativeValidateDownloadUrl(
+    mut env: JNIEnv,
+    _cls: JClass,
+    url: JString,
+    allowed_mirrors_json: JString,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let url_str = read_jstring_opt(&mut env, &url);
+        let mirrors_raw = read_jstring_opt(&mut env, &allowed_mirrors_json);
+        let mirrors = (!mirrors_raw.trim().is_empty()).then_some(mirrors_raw.as_str());
+        if vela_domain::validate_download_url(&url_str, mirrors).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_update_VelaUpdateChecker_nativeVerifyManifest(
+    mut env: JNIEnv,
+    _cls: JClass,
+    manifest_json: JString,
+    signature_b64: JString,
+    expected_channel: JString,
+    expected_platform: JString,
+) -> jstring {
+    jni_guard(std::ptr::null_mut(), || {
+        let manifest = read_jstring_opt(&mut env, &manifest_json);
+        let sig = read_jstring_opt(&mut env, &signature_b64);
+        let ch = read_jstring_opt(&mut env, &expected_channel);
+        let plat = read_jstring_opt(&mut env, &expected_platform);
+        let Ok(normalized) = vela_domain::parse_and_verify_manifest(&manifest, &sig, &ch, &plat)
+        else {
+            return std::ptr::null_mut();
+        };
+        match env.new_string(normalized) {
+            Ok(s) => s.into_raw(),
+            Err(_) => {
+                clear_jni_exception(&mut env);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_update_VelaUpdateChecker_nativeWatchdogNew(
+    _env: JNIEnv,
+    _cls: JClass,
+    min_bytes_per_sec: jlong,
+    grace_ms: jlong,
+    stall_window_ms: jlong,
+) -> jlong {
+    jni_guard(0, || {
+        crate::updater_ffi::watchdog_new_jlong(
+            min_bytes_per_sec.max(0) as u64,
+            grace_ms.max(0) as u64,
+            stall_window_ms.max(0) as u64,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_update_VelaUpdateChecker_nativeWatchdogStep(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    now_ms: jlong,
+    total_bytes: jlong,
+) -> jint {
+    jni_guard(crate::updater_ffi::VELA_WATCHDOG_CONTINUE, || {
+        crate::updater_ffi::watchdog_step_jlong(
+            handle,
+            now_ms.max(0) as u64,
+            total_bytes.max(0) as u64,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_update_VelaUpdateChecker_nativeWatchdogFree(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    jni_guard((), || {
+        crate::updater_ffi::watchdog_free_jlong(handle);
+    });
 }

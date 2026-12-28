@@ -221,7 +221,13 @@ internal class DownloadSpeedWatchdog(
     private val stallTimeoutMs: Long = VelaUpdateChecker.STALL_TIMEOUT_MS,
     private val windowResetMs: Long = VelaUpdateChecker.SPEED_WINDOW_MS,
     private val enforceMinThroughput: Boolean = true
-) {
+) : AutoCloseable {
+    private var nativeHandle: Long = VelaUpdateChecker.createNativeWatchdog(
+        startedAtMs = startedAtMs,
+        minBytesPerSec = if (enforceMinThroughput) minThroughputBytesPerSec else 0L,
+        graceMs = warmupMs,
+        stallWindowMs = stallTimeoutMs
+    )
     private var lastByteAtMs: Long = startedAtMs
     private var windowStartMs: Long = startedAtMs
     private var windowBytes: Long = 0L
@@ -237,6 +243,23 @@ internal class DownloadSpeedWatchdog(
     }
 
     fun evaluate(nowMs: Long): String? {
+        val handle = nativeHandle
+        if (handle != 0L) {
+            val action = VelaUpdateChecker.stepNativeWatchdog(handle, nowMs, totalBytes)
+            if (action != null) {
+                return if (action == VelaUpdateChecker.WATCHDOG_ACTION_STALL_ABORT) {
+                    val stalledMs = (nowMs - lastByteAtMs).coerceAtLeast(0L)
+                    if (stalledMs >= stallTimeoutMs) {
+                        "下载停滞超过 ${stallTimeoutMs / 1000L}s"
+                    } else {
+                        "下载速度过慢 (${VelaUpdateChecker.formatTransferSpeed(currentBytesPerSecond(nowMs))})"
+                    }
+                } else {
+                    slideDisplayWindowIfNeeded(nowMs)
+                    null
+                }
+            }
+        }
         val stalledMs = (nowMs - lastByteAtMs).coerceAtLeast(0L)
         if (stalledMs >= stallTimeoutMs) {
             return "下载停滞超过 ${stallTimeoutMs / 1000L}s"
@@ -255,12 +278,21 @@ internal class DownloadSpeedWatchdog(
                 return "下载速度过慢 (${VelaUpdateChecker.formatTransferSpeed(windowRate)})"
             }
             if (windowElapsedMs >= windowResetMs) {
-                // Slide window forward to catch mid-stream throttling while retaining recent sample
+                // Slide window forward AFTER confirming healthy throughput (matching Rust watchdog).
                 windowStartMs = nowMs - (warmupMs / 2L)
                 windowBytes = (windowRate * (warmupMs / 2L)) / 1000L
             }
         }
         return null
+    }
+
+    private fun slideDisplayWindowIfNeeded(nowMs: Long) {
+        val windowElapsedMs = (nowMs - windowStartMs).coerceAtLeast(1L)
+        if (windowElapsedMs >= windowResetMs) {
+            val windowRate = (windowBytes * 1000L) / windowElapsedMs
+            windowStartMs = nowMs - (warmupMs / 2L)
+            windowBytes = (windowRate * (warmupMs / 2L)) / 1000L
+        }
     }
 
     fun currentBytesPerSecond(nowMs: Long): Long {
@@ -273,6 +305,14 @@ internal class DownloadSpeedWatchdog(
             (totalBytes * 1000L) / totalElapsedMs
         } else {
             0L
+        }
+    }
+
+    override fun close() {
+        val handle = nativeHandle
+        if (handle != 0L) {
+            nativeHandle = 0L
+            VelaUpdateChecker.freeNativeWatchdog(handle)
         }
     }
 }
@@ -300,12 +340,16 @@ internal data class ProbeScore(
 object VelaUpdateChecker {
     const val STABLE_MANIFEST_URL =
         "https://github.com/Surfire/Vela/releases/latest/download/vela-update-android.json"
+    private const val STABLE_FEED_RAW_URL =
+        "https://raw.githubusercontent.com/Surfire/Vela/update-feed/android-stable.json"
     const val PRERELEASE_FEED_RAW_URL =
         "https://raw.githubusercontent.com/Surfire/Vela/update-feed/android-prerelease.json"
     const val RELEASES_API_URL =
         "https://api.github.com/repos/Surfire/Vela/releases?per_page=10"
     const val ANDROID_MANIFEST_ASSET_NAME = "vela-update-android.json"
     const val OFFICIAL_RELEASES_URL_PREFIX = "https://github.com/Surfire/Vela/releases/"
+    internal const val WATCHDOG_ACTION_CONTINUE = 0
+    internal const val WATCHDOG_ACTION_STALL_ABORT = 1
 
     /** Embedded 32-byte Ed25519 release signing public key (lowercase hex). */
     const val EMBEDDED_MANIFEST_PUBLIC_KEY_HEX =
@@ -339,6 +383,218 @@ object VelaUpdateChecker {
      * Strictly enforced (fail-closed) for all Tier 1/2/3 detached `.sig` verifications.
      */
     const val pinnedManifestPublicKey: String = EMBEDDED_MANIFEST_PUBLIC_KEY_HEX
+
+    // --- Shared Rust `vela-domain::updater` JNI Bridge (with pure-JVM fallback) ---
+
+    private val nativeUpdaterLoaded: Boolean by lazy {
+        try {
+            System.loadLibrary("vela_ffi")
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JvmStatic
+    private external fun nativePlanFeedUrls(
+        channel: String,
+        platform: String,
+        mirrorPrefixesJson: String?
+    ): String?
+
+    @JvmStatic
+    private external fun nativeValidateDownloadUrl(
+        url: String,
+        allowedMirrorsJson: String?
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeVerifyManifest(
+        manifestJson: String,
+        signatureB64: String,
+        expectedChannel: String,
+        expectedPlatform: String
+    ): String?
+
+    @JvmStatic
+    private external fun nativeWatchdogNew(
+        minBytesPerSec: Long,
+        graceMs: Long,
+        stallWindowMs: Long
+    ): Long
+
+    @JvmStatic
+    private external fun nativeWatchdogStep(
+        handle: Long,
+        nowMs: Long,
+        totalBytes: Long
+    ): Int
+
+    @JvmStatic
+    private external fun nativeWatchdogFree(handle: Long)
+
+    private sealed interface NativeCallResult<out T> {
+        data class Ready<T>(val value: T) : NativeCallResult<T>
+        data object Unavailable : NativeCallResult<Nothing>
+    }
+
+    private fun tryPlanFeedUrlsNative(
+        channel: VelaUpdateChannel,
+        mirrorPrefixesJson: String?
+    ): NativeCallResult<List<String>?> {
+        if (!nativeUpdaterLoaded) return NativeCallResult.Unavailable
+        return try {
+            val rawJson = nativePlanFeedUrls(channel.key, "android", mirrorPrefixesJson)
+                ?: return NativeCallResult.Ready(null)
+            val arr = JSONArray(rawJson)
+            val out = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i, "")
+                if (item.isNotEmpty()) out.add(item)
+            }
+            NativeCallResult.Ready(out)
+        } catch (_: UnsatisfiedLinkError) {
+            NativeCallResult.Unavailable
+        } catch (_: Throwable) {
+            NativeCallResult.Ready(null)
+        }
+    }
+
+    private fun tryValidateDownloadUrlNative(
+        url: String,
+        allowedMirrorsJson: String?
+    ): Boolean? {
+        if (!nativeUpdaterLoaded) return null
+        return try {
+            nativeValidateDownloadUrl(url, allowedMirrorsJson)
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun tryVerifyManifestNative(
+        manifestJson: String,
+        signatureB64: String,
+        expectedChannel: String
+    ): NativeCallResult<VelaAndroidRelease?> {
+        if (!nativeUpdaterLoaded) return NativeCallResult.Unavailable
+        return try {
+            val normalizedJson = nativeVerifyManifest(
+                manifestJson,
+                signatureB64,
+                expectedChannel,
+                "android"
+            ) ?: return NativeCallResult.Ready(null)
+            val obj = JSONObject(normalizedJson)
+            val version = obj.optString("version", "").trim()
+            val build = obj.optString("build", "0").trim().toIntOrNull() ?: 0
+            val url = obj.optString("url", "").trim()
+            val sha256 = obj.optString("sha256", "").trim().lowercase()
+            val notes = obj.optString("notes", "").trim()
+            val minSdk = if (obj.isNull("min_os")) {
+                29
+            } else {
+                obj.optString("min_os", "29").trim().toIntOrNull()?.coerceAtLeast(1) ?: 29
+            }
+            if (version.isEmpty() || url.isEmpty() || !isValidSha256Hex(sha256)) {
+                return NativeCallResult.Ready(null)
+            }
+            NativeCallResult.Ready(
+                VelaAndroidRelease(
+                    version = version,
+                    versionCode = build,
+                    url = url,
+                    sha256 = sha256,
+                    notes = notes,
+                    minSdk = minSdk
+                )
+            )
+        } catch (_: UnsatisfiedLinkError) {
+            NativeCallResult.Unavailable
+        } catch (_: Throwable) {
+            NativeCallResult.Ready(null)
+        }
+    }
+
+    internal fun createNativeWatchdog(
+        startedAtMs: Long,
+        minBytesPerSec: Long,
+        graceMs: Long,
+        stallWindowMs: Long
+    ): Long {
+        if (!nativeUpdaterLoaded) return 0L
+        return try {
+            val h = nativeWatchdogNew(
+                minBytesPerSec.coerceAtLeast(0L),
+                graceMs.coerceAtLeast(0L),
+                stallWindowMs.coerceAtLeast(0L)
+            )
+            if (h != 0L) {
+                nativeWatchdogStep(h, startedAtMs.coerceAtLeast(0L), 0L)
+            }
+            h
+        } catch (_: UnsatisfiedLinkError) {
+            0L
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
+    internal fun stepNativeWatchdog(handle: Long, nowMs: Long, totalBytes: Long): Int? {
+        if (handle == 0L || !nativeUpdaterLoaded) return null
+        return try {
+            nativeWatchdogStep(handle, nowMs.coerceAtLeast(0L), totalBytes.coerceAtLeast(0L))
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    internal fun freeNativeWatchdog(handle: Long) {
+        if (handle == 0L || !nativeUpdaterLoaded) return
+        try {
+            nativeWatchdogFree(handle)
+        } catch (_: UnsatisfiedLinkError) {
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Plans ordered, origin-pinned HTTPS update-feed URLs via shared Rust `vela_updater_plan_urls`
+     * with a deterministic local fallback when running pure-JVM tests without `libvela_ffi.so`.
+     */
+    fun planFeedUrls(
+        channel: VelaUpdateChannel,
+        mirrorPrefixesJson: String? = null
+    ): List<String>? {
+        when (val native = tryPlanFeedUrlsNative(channel, mirrorPrefixesJson)) {
+            is NativeCallResult.Ready -> return native.value
+            NativeCallResult.Unavailable -> {}
+        }
+        val fileName = "android-${channel.key}.json"
+        val rawFeedUrl = "https://raw.githubusercontent.com/Surfire/Vela/update-feed/$fileName"
+        val mirrors = if (mirrorPrefixesJson.isNullOrBlank()) {
+            DEFAULT_GITHUB_MIRROR_PREFIXES
+        } else {
+            val arr = runCatching { JSONArray(mirrorPrefixesJson.trim()) }.getOrNull() ?: return null
+            val parsed = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val valid = validateMirrorPrefixLocal(arr.optString(i, "")) ?: return null
+                if (valid !in parsed) parsed.add(valid)
+            }
+            parsed
+        }
+        val out = ArrayList<String>(UPDATE_FEED_CDN_BASES.size + 1 + mirrors.size)
+        for (base in UPDATE_FEED_CDN_BASES) out.add("$base$fileName")
+        out.add(rawFeedUrl)
+        for (prefix in mirrors) out.add("$prefix$rawFeedUrl")
+        return out
+    }
 
     internal fun resolveValidatedRedirectUrl(
         currentUrl: String,
@@ -443,12 +699,12 @@ object VelaUpdateChecker {
     }
 
     /**
-     * Pure JVM-testable allowlist check pinning release downloads strictly to HTTPS on
-     * `github.com/Surfire/Vela/releases/...`, `objects.githubusercontent.com`, or
-     * `release-assets.githubusercontent.com`, rejecting percent-encoded path traversal.
+     * Delegates to shared Rust `vela_updater_validate_url` when `libvela_ffi.so` is loaded,
+     * falling back cleanly to the equivalent pure-JVM allowlist check in unit tests.
      */
     fun isAllowedDownloadUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
+        tryValidateDownloadUrlNative(trimmed, null)?.let { return it }
         if (!isAllowedHostUrl(trimmed, ALLOWED_DOWNLOAD_HOSTS)) return false
         return try {
             val uri = URI(trimmed)
@@ -550,13 +806,28 @@ object VelaUpdateChecker {
     }
 
     /**
-     * Validates and normalizes an HTTPS GitHub mirror prefix (e.g. `https://gh-proxy.org/`).
-     * Rejects HTTP, credentials, custom ports, raw/non-canonical IPs, localhost/.localhost,
-     * trailing-dot hostnames, numeric TLDs, non-RFC 1123 labels, percent-encoding (`%`),
-     * query/fragment, and `..`.
+     * Validates and normalizes an HTTPS GitHub mirror prefix (e.g. `https://gh-proxy.org/`),
+     * delegating to shared Rust `vela_updater_plan_urls` when `libvela_ffi.so` is loaded and
+     * falling back cleanly in pure-JVM tests.
      */
     fun validateMirrorPrefix(raw: String): String? {
         val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val singleArrayJson = JSONArray().put(trimmed).toString()
+        when (val native = tryPlanFeedUrlsNative(VelaUpdateChannel.STABLE, singleArrayJson)) {
+            is NativeCallResult.Ready -> {
+                val mirrored = native.value?.lastOrNull() ?: return null
+                return if (mirrored.length > STABLE_FEED_RAW_URL.length && mirrored.endsWith(STABLE_FEED_RAW_URL)) {
+                    mirrored.dropLast(STABLE_FEED_RAW_URL.length)
+                } else {
+                    null
+                }
+            }
+            NativeCallResult.Unavailable -> return validateMirrorPrefixLocal(trimmed)
+        }
+    }
+
+    private fun validateMirrorPrefixLocal(trimmed: String): String? {
         if (trimmed.isEmpty()) return null
         if (trimmed.any { it.code <= 0x20 || it.code == 0x7F || it == '\\' || it == '%' }) return null
         return try {
@@ -612,12 +883,16 @@ object VelaUpdateChecker {
     }
 
     /**
-     * Validates a mirror download/redirect URL: allows ONLY the active public mirror host (with
-     * any embedded upstream URL pinned to official GitHub releases) or pinned official GitHub
-     * release download hosts/paths.
+     * Validates a mirror download/redirect URL via shared Rust `vela_updater_validate_url` when
+     * `libvela_ffi.so` is loaded, falling back cleanly in pure-JVM tests.
      */
-    fun isAllowedMirrorUrl(rawUrl: String, mirrorHost: String): Boolean =
-        isAllowedMirrorRequestUrl(rawUrl, mirrorHost, allowRawFeed = false)
+    fun isAllowedMirrorUrl(rawUrl: String, mirrorHost: String): Boolean {
+        val cleanMirror = mirrorHost.trim().lowercase()
+        val mirrorPrefix = validateMirrorPrefix("https://$cleanMirror/") ?: return false
+        val mirrorsJson = JSONArray().put(mirrorPrefix).toString()
+        tryValidateDownloadUrlNative(rawUrl.trim(), mirrorsJson)?.let { return it }
+        return isAllowedMirrorRequestUrl(rawUrl, cleanMirror, allowRawFeed = false)
+    }
 
     /**
      * Validates a Tier-3 mirror feed request/redirect hop: allows ONLY the active public mirror
@@ -958,6 +1233,42 @@ object VelaUpdateChecker {
         ): ByteArray?
     }
 
+    private val defaultNativeEd25519Verifier: (ByteArray, ByteArray, ByteArray) -> Boolean? =
+        { pk, msg, sig -> VelaNativeClient.verifyManifestEd25519(pk, msg, sig) }
+
+    /**
+     * Verifies and parses an Ed25519-signed release manifest payload: prefers the consolidated
+     * shared Rust `vela_updater_verify_manifest` JNI entrypoint when the pinned production key
+     * is active, falling back cleanly to `verifyReleaseManifestSignature` + `parseReleaseManifest`
+     * under pure-JVM test stubs or custom test keys.
+     */
+    private fun verifyAndParseSignedManifest(
+        manifestBytes: ByteArray,
+        signatureUtf8: String,
+        channel: VelaUpdateChannel,
+        publicKeyUtf8: String,
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean?
+    ): VelaAndroidRelease? {
+        val cleanKey = publicKeyUtf8.trim()
+        val manifestText = String(manifestBytes, Charsets.UTF_8)
+        if (cleanKey.equals(pinnedManifestPublicKey, ignoreCase = true) &&
+            nativeVerifier === defaultNativeEd25519Verifier
+        ) {
+            when (val native = tryVerifyManifestNative(manifestText, signatureUtf8.trim(), channel.key)) {
+                is NativeCallResult.Ready -> return native.value
+                NativeCallResult.Unavailable -> {}
+            }
+        }
+        val sigResult = verifyReleaseManifestSignature(
+            manifestBytes = manifestBytes,
+            signatureUtf8 = signatureUtf8,
+            publicKeyUtf8 = cleanKey,
+            nativeVerifier = nativeVerifier
+        )
+        if (!isManifestSignatureAccepted(sigResult, cleanKey)) return null
+        return parseReleaseManifest(manifestText)
+    }
+
     private val defaultHttpBytesFetcher = UpdateHttpBytesFetcher { url, userAgent, accept, allowNotFoundAsNull, maxBytes, urlValidator ->
         httpGetBytes(
             url = url,
@@ -1260,7 +1571,7 @@ object VelaUpdateChecker {
         currentVersionCode = currentVersionCode,
         deviceSdk = deviceSdk,
         fetcher = defaultHttpBytesFetcher,
-        nativeVerifier = { pk, msg, sig -> VelaNativeClient.verifyManifestEd25519(pk, msg, sig) },
+        nativeVerifier = defaultNativeEd25519Verifier,
         preferCdnRace = isChinaNetworkHint() || lastDirectCheckSucceeded == false
     )
 
@@ -1270,9 +1581,7 @@ object VelaUpdateChecker {
         currentVersionCode: Int,
         deviceSdk: Int = Build.VERSION.SDK_INT,
         fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
-        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
-            VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
-        },
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = defaultNativeEd25519Verifier,
         publicKeyUtf8: String = pinnedManifestPublicKey,
         preferCdnRace: Boolean = false,
         cdnFreshnessGraceMs: Long = CDN_FRESHNESS_GRACE_MS,
@@ -1280,11 +1589,15 @@ object VelaUpdateChecker {
     ): Result<VelaAndroidRelease?> = withContext(Dispatchers.IO) {
         val ua = "Vela-Android/$currentVersion"
         try {
+            val plannedCdnUrls = planFeedUrls(channel, "[]")
+                ?.filter(::isAllowedCdnFeedUrl)
+                ?.takeIf { it.isNotEmpty() }
+                ?: UPDATE_FEED_CDN_BASES.map { "${it}android-${channel.key}.json" }
             val cdnTasks = buildList<suspend ((HttpURLConnection) -> Unit) -> VelaAndroidRelease?> {
-                for (base in UPDATE_FEED_CDN_BASES) {
+                for (manifestUrl in plannedCdnUrls) {
                     add { onConn ->
-                        fetchSignedCdnReleaseFromBase(
-                            base = base,
+                        fetchSignedCdnReleaseFromUrl(
+                            manifestUrl = manifestUrl,
                             channel = channel,
                             userAgent = ua,
                             fetcher = fetcher,
@@ -1444,9 +1757,7 @@ object VelaUpdateChecker {
         channel: VelaUpdateChannel,
         userAgent: String,
         fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
-        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
-            VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
-        },
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = defaultNativeEd25519Verifier,
         publicKeyUtf8: String = pinnedManifestPublicKey,
         onConnectionOpened: ((HttpURLConnection) -> Unit)? = null
     ): VelaAndroidRelease {
@@ -1517,9 +1828,27 @@ object VelaUpdateChecker {
             }
 
             if (detachedSigBytes != null) {
+                val sigUtf8 = String(detachedSigBytes, Charsets.UTF_8)
+                val verifiedRelease = if (pinnedKey.equals(pinnedManifestPublicKey, ignoreCase = true) &&
+                    nativeVerifier === defaultNativeEd25519Verifier
+                ) {
+                    when (val native = tryVerifyManifestNative(String(manifestBytes, Charsets.UTF_8), sigUtf8.trim(), channel.key)) {
+                        is NativeCallResult.Ready -> native.value
+                            ?: throw SecurityException("更新清单 Ed25519 签名或策略验证失败")
+                        NativeCallResult.Unavailable -> null
+                    }
+                } else {
+                    null
+                }
+                if (verifiedRelease != null) {
+                    if (!isOfficialGitHubReleaseUrl(verifiedRelease.url)) {
+                        throw SecurityException("更新包下载地址非官方 GitHub Releases 路径")
+                    }
+                    return verifiedRelease
+                }
                 val sigResult = verifyReleaseManifestSignature(
                     manifestBytes = manifestBytes,
-                    signatureUtf8 = String(detachedSigBytes, Charsets.UTF_8),
+                    signatureUtf8 = sigUtf8,
                     publicKeyUtf8 = pinnedKey,
                     nativeVerifier = nativeVerifier
                 )
@@ -1535,24 +1864,21 @@ object VelaUpdateChecker {
         return release
     }
 
-    private fun fetchSignedCdnReleaseFromBase(
-        base: String,
+    private fun fetchSignedCdnReleaseFromUrl(
+        manifestUrl: String,
         channel: VelaUpdateChannel,
         userAgent: String,
         fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
-        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
-            VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
-        },
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = defaultNativeEd25519Verifier,
         publicKeyUtf8: String = pinnedManifestPublicKey,
         onConnectionOpened: ((HttpURLConnection) -> Unit)? = null
     ): VelaAndroidRelease? {
         val pinnedKey = publicKeyUtf8.trim()
         if (pinnedKey.isEmpty()) return null
-        val fileName = "android-${channel.key}.json"
         val manifestBytes = runCatching {
             fetchBytes(
                 fetcher = fetcher,
-                url = "$base$fileName",
+                url = manifestUrl,
                 userAgent = userAgent,
                 accept = "application/json",
                 allowNotFoundAsNull = true,
@@ -1566,7 +1892,7 @@ object VelaUpdateChecker {
         val sigBytes = runCatching {
             fetchBytes(
                 fetcher = fetcher,
-                url = "$base$fileName.sig",
+                url = "$manifestUrl.sig",
                 userAgent = userAgent,
                 accept = "text/plain",
                 allowNotFoundAsNull = true,
@@ -1578,14 +1904,13 @@ object VelaUpdateChecker {
             )
         }.getOrNull() ?: return null
 
-        val sigResult = verifyReleaseManifestSignature(
+        val release = verifyAndParseSignedManifest(
             manifestBytes = manifestBytes,
             signatureUtf8 = String(sigBytes, Charsets.UTF_8),
+            channel = channel,
             publicKeyUtf8 = pinnedKey,
             nativeVerifier = nativeVerifier
-        )
-        if (!isManifestSignatureAccepted(sigResult, pinnedKey)) return null
-        val release = parseReleaseManifest(String(manifestBytes, Charsets.UTF_8)) ?: return null
+        ) ?: return null
         if (!isOfficialGitHubReleaseUrl(release.url)) return null
         return release
     }
@@ -1593,9 +1918,7 @@ object VelaUpdateChecker {
     private suspend fun resolveGitHubMirrors(
         userAgent: String,
         fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
-        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
-            VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
-        },
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = defaultNativeEd25519Verifier,
         publicKeyUtf8: String = pinnedManifestPublicKey
     ): List<String> {
         val useCache = fetcher === defaultHttpBytesFetcher
@@ -1679,9 +2002,7 @@ object VelaUpdateChecker {
         channel: VelaUpdateChannel,
         userAgent: String,
         fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
-        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
-            VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
-        },
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = defaultNativeEd25519Verifier,
         publicKeyUtf8: String = pinnedManifestPublicKey,
         currentVersion: String = "0.0.0",
         currentVersionCode: Int = 0,
@@ -1733,17 +2054,13 @@ object VelaUpdateChecker {
                             null
                         }
                         if (manifestBytes != null && sigBytes != null) {
-                            val sigResult = verifyReleaseManifestSignature(
+                            val release = verifyAndParseSignedManifest(
                                 manifestBytes = manifestBytes,
                                 signatureUtf8 = String(sigBytes, Charsets.UTF_8),
+                                channel = channel,
                                 publicKeyUtf8 = pinnedKey,
                                 nativeVerifier = nativeVerifier
                             )
-                            val release = if (isManifestSignatureAccepted(sigResult, pinnedKey)) {
-                                parseReleaseManifest(String(manifestBytes, Charsets.UTF_8))
-                            } else {
-                                null
-                            }
                             if (release != null && isOfficialGitHubReleaseUrl(release.url)) release else null
                         } else {
                             null
@@ -2102,80 +2419,81 @@ object VelaUpdateChecker {
             val digest = MessageDigest.getInstance("SHA-256")
             var downloaded = 0L
             val startedMs = System.nanoTime() / 1_000_000L
-            val watchdog = DownloadSpeedWatchdog(
+            DownloadSpeedWatchdog(
                 startedAtMs = startedMs,
                 minThroughputBytesPerSec = minThroughputBytesPerSec,
                 warmupMs = warmupMs,
                 stallTimeoutMs = stallTimeoutMs,
                 enforceMinThroughput = enforceMinThroughput
-            )
-            var lastReportMs = 0L
+            ).use { watchdog ->
+                var lastReportMs = 0L
 
-            conn.inputStream.use { input ->
-                FileOutputStream(partFile).use { output ->
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        if (!currentCoroutineContext().isActive) {
-                            throw CancellationException("Download cancelled")
-                        }
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        output.write(buf, 0, read)
-                        digest.update(buf, 0, read)
-                        downloaded += read
-                        val nowMs = System.nanoTime() / 1_000_000L
-                        val slowReason = watchdog.onChunk(nowMs, read)
-                        if (slowReason != null) {
-                            throw SlowDownloadException("$sourceLabel $slowReason，自动切换更快的源")
-                        }
-                        if (nowMs - lastReportMs >= 200L || (totalBytes > 0L && downloaded >= totalBytes)) {
-                            lastReportMs = nowMs
-                            val frac = if (totalBytes > 0L) {
-                                (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                            } else {
-                                -1f
+                conn.inputStream.use { input ->
+                    FileOutputStream(partFile).use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            if (!currentCoroutineContext().isActive) {
+                                throw CancellationException("Download cancelled")
                             }
-                            onProgress(frac)
-                            onProgressDetail?.invoke(
-                                VelaDownloadProgress(
-                                    fraction = frac,
-                                    downloadedBytes = downloaded,
-                                    totalBytes = totalBytes,
-                                    bytesPerSecond = watchdog.currentBytesPerSecond(nowMs),
-                                    sourceId = sourceId,
-                                    sourceLabel = sourceLabel
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            digest.update(buf, 0, read)
+                            downloaded += read
+                            val nowMs = System.nanoTime() / 1_000_000L
+                            val slowReason = watchdog.onChunk(nowMs, read)
+                            if (slowReason != null) {
+                                throw SlowDownloadException("$sourceLabel $slowReason，自动切换更快的源")
+                            }
+                            if (nowMs - lastReportMs >= 200L || (totalBytes > 0L && downloaded >= totalBytes)) {
+                                lastReportMs = nowMs
+                                val frac = if (totalBytes > 0L) {
+                                    (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                                } else {
+                                    -1f
+                                }
+                                onProgress(frac)
+                                onProgressDetail?.invoke(
+                                    VelaDownloadProgress(
+                                        fraction = frac,
+                                        downloadedBytes = downloaded,
+                                        totalBytes = totalBytes,
+                                        bytesPerSecond = watchdog.currentBytesPerSecond(nowMs),
+                                        sourceId = sourceId,
+                                        sourceLabel = sourceLabel
+                                    )
                                 )
-                            )
+                            }
                         }
+                        output.flush()
                     }
-                    output.flush()
                 }
-            }
 
-            val actualHash = bytesToHex(digest.digest())
-            if (actualHash != expectedHash) {
-                partFile.delete()
-                throw SecurityException("APK SHA-256 校验不匹配，已拒绝安装")
-            }
+                val actualHash = bytesToHex(digest.digest())
+                if (actualHash != expectedHash) {
+                    partFile.delete()
+                    throw SecurityException("APK SHA-256 校验不匹配，已拒绝安装")
+                }
 
-            if (targetFile.exists()) {
-                targetFile.delete()
-            }
-            if (!partFile.renameTo(targetFile)) {
-                partFile.copyTo(targetFile, overwrite = true)
-                partFile.delete()
-            }
-            onProgress(1f)
-            onProgressDetail?.invoke(
-                VelaDownloadProgress(
-                    fraction = 1f,
-                    downloadedBytes = downloaded,
-                    totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
-                    bytesPerSecond = watchdog.currentBytesPerSecond(System.nanoTime() / 1_000_000L),
-                    sourceId = sourceId,
-                    sourceLabel = sourceLabel
+                if (targetFile.exists()) {
+                    targetFile.delete()
+                }
+                if (!partFile.renameTo(targetFile)) {
+                    partFile.copyTo(targetFile, overwrite = true)
+                    partFile.delete()
+                }
+                onProgress(1f)
+                onProgressDetail?.invoke(
+                    VelaDownloadProgress(
+                        fraction = 1f,
+                        downloadedBytes = downloaded,
+                        totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
+                        bytesPerSecond = watchdog.currentBytesPerSecond(System.nanoTime() / 1_000_000L),
+                        sourceId = sourceId,
+                        sourceLabel = sourceLabel
+                    )
                 )
-            )
+            }
             targetFile
         } catch (t: Throwable) {
             partFile.delete()

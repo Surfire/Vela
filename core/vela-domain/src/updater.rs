@@ -3,10 +3,11 @@
 use base64::Engine as _;
 use ring::rand::SystemRandom;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 use crate::DomainError;
+use crate::semver::SemVer;
 
 /// Embedded Vela Ed25519 release-manifest signing public key (32 bytes, lowercase hex).
 /// Matches the offline private key configured as `VELA_UPDATE_SIGNING_KEY_PEM` in CI.
@@ -47,6 +48,183 @@ pub const DEFAULT_GITHUB_MIRROR_PREFIXES: &[&str] = &[
 
 /// Maximum number of mirror prefixes accepted from a signed `mirrors.json`.
 pub const MAX_MIRROR_COUNT: usize = 16;
+
+/// Maximum accepted update manifest JSON payload size (256 KiB).
+pub const MAX_MANIFEST_JSON_BYTES: usize = 256 * 1024;
+
+/// Action returned by [`DownloadSpeedWatchdog::step`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogAction {
+    Continue = 0,
+    StallAbort = 1,
+}
+
+/// Diagnostic reason recorded when [`DownloadSpeedWatchdog::step`] returns [`WatchdogAction::StallAbort`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchdogAbortReason {
+    Stalled {
+        stall_window_ms: u64,
+    },
+    TooSlow {
+        bytes_per_sec: u64,
+        min_bytes_per_sec: u64,
+    },
+}
+
+/// Deterministic, clock-injectable streaming download throughput and stall watchdog.
+///
+/// Setting `min_bytes_per_sec == 0` disables the low-speed cutoff (final-candidate immunity),
+/// leaving only full-stall detection active.
+#[derive(Debug, Clone)]
+pub struct DownloadSpeedWatchdog {
+    min_bytes_per_sec: u64,
+    grace_ms: u64,
+    stall_window_ms: u64,
+    window_reset_ms: u64,
+    started_at_ms: Option<u64>,
+    last_progress_at_ms: u64,
+    window_start_ms: u64,
+    window_start_bytes: u64,
+    last_total_bytes: u64,
+    last_abort_reason: Option<WatchdogAbortReason>,
+}
+
+impl DownloadSpeedWatchdog {
+    /// Creates a watchdog whose start timestamp is latched on the first [`Self::step`] call.
+    pub fn new(min_bytes_per_sec: u64, grace_ms: u64, stall_window_ms: u64) -> Self {
+        Self {
+            min_bytes_per_sec,
+            grace_ms,
+            stall_window_ms,
+            window_reset_ms: grace_ms.saturating_mul(2),
+            started_at_ms: None,
+            last_progress_at_ms: 0,
+            window_start_ms: 0,
+            window_start_bytes: 0,
+            last_total_bytes: 0,
+            last_abort_reason: None,
+        }
+    }
+
+    /// Creates a watchdog anchored immediately at `started_at_ms` with `0` downloaded bytes.
+    pub fn new_at(
+        started_at_ms: u64,
+        min_bytes_per_sec: u64,
+        grace_ms: u64,
+        stall_window_ms: u64,
+    ) -> Self {
+        Self {
+            min_bytes_per_sec,
+            grace_ms,
+            stall_window_ms,
+            window_reset_ms: grace_ms.saturating_mul(2),
+            started_at_ms: Some(started_at_ms),
+            last_progress_at_ms: started_at_ms,
+            window_start_ms: started_at_ms,
+            window_start_bytes: 0,
+            last_total_bytes: 0,
+            last_abort_reason: None,
+        }
+    }
+
+    /// Overrides the sliding throughput window reset duration in milliseconds.
+    pub fn with_window_reset_ms(mut self, window_reset_ms: u64) -> Self {
+        self.window_reset_ms = window_reset_ms;
+        self
+    }
+
+    /// Advances the watchdog with monotonic timestamp `now_ms` and cumulative `total_bytes`.
+    pub fn step(&mut self, now_ms: u64, total_bytes: u64) -> WatchdogAction {
+        let Some(started_at) = self.started_at_ms else {
+            self.started_at_ms = Some(now_ms);
+            self.last_progress_at_ms = now_ms;
+            self.window_start_ms = now_ms;
+            self.window_start_bytes = total_bytes;
+            self.last_total_bytes = total_bytes;
+            self.last_abort_reason = None;
+            return WatchdogAction::Continue;
+        };
+
+        if total_bytes > self.last_total_bytes {
+            self.last_total_bytes = total_bytes;
+            self.last_progress_at_ms = now_ms;
+        }
+
+        if self.stall_window_ms > 0
+            && now_ms.saturating_sub(self.last_progress_at_ms) >= self.stall_window_ms
+        {
+            self.last_abort_reason = Some(WatchdogAbortReason::Stalled {
+                stall_window_ms: self.stall_window_ms,
+            });
+            return WatchdogAction::StallAbort;
+        }
+
+        if self.min_bytes_per_sec > 0 {
+            let elapsed_total = now_ms.saturating_sub(started_at);
+            if elapsed_total >= self.grace_ms {
+                let window_elapsed = now_ms.saturating_sub(self.window_start_ms).max(1);
+                if window_elapsed >= self.grace_ms.max(1) {
+                    let window_bytes = self
+                        .last_total_bytes
+                        .saturating_sub(self.window_start_bytes);
+                    let rate = window_bytes.saturating_mul(1000) / window_elapsed;
+                    if rate < self.min_bytes_per_sec {
+                        self.last_abort_reason = Some(WatchdogAbortReason::TooSlow {
+                            bytes_per_sec: rate,
+                            min_bytes_per_sec: self.min_bytes_per_sec,
+                        });
+                        return WatchdogAction::StallAbort;
+                    }
+                    if self.window_reset_ms > 0 && window_elapsed >= self.window_reset_ms {
+                        let half = self.grace_ms / 2;
+                        self.window_start_ms = now_ms.saturating_sub(half);
+                        let kept = rate.saturating_mul(half) / 1000;
+                        self.window_start_bytes = self.last_total_bytes.saturating_sub(kept);
+                    }
+                }
+            }
+        }
+
+        self.last_abort_reason = None;
+        WatchdogAction::Continue
+    }
+
+    /// Returns the most recent measured throughput in bytes/sec (0 during the first 300ms).
+    pub fn current_bytes_per_sec(&self, now_ms: u64) -> u64 {
+        let Some(started_at) = self.started_at_ms else {
+            return 0;
+        };
+        let window_elapsed = now_ms.saturating_sub(self.window_start_ms);
+        let window_bytes = self
+            .last_total_bytes
+            .saturating_sub(self.window_start_bytes);
+        if window_bytes > 0 && window_elapsed >= 300 {
+            return window_bytes.saturating_mul(1000) / window_elapsed;
+        }
+        let total_elapsed = now_ms.saturating_sub(started_at);
+        if self.last_total_bytes > 0 && total_elapsed >= 300 {
+            return self.last_total_bytes.saturating_mul(1000) / total_elapsed;
+        }
+        0
+    }
+
+    /// Returns the structured abort reason from the most recent [`Self::step`] call, if any.
+    pub fn last_abort_reason(&self) -> Option<&WatchdogAbortReason> {
+        self.last_abort_reason.as_ref()
+    }
+}
+
+/// Normalized manifest JSON returned by [`parse_and_verify_manifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedManifest {
+    pub version: String,
+    pub build: String,
+    pub url: String,
+    pub sha256: String,
+    pub notes: String,
+    pub min_os: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseUrlKind {
@@ -132,15 +310,18 @@ pub fn validate_release_url(url: &str, kind: ReleaseUrlKind) -> Result<(), Domai
 
     let allowed = match kind {
         ReleaseUrlKind::Api => {
+            let path_lower = path.to_ascii_lowercase();
+            let prefix = "/repos/surfire/vela/";
             host_lower == "api.github.com"
-                && path
-                    .to_ascii_lowercase()
-                    .starts_with("/repos/surfire/vela/")
+                && path_lower.starts_with(prefix)
+                && path_lower.len() > prefix.len()
         }
         ReleaseUrlKind::Download => match host_lower.as_str() {
-            "github.com" => path
-                .to_ascii_lowercase()
-                .starts_with("/surfire/vela/releases/"),
+            "github.com" => {
+                let path_lower = path.to_ascii_lowercase();
+                let prefix = "/surfire/vela/releases/";
+                path_lower.starts_with(prefix) && path_lower.len() > prefix.len()
+            }
             "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => {
                 path.len() > 1
             }
@@ -456,6 +637,386 @@ pub fn validate_mirror_request_url(
     Err(DomainError::InvalidReleaseUrl(format!(
         "mirror request URL host/path not allowed: {host_lower}"
     )))
+}
+
+fn normalize_channel(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stable" => Ok("stable"),
+        "prerelease" => Ok("prerelease"),
+        other => Err(format!(
+            "unsupported update channel '{other}' (expected 'stable' or 'prerelease')"
+        )),
+    }
+}
+
+fn normalize_platform(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "macos" => Ok("macos"),
+        "windows" => Ok("windows"),
+        "android" => Ok("android"),
+        other => Err(format!(
+            "unsupported update platform '{other}' (expected 'macos', 'windows', or 'android')"
+        )),
+    }
+}
+
+/// Strictly parses a JSON mirror prefix list (either a JSON array of prefix strings or a
+/// `mirrors.json` object `{version >= 1, github_mirrors: [...]}`), rejecting any non-HTTPS,
+/// SSRF/IP/localhost, traversal, or unapproved host entry (fail-closed).
+fn parse_strict_mirror_prefixes_json(raw_json: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid mirror prefixes JSON: {e}"))?;
+
+    let raw_list: Vec<String> = match val {
+        serde_json::Value::Array(items) => {
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "mirror prefix array entries must be strings".to_string())?;
+                list.push(s.to_string());
+            }
+            list
+        }
+        serde_json::Value::Object(map) => {
+            let version = map
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if version == 0 {
+                return Err("mirrors.json version must be >= 1".into());
+            }
+            let arr = map
+                .get("github_mirrors")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| "mirrors.json missing 'github_mirrors' array".to_string())?;
+            let mut list = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "github_mirrors entries must be strings".to_string())?;
+                list.push(s.to_string());
+            }
+            list
+        }
+        _ => {
+            return Err(
+                "mirror prefixes JSON must be an array of strings or a mirrors.json object".into(),
+            );
+        }
+    };
+
+    if raw_list.len() > MAX_MIRROR_COUNT {
+        return Err(format!(
+            "mirror prefix count ({}) exceeds MAX_MIRROR_COUNT ({MAX_MIRROR_COUNT})",
+            raw_list.len()
+        ));
+    }
+
+    let mut validated = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        let norm = validate_mirror_prefix(&raw).map_err(|e| e.to_string())?;
+        if !validated.contains(&norm) {
+            validated.push(norm);
+        }
+    }
+    Ok(validated)
+}
+
+/// Plans ordered, origin-pinned signed `update-feed` manifest URLs for `(channel, platform)`:
+/// 1. Allowlisted jsDelivr CDN feeds (`fastly.jsdelivr.net`, `cdn.jsdelivr.net`)
+/// 2. Pinned GitHub Raw feed (`https://raw.githubusercontent.com/Surfire/Vela/update-feed/...`)
+/// 3. Validated HTTPS mirror-prefixed raw feeds (using `mirror_prefixes_json` when provided, or
+///    `DEFAULT_GITHUB_MIRROR_PREFIXES` when `None`/empty).
+///
+/// Rejects invalid channels/platforms and fails closed on any non-HTTPS, SSRF/IP, localhost, or
+/// malformed mirror prefix in `mirror_prefixes_json`.
+pub fn plan_feed_urls(
+    channel: &str,
+    platform: &str,
+    mirror_prefixes_json: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let channel_norm = normalize_channel(channel)?;
+    let platform_norm = normalize_platform(platform)?;
+
+    let mirrors: Vec<String> = match mirror_prefixes_json {
+        Some(raw) if !raw.trim().is_empty() => parse_strict_mirror_prefixes_json(raw)?,
+        _ => DEFAULT_GITHUB_MIRROR_PREFIXES
+            .iter()
+            .map(|p| validate_mirror_prefix(p).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+
+    let feed_file = format!("{platform_norm}-{channel_norm}.json");
+    let raw_feed_url = format!("{GITHUB_RAW_UPDATE_FEED_PREFIX}{feed_file}");
+    validate_raw_feed_url(&raw_feed_url).map_err(|e| e.to_string())?;
+
+    let mut urls = Vec::with_capacity(UPDATE_FEED_CDN_BASES.len() + 1 + mirrors.len());
+    for base in UPDATE_FEED_CDN_BASES {
+        let cdn_url = format!("{base}{feed_file}");
+        validate_cdn_feed_url(&cdn_url).map_err(|e| e.to_string())?;
+        urls.push(cdn_url);
+    }
+    urls.push(raw_feed_url.clone());
+
+    for prefix in &mirrors {
+        let mirrored = apply_github_mirror_prefix(prefix, &raw_feed_url)
+            .map_err(|e| e.to_string())?;
+        let (mirror_host, _, _) =
+            parse_strict_https_url(prefix, "mirror prefix").map_err(|e| e.to_string())?;
+        validate_mirror_request_url(&mirrored, &mirror_host, true).map_err(|e| e.to_string())?;
+        urls.push(mirrored);
+    }
+
+    Ok(urls)
+}
+
+/// Validates a release binary download URL (or redirect hop) against Vela's pinned GitHub Releases
+/// origins and optional explicitly authorized mirror prefixes (`allowed_mirrors_json`).
+///
+/// When `allowed_mirrors_json` is `None` or empty, ONLY direct pinned GitHub download origins
+/// (`github.com/Surfire/Vela/releases/...`, `objects.githubusercontent.com/...`,
+/// `release-assets.githubusercontent.com/...`) are permitted.
+pub fn validate_download_url(
+    url: &str,
+    allowed_mirrors_json: Option<&str>,
+) -> Result<(), String> {
+    let mirrors: Vec<String> = match allowed_mirrors_json {
+        Some(raw) if !raw.trim().is_empty() => parse_strict_mirror_prefixes_json(raw)?,
+        _ => Vec::new(),
+    };
+
+    if validate_release_url(url, ReleaseUrlKind::Download).is_ok() {
+        return Ok(());
+    }
+
+    let trimmed = url.trim();
+    for prefix in &mirrors {
+        let (mirror_host, prefix_path, _) =
+            parse_strict_https_url(prefix, "mirror prefix").map_err(|e| e.to_string())?;
+        if validate_mirror_request_url(trimmed, &mirror_host, false).is_ok() {
+            if let Ok((url_host, url_path, _)) = parse_strict_https_url(trimmed, "download URL")
+                && url_host == mirror_host
+                && url_path.to_ascii_lowercase().contains("://")
+                && !url_path.starts_with(prefix_path)
+            {
+                continue;
+            }
+            return Ok(());
+        }
+    }
+
+    Err(format!(
+        "download URL rejected by origin/mirror allowlist: {}",
+        trimmed
+    ))
+}
+
+fn normalize_sha256_strict(raw: &str, field_name: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "manifest '{field_name}' must be 64 hexadecimal characters"
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn value_as_nonempty_string(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Verifies an Ed25519-signed release manifest using the embedded Vela release public key
+/// ([`VELA_UPDATE_SIGNING_PUBKEY_HEX`]), validates SemVer, channel, platform, SHA-256, and pinned
+/// GitHub Releases URL allowlist, and returns normalized compact JSON
+/// `{version, build, url, sha256, notes, min_os}`.
+pub fn parse_and_verify_manifest(
+    manifest_json: &str,
+    signature_b64: &str,
+    expected_channel: &str,
+    expected_platform: &str,
+) -> Result<String, String> {
+    parse_and_verify_manifest_with_key(
+        manifest_json,
+        signature_b64,
+        expected_channel,
+        expected_platform,
+        VELA_UPDATE_SIGNING_PUBKEY_HEX,
+    )
+}
+
+/// Same as [`parse_and_verify_manifest`], accepting an explicit hex- or base64-encoded Ed25519
+/// 32-byte public key (for deterministic testing and key-rotation verification).
+pub fn parse_and_verify_manifest_with_key(
+    manifest_json: &str,
+    signature_b64: &str,
+    expected_channel: &str,
+    expected_platform: &str,
+    public_key_encoded: &str,
+) -> Result<String, String> {
+    let channel_norm = normalize_channel(expected_channel)?;
+    let platform_norm = normalize_platform(expected_platform)?;
+
+    if manifest_json.is_empty() || manifest_json.len() > MAX_MANIFEST_JSON_BYTES {
+        return Err(format!(
+            "manifest payload must be between 1 and {MAX_MANIFEST_JSON_BYTES} bytes"
+        ));
+    }
+    let sig_trimmed = signature_b64.trim();
+    if sig_trimmed.is_empty() {
+        return Err("missing required Ed25519 detached signature".into());
+    }
+
+    // Fail-closed cryptographic verification BEFORE parsing untrusted JSON.
+    verify_manifest_ed25519_encoded(public_key_encoded, manifest_json.as_bytes(), sig_trimmed)
+        .map_err(|e| format!("Ed25519 signature verification failed: {e}"))?;
+
+    let val: serde_json::Value =
+        serde_json::from_str(manifest_json).map_err(|e| format!("invalid manifest JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "manifest JSON must be an object".to_string())?;
+
+    if let Some(ch) = obj
+        .get("channel")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let channel_allowed = match channel_norm {
+            "stable" => ch.eq_ignore_ascii_case("stable"),
+            // Prerelease feeds are a superset of stable releases (`publish-update-feed.py`
+            // publishes stable builds to both stable and prerelease feeds).
+            "prerelease" => {
+                ch.eq_ignore_ascii_case("prerelease") || ch.eq_ignore_ascii_case("stable")
+            }
+            _ => false,
+        };
+        if !channel_allowed {
+            return Err(format!(
+                "manifest channel '{ch}' does not match expected '{channel_norm}'"
+            ));
+        }
+    }
+    if let Some(plat) = obj
+        .get("platform")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !plat.eq_ignore_ascii_case(platform_norm)
+    {
+        return Err(format!(
+            "manifest platform '{plat}' does not match expected '{platform_norm}'"
+        ));
+    }
+
+    let raw_version = obj
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "manifest missing 'version'".to_string())?;
+    let semver = SemVer::parse(raw_version)
+        .map_err(|e| format!("manifest has invalid SemVer '{raw_version}': {e}"))?;
+    if channel_norm == "stable" && !semver.pre_release.is_empty() {
+        return Err(format!(
+            "prerelease version '{semver}' is not permitted on stable channel"
+        ));
+    }
+
+    let build = obj
+        .get("build")
+        .and_then(value_as_nonempty_string)
+        .or_else(|| obj.get("version_code").and_then(value_as_nonempty_string))
+        .unwrap_or_else(|| "0".to_string());
+
+    let raw_url = obj
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "manifest missing 'url'".to_string())?;
+    validate_release_url(raw_url, ReleaseUrlKind::Download)
+        .map_err(|e| format!("manifest 'url' rejected: {e}"))?;
+
+    let raw_sha = obj
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "manifest missing 'sha256'".to_string())?;
+    let sha256 = normalize_sha256_strict(raw_sha, "sha256")?;
+
+    // Validate optional Windows portable payload fields when present so tampered entries fail closed.
+    if let Some(p_url_val) = obj.get("portable_url")
+        && !p_url_val.is_null()
+    {
+        let p_url = p_url_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "manifest 'portable_url' must be a non-empty string".to_string())?;
+        validate_release_url(p_url, ReleaseUrlKind::Download)
+            .map_err(|e| format!("manifest 'portable_url' rejected: {e}"))?;
+        if !p_url
+            .to_ascii_lowercase()
+            .starts_with(&GITHUB_RELEASES_URL_PREFIX.to_ascii_lowercase())
+        {
+            return Err("manifest 'portable_url' must use official GitHub Releases origin".into());
+        }
+    }
+    if let Some(p_sha_val) = obj.get("portable_sha256")
+        && !p_sha_val.is_null()
+    {
+        let p_sha = p_sha_val
+            .as_str()
+            .ok_or_else(|| "manifest 'portable_sha256' must be a string".to_string())?;
+        normalize_sha256_strict(p_sha, "portable_sha256")?;
+    }
+    if let Some(exe_sha_val) = obj.get("exe_sha256")
+        && !exe_sha_val.is_null()
+    {
+        let exe_sha = exe_sha_val
+            .as_str()
+            .ok_or_else(|| "manifest 'exe_sha256' must be a string".to_string())?;
+        normalize_sha256_strict(exe_sha, "exe_sha256")?;
+    }
+
+    let notes = obj
+        .get("notes")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let min_os_keys: &[&str] = match platform_norm {
+        "macos" => &["min_os", "min_macos", "minMacos"],
+        "windows" => &["min_os", "min_windows", "minWindows"],
+        "android" => &["min_os", "min_sdk", "minSdk"],
+        _ => &["min_os"],
+    };
+    let min_os = min_os_keys
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(value_as_nonempty_string));
+
+    let verified = VerifiedManifest {
+        version: semver.to_string(),
+        build,
+        url: raw_url.to_string(),
+        sha256,
+        notes,
+        min_os,
+    };
+
+    serde_json::to_string(&verified).map_err(|e| format!("failed to serialize manifest: {e}"))
 }
 
 /// Ed25519 keypair for generating detached update manifest signatures (`ring::signature::Ed25519KeyPair`).
@@ -924,5 +1485,340 @@ mod tests {
             .is_err()
         );
         assert!(validate_mirror_request_url(&mirrored_rel, "127.0.0.1", false).is_err());
+    }
+
+    #[test]
+    fn download_speed_watchdog_handles_grace_slow_stall_and_final_candidate_immunity() {
+        // Lazy start via `new`: first step anchors start timestamp regardless of epoch
+        let mut wd = DownloadSpeedWatchdog::new(100 * 1024, 4_000, 6_000);
+        assert_eq!(wd.step(10_000, 0), WatchdogAction::Continue);
+        // Inside grace window (2s elapsed) — slow rate still allowed
+        assert_eq!(wd.step(12_000, 60 * 1024), WatchdogAction::Continue);
+        // Past grace window (4.5s elapsed): 90 KiB / 4.5s = 20 KiB/s < 100 KiB/s -> StallAbort
+        assert_eq!(wd.step(14_500, 90 * 1024), WatchdogAction::StallAbort);
+        assert!(matches!(
+            wd.last_abort_reason(),
+            Some(WatchdogAbortReason::TooSlow { .. })
+        ));
+
+        // Healthy sustained throughput + sliding window catches mid-stream throttling
+        let mut fast = DownloadSpeedWatchdog::new_at(0, 100 * 1024, 4_000, 6_000)
+            .with_window_reset_ms(8_000);
+        assert_eq!(fast.step(4_000, 1_000_000), WatchdogAction::Continue);
+        assert!(fast.current_bytes_per_sec(4_000) >= 240_000);
+        // 8s triggers sliding window reset (retains 2s @ 250 KB/s = 500 KB)
+        assert_eq!(fast.step(8_000, 2_000_000), WatchdogAction::Continue);
+        // Now throttle to tiny trickle (1 KiB/s):
+        // At t=9.5s, window_elapsed=3.5s < grace_ms(4s) -> still Continue
+        assert_eq!(fast.step(9_500, 2_001_500), WatchdogAction::Continue);
+        // At t=11.5s, window_elapsed=5.5s -> rate = 503_500 / 5.5s = 91.5 KB/s < 100 KiB/s -> StallAbort
+        assert_eq!(fast.step(11_500, 2_003_500), WatchdogAction::StallAbort);
+
+        // Final-candidate immunity (`min_bytes_per_sec == 0`): slow trickle continues, full stall aborts
+        let mut final_cand = DownloadSpeedWatchdog::new_at(1_000, 0, 4_000, 6_000);
+        assert_eq!(final_cand.step(6_000, 20 * 1024), WatchdogAction::Continue);
+        assert_eq!(final_cand.step(11_500, 20 * 1024), WatchdogAction::Continue);
+        assert_eq!(
+            final_cand.step(12_100, 20 * 1024),
+            WatchdogAction::StallAbort
+        );
+        assert_eq!(
+            final_cand.last_abort_reason(),
+            Some(&WatchdogAbortReason::Stalled {
+                stall_window_ms: 6_000
+            })
+        );
+
+        // Non-monotonic timestamp never panics
+        assert_eq!(final_cand.step(500, 20 * 1024), WatchdogAction::Continue);
+    }
+
+    #[test]
+    fn plan_feed_urls_orders_pinned_candidates_and_rejects_ssrf_mirrors() {
+        let urls = plan_feed_urls("stable", "macos", None).unwrap();
+        assert_eq!(
+            urls[0],
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/macos-stable.json"
+        );
+        assert_eq!(
+            urls[1],
+            "https://cdn.jsdelivr.net/gh/Surfire/Vela@update-feed/macos-stable.json"
+        );
+        assert_eq!(
+            urls[2],
+            "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-stable.json"
+        );
+        assert!(
+            urls[3].starts_with("https://gh-proxy.org/https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-stable.json")
+        );
+        assert!(!urls.iter().any(|u| u.contains("gcore.jsdelivr.net")));
+
+        // Custom mirror array (normalizes missing trailing slash & deduplicates)
+        let custom = plan_feed_urls(
+            "prerelease",
+            "windows",
+            Some(r#"["https://ghfast.top", "https://ghfast.top/"]"#),
+        )
+        .unwrap();
+        assert_eq!(custom.len(), 4);
+        assert_eq!(
+            custom[3],
+            "https://ghfast.top/https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json"
+        );
+
+        // Empty mirror list yields CDN + raw only
+        let no_mirrors = plan_feed_urls("stable", "android", Some("[]")).unwrap();
+        assert_eq!(no_mirrors.len(), 3);
+
+        // Rejects invalid channel/platform and SSRF / non-HTTPS / unapproved mirror hosts
+        assert!(plan_feed_urls("../evil", "macos", None).is_err());
+        assert!(plan_feed_urls("stable", "linux", None).is_err());
+        for bad_mirrors in [
+            r#"["http://gh-proxy.org/"]"#,
+            r#"["https://127.0.0.1/"]"#,
+            r#"["https://169.254.169.254/"]"#,
+            r#"["https://localhost/"]"#,
+            r#"["https://0x7f.0.0.1/"]"#,
+            r#"["https://[::1]/"]"#,
+            r#"["https://gh-proxy.org:8443/"]"#,
+            r#"["https://gh-proxy.org/", "http://evil.invalid/"]"#,
+            r#"not-json"#,
+        ] {
+            assert!(
+                plan_feed_urls("stable", "macos", Some(bad_mirrors)).is_err(),
+                "plan_feed_urls must reject unsafe mirror config: {bad_mirrors}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_download_url_enforces_pinned_origins_and_explicit_mirror_allowlist() {
+        let official =
+            "https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.dmg";
+        let mirrored = format!("https://ghfast.top/{official}");
+
+        assert!(validate_download_url(official, None).is_ok());
+        assert!(
+            validate_download_url(
+                "https://objects.githubusercontent.com/github-production-release-asset/42?sig=a%2Fb",
+                None
+            )
+            .is_ok()
+        );
+        // Mirrored URL rejected when no mirrors authorized
+        assert!(validate_download_url(&mirrored, None).is_err());
+        // Accepted when explicitly authorized
+        assert!(validate_download_url(&mirrored, Some(r#"["https://ghfast.top/"]"#)).is_ok());
+        // Rejected when mirror embeds unpinned repo or SSRF target
+        assert!(
+            validate_download_url(
+                "https://ghfast.top/https://github.com/EvilOrg/Vela/releases/download/v1/a.dmg",
+                Some(r#"["https://ghfast.top/"]"#)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_download_url(
+                "https://ghfast.top/http://127.0.0.1/secret",
+                Some(r#"["https://ghfast.top/"]"#)
+            )
+            .is_err()
+        );
+        // Rejected when mirror prefix path does not match
+        assert!(
+            validate_download_url(
+                &format!("https://mirror.example.com/other/{official}"),
+                Some(r#"["https://mirror.example.com/gh/"]"#)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_download_url(
+                &format!("https://mirror.example.com/gh/{official}"),
+                Some(r#"["https://mirror.example.com/gh/"]"#)
+            )
+            .is_ok()
+        );
+        // Bare prefix URLs with no filename/endpoint must be rejected fail-closed
+        assert!(validate_download_url("https://github.com/Surfire/Vela/releases/", None).is_err());
+        assert!(validate_release_url("https://api.github.com/repos/Surfire/Vela/", ReleaseUrlKind::Api).is_err());
+        // Rejected when allowed_mirrors_json contains SSRF host
+        assert!(validate_download_url(official, Some(r#"["https://127.0.0.1/"]"#)).is_err());
+    }
+
+    #[test]
+    fn parse_and_verify_manifest_enforces_ed25519_semver_channel_sha_and_url() {
+        let (signer, _) = Ed25519SigningKey::generate().unwrap();
+        let pub_hex = signer.public_key_hex();
+        let valid_sha = "A".repeat(64);
+
+        // macOS manifest with `min_macos` + numeric build -> normalized compact JSON
+        let mac_json = format!(
+            r#"{{"version":"v0.8.2","build":43,"url":"https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.zip","sha256":"{valid_sha}","notes":"Fast release","min_macos":"14.0"}}"#
+        );
+        let mac_sig = signer.sign_base64(mac_json.as_bytes());
+        let normalized = parse_and_verify_manifest_with_key(
+            &mac_json,
+            &mac_sig,
+            "stable",
+            "macos",
+            &pub_hex,
+        )
+        .unwrap();
+        let parsed: VerifiedManifest = serde_json::from_str(&normalized).unwrap();
+        assert_eq!(parsed.version, "0.8.2");
+        assert_eq!(parsed.build, "43");
+        assert_eq!(parsed.sha256, "a".repeat(64));
+        assert_eq!(parsed.notes, "Fast release");
+        assert_eq!(parsed.min_os.as_deref(), Some("14.0"));
+
+        // Android manifest with `version_code` + `min_sdk`
+        let android_json = format!(
+            r#"{{"version":"0.8.3-rc.1","version_code":44,"url":"https://github.com/Surfire/Vela/releases/download/v0.8.3-rc.1/Vela-0.8.3-rc.1.apk","sha256":"{valid_sha}","notes":"RC1","min_sdk":29}}"#
+        );
+        let android_sig = signer.sign_base64(android_json.as_bytes());
+        // Prerelease rejected on stable channel
+        assert!(
+            parse_and_verify_manifest_with_key(
+                &android_json,
+                &android_sig,
+                "stable",
+                "android",
+                &pub_hex
+            )
+            .is_err()
+        );
+        // Allowed on prerelease channel
+        let android_norm = parse_and_verify_manifest_with_key(
+            &android_json,
+            &android_sig,
+            "prerelease",
+            "android",
+            &pub_hex,
+        )
+        .unwrap();
+        let android_parsed: VerifiedManifest = serde_json::from_str(&android_norm).unwrap();
+        assert_eq!(android_parsed.version, "0.8.3-rc.1");
+        assert_eq!(android_parsed.build, "44");
+        assert_eq!(android_parsed.min_os.as_deref(), Some("29"));
+
+        // Production entrypoint fails closed when signature doesn't match embedded Vela pubkey
+        assert!(parse_and_verify_manifest(&mac_json, &mac_sig, "stable", "macos").is_err());
+        assert!(parse_and_verify_manifest(&mac_json, "", "stable", "macos").is_err());
+
+        // Tampered payload fails
+        let tampered = mac_json.replace("Fast release", "Tampered");
+        assert!(
+            parse_and_verify_manifest_with_key(&tampered, &mac_sig, "stable", "macos", &pub_hex)
+                .is_err()
+        );
+
+        // Signed manifest with untrusted URL or invalid SHA-256 still rejected
+        let bad_url_json = format!(
+            r#"{{"version":"0.8.2","build":"43","url":"https://evil.example.com/Vela.zip","sha256":"{valid_sha}"}}"#
+        );
+        let bad_url_sig = signer.sign_base64(bad_url_json.as_bytes());
+        assert!(
+            parse_and_verify_manifest_with_key(
+                &bad_url_json,
+                &bad_url_sig,
+                "stable",
+                "macos",
+                &pub_hex
+            )
+            .is_err()
+        );
+
+        let bad_sha_json = r#"{"version":"0.8.2","build":"43","url":"https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela.zip","sha256":"not-hex"}"#;
+        let bad_sha_sig = signer.sign_base64(bad_sha_json.as_bytes());
+        assert!(
+            parse_and_verify_manifest_with_key(
+                bad_sha_json,
+                &bad_sha_sig,
+                "stable",
+                "macos",
+                &pub_hex
+            )
+            .is_err()
+        );
+
+        // Explicit manifest `"channel"` field compatibility:
+        // - `"channel": "stable"` MUST be accepted under BOTH `stable` and `prerelease` (superset)
+        // - `"channel": "prerelease"` MUST be rejected under `stable`
+        // - Unknown `"channel": "nightly"` MUST be rejected under BOTH `stable` and `prerelease`
+        let explicit_stable = format!(
+            r#"{{"channel":"stable","version":"0.8.2","build":"43","url":"https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.zip","sha256":"{valid_sha}"}}"#
+        );
+        let explicit_stable_sig = signer.sign_base64(explicit_stable.as_bytes());
+        assert!(
+            parse_and_verify_manifest_with_key(
+                &explicit_stable,
+                &explicit_stable_sig,
+                "stable",
+                "macos",
+                &pub_hex
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_and_verify_manifest_with_key(
+                &explicit_stable,
+                &explicit_stable_sig,
+                "prerelease",
+                "macos",
+                &pub_hex
+            )
+            .is_ok()
+        );
+
+        let explicit_pre = format!(
+            r#"{{"channel":"prerelease","version":"0.8.2","build":"43","url":"https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.zip","sha256":"{valid_sha}"}}"#
+        );
+        let explicit_pre_sig = signer.sign_base64(explicit_pre.as_bytes());
+        assert!(
+            parse_and_verify_manifest_with_key(
+                &explicit_pre,
+                &explicit_pre_sig,
+                "stable",
+                "macos",
+                &pub_hex
+            )
+            .is_err()
+        );
+        assert!(
+            parse_and_verify_manifest_with_key(
+                &explicit_pre,
+                &explicit_pre_sig,
+                "prerelease",
+                "macos",
+                &pub_hex
+            )
+            .is_ok()
+        );
+
+        let explicit_nightly = format!(
+            r#"{{"channel":"nightly","version":"0.8.2","build":"43","url":"https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.zip","sha256":"{valid_sha}"}}"#
+        );
+        let explicit_nightly_sig = signer.sign_base64(explicit_nightly.as_bytes());
+        assert!(
+            parse_and_verify_manifest_with_key(
+                &explicit_nightly,
+                &explicit_nightly_sig,
+                "stable",
+                "macos",
+                &pub_hex
+            )
+            .is_err()
+        );
+        assert!(
+            parse_and_verify_manifest_with_key(
+                &explicit_nightly,
+                &explicit_nightly_sig,
+                "prerelease",
+                "macos",
+                &pub_hex
+            )
+            .is_err()
+        );
     }
 }

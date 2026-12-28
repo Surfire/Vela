@@ -9090,4 +9090,43 @@ final class VelaHostCoreTests: XCTestCase {
         )
         XCTAssertEqual(motion.wireMetaFlags() & VelaCursorUpdate.metaFlagSettle, 0)
     }
+
+    func testWave3SharedRustUpdaterFfiPlanValidateVerifyAndWatchdog() {
+        let planned = VelaUpdater.planFeedURLs(channel: .stable)
+        XCTAssertNotNil(planned)
+        XCTAssertEqual(
+            planned?.first,
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/macos-stable.json"
+        )
+        XCTAssertTrue(
+            planned?.contains("https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-stable.json") == true
+        )
+        XCTAssertNil(VelaUpdater.planFeedURLs(channel: .stable, mirrorPrefixesJSON: #"["http://127.0.0.1/"]"#))
+        XCTAssertNil(VelaUpdater.planFeedURLs(channel: .stable, mirrorPrefixesJSON: #"["https://169.254.169.254/"]"#))
+
+        let official = "https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.zip"
+        XCTAssertTrue(VelaUpdater.validateDownloadURLNative(official))
+        XCTAssertFalse(VelaUpdater.validateDownloadURLNative("https://github.com/Surfire/Vela/releases/"))
+        XCTAssertFalse(VelaUpdater.validateDownloadURLNative("https://ghfast.top/\(official)"))
+        XCTAssertTrue(VelaUpdater.validateDownloadURLNative("https://ghfast.top/\(official)", allowedMirrorsJSON: #"["https://ghfast.top/"]"#))
+
+        // Fail-closed production Ed25519 manifest verification via Rust FFI
+        let unsignedJSON = #"{"version":"0.8.2","build":"43","url":"\#(official)","sha256":"\#(String(repeating: "a", count: 64))"}"#
+        XCTAssertNil(VelaUpdater.verifyManifestNative(unsignedJSON, signature: "", expectedChannel: "stable"))
+        XCTAssertNil(VelaUpdater.verifyManifestNative(unsignedJSON, signature: "not-a-valid-sig", expectedChannel: "stable"))
+
+        // Watchdog catches slow chunk arriving right at the windowResetSeconds boundary (8.0s)
+        var boundaryWd = VelaDownloadSpeedWatchdog(
+            startedAt: 0.0,
+            minThroughputBytesPerSec: 100 * 1024,
+            warmupSeconds: 4.0,
+            stallTimeoutSeconds: 10.0,
+            windowResetSeconds: 8.0,
+            enforceMinThroughput: true
+        )
+        XCTAssertNil(boundaryWd.onChunk(now: 3.0, bytesRead: 200 * 1024))
+        let boundaryAbort = boundaryWd.onChunk(now: 8.0, bytesRead: 200 * 1024) // 400 KB / 8s = 50 KB/s < 100 KB/s
+        XCTAssertNotNil(boundaryAbort)
+        XCTAssertTrue(boundaryAbort?.contains("速度过慢") == true)
+    }
 }

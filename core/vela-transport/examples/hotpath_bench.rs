@@ -1,4 +1,4 @@
-//! Zero-extra-dependency hot-path benchmark for `vela-transport` (`vela-rtc`).
+//! Zero-extra-dependency hot-path benchmark for `vela-transport` & `vela-protocol`.
 //!
 //! Run with:
 //! `cargo run --manifest-path core/Cargo.toml --release --example hotpath_bench`
@@ -8,27 +8,35 @@
 //! 2. `shard_frame_with_fec` (us/frame & MB/s)
 //! 3. `RtcSenderEngine::on_feedback_for_epoch` with 4096 sent packets & 48 TWCC samples (us/fb)
 //! 4. `RtcReceiverEngine::on_shard_bytes` / `FrameReassembler::on_shard` (us/frame & MB/s)
+//! 5. `vela-protocol::encode_control` throughput (ns/op & MB/s)
+//! 6. `AudioDatagram` (2x RED) & `InputBundleDatagram` encode/decode (ns/op & MB/s)
+//! 7. `AdaptivePlayoutPacer` (ns/frame) & `BppDrsController` (ns/update)
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use serde::Serialize;
 use vela_protocol::{
-    RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES, RTC_MAX_FEEDBACK_TWCC_SAMPLES,
-    RTC_PROTOCOL_VERSION, TwccArrivalSample, VIDEO_FLAG_KEYFRAME, VideoCodec,
-    VideoFeedbackDatagram, VideoFrameHeader, VideoShardHeader,
+    AudioCodec, AudioDatagram, AudioRedFrame, ControlMessage, InputBundleDatagram,
+    InputBundleEdge, InputBundleGamepadState, InputBundlePointerState, InputEdgePayload,
+    InputEvent, MouseButton, Orientation, PROTOCOL_VERSION, RTC_FEC_RS_GF256, RTC_FEC_XOR,
+    RTC_MAX_DATAGRAM_BYTES, RTC_MAX_FEEDBACK_TWCC_SAMPLES, RTC_PROTOCOL_VERSION,
+    TwccArrivalSample, VIDEO_FLAG_KEYFRAME, VideoCodec, VideoFeedbackDatagram, VideoFrameHeader,
+    VideoShardHeader, encode_control,
 };
 use vela_transport::rtc::{
     RtcReceiverEngine, RtcRoutingPolicy, RtcSenderEngine, VideoTransportMode, decode_block,
     encode_block, shard_frame_with_fec,
 };
+use vela_transport::{AdaptivePlayoutPacer, BppDrsController};
 
 #[derive(Debug, Serialize)]
 struct BenchRow {
     name: &'static str,
     iterations: usize,
     us_per_op: f64,
+    ns_per_op: f64,
     throughput_mb_s: Option<f64>,
     unit: &'static str,
     notes: String,
@@ -96,6 +104,7 @@ fn bench_fec_encode(name: &'static str, k: usize, r: u8, shard_size: usize, iter
         name,
         iterations: iters,
         us_per_op,
+        ns_per_op: us_per_op * 1_000.0,
         throughput_mb_s: Some(mb_s),
         unit: "us/block",
         notes: format!("K={k}, R={r}, shard={shard_size}B (data MB/s)"),
@@ -156,6 +165,7 @@ fn bench_fec_decode(
         name,
         iterations: iters,
         us_per_op,
+        ns_per_op: us_per_op * 1_000.0,
         throughput_mb_s: Some(mb_s),
         unit: "us/block",
         notes: format!(
@@ -200,6 +210,7 @@ fn bench_shard_frame_with_fec(
         name,
         iterations: iters,
         us_per_op,
+        ns_per_op: us_per_op * 1_000.0,
         throughput_mb_s: Some(mb_s),
         unit: "us/frame",
         notes: format!(
@@ -324,6 +335,7 @@ fn bench_twcc_on_feedback_for_epoch(
         name,
         iterations: iters,
         us_per_op,
+        ns_per_op: us_per_op * 1_000.0,
         throughput_mb_s: None,
         unit: "us/fb",
         notes: format!(
@@ -400,6 +412,7 @@ fn bench_reassembler_on_shard_bytes(
         name,
         iterations: iters,
         us_per_op,
+        ns_per_op: us_per_op * 1_000.0,
         throughput_mb_s: Some(mb_s),
         unit: "us/frame",
         notes: format!(
@@ -410,7 +423,322 @@ fn bench_reassembler_on_shard_bytes(
     }
 }
 
+fn bench_encode_control(
+    name: &'static str,
+    msg: &ControlMessage,
+    iters: usize,
+    detail: &str,
+) -> BenchRow {
+    let mut wire_len = 0usize;
+    for _ in 0..1_000 {
+        let b = encode_control(black_box(msg)).expect("encode_control warmup");
+        wire_len = b.len();
+        black_box(b);
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let b = encode_control(black_box(msg)).expect("encode_control");
+        black_box(b);
+    }
+    let elapsed = t0.elapsed();
+    let ns_per_op = elapsed.as_secs_f64() * 1_000_000_000.0 / (iters as f64);
+    let mb_s = (wire_len as f64 * iters as f64) / (1024.0 * 1024.0) / elapsed.as_secs_f64();
+
+    BenchRow {
+        name,
+        iterations: iters,
+        us_per_op: ns_per_op / 1_000.0,
+        ns_per_op,
+        throughput_mb_s: Some(mb_s),
+        unit: "ns/op",
+        notes: format!("{detail}, wire={wire_len}B"),
+    }
+}
+
+fn bench_audio_datagram_2x_red(iters: usize) -> (BenchRow, BenchRow) {
+    let primary = Bytes::from(deterministic_bytes(160, 0xA100));
+    let red1 = Bytes::from(deterministic_bytes(160, 0xA101));
+    let red2 = Bytes::from(deterministic_bytes(160, 0xA102));
+    let dgram = AudioDatagram::host_audio(
+        42_000,
+        700_000_000,
+        48_000,
+        2,
+        AudioCodec::Opus,
+        primary,
+        vec![
+            AudioRedFrame {
+                seq_offset: 1,
+                pts_delta_us: 20_000,
+                payload: red1,
+            },
+            AudioRedFrame {
+                seq_offset: 2,
+                pts_delta_us: 40_000,
+                payload: red2,
+            },
+        ],
+    );
+
+    let mut dst = BytesMut::with_capacity(RTC_MAX_DATAGRAM_BYTES);
+    for _ in 0..1_000 {
+        dst.clear();
+        dgram.encode(&mut dst).expect("audio encode warmup");
+        black_box(&dst);
+    }
+    let wire_bytes = dst.clone().freeze();
+    let wire_len = wire_bytes.len();
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        dst.clear();
+        black_box(&dgram).encode(&mut dst).expect("audio encode");
+        black_box(dst.len());
+    }
+    let enc_elapsed = t0.elapsed();
+    let enc_ns = enc_elapsed.as_secs_f64() * 1_000_000_000.0 / (iters as f64);
+    let enc_mb_s = (wire_len as f64 * iters as f64) / (1024.0 * 1024.0) / enc_elapsed.as_secs_f64();
+
+    for _ in 0..1_000 {
+        let dec = AudioDatagram::decode_bytes(black_box(&wire_bytes)).expect("audio decode warmup");
+        black_box(dec);
+    }
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let dec = AudioDatagram::decode_bytes(black_box(&wire_bytes)).expect("audio decode");
+        black_box(dec);
+    }
+    let dec_elapsed = t1.elapsed();
+    let dec_ns = dec_elapsed.as_secs_f64() * 1_000_000_000.0 / (iters as f64);
+    let dec_mb_s = (wire_len as f64 * iters as f64) / (1024.0 * 1024.0) / dec_elapsed.as_secs_f64();
+
+    (
+        BenchRow {
+            name: "AudioDatagram::encode (2x RED)",
+            iterations: iters,
+            us_per_op: enc_ns / 1_000.0,
+            ns_per_op: enc_ns,
+            throughput_mb_s: Some(enc_mb_s),
+            unit: "ns/op",
+            notes: format!("Opus 48kHz stereo 3x160B, wire={wire_len}B"),
+        },
+        BenchRow {
+            name: "AudioDatagram::decode_bytes (2x RED)",
+            iterations: iters,
+            us_per_op: dec_ns / 1_000.0,
+            ns_per_op: dec_ns,
+            throughput_mb_s: Some(dec_mb_s),
+            unit: "ns/op",
+            notes: format!("zero-copy Bytes slice decode, wire={wire_len}B"),
+        },
+    )
+}
+
+fn bench_input_bundle_datagram(iters: usize) -> (BenchRow, BenchRow) {
+    let bundle = InputBundleDatagram {
+        bundle_seq: 9001,
+        ack_feedback_seq: 412,
+        button_mask: 0x01,
+        pointer_raw_relative: false,
+        pointer_state: Some(InputBundlePointerState {
+            x_norm: 0.4821,
+            y_norm: 0.6134,
+            cum_dx: 12.5,
+            cum_dy: -4.25,
+            input_seq: 777,
+        }),
+        gamepad_state: Some(InputBundleGamepadState {
+            slot: 0,
+            buttons: 0x1004,
+            lx: 12_345,
+            ly: -8_900,
+            rx: 4_000,
+            ry: -2_000,
+            lt: 128,
+            rt: 255,
+        }),
+        edges: vec![
+            InputBundleEdge {
+                edge_seq: 101,
+                payload: InputEdgePayload::PointerButton {
+                    button: MouseButton::Left,
+                    down: true,
+                    use_current_pos: false,
+                    x_norm: 0.4821,
+                    y_norm: 0.6134,
+                },
+            },
+            InputBundleEdge {
+                edge_seq: 102,
+                payload: InputEdgePayload::Key {
+                    mac_keycode: 0x0D,
+                    modifiers: 0x0010_0000,
+                    down: true,
+                },
+            },
+            InputBundleEdge {
+                edge_seq: 103,
+                payload: InputEdgePayload::Key {
+                    mac_keycode: 0x0D,
+                    modifiers: 0x0010_0000,
+                    down: false,
+                },
+            },
+        ],
+    };
+
+    let mut dst = BytesMut::with_capacity(256);
+    for _ in 0..1_000 {
+        dst.clear();
+        bundle.encode(&mut dst).expect("input bundle encode warmup");
+        black_box(&dst);
+    }
+    let wire = dst.to_vec();
+    let wire_len = wire.len();
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        dst.clear();
+        black_box(&bundle)
+            .encode(&mut dst)
+            .expect("input bundle encode");
+        black_box(dst.len());
+    }
+    let enc_elapsed = t0.elapsed();
+    let enc_ns = enc_elapsed.as_secs_f64() * 1_000_000_000.0 / (iters as f64);
+    let enc_mb_s = (wire_len as f64 * iters as f64) / (1024.0 * 1024.0) / enc_elapsed.as_secs_f64();
+
+    for _ in 0..1_000 {
+        let dec = InputBundleDatagram::decode(black_box(&wire)).expect("input bundle decode warmup");
+        black_box(dec);
+    }
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let dec = InputBundleDatagram::decode(black_box(&wire)).expect("input bundle decode");
+        black_box(dec);
+    }
+    let dec_elapsed = t1.elapsed();
+    let dec_ns = dec_elapsed.as_secs_f64() * 1_000_000_000.0 / (iters as f64);
+    let dec_mb_s = (wire_len as f64 * iters as f64) / (1024.0 * 1024.0) / dec_elapsed.as_secs_f64();
+
+    (
+        BenchRow {
+            name: "InputBundleDatagram::encode (ptr+gp+3e)",
+            iterations: iters,
+            us_per_op: enc_ns / 1_000.0,
+            ns_per_op: enc_ns,
+            throughput_mb_s: Some(enc_mb_s),
+            unit: "ns/op",
+            notes: format!("pointer + gamepad + 3 edges, wire={wire_len}B"),
+        },
+        BenchRow {
+            name: "InputBundleDatagram::decode (ptr+gp+3e)",
+            iterations: iters,
+            us_per_op: dec_ns / 1_000.0,
+            ns_per_op: dec_ns,
+            throughput_mb_s: Some(dec_mb_s),
+            unit: "ns/op",
+            notes: format!("pointer + gamepad + 3 edges, wire={wire_len}B"),
+        },
+    )
+}
+
+fn bench_playout_pacer(name: &'static str, jitter_ns: i64, iters: usize) -> BenchRow {
+    let mut pacer = AdaptivePlayoutPacer::new(120);
+    let step_us = 8_333u64;
+    let step_ns = 8_333_000i64;
+    let mut now_ns = 10_000_000_000i64;
+    let mut pts_us = 0u64;
+
+    for i in 0..1_000 {
+        let j = if i % 2 == 0 { jitter_ns } else { -jitter_ns / 2 };
+        black_box(pacer.compute_render_timestamp_ns(now_ns + j, pts_us, 120));
+        now_ns += step_ns;
+        pts_us += step_us;
+    }
+
+    let t0 = Instant::now();
+    for i in 0..iters {
+        let j = if (i & 1) == 0 { jitter_ns } else { -jitter_ns / 2 };
+        let ts = pacer.compute_render_timestamp_ns(black_box(now_ns + j), black_box(pts_us), 120);
+        black_box(ts);
+        now_ns += step_ns;
+        pts_us += step_us;
+    }
+    let elapsed = t0.elapsed();
+    let ns_per_op = elapsed.as_secs_f64() * 1_000_000_000.0 / (iters as f64);
+
+    BenchRow {
+        name,
+        iterations: iters,
+        us_per_op: ns_per_op / 1_000.0,
+        ns_per_op,
+        throughput_mb_s: None,
+        unit: "ns/frame",
+        notes: format!(
+            "120fps, jitter_amp={}ms, cadence={}fps",
+            jitter_ns / 1_000_000,
+            pacer.estimated_cadence_fps()
+        ),
+    }
+}
+
+fn bench_bpp_drs_controller(iters: usize) -> BenchRow {
+    let mut drs = BppDrsController::new(2560, 1440, 120);
+    let mut now = Instant::now();
+    let step = Duration::from_millis(250);
+
+    for i in 0..1_000usize {
+        let kbps = if (i % 64) < 32 { 3_500 } else { 18_000 };
+        black_box(drs.update(kbps, (i & 7) == 0, now));
+        now += step;
+    }
+
+    let t0 = Instant::now();
+    for i in 0..iters {
+        let kbps = if (i & 63) < 32 { 3_500 } else { 18_000 };
+        let static_text = (i & 7) == 0;
+        let advice = drs.update(black_box(kbps), black_box(static_text), now);
+        black_box(advice);
+        now += step;
+    }
+    let elapsed = t0.elapsed();
+    let ns_per_op = elapsed.as_secs_f64() * 1_000_000_000.0 / (iters as f64);
+
+    BenchRow {
+        name: "BppDrsController::update (1440p120)",
+        iterations: iters,
+        us_per_op: ns_per_op / 1_000.0,
+        ns_per_op,
+        throughput_mb_s: None,
+        unit: "ns/update",
+        notes: "2560x1440@120 ladder, alternating motion/static_text".to_string(),
+    }
+}
+
 fn main() {
+    let ctrl_ping = ControlMessage::Ping {
+        ts_us: 1_700_000_123_456,
+    };
+    let ctrl_move = ControlMessage::Input(InputEvent::PointerMove {
+        x_norm: 0.5123,
+        y_norm: 0.3456,
+    });
+    let ctrl_hello = ControlMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_name: "Vela-Bench-Client".to_string(),
+        width: 2560,
+        height: 1440,
+        scale: 2,
+        orientation: Orientation::Landscape,
+        prefer_codec: VideoCodec::Hevc,
+        pairing_token: None,
+        client_id: Some("bench-client-01".to_string()),
+    };
+    let (audio_enc, audio_dec) = bench_audio_datagram_2x_red(200_000);
+    let (input_enc, input_dec) = bench_input_bundle_datagram(200_000);
+
     let results = vec![
         // 1. FEC encode / decode (MB/s)
         bench_fec_encode("fec::encode_block (K=16,R=4)", 16, 4, 1050, 4_000),
@@ -451,21 +779,38 @@ fn main() {
         bench_reassembler_on_shard_bytes("on_shard_bytes 16KB P (clean)", 16 * 1024, false, 0.0, 0, 2_000),
         bench_reassembler_on_shard_bytes("on_shard_bytes 16KB P (RS-2 rec)", 16 * 1024, false, 0.03, 2, 1_000),
         bench_reassembler_on_shard_bytes("on_shard_bytes 120KB IDR (RS-2/blk)", 120 * 1024, true, 0.03, 2, 300),
+        // 5. vela-protocol encode_control throughput (ns/op & MB/s)
+        bench_encode_control("encode_control (Ping)", &ctrl_ping, 300_000, "Ping"),
+        bench_encode_control("encode_control (PointerMove)", &ctrl_move, 300_000, "PointerMove"),
+        bench_encode_control("encode_control (Hello)", &ctrl_hello, 200_000, "Hello"),
+        // 6. AudioDatagram (2x RED) & InputBundleDatagram encode/decode (ns/op & MB/s)
+        audio_enc,
+        audio_dec,
+        input_enc,
+        input_dec,
+        // 7. AdaptivePlayoutPacer (ns/frame) & BppDrsController (ns/update)
+        bench_playout_pacer("AdaptivePlayoutPacer (clean LAN)", 1_000_000, 500_000),
+        bench_playout_pacer("AdaptivePlayoutPacer (jittered WAN)", 15_000_000, 500_000),
+        bench_bpp_drs_controller(500_000),
     ];
 
-    println!("=== Vela-RTC Hot-Path Benchmark (Wave 1A) ===");
+    println!("=== Vela-Transport Hot-Path Benchmark (Wave 3) ===");
     println!(
-        "{:<42} {:>10} {:>12} {:>12}  Details",
+        "{:<42} {:>10} {:>14} {:>12}  Details",
         "Benchmark", "Iters", "Latency", "Throughput"
     );
-    println!("{}", "-".repeat(108));
+    println!("{}", "-".repeat(110));
     for row in &results {
-        let lat = format!("{:.2} {}", row.us_per_op, row.unit);
+        let lat = if row.unit.starts_with("ns/") {
+            format!("{:.1} {}", row.ns_per_op, row.unit)
+        } else {
+            format!("{:.2} {}", row.us_per_op, row.unit)
+        };
         let tp = row
             .throughput_mb_s
             .map_or_else(|| "-".to_string(), |v| format!("{v:.1} MB/s"));
         println!(
-            "{:<42} {:>10} {:>12} {:>12}  {}",
+            "{:<42} {:>10} {:>14} {:>12}  {}",
             row.name, row.iterations, lat, tp, row.notes
         );
     }

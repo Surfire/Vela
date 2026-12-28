@@ -3318,6 +3318,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "vela-client-core"
+version = "0.8.2"
+dependencies = [
+ "serde",
+ "vela-protocol",
+]
+
+[[package]]
 name = "vela-domain"
 version = "0.8.2"
 dependencies = [
@@ -3378,6 +3386,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "vela-client-core",
  "vela-domain",
  "vela-protocol",
  "vela-transport",

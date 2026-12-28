@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct VelaServerHandle VelaServerHandle;
 typedef struct VelaClientHandle VelaClientHandle;
+typedef struct VelaUpdaterWatchdogHandle VelaUpdaterWatchdogHandle;
 
 /// Event kinds pushed from Rust QUIC server into Swift/Windows Host.
 #define VELA_EVENT_CLIENT_CONNECTED    1
@@ -48,6 +49,10 @@ typedef struct VelaClientHandle VelaClientHandle;
 #define VELA_SEND_QUEUE_FULL    1
 #define VELA_SEND_DISCONNECTED  2
 #define VELA_SEND_INVALID_ARG   3
+
+/// Watchdog actions returned by `vela_updater_watchdog_step`.
+#define VELA_WATCHDOG_CONTINUE    0
+#define VELA_WATCHDOG_STALL_ABORT 1
 
 typedef void (*VelaHostEventCallback)(
     void *userdata,
@@ -343,6 +348,58 @@ size_t vela_domain_sanitize_filename(
     char *out_buf,
     size_t out_len
 );
+
+// --- Shared `vela-domain::updater` C-ABI helpers ---
+
+/// Plans ordered, origin-pinned HTTPS update feed URLs for `channel` ("stable"/"prerelease") and
+/// `platform` ("macos"/"windows"/"android") with optional JSON `mirror_prefixes_json` (may be NULL
+/// or empty). Writes a NUL-terminated JSON string array into `out_buf`.
+/// Returns bytes written (excluding NUL), or 0 on error / invalid input / buffer too small.
+size_t vela_updater_plan_urls(
+    const char *channel,
+    const char *platform,
+    const char *mirror_prefixes_json,
+    char *out_buf,
+    size_t out_len
+);
+
+/// Validates an update download URL against pinned GitHub release origins and optional JSON
+/// `allowed_mirrors_json` (may be NULL or empty). Returns true iff allowed.
+bool vela_updater_validate_url(
+    const char *url,
+    const char *allowed_mirrors_json
+);
+
+/// Verifies detached Ed25519 signature (`signature_b64`, hex or base64) over `manifest_json`,
+/// validates channel/platform/SemVer/SHA-256/URL allowlist, and writes normalized compact JSON
+/// (`{"version","build","url","sha256","notes","min_os"}`) into `out_buf` (NUL-terminated).
+/// Returns bytes written (excluding NUL), or 0 on verification/validation failure or buffer too small.
+size_t vela_updater_verify_manifest(
+    const char *manifest_json,
+    const char *signature_b64,
+    const char *expected_channel,
+    const char *expected_platform,
+    char *out_buf,
+    size_t out_len
+);
+
+/// Creates a streaming download speed/stall watchdog handle backed by a thread-safe HandleTable.
+VelaUpdaterWatchdogHandle *vela_updater_watchdog_new(
+    uint64_t min_bytes_per_sec,
+    uint64_t grace_ms,
+    uint64_t stall_window_ms
+);
+
+/// Advances the download speed watchdog with monotonic `now_ms` and cumulative `total_bytes`.
+/// Returns `VELA_WATCHDOG_CONTINUE` (0) or `VELA_WATCHDOG_STALL_ABORT` (1); returns 0 on invalid handle.
+int32_t vela_updater_watchdog_step(
+    const VelaUpdaterWatchdogHandle *handle,
+    uint64_t now_ms,
+    uint64_t total_bytes
+);
+
+/// Destroys a watchdog handle. NULL or double-free is a safe no-op.
+void vela_updater_watchdog_free(VelaUpdaterWatchdogHandle *handle);
 
 // --- Desktop/Cross-Platform Client Mode C-ABI ---
 

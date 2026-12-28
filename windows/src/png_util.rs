@@ -651,7 +651,7 @@ mod tests {
             let row = &raw[y * row_len..(y + 1) * row_len];
             assert_eq!(row[0], 1, "Sub filter expected");
             let mut prev = [0u8; 3];
-            for px in row[1..].chunks_exact(3) {
+            for px in row[1..].as_chunks::<3>().0 {
                 let r = px[0].wrapping_add(prev[0]);
                 let g = px[1].wrapping_add(prev[1]);
                 let b = px[2].wrapping_add(prev[2]);

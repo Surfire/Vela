@@ -3326,6 +3326,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vela-client-core"
+version = "0.8.2"
+dependencies = [
+ "serde",
+ "vela-protocol",
+]
+
+[[package]]
 name = "vela-domain"
 version = "0.8.2"
 dependencies = [
