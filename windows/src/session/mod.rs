@@ -3513,6 +3513,7 @@ async fn handle_session_with_options(
                             .send_control(&ControlMessage::MediaCapabilitiesV2 {
                                 supports_unlocked_still_overlay: None,
                                 color_range: Some("limited".to_string()),
+                                media_flags: 0,
                             })
                             .await?;
                         sent_media_caps_v2 = true;
@@ -3534,6 +3535,7 @@ async fn handle_session_with_options(
                 ControlMessage::MediaCapabilitiesV2 {
                     supports_unlocked_still_overlay,
                     color_range,
+                    ..
                 } => {
                     if let Some(allow_still) = supports_unlocked_still_overlay {
                         video_handles.set_unlocked_still_overlay_enabled(allow_still);
@@ -12698,6 +12700,7 @@ mod tests {
             .send_control(&ControlMessage::MediaCapabilitiesV2 {
                 supports_unlocked_still_overlay: Some(false),
                 color_range: None,
+                media_flags: 0,
             })
             .await
             .unwrap();

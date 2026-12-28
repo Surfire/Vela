@@ -1,10 +1,16 @@
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use vela_protocol::{
-    ControlMessage, DatagramKind, ProtocolError, RTC_FEC_RS_GF256, RTC_FEC_XOR,
-    RTC_FEEDBACK_FLAG_PLI, RTC_MAX_BLOCK_DATA_SHARDS, RTC_MAX_BLOCK_TOTAL_SHARDS,
-    RTC_MAX_DATAGRAM_BYTES, RTC_MAX_FEEDBACK_NACK_ENTRIES, RTC_MAX_FEEDBACK_TWCC_SAMPLES,
-    RTC_MAX_FRAME_BYTES, RTC_MAX_SHARD_PAYLOAD_BYTES, RTC_PROTOCOL_VERSION,
-    RTC_SHARD_FLAG_DISPOSABLE, RTC_SHARD_FLAG_KEYFRAME, RTC_SHARD_FLAG_RETRANSMIT, ShardNackEntry,
+    AUDIO_DATAGRAM_MAX_RED_FRAMES, AudioCodec, AudioDatagram, AudioFrameHeader, AudioRedFrame,
+    ControlMessage, DatagramKind, GamepadState, INPUT_ACK_FLAG_HAS_ECHO_SEQ,
+    INPUT_ACK_FLAG_HAS_RUMBLE, INPUT_BUNDLE_FLAG_GAMEPAD_STATE,
+    INPUT_BUNDLE_FLAG_POINTER_RAW_RELATIVE, INPUT_BUNDLE_FLAG_POINTER_STATE,
+    INPUT_BUNDLE_MAX_EDGES, InputAckDatagram, InputAckRumble, InputBundleDatagram,
+    InputBundleEdge, InputBundleGamepadState, InputBundlePointerState, InputEdgePayload,
+    MouseButton, ProtocolError, RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_FEEDBACK_FLAG_PLI,
+    RTC_MAX_BLOCK_DATA_SHARDS, RTC_MAX_BLOCK_TOTAL_SHARDS, RTC_MAX_DATAGRAM_BYTES,
+    RTC_MAX_FEEDBACK_NACK_ENTRIES, RTC_MAX_FEEDBACK_TWCC_SAMPLES, RTC_MAX_FRAME_BYTES,
+    RTC_MAX_SHARD_PAYLOAD_BYTES, RTC_PROTOCOL_VERSION, RTC_SHARD_FLAG_DISPOSABLE,
+    RTC_SHARD_FLAG_KEYFRAME, RTC_SHARD_FLAG_RETRANSMIT, ScrollPhase, ShardNackEntry,
     TwccArrivalSample, VideoFeedbackDatagram, VideoFrameHeader, VideoShardHeader, decode_control,
     encode_control,
 };
@@ -44,8 +50,24 @@ fn datagram_kind_discriminants_exact_and_fail_closed() {
         DatagramKind::try_from(0x18).unwrap(),
         DatagramKind::VideoFeedback
     );
+    assert_eq!(
+        DatagramKind::try_from(0x19).unwrap(),
+        DatagramKind::AudioFrame
+    );
+    assert_eq!(
+        DatagramKind::try_from(0x1A).unwrap(),
+        DatagramKind::ClientAudioFrame
+    );
+    assert_eq!(
+        DatagramKind::try_from(0x1B).unwrap(),
+        DatagramKind::InputBundle
+    );
+    assert_eq!(
+        DatagramKind::try_from(0x1C).unwrap(),
+        DatagramKind::InputAck
+    );
     for b in 0u8..=255 {
-        if !matches!(b, 0x15..=0x18) {
+        if !matches!(b, 0x15..=0x1C) {
             assert!(matches!(
                 DatagramKind::try_from(b),
                 Err(ProtocolError::UnknownDatagramKind(v)) if v == b
@@ -535,13 +557,18 @@ fn fuzz_2500_random_malformed_inputs_zero_panics() {
         for byte in &mut buf {
             *byte = (next_u64() >> 24) as u8;
         }
-        // Bias a subset of inputs toward 0x17 and 0x18 kind bytes so deep parser paths are hammered.
+        // Bias inputs across all datagram kinds (0x17..=0x1C) and control discriminants (59, 64)
+        // so deep parser paths are hammered.
         if !buf.is_empty() {
-            match iter % 4 {
+            match iter % 8 {
                 0 => buf[0] = DatagramKind::VideoShard as u8,
                 1 => buf[0] = DatagramKind::VideoFeedback as u8,
-                2 => buf[0] = 59, // RtcMediaCapabilities postcard discriminant
-                _ => {}
+                2 => buf[0] = DatagramKind::AudioFrame as u8,
+                3 => buf[0] = DatagramKind::ClientAudioFrame as u8,
+                4 => buf[0] = DatagramKind::InputBundle as u8,
+                5 => buf[0] = DatagramKind::InputAck as u8,
+                6 => buf[0] = 59, // RtcMediaCapabilities postcard discriminant
+                _ => buf[0] = 64, // MediaCapabilitiesV2 postcard discriminant
             }
         }
 
@@ -562,6 +589,487 @@ fn fuzz_2500_random_malformed_inputs_zero_panics() {
             assert_eq!(reencoded.as_ref(), buf.as_slice());
         }
 
+        if let Ok(audio) = AudioDatagram::decode(&buf) {
+            let mut reencoded = BytesMut::new();
+            audio
+                .encode(&mut reencoded)
+                .expect("any decoded AudioDatagram must re-encode cleanly");
+            assert_eq!(reencoded.as_ref(), buf.as_slice());
+        }
+
+        if let Ok(bundle) = InputBundleDatagram::decode(&buf) {
+            let mut reencoded = BytesMut::new();
+            bundle
+                .encode(&mut reencoded)
+                .expect("any decoded InputBundleDatagram must re-encode cleanly");
+            assert_eq!(reencoded.as_ref(), buf.as_slice());
+        }
+
+        if let Ok(ack) = InputAckDatagram::decode(&buf) {
+            let mut reencoded = [0u8; InputAckDatagram::WIRE_LEN];
+            ack.encode(&mut reencoded)
+                .expect("any decoded InputAckDatagram must re-encode cleanly");
+            assert_eq!(reencoded.as_slice(), buf.as_slice());
+        }
+
         let _ = decode_control(&buf);
     }
+}
+
+#[test]
+fn audio_datagram_0x19_and_0x1a_roundtrip_golden_vectors_and_1080b_boundary() {
+    assert_eq!(AudioDatagram::FIXED_HEADER_LEN, 22);
+    assert_eq!(AudioRedFrame::HEADER_WIRE_LEN, 7);
+    assert_eq!(AUDIO_DATAGRAM_MAX_RED_FRAMES, 2);
+
+    // 1. Golden vector for 0x19 AudioFrame with 2 RED frames.
+    let dg = AudioDatagram::host_audio(
+        0x0000_0102,
+        0x0000_0000_0010_0000,
+        48_000,
+        2,
+        AudioCodec::Opus,
+        Bytes::from_static(&[0xAA, 0xBB, 0xCC]),
+        vec![
+            AudioRedFrame {
+                seq_offset: 1,
+                pts_delta_us: 10_000,
+                payload: Bytes::from_static(&[0x11, 0x22]),
+            },
+            AudioRedFrame {
+                seq_offset: 2,
+                pts_delta_us: 20_000,
+                payload: Bytes::from_static(&[0x33]),
+            },
+        ],
+    );
+    assert_eq!(dg.wire_len(), 22 + 3 + (7 + 2) + (7 + 1));
+    assert_eq!(dg.wire_len(), 42);
+
+    let mut wire = BytesMut::new();
+    dg.encode(&mut wire).unwrap();
+    let expected_golden: &[u8] = &[
+        0x19, // kind = AudioFrame
+        0x00, 0x00, 0x01, 0x02, // primary_seq = 258
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, // pts_us = 0x100000
+        0x00, 0x00, 0xBB, 0x80, // sample_rate = 48000
+        2,    // channels = 2
+        1,    // codec = Opus
+        2,    // red_count = 2
+        0x00, 0x03, // primary_len = 3
+        0xAA, 0xBB, 0xCC, // primary payload
+        1, 0x00, 0x00, 0x27, 0x10, 0x00, 0x02, 0x11, 0x22, // red 0 (offset=1, delta=10000, len=2)
+        2, 0x00, 0x00, 0x4E, 0x20, 0x00, 0x01, 0x33, // red 1 (offset=2, delta=20000, len=1)
+    ];
+    assert_eq!(wire.as_ref(), expected_golden);
+
+    let frozen = wire.freeze();
+    assert_eq!(AudioDatagram::decode(&frozen).unwrap(), dg);
+    let dec_zero_copy = AudioDatagram::decode_bytes(&frozen).unwrap();
+    assert_eq!(dec_zero_copy, dg);
+    assert_eq!(
+        dec_zero_copy.primary_header(),
+        AudioFrameHeader {
+            seq: 258,
+            pts_us: 0x10_0000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+        }
+    );
+    assert_eq!(
+        dec_zero_copy.red_header(&dec_zero_copy.red_frames[0]).seq,
+        257
+    );
+    assert_eq!(
+        dec_zero_copy.red_header(&dec_zero_copy.red_frames[1]).pts_us,
+        0x10_0000 - 20_000
+    );
+
+    // 2. ClientAudioFrame (0x1A) mic uplink with 0 RED frames at exact 1080B boundary.
+    let max_payload = Bytes::from(vec![0x5Au8; AudioDatagram::MAX_PRIMARY_ONLY_PAYLOAD]);
+    assert_eq!(max_payload.len(), 1058);
+    let mic = AudioDatagram::client_audio(
+        u32::MAX,
+        999_999,
+        48_000,
+        1,
+        AudioCodec::Opus,
+        max_payload.clone(),
+        Vec::new(),
+    );
+    let mut mic_wire = BytesMut::new();
+    mic.encode(&mut mic_wire).unwrap();
+    assert_eq!(mic_wire.len(), RTC_MAX_DATAGRAM_BYTES);
+    assert_eq!(mic_wire[0], DatagramKind::ClientAudioFrame as u8);
+    assert_eq!(AudioDatagram::decode(&mic_wire).unwrap(), mic);
+
+    // 3. Exact 1080B boundary WITH 2 RED frames (22 + 14 + 1044 = 1080B).
+    let exact_red = AudioDatagram::host_audio(
+        10,
+        50_000,
+        48_000,
+        2,
+        AudioCodec::Opus,
+        Bytes::from(vec![0x11; 348]),
+        vec![
+            AudioRedFrame {
+                seq_offset: 1,
+                pts_delta_us: 10_000,
+                payload: Bytes::from(vec![0x22; 348]),
+            },
+            AudioRedFrame {
+                seq_offset: 2,
+                pts_delta_us: 20_000,
+                payload: Bytes::from(vec![0x33; 348]),
+            },
+        ],
+    );
+    assert_eq!(exact_red.wire_len(), RTC_MAX_DATAGRAM_BYTES);
+    let mut exact_red_wire = BytesMut::new();
+    exact_red.encode(&mut exact_red_wire).unwrap();
+    assert_eq!(exact_red_wire.len(), RTC_MAX_DATAGRAM_BYTES);
+    assert_eq!(AudioDatagram::decode(&exact_red_wire).unwrap(), exact_red);
+
+    // 4. Fail-closed checks: 1081B oversize (encode & decode), >2 RED, 0 offset, dup offset,
+    //    empty payload, bad codec/channels/sample_rate, truncation, trailing bytes, wrong kind.
+    let mut over = exact_red.clone();
+    over.primary_payload = Bytes::from(vec![0x11; 349]);
+    let mut scratch = BytesMut::new();
+    assert!(over.encode(&mut scratch).is_err());
+
+    let mut over_wire = exact_red_wire.to_vec();
+    over_wire.push(0x00);
+    assert_eq!(over_wire.len(), 1081);
+    assert!(AudioDatagram::decode(&over_wire).is_err());
+
+    let mut too_many_red = dg.clone();
+    too_many_red.red_frames.push(AudioRedFrame {
+        seq_offset: 3,
+        pts_delta_us: 30_000,
+        payload: Bytes::from_static(&[0x44]),
+    });
+    assert!(too_many_red.encode(&mut scratch).is_err());
+
+    let mut zero_off = dg.clone();
+    zero_off.red_frames[0].seq_offset = 0;
+    assert!(zero_off.encode(&mut scratch).is_err());
+
+    let mut dup_off = dg.clone();
+    dup_off.red_frames[1].seq_offset = 1;
+    assert!(dup_off.encode(&mut scratch).is_err());
+
+    let mut empty_primary = dg.clone();
+    empty_primary.primary_payload = Bytes::new();
+    assert!(empty_primary.encode(&mut scratch).is_err());
+
+    let mut bad_kind = dg.clone();
+    bad_kind.kind = DatagramKind::FastInput;
+    assert!(bad_kind.encode(&mut scratch).is_err());
+
+    // Truncations 0..22 -> TruncatedHeader; 22..len -> InvalidDatagram; len+1 -> InvalidDatagram.
+    for len in 0..AudioDatagram::FIXED_HEADER_LEN {
+        assert!(matches!(
+            AudioDatagram::decode(&frozen[..len]),
+            Err(ProtocolError::TruncatedHeader { expected: 22, actual }) if actual == len
+        ));
+    }
+    for len in AudioDatagram::FIXED_HEADER_LEN..frozen.len() {
+        assert!(AudioDatagram::decode(&frozen[..len]).is_err());
+    }
+    let mut trailing = frozen.to_vec();
+    trailing.push(0xFF);
+    assert!(AudioDatagram::decode(&trailing).is_err());
+
+    let mut wrong_kind = frozen.to_vec();
+    wrong_kind[0] = DatagramKind::VideoShard as u8;
+    assert!(matches!(
+        AudioDatagram::decode(&wrong_kind),
+        Err(ProtocolError::UnknownDatagramKind(0x17))
+    ));
+}
+
+#[test]
+fn input_bundle_0x1b_roundtrip_size_targets_and_fail_closed() {
+    assert_eq!(InputBundleDatagram::FIXED_HEADER_LEN, 10);
+    assert_eq!(INPUT_BUNDLE_MAX_EDGES, 6);
+
+    // 1. Typical pointer + 1 Key edge = 40 B (right inside 36-64 B target!).
+    let ptr_key = InputBundleDatagram {
+        bundle_seq: 100,
+        ack_feedback_seq: 42,
+        button_mask: 0x01,
+        pointer_raw_relative: false,
+        pointer_state: Some(InputBundlePointerState {
+            x_norm: 0.5,
+            y_norm: 0.25,
+            cum_dx: 120.5,
+            cum_dy: -45.25,
+            input_seq: 777,
+        }),
+        gamepad_state: None,
+        edges: vec![InputBundleEdge {
+            edge_seq: 55,
+            payload: InputEdgePayload::Key {
+                mac_keycode: 0x24,
+                modifiers: 0x0010_0000,
+                down: true,
+            },
+        }],
+    };
+    let mut wire = BytesMut::new();
+    ptr_key.encode(&mut wire).unwrap();
+    assert_eq!(wire.len(), 40);
+    assert_eq!(wire[0], DatagramKind::InputBundle as u8);
+    assert_eq!(wire[1], INPUT_BUNDLE_FLAG_POINTER_STATE);
+    assert_eq!(InputBundleDatagram::decode(&wire).unwrap(), ptr_key);
+
+    // 2. Full bundle exercising pointer (raw_relative) + gamepad + all 4 edge kinds (K = 6).
+    let gp = GamepadState {
+        slot: 1,
+        buttons: 0x3005,
+        lx: -0.5,
+        ly: 1.0,
+        rx: 0.25,
+        ry: -1.0,
+        lt: 64,
+        rt: 255,
+    };
+    let compact_gp = InputBundleGamepadState::from_gamepad_state(&gp);
+    let round_gp = compact_gp.to_gamepad_state();
+    assert_eq!(round_gp.slot, gp.slot);
+    assert_eq!(round_gp.buttons, gp.buttons);
+    assert_eq!((round_gp.lt, round_gp.rt), (gp.lt, gp.rt));
+    assert!((round_gp.lx - gp.lx).abs() < 1e-4);
+    assert!((round_gp.ly - gp.ly).abs() < 1e-4);
+
+    let full = InputBundleDatagram {
+        bundle_seq: 0x0102_0304,
+        ack_feedback_seq: 0xABCD,
+        button_mask: 0x07,
+        pointer_raw_relative: true,
+        pointer_state: Some(InputBundlePointerState {
+            x_norm: 3.5,
+            y_norm: -1.25,
+            cum_dx: 1000.0,
+            cum_dy: -500.0,
+            input_seq: 9001,
+        }),
+        gamepad_state: Some(compact_gp),
+        edges: vec![
+            InputBundleEdge {
+                edge_seq: 1,
+                payload: InputEdgePayload::PointerButton {
+                    button: MouseButton::Left,
+                    down: true,
+                    use_current_pos: false,
+                    x_norm: 0.4,
+                    y_norm: 0.6,
+                },
+            },
+            InputBundleEdge {
+                edge_seq: 2,
+                payload: InputEdgePayload::PointerButton {
+                    button: MouseButton::Right,
+                    down: false,
+                    use_current_pos: true,
+                    x_norm: 0.4,
+                    y_norm: 0.6,
+                },
+            },
+            InputBundleEdge {
+                edge_seq: 3,
+                payload: InputEdgePayload::Key {
+                    mac_keycode: 0x00,
+                    modifiers: 0,
+                    down: false,
+                },
+            },
+            InputBundleEdge {
+                edge_seq: 4,
+                payload: InputEdgePayload::Scroll {
+                    x_norm: 0.5,
+                    y_norm: 0.5,
+                    dx: 0.0,
+                    dy: -12.5,
+                    phase: ScrollPhase::Changed,
+                },
+            },
+            InputBundleEdge {
+                edge_seq: 5,
+                payload: InputEdgePayload::GamepadEdge {
+                    slot: 1,
+                    buttons: 0x1000,
+                    lt: 128,
+                    rt: 0,
+                    neutral_reset: false,
+                },
+            },
+            InputBundleEdge {
+                edge_seq: 6,
+                payload: InputEdgePayload::GamepadEdge {
+                    slot: 1,
+                    buttons: 0,
+                    lt: 0,
+                    rt: 0,
+                    neutral_reset: true,
+                },
+            },
+        ],
+    };
+    let mut full_wire = BytesMut::new();
+    full.encode(&mut full_wire).unwrap();
+    assert_eq!(full_wire.len(), full.wire_len());
+    assert!(full_wire.len() <= RTC_MAX_DATAGRAM_BYTES);
+    assert_eq!(
+        full_wire[1],
+        INPUT_BUNDLE_FLAG_POINTER_STATE
+            | INPUT_BUNDLE_FLAG_GAMEPAD_STATE
+            | INPUT_BUNDLE_FLAG_POINTER_RAW_RELATIVE
+    );
+    assert_eq!(InputBundleDatagram::decode(&full_wire).unwrap(), full);
+
+    // 3. Fail-closed checks: K=7 rejected, raw_relative without pointer rejected, slot>=4 rejected,
+    //    reserved flag bits rejected, truncation, trailing garbage, wrong kind, >1080B rejected.
+    let mut too_many = full.clone();
+    too_many.edges.push(InputBundleEdge {
+        edge_seq: 7,
+        payload: InputEdgePayload::Key {
+            mac_keycode: 1,
+            modifiers: 0,
+            down: true,
+        },
+    });
+    let mut scratch = BytesMut::new();
+    assert!(too_many.encode(&mut scratch).is_err());
+
+    let mut bad_raw = ptr_key.clone();
+    bad_raw.pointer_state = None;
+    bad_raw.pointer_raw_relative = true;
+    assert!(bad_raw.encode(&mut scratch).is_err());
+
+    let mut bad_slot = full.clone();
+    bad_slot.gamepad_state.as_mut().unwrap().slot = 4;
+    assert!(bad_slot.encode(&mut scratch).is_err());
+
+    for len in 0..InputBundleDatagram::FIXED_HEADER_LEN {
+        assert!(matches!(
+            InputBundleDatagram::decode(&full_wire[..len]),
+            Err(ProtocolError::TruncatedHeader { expected: 10, actual }) if actual == len
+        ));
+    }
+    for len in InputBundleDatagram::FIXED_HEADER_LEN..full_wire.len() {
+        assert!(InputBundleDatagram::decode(&full_wire[..len]).is_err());
+    }
+    let mut with_extra = full_wire.to_vec();
+    with_extra.push(0x00);
+    assert!(InputBundleDatagram::decode(&with_extra).is_err());
+
+    let mut reserved_flags = wire.to_vec();
+    reserved_flags[1] |= 0x80;
+    assert!(InputBundleDatagram::decode(&reserved_flags).is_err());
+
+    let mut oversized = vec![0u8; RTC_MAX_DATAGRAM_BYTES + 1];
+    oversized[0] = DatagramKind::InputBundle as u8;
+    assert!(InputBundleDatagram::decode(&oversized).is_err());
+}
+
+#[test]
+fn input_ack_0x1c_16b_golden_roundtrip_and_fail_closed() {
+    assert_eq!(InputAckDatagram::WIRE_LEN, 16);
+
+    // 1. Ack + Rumble golden vector (exact 16 bytes).
+    let with_rumble = InputAckDatagram {
+        ack_edge_seq: 0x0102_0304,
+        selective_ack_bitmap: 0x00A5,
+        echo_seq: 0x1234,
+        rumble: Some(InputAckRumble {
+            slot: 2,
+            low_freq: 200,
+            high_freq: 90,
+            duration_ms: 180,
+        }),
+    };
+    let mut wire = [0u8; InputAckDatagram::WIRE_LEN];
+    with_rumble.encode(&mut wire).unwrap();
+    let expected_golden: [u8; 16] = [
+        0x1C, // kind = InputAck
+        INPUT_ACK_FLAG_HAS_RUMBLE | INPUT_ACK_FLAG_HAS_ECHO_SEQ,
+        0x01, 0x02, 0x03, 0x04, // ack_edge_seq
+        0x12, 0x34, // echo_seq
+        0x00, 0xA5, // selective_ack_bitmap
+        2,    // slot
+        200,  // low_freq
+        90,   // high_freq
+        0x00, 0xB4, // duration_ms = 180
+        0,    // reserved
+    ];
+    assert_eq!(wire, expected_golden);
+    assert_eq!(InputAckDatagram::decode(&wire).unwrap(), with_rumble);
+
+    // 2. Ack without rumble & without echo_seq.
+    let ack_only = InputAckDatagram {
+        ack_edge_seq: 77,
+        selective_ack_bitmap: 0,
+        echo_seq: 0,
+        rumble: None,
+    };
+    let mut wire2 = [0u8; InputAckDatagram::WIRE_LEN];
+    ack_only.encode(&mut wire2).unwrap();
+    assert_eq!(wire2[1], 0);
+    assert_eq!(InputAckDatagram::decode(&wire2).unwrap(), ack_only);
+
+    // 3. Fail-closed checks: bad slot on encode/decode, truncation, 17B oversize, reserved flags/byte, wrong kind.
+    let bad_slot = InputAckDatagram {
+        rumble: Some(InputAckRumble {
+            slot: 4,
+            low_freq: 1,
+            high_freq: 1,
+            duration_ms: 10,
+        }),
+        ..ack_only
+    };
+    assert!(bad_slot.encode(&mut wire2).is_err());
+
+    for len in 0..InputAckDatagram::WIRE_LEN {
+        assert!(matches!(
+            InputAckDatagram::decode(&wire[..len]),
+            Err(ProtocolError::TruncatedHeader { expected: 16, actual }) if actual == len
+        ));
+    }
+    let mut extra = wire.to_vec();
+    extra.push(0x00);
+    assert!(InputAckDatagram::decode(&extra).is_err());
+
+    let mut bad_flags = wire;
+    bad_flags[1] |= 0x04;
+    assert!(InputAckDatagram::decode(&bad_flags).is_err());
+
+    let mut bad_reserved = wire;
+    bad_reserved[15] = 0x01;
+    assert!(InputAckDatagram::decode(&bad_reserved).is_err());
+
+    let mut bad_wire_slot = wire;
+    bad_wire_slot[10] = 5;
+    assert!(InputAckDatagram::decode(&bad_wire_slot).is_err());
+
+    // Canonical zero-byte checks when optional flags are cleared.
+    let mut nonzero_echo_without_flag = wire2;
+    nonzero_echo_without_flag[7] = 1;
+    assert!(InputAckDatagram::decode(&nonzero_echo_without_flag).is_err());
+
+    let mut zero_echo_with_flag = wire2;
+    zero_echo_with_flag[1] = INPUT_ACK_FLAG_HAS_ECHO_SEQ;
+    assert!(InputAckDatagram::decode(&zero_echo_with_flag).is_err());
+
+    let mut nonzero_rumble_without_flag = wire2;
+    nonzero_rumble_without_flag[11] = 42;
+    assert!(InputAckDatagram::decode(&nonzero_rumble_without_flag).is_err());
+
+    let mut wrong_kind = wire;
+    wrong_kind[0] = DatagramKind::InputBundle as u8;
+    assert!(matches!(
+        InputAckDatagram::decode(&wrong_kind),
+        Err(ProtocolError::UnknownDatagramKind(0x1B))
+    ));
 }

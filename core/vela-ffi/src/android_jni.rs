@@ -33,7 +33,7 @@ use vela_transport::{
     UsbTransportPriority, VelaSession, connect_race_with_options,
 };
 
-use crate::android_aaudio::{AaudioPcmSink, PCM16_RING_CAPACITY};
+use crate::android_aaudio::{AaudioPcmSink, DirectAudioOutcome, PCM16_RING_CAPACITY};
 use crate::android_ndk_codec::{
     NdkCallbacks, NdkDecoderSlot, NdkTelemetry, NdkVideoConfig, NdkVideoDecoder, SubmitOutcome,
 };
@@ -68,14 +68,29 @@ fn call_void_cached(
     args: &[JValue],
 ) {
     let res = if let Some(mid) = method_id {
-        let raw_args: Vec<jvalue> = args.iter().map(|v| v.as_jni()).collect();
-        unsafe {
-            env.call_method_unchecked(
-                cb.as_obj(),
-                mid,
-                ReturnType::Primitive(Primitive::Void),
-                &raw_args,
-            )
+        if args.len() <= 16 {
+            let mut stack_args = [jvalue { j: 0 }; 16];
+            for (dst, src) in stack_args.iter_mut().zip(args.iter()) {
+                *dst = src.as_jni();
+            }
+            unsafe {
+                env.call_method_unchecked(
+                    cb.as_obj(),
+                    mid,
+                    ReturnType::Primitive(Primitive::Void),
+                    &stack_args[..args.len()],
+                )
+            }
+        } else {
+            let raw_args: Vec<jvalue> = args.iter().map(|v| v.as_jni()).collect();
+            unsafe {
+                env.call_method_unchecked(
+                    cb.as_obj(),
+                    mid,
+                    ReturnType::Primitive(Primitive::Void),
+                    &raw_args,
+                )
+            }
         }
     } else {
         env.call_method(cb.as_obj(), fallback_name, fallback_sig, args)
@@ -210,6 +225,7 @@ struct AndroidClientHandle {
     control_tx: mpsc::Sender<ControlMessage>,
     fast_input_tx: crate::FastInputSender,
     client_audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
+    direct_audio: Arc<RwLock<Option<Arc<AaudioPcmSink>>>>,
     ndk_slot: Arc<NdkDecoderSlot<NdkVideoDecoder>>,
     ndk_config: Arc<Mutex<NdkVideoConfig>>,
     ndk_telemetry: Arc<NdkTelemetry>,
@@ -399,6 +415,7 @@ fn connect_impl(
     let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(256);
     let (fast_input_tx, mut fast_input_rx) = crate::fast_input_channel(256);
     let (client_audio_tx, mut client_audio_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(64);
+    let direct_audio: Arc<RwLock<Option<Arc<AaudioPcmSink>>>> = Arc::new(RwLock::new(None));
     let ndk_slot = Arc::new(NdkDecoderSlot::<NdkVideoDecoder>::new());
     let ndk_config: Arc<Mutex<NdkVideoConfig>> = Arc::new(Mutex::new(NdkVideoConfig::default()));
     let ndk_telemetry = Arc::new(NdkTelemetry::default());
@@ -517,15 +534,20 @@ fn connect_impl(
     });
 
     // Spawn media receive loop (Video Stream-per-Frame + Still WebP overlays + Audio frames)
-    // When `NdkVideoDecoder` is attached, video frames enqueue non-blockingly to `vela-ndk-feeder`
-    // (ZERO byte[] / GC and ZERO Tokio blocking on `dequeueInputBuffer` or HAL `configure`).
+    // - When `NdkVideoDecoder` is attached, video frames enqueue non-blockingly to `vela-ndk-feeder`
+    //   (ZERO byte[] / GC and ZERO Tokio blocking on `dequeueInputBuffer` or HAL `configure`).
+    // - When a native `AaudioPcmSink` handle is attached (`nativeAttachAudioDirect`), matching
+    //   1.0x desktop `AudioFrame`s decode directly via pure-Rust `rusty-opus` into the single
+    //   lock-free SPSC ring -> AAudio with ZERO JNI hops and ZERO `byte[]` allocations.
     let media_sess = session.clone();
     let media_ndk = ndk_slot.clone();
+    let media_direct_audio = direct_audio.clone();
     let media_ctrl_tx = control_tx.clone();
     let media_vm = vm.clone();
     let media_cb = cb_ref.clone();
     let media_barrier = barrier.clone();
     rt.spawn(async move {
+        let media_clock_origin = std::time::Instant::now();
         loop {
             match media_sess.recv_media().await {
                 Ok(ReceivedMedia::Video { header, payload }) => {
@@ -562,6 +584,25 @@ fn connect_impl(
                     );
                 }
                 Ok(ReceivedMedia::Audio { header, payload }) => {
+                    let direct_sink = media_direct_audio
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(sink) = direct_sink {
+                        let now_ms = media_clock_origin.elapsed().as_millis() as u64;
+                        match sink.ingest_audio_frame(header, &payload, now_ms) {
+                            DirectAudioOutcome::Consumed => continue,
+                            DirectAudioOutcome::Disconnected => {
+                                let mut slot = media_direct_audio
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &sink)) {
+                                    *slot = None;
+                                }
+                            }
+                            DirectAudioOutcome::FormatMismatch => {}
+                        }
+                    }
                     emit_audio(
                         &media_vm,
                         &media_cb,
@@ -630,6 +671,7 @@ fn connect_impl(
         control_tx,
         fast_input_tx,
         client_audio_tx,
+        direct_audio,
         ndk_slot,
         ndk_config,
         ndk_telemetry,
@@ -1300,6 +1342,8 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeDi
         // 1. Mark stopped BEFORE closing session or tearing down NDK so intentional disconnect
         //    suppresses spurious `onDisconnected` and late `onNdkFirstFrame` emissions.
         h.barrier.mark_stopped();
+        // 1b. Detach any direct Rust AAudio pipeline reference immediately.
+        *h.direct_audio.write().unwrap_or_else(|e| e.into_inner()) = None;
         // 2. Close QUIC session so background receive/send loops wake and exit promptly.
         h.session.close();
         // 3. Serialize against concurrent surface attach/detach and synchronously join NDK
@@ -2085,4 +2129,52 @@ pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeClose(
             drop(sink);
         }
     });
+}
+
+fn attach_audio_direct_impl(client_handle: jlong, aaudio_handle: jlong) -> jboolean {
+    let Some(client) = lookup_client_handle(client_handle) else {
+        return JNI_FALSE;
+    };
+    if aaudio_handle <= 0 {
+        *client
+            .direct_audio
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        return JNI_TRUE;
+    }
+    let Some(sink) = lookup_aaudio_handle(aaudio_handle) else {
+        return JNI_FALSE;
+    };
+    if sink.is_disconnected_or_stopped() {
+        return JNI_FALSE;
+    }
+    *client
+        .direct_audio
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    JNI_TRUE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeAttachAudioDirect(
+    _env: JNIEnv,
+    _cls: JClass,
+    client_handle: jlong,
+    aaudio_handle: jlong,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        attach_audio_direct_impl(client_handle, aaudio_handle)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeAttachAudioDirect(
+    _env: JNIEnv,
+    _cls: JClass,
+    client_handle: jlong,
+    aaudio_handle: jlong,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        attach_audio_direct_impl(client_handle, aaudio_handle)
+    })
 }

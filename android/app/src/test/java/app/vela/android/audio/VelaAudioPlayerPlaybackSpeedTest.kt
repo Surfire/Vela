@@ -390,16 +390,16 @@ class VelaAudioPlayerPlaybackSpeedTest {
     }
 
     @Test
-    fun aaudioPcmSinkRetriesTransientFullRingAndTracksPersistentDropsWithoutTeardown() {
+    fun aaudioPcmSinkDropsImmediatelyOnFullRingWithoutSleepingOrTeardown() {
         val writeAttempts = AtomicInteger(0)
-        var failForever = false
+        var ringFull = true
         val sleepCalls = AtomicInteger(0)
 
         val bridge = object : NativeAudioBridge {
             override fun open(sampleRate: Int, channels: Int): Long = 900L
             override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int {
-                val attempt = writeAttempts.incrementAndGet()
-                return if (failForever || attempt <= 2) 0 else count
+                writeAttempts.incrementAndGet()
+                return if (ringFull) 0 else count
             }
 
             override fun setMuted(handle: Long, muted: Boolean) {}
@@ -412,21 +412,19 @@ class VelaAudioPlayerPlaybackSpeedTest {
         )
         assertTrue(sink.configure(48_000, 2))
 
-        // Transient full ring: returns 0 twice, succeeds on 3rd try with zero drops
+        // Full ring: drops immediately on first attempt with ZERO Thread.sleep blocking and NO stream teardown!
         val pcm = ByteArray(64) { 0x05 }
         assertTrue(sink.writePcm(pcm, pcm.size))
-        assertEquals(3, writeAttempts.get())
-        assertEquals(2, sleepCalls.get())
-        assertEquals(0L, sink.fullRingDrops)
+        assertEquals(1, writeAttempts.get())
+        assertEquals(0, sleepCalls.get())
+        assertEquals(1L, sink.fullRingDrops)
         assertTrue(sink.isUsingNativeAaudio)
 
-        // Persistent full ring: exhausts MAX_FULL_RING_RETRIES and counts drop without tearing down native stream
-        failForever = true
-        writeAttempts.set(0)
-        sleepCalls.set(0)
+        // Subsequent write once ring frees succeeds immediately on the same native AAudio handle
+        ringFull = false
         assertTrue(sink.writePcm(pcm, pcm.size))
-        assertEquals(AaudioPcmSink.MAX_FULL_RING_RETRIES + 1, writeAttempts.get())
-        assertEquals(AaudioPcmSink.MAX_FULL_RING_RETRIES, sleepCalls.get())
+        assertEquals(2, writeAttempts.get())
+        assertEquals(0, sleepCalls.get())
         assertEquals(1L, sink.fullRingDrops)
         assertTrue(sink.isUsingNativeAaudio)
         sink.release()

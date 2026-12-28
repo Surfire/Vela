@@ -588,9 +588,10 @@ public final class CursorOverlayTracker: @unchecked Sendable {
         )
 
         tickCount &+= 1
-        // Gate shape refresh on CGSCurrentCursorSeed() so idle polls skip MainActor, NSCursor.currentSystem,
-        // and PNG encoding completely until WindowServer actually changes the cursor sprite.
-        if visible && (tickCount % 4 == 0 || shape == nil) {
+        // Check CGSCurrentCursorSeed() on every visible poll tick (<1us shared-memory read);
+        // MainActor NSCursor.currentSystem fetch and PNG rasterization remain strictly gated on
+        // seed changes so idle CPU stays ~0% while cursor shape-change lag drops from 400ms to <33ms.
+        if visible {
             let currentSeed = _velaCGSCurrentCursorSeed()
             if shape == nil || currentSeed != lastObservedCursorSeed {
                 lastObservedCursorSeed = currentSeed

@@ -20,12 +20,29 @@ use vela_protocol::CursorUpdateHeader;
 pub const MAX_CURSOR_DIMENSION: u32 = 64;
 /// Active cursor polling interval (~120Hz, matching macOS `CursorOverlayTracker`).
 pub const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(8);
+/// Idle cursor polling interval (10Hz) after the cursor remains stationary past
+/// [`IDLE_BACKOFF_THRESHOLD_TICKS`].
+pub const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Number of consecutive stationary ~8ms ticks (~250ms) before backing off to [`IDLE_POLL_INTERVAL`].
+pub const IDLE_BACKOFF_THRESHOLD_TICKS: u32 = 30;
+/// Bounded LRU cache capacity for encoded cursor PNG shapes keyed by Win32 `HCURSOR` handle.
+pub const CURSOR_SHAPE_CACHE_CAPACITY: usize = 16;
 /// Grace period while Win32 CSRSS asynchronously commits `SendInput` pointer updates.
 pub const SYNTHETIC_ECHO_GRACE: Duration = Duration::from_millis(40);
 /// Idle ticks (~25ms at 8ms polling) after motion stops before emitting 1 reliable `0x06` anchor.
 pub const RELIABLE_SETTLE_IDLE_TICKS: u32 = 3;
 /// Minimum elapsed idle time since the last pointer motion before emitting the `0x06` settle anchor.
 pub const RELIABLE_SETTLE_DELAY: Duration = Duration::from_millis(25);
+
+/// Selects active (~120Hz) vs idle (10Hz) cursor polling cadence based on consecutive stationary ticks.
+#[inline]
+pub fn select_cursor_poll_interval(consecutive_idle_ticks: u32) -> Duration {
+    if consecutive_idle_ticks >= IDLE_BACKOFF_THRESHOLD_TICKS {
+        IDLE_POLL_INTERVAL
+    } else {
+        ACTIVE_POLL_INTERVAL
+    }
+}
 
 /// Process-wide mirror of the most recently polled OS hidden-cursor state (`CURSOR_SHOWING == 0`)
 /// updated by [`CursorTrackerController`] on every `GetCursorInfo()` tick, used as a fallback
@@ -228,6 +245,219 @@ pub struct CursorShapeMeta {
     pub png: Bytes,
 }
 
+/// Raw RGBA8 cursor pixels extracted via fast GDI `GetIconInfo`/`GetDIBits` on the cursor thread,
+/// handed off to [`CursorShapeEncodeWorker`] so PNG compression never stalls 120Hz position echoes.
+#[derive(Clone, Debug)]
+pub struct RawCursorBitmap {
+    pub hcursor_raw: isize,
+    pub rgba: Vec<u8>,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+}
+
+#[derive(Clone, Debug)]
+struct CachedCursorShape {
+    hcursor_raw: isize,
+    meta: CursorShapeMeta,
+}
+
+#[derive(Default)]
+struct CursorShapeCacheState {
+    entries: Vec<CachedCursorShape>,
+    in_flight: Option<isize>,
+    latest_meta: Option<CursorShapeMeta>,
+}
+
+impl CursorShapeCacheState {
+    fn get_and_promote(&mut self, hcursor_raw: isize) -> Option<CursorShapeMeta> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.hcursor_raw == hcursor_raw)?;
+        let entry = self.entries.remove(pos);
+        let meta = entry.meta.clone();
+        self.entries.push(entry);
+        self.latest_meta = Some(meta.clone());
+        Some(meta)
+    }
+
+    fn insert(&mut self, hcursor_raw: isize, meta: CursorShapeMeta) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.hcursor_raw == hcursor_raw)
+        {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= CURSOR_SHAPE_CACHE_CAPACITY {
+            self.entries.remove(0);
+        }
+        self.entries.push(CachedCursorShape {
+            hcursor_raw,
+            meta: meta.clone(),
+        });
+        self.latest_meta = Some(meta);
+    }
+}
+
+#[derive(Default)]
+struct CursorShapeWorkQueue {
+    pending: Option<RawCursorBitmap>,
+    closed: bool,
+}
+
+/// Dedicated background worker (`"vela-win-cursor-shape"`) that downscales, PNG-encodes, and
+/// FNV-1a-hashes raw cursor bitmaps off the 120Hz cursor polling thread with a bounded LRU cache.
+pub struct CursorShapeEncodeWorker {
+    cache: Arc<Mutex<CursorShapeCacheState>>,
+    work: Arc<(Mutex<CursorShapeWorkQueue>, Condvar)>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl CursorShapeEncodeWorker {
+    /// Spawns `"vela-win-cursor-shape"` and invokes `on_ready` whenever a newly encoded cursor
+    /// PNG becomes available in cache so the cursor poll loop can wake and emit it immediately.
+    pub fn spawn<F>(on_ready: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let cache = Arc::new(Mutex::new(CursorShapeCacheState::default()));
+        let work = Arc::new((
+            Mutex::new(CursorShapeWorkQueue::default()),
+            Condvar::new(),
+        ));
+        let cache_bg = Arc::clone(&cache);
+        let work_bg = Arc::clone(&work);
+
+        let handle = std::thread::Builder::new()
+            .name("vela-win-cursor-shape".to_string())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let (lock, cvar) = &*work_bg;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(raw) = guard.pending.take() {
+                                break Some(raw);
+                            }
+                            if guard.closed {
+                                break None;
+                            }
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some(raw) = job else {
+                        break;
+                    };
+                    let encoded = scale_rgba_cursor(
+                        &raw.rgba,
+                        raw.src_w,
+                        raw.src_h,
+                        raw.hot_x,
+                        raw.hot_y,
+                        MAX_CURSOR_DIMENSION,
+                    )
+                    .and_then(|(scaled, width, height, hot_x, hot_y)| {
+                        let png_vec = encode_rgba_png(&scaled, width, height)?;
+                        let shape_hash = fnv1a64(&png_vec);
+                        Some(CursorShapeMeta {
+                            hot_x,
+                            hot_y,
+                            width,
+                            height,
+                            shape_hash,
+                            png: Bytes::from(png_vec),
+                        })
+                    });
+                    let mut notify_ready = false;
+                    if let Ok(mut guard) = cache_bg.lock() {
+                        if guard.in_flight == Some(raw.hcursor_raw) {
+                            guard.in_flight = None;
+                        }
+                        if let Some(meta) = encoded {
+                            guard.insert(raw.hcursor_raw, meta);
+                            notify_ready = true;
+                        }
+                    }
+                    if notify_ready {
+                        on_ready();
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            cache,
+            work,
+            join_handle: Mutex::new(handle),
+        }
+    }
+
+    /// Returns the most recently cached cursor shape without blocking or extracting.
+    pub fn latest_meta(&self) -> Option<CursorShapeMeta> {
+        self.cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.latest_meta.clone())
+    }
+
+    /// Looks up `hcursor_raw` in the bounded LRU cache. On miss, extracts raw RGBA via
+    /// `extract_raw` and submits PNG encoding asynchronously to `"vela-win-cursor-shape"`,
+    /// returning the latest cached shape immediately without stalling position echoes.
+    pub fn lookup_or_submit<E>(&self, hcursor_raw: isize, extract_raw: E) -> Option<CursorShapeMeta>
+    where
+        E: FnOnce() -> Option<RawCursorBitmap>,
+    {
+        let fallback = {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(meta) = guard.get_and_promote(hcursor_raw) {
+                return Some(meta);
+            }
+            if guard.in_flight == Some(hcursor_raw) {
+                return guard.latest_meta.clone();
+            }
+            guard.in_flight = Some(hcursor_raw);
+            guard.latest_meta.clone()
+        };
+
+        let Some(raw) = extract_raw() else {
+            if let Ok(mut guard) = self.cache.lock()
+                && guard.in_flight == Some(hcursor_raw)
+            {
+                guard.in_flight = None;
+            }
+            return fallback;
+        };
+
+        let (lock, cvar) = &*self.work;
+        if let Ok(mut guard) = lock.lock()
+            && !guard.closed
+        {
+            guard.pending = Some(raw);
+            cvar.notify_one();
+        }
+        fallback
+    }
+}
+
+impl Drop for CursorShapeEncodeWorker {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.work;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.pending = None;
+            cvar.notify_all();
+        }
+        if let Ok(mut slot) = self.join_handle.lock()
+            && let Some(handle) = slot.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Deterministic cursor echo & settle-anchor state machine mirroring macOS `CursorOverlayTracker`.
 #[derive(Debug)]
 pub struct CursorEchoState {
@@ -273,6 +503,10 @@ impl CursorEchoState {
 
     pub fn last_applied_input_seq(&self) -> u16 {
         self.last_applied_input_seq
+    }
+
+    pub fn consecutive_idle_ticks(&self) -> u32 {
+        self.consecutive_idle_ticks
     }
 
     /// Updates whether the input pipeline is currently injecting in Relative Game Mode.
@@ -474,14 +708,21 @@ struct PendingPointerNotify {
 
 struct CursorNotifyState {
     pending: Option<PendingPointerNotify>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    shape_updated: bool,
     stopped: bool,
+    #[cfg(windows)]
+    wakeup_event: Option<Arc<windows_impl::Win32WakeupEvent>>,
 }
 
 impl Default for CursorNotifyState {
     fn default() -> Self {
         Self {
             pending: None,
+            shape_updated: false,
             stopped: true,
+            #[cfg(windows)]
+            wakeup_event: None,
         }
     }
 }
@@ -522,6 +763,10 @@ impl CursorNotifier {
                 input_seq: merged_seq,
                 motion_at: now,
             });
+            #[cfg(windows)]
+            if let Some(ref ev) = guard.wakeup_event {
+                ev.signal();
+            }
             cvar.notify_one();
         }
     }
@@ -632,6 +877,7 @@ impl CursorTrackerController {
         }
         if let Ok(mut guard) = self.notify.0.lock() {
             guard.pending = None;
+            guard.shape_updated = false;
             guard.stopped = false;
         }
         let flag = Arc::clone(&self.running);
@@ -649,7 +895,7 @@ impl CursorTrackerController {
                         &flag,
                         &os_cursor_hidden,
                         &relative_mode,
-                        &notify,
+                        notify,
                         get_bounds,
                         on_update,
                     );
@@ -696,6 +942,7 @@ impl CursorTrackerController {
         }
         if let Ok(mut guard) = self.notify.0.lock() {
             guard.pending = None;
+            guard.shape_updated = false;
             guard.stopped = false;
         }
         let flag = Arc::clone(&self.running);
@@ -713,7 +960,7 @@ impl CursorTrackerController {
                         &flag,
                         &os_cursor_hidden,
                         &relative_mode,
-                        &notify,
+                        notify,
                         geometry,
                         desktop_coordinator,
                         on_update,
@@ -751,6 +998,11 @@ impl CursorTrackerController {
         if let Ok(mut guard) = lock.lock() {
             guard.stopped = true;
             guard.pending = None;
+            guard.shape_updated = false;
+            #[cfg(windows)]
+            if let Some(ref ev) = guard.wakeup_event {
+                ev.signal();
+            }
             cvar.notify_all();
         }
         if let Ok(mut slot) = self.join_handle.lock()
@@ -770,9 +1022,9 @@ impl Drop for CursorTrackerController {
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        ACTIVE_POLL_INTERVAL, CursorEchoState, CursorNotifyState, CursorShapeMeta,
-        LAST_OS_CURSOR_HIDDEN, MAX_CURSOR_DIMENSION, advance_poll_deadline, encode_rgba_png,
-        fnv1a64, point_in_bounds, scale_rgba_cursor,
+        ACTIVE_POLL_INTERVAL, CursorEchoState, CursorNotifyState, CursorShapeEncodeWorker,
+        LAST_OS_CURSOR_HIDDEN, PendingPointerNotify, RawCursorBitmap, advance_poll_deadline,
+        point_in_bounds, select_cursor_poll_interval,
     };
     use crate::display::SharedDisplayGeometry;
     use crate::lock_screen::DesktopCoordinator;
@@ -782,17 +1034,183 @@ mod windows_impl {
     use std::sync::{Condvar, Mutex};
     use std::time::{Duration, Instant};
     use vela_protocol::CursorUpdateHeader;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
         GetDIBits, GetObjectW, HBITMAP, ReleaseDC,
     };
+    use windows::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
+        SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, ICONINFO,
     };
+    use windows::core::PCWSTR;
 
-    struct CachedCursorShape {
-        hcursor_raw: isize,
-        meta: CursorShapeMeta,
+    pub(super) struct Win32WakeupEvent(HANDLE);
+
+    // SAFETY: Win32 Event `HANDLE`s are kernel synchronization primitives safe to signal via
+    // `SetEvent` and wait on via `WaitForMultipleObjects` across threads until final `CloseHandle`.
+    unsafe impl Send for Win32WakeupEvent {}
+    unsafe impl Sync for Win32WakeupEvent {}
+
+    impl Win32WakeupEvent {
+        fn new() -> Option<Self> {
+            let h = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.ok()?;
+            if h.is_invalid() {
+                return None;
+            }
+            Some(Self(h))
+        }
+
+        pub(super) fn signal(&self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = SetEvent(self.0);
+                }
+            }
+        }
+
+        fn handle(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for Win32WakeupEvent {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Session-scoped high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+    /// paired with a Win32 wakeup event so 120Hz cursor polling avoids 15.6ms OS timer jitter
+    /// while remaining instantaneously wakeable by synthetic input and off-thread PNG encodes.
+    struct HighResCursorWaiter {
+        timer: Option<HANDLE>,
+        wakeup_event: Option<Arc<Win32WakeupEvent>>,
+        notify: Arc<(Mutex<CursorNotifyState>, Condvar)>,
+    }
+
+    impl HighResCursorWaiter {
+        fn new(notify: Arc<(Mutex<CursorNotifyState>, Condvar)>) -> Self {
+            let timer = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    PCWSTR::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )
+                .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0))
+            }
+            .ok();
+            let wakeup_event = timer.and_then(|_| Win32WakeupEvent::new().map(Arc::new));
+            if let Some(ref ev) = wakeup_event
+                && let Ok(mut guard) = notify.0.lock()
+            {
+                guard.wakeup_event = Some(Arc::clone(ev));
+            }
+            Self {
+                timer,
+                wakeup_event,
+                notify,
+            }
+        }
+
+        fn wait_for_event_or_timeout(
+            &self,
+            running: &AtomicBool,
+            wait_for: Duration,
+        ) -> (bool, Option<PendingPointerNotify>, bool) {
+            let (lock, cvar) = &*self.notify;
+            {
+                let Ok(mut guard) = lock.lock() else {
+                    return (true, None, false);
+                };
+                if guard.stopped || !running.load(Ordering::Relaxed) {
+                    return (true, None, false);
+                }
+                if guard.pending.is_some() || guard.shape_updated || wait_for.is_zero() {
+                    let pending = guard.pending.take();
+                    let shape_updated = std::mem::take(&mut guard.shape_updated);
+                    return (false, pending, shape_updated);
+                }
+                if self.timer.is_none() || self.wakeup_event.is_none() {
+                    let (mut g, _) = cvar
+                        .wait_timeout_while(guard, wait_for, |s| {
+                            s.pending.is_none() && !s.shape_updated && !s.stopped
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                    if g.stopped || !running.load(Ordering::Relaxed) {
+                        return (true, None, false);
+                    }
+                    let pending = g.pending.take();
+                    let shape_updated = std::mem::take(&mut g.shape_updated);
+                    return (false, pending, shape_updated);
+                }
+            }
+
+            if let (Some(timer), Some(wakeup_ev)) = (self.timer, self.wakeup_event.as_ref()) {
+                let due_100ns = -((wait_for.as_nanos() / 100).max(1) as i64);
+                if unsafe { SetWaitableTimer(timer, &due_100ns, 0, None, None, false) }.is_ok() {
+                    let handles = [wakeup_ev.handle(), timer];
+                    unsafe {
+                        let _ = WaitForMultipleObjects(&handles, false, INFINITE);
+                    }
+                } else if let Ok(guard) = lock.lock() {
+                    let _ = cvar.wait_timeout_while(guard, wait_for, |s| {
+                        s.pending.is_none() && !s.shape_updated && !s.stopped
+                    });
+                }
+            }
+
+            let Ok(mut guard) = lock.lock() else {
+                return (true, None, false);
+            };
+            if guard.stopped || !running.load(Ordering::Relaxed) {
+                return (true, None, false);
+            }
+            let pending = guard.pending.take();
+            let shape_updated = std::mem::take(&mut guard.shape_updated);
+            (false, pending, shape_updated)
+        }
+    }
+
+    impl Drop for HighResCursorWaiter {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.notify.0.lock() {
+                guard.wakeup_event = None;
+            }
+            if let Some(timer) = self.timer.take()
+                && !timer.is_invalid()
+            {
+                unsafe {
+                    let _ = CloseHandle(timer);
+                }
+            }
+        }
+    }
+
+    fn spawn_shape_worker(
+        notify: Arc<(Mutex<CursorNotifyState>, Condvar)>,
+    ) -> CursorShapeEncodeWorker {
+        CursorShapeEncodeWorker::spawn(move || {
+            let (lock, cvar) = &*notify;
+            if let Ok(mut guard) = lock.lock() {
+                if guard.stopped {
+                    return;
+                }
+                guard.shape_updated = true;
+                if let Some(ref ev) = guard.wakeup_event {
+                    ev.signal();
+                }
+                cvar.notify_one();
+            }
+        })
     }
 
     struct BitmapGuard(HBITMAP);
@@ -806,7 +1224,7 @@ mod windows_impl {
         }
     }
 
-    fn extract_cursor_shape(hcursor: HCURSOR) -> Option<CachedCursorShape> {
+    fn extract_cursor_raw_bitmap(hcursor: HCURSOR) -> Option<RawCursorBitmap> {
         if hcursor.is_invalid() {
             return None;
         }
@@ -966,26 +1384,13 @@ mod windows_impl {
             return None;
         };
 
-        let (scaled, width, height, hot_x, hot_y) = scale_rgba_cursor(
-            &rgba,
+        Some(RawCursorBitmap {
+            hcursor_raw: hcursor.0 as isize,
+            rgba,
             src_w,
             src_h,
-            icon.xHotspot,
-            icon.yHotspot,
-            MAX_CURSOR_DIMENSION,
-        )?;
-        let png_vec = encode_rgba_png(&scaled, width, height)?;
-        let shape_hash = fnv1a64(&png_vec);
-        Some(CachedCursorShape {
-            hcursor_raw: hcursor.0 as isize,
-            meta: CursorShapeMeta {
-                hot_x,
-                hot_y,
-                width,
-                height,
-                shape_hash,
-                png: Bytes::from(png_vec),
-            },
+            hot_x: icon.xHotspot,
+            hot_y: icon.yHotspot,
         })
     }
 
@@ -993,7 +1398,7 @@ mod windows_impl {
         running: &AtomicBool,
         os_cursor_hidden: &AtomicBool,
         relative_mode: &AtomicBool,
-        notify: &(Mutex<CursorNotifyState>, Condvar),
+        notify: Arc<(Mutex<CursorNotifyState>, Condvar)>,
         get_bounds: B,
         on_update: F,
     ) where
@@ -1003,7 +1408,8 @@ mod windows_impl {
         let mut bounds = get_bounds();
         let mut last_bounds_refresh = Instant::now();
         let mut last_desktop_attach = Instant::now();
-        let mut cached_shape: Option<CachedCursorShape> = None;
+        let waiter = HighResCursorWaiter::new(Arc::clone(&notify));
+        let shape_worker = spawn_shape_worker(notify);
         let mut echo_state = CursorEchoState::new();
         let mut next_poll_at = Instant::now();
 
@@ -1015,22 +1421,11 @@ mod windows_impl {
         while running.load(Ordering::Relaxed) {
             let now = Instant::now();
             let wait_for = next_poll_at.saturating_duration_since(now);
-            let pending_notify = {
-                let (lock, cvar) = notify;
-                let Ok(mut guard) = lock.lock() else {
-                    break;
-                };
-                if wait_for > Duration::ZERO && guard.pending.is_none() && !guard.stopped {
-                    let (g, _) = cvar
-                        .wait_timeout_while(guard, wait_for, |s| s.pending.is_none() && !s.stopped)
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard = g;
-                }
-                if guard.stopped || !running.load(Ordering::Relaxed) {
-                    break;
-                }
-                guard.pending.take()
-            };
+            let (should_stop, pending_notify, shape_updated) =
+                waiter.wait_for_event_or_timeout(running, wait_for);
+            if should_stop {
+                break;
+            }
 
             echo_state.set_relative_mode(relative_mode.load(Ordering::Relaxed));
 
@@ -1041,19 +1436,21 @@ mod windows_impl {
                     bounds = get_bounds();
                     last_bounds_refresh = Instant::now();
                 }
-                let shape_meta = cached_shape.as_ref().map(|s| &s.meta);
+                let latest_shape = shape_worker.latest_meta();
                 if let Some((hdr, png)) = echo_state.on_notify_pointer_moved(
                     pending.target_px,
                     pending.input_seq,
                     pending.motion_at,
                     bounds,
-                    shape_meta,
+                    latest_shape.as_ref(),
                 ) {
                     on_update(hdr, png);
                 }
-                // Keep `next_poll_at` on its fixed 8ms deadline so >=125Hz input NEVER starves
-                // `GetCursorInfo()`. Only skip polling when the deadline has not arrived yet.
-                if Instant::now() < next_poll_at {
+                // Snap back immediately from 10Hz idle backoff to 120Hz active polling on motion,
+                // while keeping `next_poll_at` bounded so >=125Hz input never starves `GetCursorInfo`.
+                let now_after = Instant::now();
+                next_poll_at = next_poll_at.min(now_after + ACTIVE_POLL_INTERVAL);
+                if now_after < next_poll_at && !shape_updated {
                     continue;
                 }
             }
@@ -1080,25 +1477,21 @@ mod windows_impl {
             os_cursor_hidden.store(!showing, Ordering::Relaxed);
             LAST_OS_CURSOR_HIDDEN.store(!showing, Ordering::Relaxed);
             let live_pos = (ci.ptScreenPos.x, ci.ptScreenPos.y);
-            if showing && point_in_bounds(live_pos, bounds) {
+            let active_shape = if showing && point_in_bounds(live_pos, bounds) {
                 let raw_handle = ci.hCursor.0 as isize;
-                let needs_extract = cached_shape
-                    .as_ref()
-                    .map(|s| s.hcursor_raw != raw_handle)
-                    .unwrap_or(true);
-                if needs_extract && let Some(shape) = extract_cursor_shape(ci.hCursor) {
-                    cached_shape = Some(shape);
-                }
-            }
+                shape_worker.lookup_or_submit(raw_handle, || extract_cursor_raw_bitmap(ci.hCursor))
+            } else {
+                shape_worker.latest_meta()
+            };
 
             let poll_now = Instant::now();
-            let shape_meta = cached_shape.as_ref().map(|s| &s.meta);
             if let Some((hdr, png)) =
-                echo_state.on_poll_tick(live_pos, showing, poll_now, bounds, shape_meta)
+                echo_state.on_poll_tick(live_pos, showing, poll_now, bounds, active_shape.as_ref())
             {
                 on_update(hdr, png);
             }
-            next_poll_at = advance_poll_deadline(poll_now, next_poll_at, ACTIVE_POLL_INTERVAL);
+            let poll_interval = select_cursor_poll_interval(echo_state.consecutive_idle_ticks());
+            next_poll_at = advance_poll_deadline(poll_now, next_poll_at, poll_interval);
         }
     }
 
@@ -1106,7 +1499,7 @@ mod windows_impl {
         running: &AtomicBool,
         os_cursor_hidden: &AtomicBool,
         relative_mode: &AtomicBool,
-        notify: &(Mutex<CursorNotifyState>, Condvar),
+        notify: Arc<(Mutex<CursorNotifyState>, Condvar)>,
         geometry: Arc<SharedDisplayGeometry>,
         desktop_coordinator: Option<Arc<DesktopCoordinator>>,
         on_update: F,
@@ -1114,7 +1507,8 @@ mod windows_impl {
         F: Fn(CursorUpdateHeader, Bytes) + Send + 'static,
     {
         let mut last_desktop_attach = Instant::now();
-        let mut cached_shape: Option<CachedCursorShape> = None;
+        let waiter = HighResCursorWaiter::new(Arc::clone(&notify));
+        let shape_worker = spawn_shape_worker(notify);
         let mut echo_state = CursorEchoState::new();
         let mut next_poll_at = Instant::now();
 
@@ -1128,22 +1522,11 @@ mod windows_impl {
         while running.load(Ordering::Relaxed) {
             let now = Instant::now();
             let wait_for = next_poll_at.saturating_duration_since(now);
-            let pending_notify = {
-                let (lock, cvar) = notify;
-                let Ok(mut guard) = lock.lock() else {
-                    break;
-                };
-                if wait_for > Duration::ZERO && guard.pending.is_none() && !guard.stopped {
-                    let (g, _) = cvar
-                        .wait_timeout_while(guard, wait_for, |s| s.pending.is_none() && !s.stopped)
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard = g;
-                }
-                if guard.stopped || !running.load(Ordering::Relaxed) {
-                    break;
-                }
-                guard.pending.take()
-            };
+            let (should_stop, pending_notify, shape_updated) =
+                waiter.wait_for_event_or_timeout(running, wait_for);
+            if should_stop {
+                break;
+            }
 
             let captured_epoch = if let Some(ref coord) = desktop_coordinator {
                 if !coord.allows_cursor() {
@@ -1170,13 +1553,13 @@ mod windows_impl {
             echo_state.set_relative_mode(relative_mode.load(Ordering::Relaxed));
 
             if let Some(pending) = pending_notify {
-                let shape_meta = cached_shape.as_ref().map(|s| &s.meta);
+                let latest_shape = shape_worker.latest_meta();
                 if let Some((hdr, png)) = echo_state.on_notify_pointer_moved(
                     pending.target_px,
                     pending.input_seq,
                     pending.motion_at,
                     bounds,
-                    shape_meta,
+                    latest_shape.as_ref(),
                 ) {
                     let allowed = match (&desktop_coordinator, captured_epoch) {
                         (Some(coord), Some(epoch)) => coord.can_publish_cursor(epoch),
@@ -1186,9 +1569,9 @@ mod windows_impl {
                         on_update(hdr, png);
                     }
                 }
-                // Keep `next_poll_at` on its fixed 8ms deadline so >=125Hz input NEVER starves
-                // `GetCursorInfo()`. Fall through immediately once `next_poll_at` is reached.
-                if Instant::now() < next_poll_at {
+                let now_after = Instant::now();
+                next_poll_at = next_poll_at.min(now_after + ACTIVE_POLL_INTERVAL);
+                if now_after < next_poll_at && !shape_updated {
                     continue;
                 }
             }
@@ -1223,21 +1606,16 @@ mod windows_impl {
             os_cursor_hidden.store(!showing, Ordering::Relaxed);
             LAST_OS_CURSOR_HIDDEN.store(!showing, Ordering::Relaxed);
             let live_pos = (ci.ptScreenPos.x, ci.ptScreenPos.y);
-            if showing && point_in_bounds(live_pos, bounds) {
+            let active_shape = if showing && point_in_bounds(live_pos, bounds) {
                 let raw_handle = ci.hCursor.0 as isize;
-                let needs_extract = cached_shape
-                    .as_ref()
-                    .map(|s| s.hcursor_raw != raw_handle)
-                    .unwrap_or(true);
-                if needs_extract && let Some(shape) = extract_cursor_shape(ci.hCursor) {
-                    cached_shape = Some(shape);
-                }
-            }
+                shape_worker.lookup_or_submit(raw_handle, || extract_cursor_raw_bitmap(ci.hCursor))
+            } else {
+                shape_worker.latest_meta()
+            };
 
             let poll_now = Instant::now();
-            let shape_meta = cached_shape.as_ref().map(|s| &s.meta);
             if let Some((hdr, png)) =
-                echo_state.on_poll_tick(live_pos, showing, poll_now, bounds, shape_meta)
+                echo_state.on_poll_tick(live_pos, showing, poll_now, bounds, active_shape.as_ref())
             {
                 let allowed = match (&desktop_coordinator, captured_epoch) {
                     (Some(coord), Some(epoch)) => coord.can_publish_cursor(epoch),
@@ -1247,7 +1625,8 @@ mod windows_impl {
                     on_update(hdr, png);
                 }
             }
-            next_poll_at = advance_poll_deadline(poll_now, next_poll_at, ACTIVE_POLL_INTERVAL);
+            let poll_interval = select_cursor_poll_interval(echo_state.consecutive_idle_ticks());
+            next_poll_at = advance_poll_deadline(poll_now, next_poll_at, poll_interval);
         }
     }
 }
@@ -1575,5 +1954,138 @@ mod tests {
         tracker.stop();
         assert!(!hidden_flag.load(Ordering::Relaxed));
         assert!(!rel_flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cursor_poll_backs_off_to_10hz_when_idle_and_resets_immediately_on_motion() {
+        assert_eq!(select_cursor_poll_interval(0), ACTIVE_POLL_INTERVAL);
+        assert_eq!(
+            select_cursor_poll_interval(IDLE_BACKOFF_THRESHOLD_TICKS - 1),
+            ACTIVE_POLL_INTERVAL
+        );
+        assert_eq!(
+            select_cursor_poll_interval(IDLE_BACKOFF_THRESHOLD_TICKS),
+            IDLE_POLL_INTERVAL
+        );
+        assert_eq!(
+            select_cursor_poll_interval(IDLE_BACKOFF_THRESHOLD_TICKS + 100),
+            IDLE_POLL_INTERVAL
+        );
+
+        let bounds = (0, 0, 1920, 1080);
+        let t0 = Instant::now();
+        let mut state = CursorEchoState::new();
+        let _ = state.on_poll_tick((500, 500), true, t0, bounds, None);
+        assert_eq!(state.consecutive_idle_ticks(), 0);
+
+        for tick in 1..=IDLE_BACKOFF_THRESHOLD_TICKS {
+            let _ = state.on_poll_tick(
+                (500, 500),
+                true,
+                t0 + Duration::from_millis(u64::from(tick) * 8),
+                bounds,
+                None,
+            );
+        }
+        assert_eq!(state.consecutive_idle_ticks(), IDLE_BACKOFF_THRESHOLD_TICKS);
+        assert_eq!(
+            select_cursor_poll_interval(state.consecutive_idle_ticks()),
+            IDLE_POLL_INTERVAL
+        );
+
+        // Remote pointer motion immediately resets idle backoff to 120Hz.
+        let _ = state.on_notify_pointer_moved(
+            Some((520, 500)),
+            1,
+            t0 + Duration::from_millis(400),
+            bounds,
+            None,
+        );
+        assert_eq!(state.consecutive_idle_ticks(), 0);
+        assert_eq!(
+            select_cursor_poll_interval(state.consecutive_idle_ticks()),
+            ACTIVE_POLL_INTERVAL
+        );
+    }
+
+    #[test]
+    fn cursor_shape_encode_worker_encodes_off_thread_and_hits_bounded_lru_cache() {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let worker = CursorShapeEncodeWorker::spawn(move || {
+            let _ = ready_tx.send(());
+        });
+
+        let mut extract_calls = 0usize;
+        let first = worker.lookup_or_submit(101, || {
+            extract_calls += 1;
+            Some(RawCursorBitmap {
+                hcursor_raw: 101,
+                rgba: vec![0xCCu8; 32 * 32 * 4],
+                src_w: 32,
+                src_h: 32,
+                hot_x: 4,
+                hot_y: 6,
+            })
+        });
+        assert!(first.is_none(), "initial cache miss must not block on PNG encode");
+        assert_eq!(extract_calls, 1);
+
+        // Wait for off-thread PNG encode to finish and notify.
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shape ready notification expected");
+
+        // Subsequent lookup for hcursor_raw=101 hits LRU cache with zero extraction or encode.
+        let cached = worker
+            .lookup_or_submit(101, || {
+                extract_calls += 1;
+                None
+            })
+            .expect("cached shape expected");
+        assert_eq!(extract_calls, 1);
+        assert_eq!((cached.width, cached.height, cached.hot_x, cached.hot_y), (32, 32, 4, 6));
+        assert_eq!(&cached.png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(cached.shape_hash, fnv1a64(&cached.png));
+
+        // Cache miss on a second handle returns the previous cached shape immediately (no stall)
+        // and encodes the new shape off-thread.
+        let fallback = worker
+            .lookup_or_submit(202, || {
+                extract_calls += 1;
+                Some(RawCursorBitmap {
+                    hcursor_raw: 202,
+                    rgba: vec![0x33u8; 16 * 16 * 4],
+                    src_w: 16,
+                    src_h: 16,
+                    hot_x: 1,
+                    hot_y: 2,
+                })
+            })
+            .expect("fallback to latest cached shape expected");
+        assert_eq!(fallback.shape_hash, cached.shape_hash);
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second shape ready notification expected");
+
+        let cached2 = worker
+            .lookup_or_submit(202, || {
+                extract_calls += 1;
+                None
+            })
+            .expect("second cached shape expected");
+        assert_eq!(extract_calls, 2);
+        assert_eq!((cached2.width, cached2.height), (16, 16));
+        assert_ne!(cached2.shape_hash, cached.shape_hash);
+
+        // Alternating back to 101 is still an instant LRU hit (zero re-extraction).
+        let hit_again = worker
+            .lookup_or_submit(101, || {
+                extract_calls += 1;
+                None
+            })
+            .expect("hcursor 101 must remain cached");
+        assert_eq!(extract_calls, 2);
+        assert_eq!(hit_again.shape_hash, cached.shape_hash);
+        drop(worker);
     }
 }

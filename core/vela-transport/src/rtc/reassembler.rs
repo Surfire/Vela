@@ -12,8 +12,11 @@ use vela_protocol::{
     VideoFrameHeader, VideoShardHeader,
 };
 
-use super::fec::decode_block;
-use super::packet::{BlockGeometry, compute_block_geometry, deserialize_frame_envelope};
+use super::fec::decode_block_bytes;
+use super::packet::{
+    BlockGeometry, compute_block_geometry, deserialize_frame_envelope_bytes,
+    deserialize_frame_envelope_owned,
+};
 
 pub const REASSEMBLER_MAX_INFLIGHT_FRAMES: usize = 64;
 pub const REASSEMBLER_MAX_COMPLETED_HISTORY: usize = 256;
@@ -50,8 +53,33 @@ const JITTER_PEAK_WINDOW: Duration = Duration::from_secs(1);
 const JITTER_LOW_THRESHOLD: Duration = Duration::from_millis(2);
 const LOSS_WINDOW_MAX_SAMPLES: usize = 512;
 const LOSS_WINDOW_MAX_AGE: Duration = Duration::from_secs(1);
+const LOSS_BURST_WINDOW_MAX_AGE: Duration = Duration::from_secs(2);
+const LOSS_BURST_WINDOW_MAX_ENTRIES: usize = 128;
 const LOSS_MAX_PENDING_GAPS: usize = 256;
 const LOSS_MAX_SEQ_JUMP: i32 = 10_000;
+/// Fast-PLI minimum wait after the 1st NACK when a non-disposable frame still has `> parity_r + 2`
+/// interior missing shards (`max(1.25 * rtt, 80ms) + jitter`).
+pub const REASSEMBLER_FAST_PLI_MIN_WAIT: Duration = Duration::from_millis(80);
+
+/// 2-state Gilbert-Elliott correlated burst-loss parameters estimated from `transport_seq` erasures.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GilbertElliottEstimate {
+    pub loss_rate: f64,
+    pub p_gb: f64,
+    pub p_bg: f64,
+    pub mean_burst_len: f64,
+}
+
+impl Default for GilbertElliottEstimate {
+    fn default() -> Self {
+        Self {
+            loss_rate: 0.0,
+            p_gb: 0.0,
+            p_bg: 1.0,
+            mean_burst_len: 1.0,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ReassembledFrame {
@@ -71,7 +99,8 @@ pub struct ReassemblerStats {
     pub pli_requests_emitted: u64,
 }
 
-/// Reorder-tolerant sliding-window wire packet loss estimator using unwrapped `transport_seq`.
+/// Reorder-tolerant sliding-window wire packet loss & 2-state Gilbert-Elliott burst estimator
+/// using unwrapped `transport_seq` erasure runs.
 #[derive(Debug, Default)]
 struct LossTracker {
     initialized: bool,
@@ -79,6 +108,12 @@ struct LossTracker {
     pending_missing: BTreeMap<u64, Instant>,
     window: VecDeque<(Instant, bool)>,
     lost_in_window: usize,
+    // 2-state Gilbert-Elliott erasure-run estimator
+    last_lost_ext_seq: Option<u64>,
+    current_burst_len: u32,
+    current_burst_at: Option<Instant>,
+    recent_bursts: VecDeque<(Instant, u32)>,
+    burst_sum: u64,
 }
 
 impl LossTracker {
@@ -88,6 +123,11 @@ impl LossTracker {
         self.pending_missing.clear();
         self.window.clear();
         self.lost_in_window = 0;
+        self.last_lost_ext_seq = None;
+        self.current_burst_len = 0;
+        self.current_burst_at = None;
+        self.recent_bursts.clear();
+        self.burst_sum = 0;
     }
 
     #[cfg(test)]
@@ -107,6 +147,7 @@ impl LossTracker {
         if delta > LOSS_MAX_SEQ_JUMP {
             // Re-anchor cleanly on a large discontinuity rather than exploding pending_missing.
             self.pending_missing.clear();
+            self.flush_active_burst();
             self.highest_ext_seq = self.highest_ext_seq.saturating_add(delta as u64);
             self.push_outcome(now, false);
             return;
@@ -120,8 +161,9 @@ impl LossTracker {
             let gap_start = self.highest_ext_seq.saturating_add(1);
             for missing_seq in gap_start..new_ext {
                 if self.pending_missing.len() >= LOSS_MAX_PENDING_GAPS
-                    && self.pending_missing.pop_first().is_some()
+                    && let Some((evicted_seq, _)) = self.pending_missing.pop_first()
                 {
+                    self.record_lost_seq(evicted_seq, now);
                     self.push_outcome(now, true);
                 }
                 self.pending_missing.insert(missing_seq, now);
@@ -151,13 +193,43 @@ impl LossTracker {
             // Use jitter-adaptive time-based reorder grace so high-bitrate micro-bursts and
             // 50ms 5G radio scheduling stalls are never misclassified as severe packet loss.
             if now.saturating_duration_since(gap_at) >= reorder_grace {
-                self.pending_missing.pop_first();
-                self.push_outcome(now, true);
+                if let Some((lost_seq, _)) = self.pending_missing.pop_first() {
+                    self.record_lost_seq(lost_seq, now);
+                    self.push_outcome(now, true);
+                }
             } else {
                 break;
             }
         }
         self.prune_window(now);
+    }
+
+    fn record_lost_seq(&mut self, ext_seq: u64, now: Instant) {
+        if self.last_lost_ext_seq == Some(ext_seq.saturating_sub(1)) && self.current_burst_len > 0 {
+            self.current_burst_len = self.current_burst_len.saturating_add(1);
+            self.current_burst_at = Some(now);
+        } else {
+            self.flush_active_burst();
+            self.current_burst_len = 1;
+            self.current_burst_at = Some(now);
+        }
+        self.last_lost_ext_seq = Some(ext_seq);
+    }
+
+    fn flush_active_burst(&mut self) {
+        if self.current_burst_len > 0
+            && let Some(ts) = self.current_burst_at.take()
+        {
+            self.recent_bursts.push_back((ts, self.current_burst_len));
+            self.burst_sum = self.burst_sum.saturating_add(u64::from(self.current_burst_len));
+            while self.recent_bursts.len() > LOSS_BURST_WINDOW_MAX_ENTRIES {
+                if let Some((_, old)) = self.recent_bursts.pop_front() {
+                    self.burst_sum = self.burst_sum.saturating_sub(u64::from(old));
+                }
+            }
+        }
+        self.current_burst_len = 0;
+        self.last_lost_ext_seq = None;
     }
 
     fn push_outcome(&mut self, now: Instant, is_lost: bool) {
@@ -189,6 +261,21 @@ impl LossTracker {
                 break;
             }
         }
+        while let Some(&(ts, old_len)) = self.recent_bursts.front() {
+            if now.saturating_duration_since(ts) > LOSS_BURST_WINDOW_MAX_AGE {
+                self.recent_bursts.pop_front();
+                self.burst_sum = self.burst_sum.saturating_sub(u64::from(old_len));
+            } else {
+                break;
+            }
+        }
+        if let Some(ts) = self.current_burst_at
+            && now.saturating_duration_since(ts) > LOSS_BURST_WINDOW_MAX_AGE
+        {
+            self.current_burst_len = 0;
+            self.current_burst_at = None;
+            self.last_lost_ext_seq = None;
+        }
     }
 
     fn loss_rate(&self) -> f64 {
@@ -198,12 +285,36 @@ impl LossTracker {
             (self.lost_in_window as f64) / (self.window.len() as f64)
         }
     }
+
+    fn gilbert_elliott_estimate(&self) -> GilbertElliottEstimate {
+        let loss_rate = self.loss_rate().clamp(0.0, 1.0);
+        let active_count = usize::from(self.current_burst_len > 0);
+        let total_bursts = self.recent_bursts.len() + active_count;
+        let total_lost_in_bursts = self.burst_sum + u64::from(self.current_burst_len);
+        let mean_burst_len = if total_bursts > 0 && total_lost_in_bursts > 0 {
+            (total_lost_in_bursts as f64 / total_bursts as f64).max(1.0)
+        } else {
+            1.0
+        };
+        let p_bg = (1.0 / mean_burst_len).clamp(0.0, 1.0);
+        let p_gb = if loss_rate >= 1.0 {
+            1.0
+        } else {
+            (p_bg * loss_rate / (1.0 - loss_rate).max(1e-6)).clamp(0.0, 1.0)
+        };
+        GilbertElliottEstimate {
+            loss_rate,
+            p_gb,
+            p_bg,
+            mean_burst_len,
+        }
+    }
 }
 
 struct BlockAssembly {
     geom: BlockGeometry,
     parity_r: u8,
-    shards: Vec<Option<Vec<u8>>>,
+    shards: Vec<Option<Bytes>>,
     received_count: usize,
     highest_shard_idx: Option<u8>,
     saw_tail_shard: bool,
@@ -222,6 +333,7 @@ struct FrameAssembly {
     received_shards: u32,
     blocks: Vec<Option<BlockAssembly>>,
     saw_retransmit: bool,
+    first_nack_at: Option<Instant>,
     last_nack_at: Option<Instant>,
     nack_attempts: u8,
 }
@@ -551,6 +663,7 @@ impl FrameReassembler {
             received_shards: 0,
             blocks: (0..header.block_count).map(|_| None).collect(),
             saw_retransmit: false,
+            first_nack_at: None,
             last_nack_at: None,
             nack_attempts: 0,
         });
@@ -594,7 +707,8 @@ impl FrameReassembler {
             block.saw_tail_shard = true;
         }
         if !block.completed && s_idx < block.shards.len() && block.shards[s_idx].is_none() {
-            block.shards[s_idx] = Some(payload.to_vec());
+            // Zero-copy storage of incoming QUIC datagram `Bytes` slice.
+            block.shards[s_idx] = Some(payload);
             block.received_count += 1;
             if header.is_retransmit() {
                 frame.saw_retransmit = true;
@@ -604,7 +718,7 @@ impl FrameReassembler {
         let k = usize::from(block.geom.data_shards_k);
         if !block.completed
             && block.received_count >= k
-            && let Ok(used_fec) = decode_block(
+            && let Ok(used_fec) = decode_block_bytes(
                 &mut block.shards,
                 k,
                 usize::from(block.parity_r),
@@ -628,25 +742,34 @@ impl FrameReassembler {
         self.recent_nack_piggyback
             .retain(|p| (p.entry.gop_id, p.entry.frame_id) != key);
 
-        let mut envelope = vec![0u8; finished.frame_len];
         let mut any_fec = false;
-        for blk_opt in &finished.blocks {
-            let blk = blk_opt.as_ref().expect("completed");
-            any_fec |= blk.recovered_by_fec;
-            let mut copied = 0usize;
-            for data_slot in blk.shards.iter().take(usize::from(blk.geom.data_shards_k)) {
-                let data = data_slot.as_ref().expect("decoded data shard");
-                let remaining = blk.geom.byte_len.saturating_sub(copied);
-                if remaining == 0 {
-                    break;
+        let (video_hdr, video_payload) = if finished.block_count == 1
+            && let Some(blk) = finished.blocks[0].as_ref()
+            && blk.geom.data_shards_k == 1
+        {
+            any_fec = blk.recovered_by_fec;
+            let shard0 = blk.shards[0].as_ref().expect("decoded single shard");
+            deserialize_frame_envelope_bytes(shard0.slice(..finished.frame_len))?
+        } else {
+            let mut envelope = Vec::with_capacity(finished.frame_len);
+            for blk_opt in &finished.blocks {
+                let blk = blk_opt.as_ref().expect("completed");
+                any_fec |= blk.recovered_by_fec;
+                debug_assert_eq!(envelope.len(), blk.geom.byte_offset);
+                let mut copied = 0usize;
+                for data_slot in blk.shards.iter().take(usize::from(blk.geom.data_shards_k)) {
+                    let data = data_slot.as_ref().expect("decoded data shard");
+                    let remaining = blk.geom.byte_len.saturating_sub(copied);
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = remaining.min(data.len());
+                    envelope.extend_from_slice(&data[..take]);
+                    copied += take;
                 }
-                let take = remaining.min(data.len());
-                let dst_start = blk.geom.byte_offset + copied;
-                envelope[dst_start..dst_start + take].copy_from_slice(&data[..take]);
-                copied += take;
             }
-        }
-        let (video_hdr, video_payload) = deserialize_frame_envelope(&envelope)?;
+            deserialize_frame_envelope_owned(envelope)?
+        };
         self.stats.total_frames_assembled = self.stats.total_frames_assembled.saturating_add(1);
         if any_fec {
             self.stats.fec_recovered_frames = self.stats.fec_recovered_frames.saturating_add(1);
@@ -677,6 +800,7 @@ impl FrameReassembler {
         self.observed_loss_rate = self.loss_tracker.loss_rate();
 
         self.expire_overdue_frames(now, rtt);
+        self.check_fast_pli(now, rtt);
 
         if self
             .last_feedback_at
@@ -811,6 +935,7 @@ impl FrameReassembler {
         for key in token.fresh_nack_frames {
             if let Some(frame) = self.frames.get_mut(&key) {
                 frame.nack_attempts = frame.nack_attempts.saturating_add(1);
+                frame.first_nack_at.get_or_insert(token.now);
                 frame.last_nack_at = Some(token.now);
             }
         }
@@ -1003,8 +1128,57 @@ impl FrameReassembler {
         self.observed_loss_rate
     }
 
+    pub fn gilbert_elliott_estimate(&self) -> GilbertElliottEstimate {
+        self.loss_tracker.gilbert_elliott_estimate()
+    }
+
     pub fn stats(&self) -> ReassemblerStats {
         self.stats
+    }
+
+    /// Deterministic Fast-PLI: when a non-disposable frame still has `> parity_r + 2` interior
+    /// missing shards (behind already-received higher shards) `>= max(1.25 * rtt, 40ms)` after
+    /// its 1st NACK failed to heal the hole, trigger PLI immediately instead of waiting 260–1200ms.
+    fn check_fast_pli(&mut self, now: Instant, rtt: Duration) {
+        let fast_pli_wait = Duration::from_secs_f64(
+            (rtt.as_secs_f64() * 1.25).max(REASSEMBLER_FAST_PLI_MIN_WAIT.as_secs_f64()),
+        )
+        .saturating_add(self.estimated_jitter());
+        let mut trigger_gop: Option<u32> = None;
+        for (&(gop_id, _), frame) in &self.frames {
+            if frame.is_disposable || frame.nack_attempts < 1 {
+                continue;
+            }
+            let Some(first_nack) = frame.first_nack_at else {
+                continue;
+            };
+            if now.saturating_duration_since(first_nack) < fast_pli_wait {
+                continue;
+            }
+            let severely_holed = frame.blocks.iter().any(|blk_opt| {
+                let Some(block) = blk_opt.as_ref() else {
+                    return false;
+                };
+                if block.completed {
+                    return false;
+                }
+                let k = usize::from(block.geom.data_shards_k);
+                let highest_idx = usize::from(block.highest_shard_idx.unwrap_or(0)).min(k);
+                let interior_missing = block
+                    .shards
+                    .iter()
+                    .take(highest_idx)
+                    .filter(|slot| slot.is_none())
+                    .count();
+                interior_missing > usize::from(block.parity_r).saturating_add(2)
+            });
+            if severely_holed {
+                trigger_gop = Some(trigger_gop.map_or(gop_id, |prev| prev.max(gop_id)));
+            }
+        }
+        if let Some(gop) = trigger_gop {
+            self.schedule_pli(gop);
+        }
     }
 
     fn record_completed(&mut self, key: (u32, u32)) {
@@ -1211,8 +1385,8 @@ impl FrameReassembler {
         (entries, touched_frames)
     }
 
-    fn build_missing_data_bitmap_up_to(
-        shards: &[Option<Vec<u8>>],
+    fn build_missing_data_bitmap_up_to<T>(
+        shards: &[Option<T>],
         limit_idx: usize,
         max_bits: usize,
     ) -> u64 {
@@ -2315,5 +2489,74 @@ mod tests {
             .expect("genuine tail drop must still emit NACK once pacing+reorder grace expires");
         assert_eq!(fb_real_tail_loss.nack_entries.len(), 1);
         assert_eq!(fb_real_tail_loss.nack_entries[0].frame_id, 21);
+    }
+
+    #[test]
+    fn loss_tracker_gilbert_elliott_estimator_tracks_correlated_burst_runs() {
+        let t0 = Instant::now();
+        let mut tracker = LossTracker::default();
+        // Send 200 packets with 3 distinct correlated bursts of exact length 6:
+        // [20..26], [80..86], [140..146].
+        for seq in 0..200u32 {
+            if (20..26).contains(&seq) || (80..86).contains(&seq) || (140..146).contains(&seq) {
+                continue;
+            }
+            tracker.on_packet(seq, t0 + Duration::from_millis(u64::from(seq) * 2));
+        }
+        tracker.flush_aged(t0 + Duration::from_millis(500));
+        let ge = tracker.gilbert_elliott_estimate();
+        assert!(
+            (ge.mean_burst_len - 6.0).abs() < 0.1,
+            "expected mean_burst_len == 6.0, got {:.2}",
+            ge.mean_burst_len
+        );
+        assert!(
+            (ge.p_bg - (1.0 / 6.0)).abs() < 0.01,
+            "expected p_bg == 1/6, got {:.4}",
+            ge.p_bg
+        );
+        assert!(
+            ge.p_gb > 0.0 && ge.p_gb < 0.05,
+            "expected positive p_gb matching ~9% loss, got {:.4}",
+            ge.p_gb
+        );
+    }
+
+    #[test]
+    fn fast_pli_triggers_after_1_25_rtt_when_interior_hole_exceeds_parity_plus_2() {
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(80); // 1.25 * RTT = 100ms, normal PLI deadline = 260ms
+        let mut reassembler = FrameReassembler::new();
+        let mut seq = 1u32;
+
+        // 16 KB reference P-frame at 0% loss (R=0, K=16). Drop 4 interior shards (2,3,4,5 ->
+        // interior_missing = 4 > parity_r + 2 = 2) while delivering shard 0, 1, and 6..16.
+        let hdr = make_video_header(2, 10, false, false);
+        let mut shards = shard_frame_with_fec(&hdr, &make_payload(16_000, 0x7E), 0.0).unwrap();
+        stamp_seq(&mut shards, &mut seq, 1000);
+        for s in shards {
+            if (2..6).contains(&s.header.shard_idx) {
+                continue;
+            }
+            let _ = reassembler.on_shard(s.header, s.payload, t0, 1000).unwrap();
+        }
+
+        // 1st NACK fires immediately at +2ms.
+        let t_nack = t0 + Duration::from_millis(2);
+        let fb1 = reassembler.poll_feedback(t_nack, rtt).expect("1st NACK");
+        assert!(!fb1.is_pli());
+        assert_eq!(fb1.nack_entries.len(), 1);
+
+        // Before 1.25 * RTT (+90ms after 1st NACK): Fast-PLI must NOT fire yet.
+        let fb_before = reassembler.poll_feedback(t_nack + Duration::from_millis(90), rtt);
+        assert!(fb_before.is_none_or(|fb| !fb.is_pli()));
+
+        // At 1.25 * RTT (+105ms after 1st NACK, well before 260ms normal PLI deadline!):
+        // Fast-PLI MUST fire immediately!
+        let fb_fast_pli = reassembler
+            .poll_feedback(t_nack + Duration::from_millis(105), rtt)
+            .expect("Fast-PLI must trigger at 1.25*RTT instead of waiting 260-1200ms");
+        assert!(fb_fast_pli.is_pli());
+        assert_eq!(fb_fast_pli.pli_gop_id, 2);
     }
 }

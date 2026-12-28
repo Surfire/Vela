@@ -8779,4 +8779,199 @@ final class VelaHostCoreTests: XCTestCase {
         )
         XCTAssertNil(ctrl.rotatePairingToken())
     }
+
+    func testWave1AKeyIsolationFromSlowWorkQueueAndCausalFifoAfterTextCommit() throws {
+        final class OrderTracker: @unchecked Sendable {
+            let lock = NSLock()
+            var events: [String] = []
+            func append(_ label: String) {
+                lock.withLock { events.append(label) }
+            }
+            func snapshot() -> [String] {
+                lock.withLock { events }
+            }
+        }
+
+        let tracker = OrderTracker()
+        let textStarted = DispatchSemaphore(value: 0)
+        let releaseText = DispatchSemaphore(value: 0)
+        let textDeps = InputAndAXEngine.TextInjectionDependencies(
+            frontmostApp: { (pid: 4242, bundleId: "com.apple.TextEdit") },
+            queryFocusedAX: {
+                InputAndAXEngine.AXTextFocusSnapshot(
+                    focusedPid: 4242,
+                    focusedBundleId: "com.apple.TextEdit",
+                    canUseAX: true,
+                    tryAXInsert: { text in
+                        tracker.append("text-begin:\(text)")
+                        textStarted.signal()
+                        _ = releaseText.wait(timeout: .now() + 2.0)
+                        tracker.append("text-end:\(text)")
+                        return true
+                    }
+                )
+            },
+            dispatchCGEventUnicode: { _, _ in true },
+            dispatchTransientClipboardPaste: { _, _, _, _ in .injected(.transientClipboardPaste(text: "")) }
+        )
+
+        let engine = InputAndAXEngine(hidIdleProvider: { 10.0 }, textInjectionDeps: textDeps)
+        let keyDone = DispatchSemaphore(value: 0)
+        engine.syntheticEventInterceptorForTest = { ev in
+            if case let .key(keycode, down, _) = ev {
+                tracker.append("key:\(keycode):\(down ? "down" : "up")")
+                if keycode == 0 && !down {
+                    keyDone.signal()
+                }
+            }
+        }
+
+        let ctrl = HostSessionController(inputEngine: engine)
+        let workQueueEntered = DispatchSemaphore(value: 0)
+        let releaseWorkQueue = DispatchSemaphore(value: 0)
+        ctrl.testEnqueueOnWorkQueue {
+            workQueueEntered.signal()
+            _ = releaseWorkQueue.wait(timeout: .now() + 2.0)
+        }
+        XCTAssertEqual(workQueueEntered.wait(timeout: .now() + 1.0), .success)
+
+        // 1. Keystroke MUST complete immediately on inputFastQueue even while workQueue is blocked!
+        ctrl.enqueueFastKeyControl(code: 0, mods: 0, down: true)
+        ctrl.enqueueFastKeyControl(code: 0, mods: 0, down: false)
+        XCTAssertEqual(
+            keyDone.wait(timeout: .now() + 0.5),
+            .success,
+            ".key must not stall behind a blocked workQueue"
+        )
+        releaseWorkQueue.signal()
+
+        // 2. Causal FIFO: Return key sent immediately after TextCommit MUST wait until TextCommit finishes!
+        ctrl.enqueueTextCommitControl(text: "hello", bracketed: true)
+        XCTAssertEqual(textStarted.wait(timeout: .now() + 1.0), .success)
+        ctrl.enqueueFastKeyControl(code: 36, mods: 0, down: true)
+        ctrl.enqueueFastKeyControl(code: 36, mods: 0, down: false)
+        // Before releasing text injection, Return key MUST NOT have fired yet.
+        Thread.sleep(forTimeInterval: 0.03)
+        XCTAssertFalse(tracker.snapshot().contains("key:36:down"), "Return key must wait behind in-flight TextCommit")
+        releaseText.signal()
+        ctrl.testDrainFastInputAndTextQueues()
+
+        let events = tracker.snapshot()
+        let textEndIdx = try XCTUnwrap(events.firstIndex(of: "text-end:hello"))
+        let returnDownIdx = try XCTUnwrap(events.firstIndex(of: "key:36:down"))
+        let returnUpIdx = try XCTUnwrap(events.firstIndex(of: "key:36:up"))
+        XCTAssertLessThan(textEndIdx, returnDownIdx)
+        XCTAssertLessThan(returnDownIdx, returnUpIdx)
+    }
+
+    func testWave1AHidCacheLiveCursorSkipAndPidWindowListCaches() {
+        final class CounterBox: @unchecked Sendable {
+            let lock = NSLock()
+            var now: TimeInterval = 100.0
+            var hidCalls: Int = 0
+            var hidVal: TimeInterval = 5.0
+            var liveCursorCalls: Int = 0
+            var windowListCalls: Int = 0
+            var bundleLookupCalls: Int = 0
+        }
+
+        let box = CounterBox()
+        let engine = InputAndAXEngine(
+            hidIdleProvider: {
+                box.lock.withLock {
+                    box.hidCalls += 1
+                    return box.hidVal
+                }
+            },
+            cacheHidIdleReads: true
+        )
+        engine.uptimeProviderForTest = { box.lock.withLock { box.now } }
+        engine.syntheticEventInterceptorForTest = { _ in }
+        engine.liveCursorLocationProviderForTest = {
+            box.lock.withLock {
+                box.liveCursorCalls += 1
+                return CGPoint(x: 100, y: 100)
+            }
+        }
+
+        // 1. 5ms HID cache coalesces rapid polls and refreshes after >= 5ms.
+        XCTAssertEqual(engine.currentPhysicalHidIdleSeconds(), 5.0, accuracy: 1e-6)
+        for _ in 0..<20 {
+            box.lock.withLock { box.now += 0.0002 } // +4ms total (< 5ms TTL)
+            XCTAssertEqual(engine.currentPhysicalHidIdleSeconds(), 5.0, accuracy: 1e-6)
+        }
+        XCTAssertEqual(box.lock.withLock { box.hidCalls }, 1, "HID idle reads within 5ms TTL must hit cache")
+
+        box.lock.withLock {
+            box.now = 100.010 // +10ms (> 5ms TTL)
+            box.hidVal = 0.25
+        }
+        XCTAssertTrue(engine.isMacPhysicalHidActive(), "HID cache must refresh after 5ms TTL and detect active physical HID")
+        XCTAssertEqual(box.lock.withLock { box.hidCalls }, 2)
+
+        // 2. Skip currentLiveCursorLocation() IPC inside 60ms syntheticCursorGraceSec.
+        box.lock.withLock {
+            box.now = 101.0
+            box.hidVal = 10.0
+        }
+        let bounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        _ = engine.movePointerAbsolute(xNorm: 0.5, yNorm: 0.5, displayBounds: bounds)
+        box.lock.withLock { box.liveCursorCalls = 0 }
+        // 10ms after synthetic write (< 60ms grace): movePointerDelta & click(useCurrentPos:true) skip IPC!
+        box.lock.withLock { box.now = 101.010 }
+        _ = engine.movePointerDelta(dx: 10, dy: 5, displayBounds: bounds)
+        _ = engine.dispatchPointerButton(
+            xNorm: 0, yNorm: 0, button: .left, down: true, useCurrentPos: true, displayBounds: bounds
+        )
+        XCTAssertEqual(box.lock.withLock { box.liveCursorCalls }, 0, "must skip live cursor IPC during 60ms synthetic grace")
+
+        // 100ms after synthetic write (>= 60ms grace): live cursor IPC runs to reconcile OS cursor.
+        box.lock.withLock { box.now = 101.150 }
+        _ = engine.movePointerDelta(dx: 2, dy: 2, displayBounds: bounds)
+        XCTAssertEqual(box.lock.withLock { box.liveCursorCalls }, 1)
+
+        // 3. 50ms CGWindowList hit-test cache + PID->bundleId cache + selfPid guard.
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        engine.bundleIdLookupForTest = { pid in
+            box.lock.withLock { box.bundleLookupCalls += 1 }
+            return pid == 9999 ? "com.example.Editor" : "app.vela.host"
+        }
+        engine.windowListProviderForTest = {
+            box.lock.withLock { box.windowListCalls += 1 }
+            return [
+                [
+                    kCGWindowLayer as String: 0,
+                    kCGWindowOwnerPID as String: selfPid,
+                    kCGWindowBounds as String: ["X": CGFloat(0), "Y": CGFloat(0), "Width": CGFloat(200), "Height": CGFloat(200)],
+                ],
+                [
+                    kCGWindowLayer as String: 0,
+                    kCGWindowOwnerPID as String: pid_t(9999),
+                    kCGWindowBounds as String: ["X": CGFloat(300), "Y": CGFloat(300), "Width": CGFloat(400), "Height": CGFloat(300)],
+                ],
+            ]
+        }
+        box.lock.withLock { box.now = 102.0 }
+        // Self-PID hit must return nil (AGENTS.md selfPid guard).
+        XCTAssertNil(engine.hitTestWindowOwner(at: CGPoint(x: 50, y: 50)))
+        // Real window hit reuses cached window list (<50ms) and caches PID->bundleId!
+        let owner1 = engine.hitTestWindowOwner(at: CGPoint(x: 400, y: 400))
+        XCTAssertEqual(owner1?.pid, 9999)
+        box.lock.withLock { box.now = 102.020 }
+        let owner2 = engine.hitTestWindowOwner(at: CGPoint(x: 410, y: 410))
+        XCTAssertEqual(owner2?.pid, 9999)
+        XCTAssertEqual(box.lock.withLock { box.windowListCalls }, 1, "window list within 50ms TTL must hit cache")
+        XCTAssertEqual(box.lock.withLock { box.bundleLookupCalls }, 2, "each PID bundleId should resolve once and cache")
+
+        // After 50ms TTL expires, window list refreshes while PID->bundleId stays cached.
+        box.lock.withLock { box.now = 102.060 }
+        _ = engine.hitTestWindowOwner(at: CGPoint(x: 410, y: 410))
+        XCTAssertEqual(box.lock.withLock { box.windowListCalls }, 2)
+        XCTAssertEqual(box.lock.withLock { box.bundleLookupCalls }, 2)
+
+        // Workspace invalidation drops cached PID entry cleanly.
+        engine.invalidateCachedPid(9999)
+        _ = engine.hitTestWindowOwner(at: CGPoint(x: 410, y: 410))
+        XCTAssertEqual(box.lock.withLock { box.bundleLookupCalls }, 3)
+    }
 }

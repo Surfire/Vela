@@ -81,6 +81,61 @@ struct FastInputQueueInner {
     pointer_delta_cum_y: f64,
     pointer_delta_seq: u16,
     last_pointer_delta_seq: Option<u16>,
+    /// Monotonic logical index of `queue.front()`, incremented on every `pop_front()`.
+    head_seq: u64,
+    /// O(1) logical index of the most recent queued `PointerDelta` for each
+    /// `POINTER_DELTA_FLAG_RAW_RELATIVE` mode (`0 = desktop`, `1 = raw relative`).
+    last_pointer_delta_idx: [Option<u64>; 2],
+}
+
+impl FastInputQueueInner {
+    #[inline]
+    fn pointer_delta_mode(flags: u8) -> usize {
+        usize::from((flags & POINTER_DELTA_FLAG_RAW_RELATIVE) != 0)
+    }
+
+    #[inline]
+    fn push_queue_back(&mut self, pkt: FastInputPacket) {
+        let logical_idx = self.head_seq.wrapping_add(self.queue.len() as u64);
+        if pkt.op == FastInputOp::PointerDelta as u8 {
+            self.last_pointer_delta_idx[Self::pointer_delta_mode(pkt.flags)] = Some(logical_idx);
+        }
+        self.queue.push_back(pkt);
+    }
+
+    #[inline]
+    fn pop_queue_front(&mut self) -> Option<FastInputPacket> {
+        let pkt = self.queue.pop_front()?;
+        let popped_idx = self.head_seq;
+        self.head_seq = self.head_seq.wrapping_add(1);
+        for slot in &mut self.last_pointer_delta_idx {
+            if *slot == Some(popped_idx) {
+                *slot = None;
+            }
+        }
+        Some(pkt)
+    }
+
+    #[inline]
+    fn last_pointer_delta_mut(&mut self, flags: u8) -> Option<&mut FastInputPacket> {
+        let mode = Self::pointer_delta_mode(flags);
+        let logical_idx = self.last_pointer_delta_idx[mode]?;
+        let offset = logical_idx.wrapping_sub(self.head_seq) as usize;
+        if offset >= self.queue.len() {
+            self.last_pointer_delta_idx[mode] = None;
+            return None;
+        }
+        let slot = &mut self.queue[offset];
+        if slot.op == FastInputOp::PointerDelta as u8
+            && (slot.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
+                == (flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
+        {
+            Some(slot)
+        } else {
+            self.last_pointer_delta_idx[mode] = None;
+            None
+        }
+    }
 }
 
 struct FastInputQueueShared {
@@ -92,8 +147,8 @@ struct FastInputQueueShared {
 /// - Automatic monotonic cumulative `(cum_dx, cum_dy)` + `POINTER_DELTA_FLAG_CUMULATIVE` stamping
 ///   on every `FastInputOp::PointerDelta` (preserving caller's `POINTER_DELTA_FLAG_RAW_RELATIVE`
 ///   and strictly advancing `aux` / `input_echo_seq`).
-/// - Lossless `PointerDelta` coalescing when the queue reaches the reliable-edge reserve boundary,
-///   returning `true` so callers never drop displacement or fall back to Stream 0 JSON!
+/// - Lossless O(1) `PointerDelta` coalescing when the queue reaches the reliable-edge reserve
+///   boundary, returning `true` so callers never drop displacement or fall back to Stream 0 JSON!
 /// - Reserved [`FAST_INPUT_RELIABLE_RESERVE`] slots protected for reliable button/stick-release edges.
 pub(crate) struct FastInputSender {
     shared: Arc<FastInputQueueShared>,
@@ -116,6 +171,8 @@ pub(crate) fn fast_input_channel(capacity: usize) -> (FastInputSender, FastInput
             pointer_delta_cum_y: 0.0,
             pointer_delta_seq: 0,
             last_pointer_delta_seq: None,
+            head_seq: 0,
+            last_pointer_delta_idx: [None, None],
         }),
         notify: Notify::new(),
     });
@@ -164,7 +221,7 @@ impl FastInputSender {
         if inner.queue.len() < coalescable_limit
             && let Some(pending) = inner.overflow_pointer_delta.take()
         {
-            inner.queue.push_back(pending);
+            inner.push_queue_back(pending);
         }
 
         if pkt.op == FastInputOp::PointerDelta as u8 {
@@ -192,12 +249,8 @@ impl FastInputSender {
             }
 
             if inner.queue.len() < coalescable_limit {
-                inner.queue.push_back(pkt);
-            } else if let Some(last_pd) = inner.queue.iter_mut().rev().find(|q| {
-                q.op == FastInputOp::PointerDelta as u8
-                    && (q.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
-                        == (pkt.flags & POINTER_DELTA_FLAG_RAW_RELATIVE)
-            }) {
+                inner.push_queue_back(pkt);
+            } else if let Some(last_pd) = inner.last_pointer_delta_mut(pkt.flags) {
                 Self::coalesce_pointer_delta(last_pd, &pkt);
             } else {
                 inner.overflow_pointer_delta = Some(pkt);
@@ -213,7 +266,7 @@ impl FastInputSender {
         if inner.queue.len() >= inner.capacity {
             return false;
         }
-        inner.queue.push_back(pkt);
+        inner.push_queue_back(pkt);
         drop(inner);
         self.shared.notify.notify_one();
         true
@@ -231,12 +284,12 @@ impl Drop for FastInputSender {
 
 impl FastInputReceiver {
     fn pop_locked(inner: &mut FastInputQueueInner) -> Option<FastInputPacket> {
-        if let Some(pkt) = inner.queue.pop_front() {
+        if let Some(pkt) = inner.pop_queue_front() {
             let coalescable_limit = inner.capacity.saturating_sub(FAST_INPUT_RELIABLE_RESERVE);
             if inner.queue.len() < coalescable_limit
                 && let Some(pending) = inner.overflow_pointer_delta.take()
             {
-                inner.queue.push_back(pending);
+                inner.push_queue_back(pending);
             }
             return Some(pkt);
         }
@@ -246,6 +299,10 @@ impl FastInputReceiver {
     pub(crate) async fn recv(&mut self) -> Option<FastInputPacket> {
         loop {
             let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            // Register waiter BEFORE inspecting `sender_closed` so `notify_waiters()` on
+            // `Drop for FastInputSender` can never fire into an unregistered future.
+            notified.as_mut().enable();
             {
                 let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pkt) = Self::pop_locked(&mut inner) {
@@ -432,31 +489,45 @@ impl Drop for SafeRuntime {
 }
 
 thread_local! {
-    static CALLBACK_BARRIER_DEPTHS: std::cell::RefCell<Vec<(usize, usize)>> =
+    /// Zero-allocation single-slot fast TLS depth cache `(barrier_key, depth)` for the 99.99%
+    /// single-barrier case; spills to `CALLBACK_BARRIER_OVERFLOW` only if a single thread nests
+    /// two distinct `CallbackBarrier` instances simultaneously.
+    static CALLBACK_BARRIER_FAST_DEPTH: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+    static CALLBACK_BARRIER_OVERFLOW_LEN: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static CALLBACK_BARRIER_OVERFLOW: std::cell::RefCell<Vec<(usize, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Unified, deadlock-free callback drain barrier shared by C-ABI (`lib.rs`) and Android JNI
-/// (`android_jni.rs`).
+/// Unified, lock-free-hot-path, deadlock-free callback drain barrier shared by C-ABI (`lib.rs`)
+/// and Android JNI (`android_jni.rs`).
 ///
 /// Guarantees:
-/// - Once `mark_stopped()` returns, no new callback invocation can begin.
+/// - Hot-path `run()` performs a single `AtomicUsize::fetch_add` on entry and `fetch_sub` on exit
+///   with ZERO mutex or condvar operations unless `STOPPED_BIT` has been set.
+/// - Once `mark_stopped()` returns, no new callback invocation can begin (strict `AcqRel`
+///   linearization on the single atomic `state` word).
 /// - `drain()` blocks deterministically until every sibling thread currently executing a callback
 ///   on this barrier has exited, even when called from a Tokio worker thread or re-entrantly from
-///   inside a callback on this barrier (tracked via thread-local depth keyed by barrier address).
-/// - Panics unwinding out of a callback still release the active count and wake `drain()`.
+///   inside a callback on this barrier.
+/// - Panics unwinding out of a callback still release the in-flight count and wake `drain()`.
 pub(crate) struct CallbackBarrier {
-    stopped: AtomicBool,
-    active: Mutex<usize>,
-    cvar: Condvar,
+    /// High bit = `STOPPED_BIT`; lower bits = live in-flight callback count.
+    state: AtomicUsize,
+    drain_lock: Mutex<()>,
+    drain_cvar: Condvar,
 }
 
 impl CallbackBarrier {
+    const STOPPED_BIT: usize = 1usize << (usize::BITS - 1);
+    const COUNT_MASK: usize = !Self::STOPPED_BIT;
+
     pub(crate) fn new() -> Self {
         Self {
-            stopped: AtomicBool::new(false),
-            active: Mutex::new(0),
-            cvar: Condvar::new(),
+            state: AtomicUsize::new(0),
+            drain_lock: Mutex::new(()),
+            drain_cvar: Condvar::new(),
         }
     }
 
@@ -467,65 +538,109 @@ impl CallbackBarrier {
 
     #[inline]
     pub(crate) fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        (self.state.load(Ordering::Acquire) & Self::STOPPED_BIT) != 0
     }
 
     /// Marks the barrier stopped so no future `run()` invocation can start.
-    /// Synchronizes through `self.active` so every concurrent `run()` strictly orders either
-    /// before (counted in `active` and awaited by `drain()`) or after (rejected immediately).
+    /// Linearizes strictly on `self.state`'s single atomic modification order so every concurrent
+    /// `run()` orders either before (counted in `state & COUNT_MASK` and awaited by `drain()`)
+    /// or after (rejected immediately without executing `f`).
     pub(crate) fn mark_stopped(&self) {
-        let _guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        self.stopped.store(true, Ordering::Release);
+        self.state.fetch_or(Self::STOPPED_BIT, Ordering::AcqRel);
     }
 
+    #[inline]
     fn inc_thread_depth(key: usize) {
-        let _ = CALLBACK_BARRIER_DEPTHS.try_with(|cell| {
-            let mut depths = cell.borrow_mut();
-            if let Some((_, count)) = depths.iter_mut().find(|(k, _)| *k == key) {
-                *count += 1;
+        let _ = CALLBACK_BARRIER_FAST_DEPTH.try_with(|fast| {
+            let (fk, fd) = fast.get();
+            if fk == key {
+                fast.set((key, fd + 1));
+            } else if fd == 0 {
+                fast.set((key, 1));
             } else {
-                depths.push((key, 1));
+                let _ = CALLBACK_BARRIER_OVERFLOW.try_with(|ov| {
+                    let mut depths = ov.borrow_mut();
+                    if let Some((_, count)) = depths.iter_mut().find(|(k, _)| *k == key) {
+                        *count += 1;
+                    } else {
+                        depths.push((key, 1));
+                        let _ = CALLBACK_BARRIER_OVERFLOW_LEN.try_with(|n| n.set(depths.len()));
+                    }
+                });
             }
         });
     }
 
+    #[inline]
     fn dec_thread_depth(key: usize) {
-        let _ = CALLBACK_BARRIER_DEPTHS.try_with(|cell| {
-            let mut depths = cell.borrow_mut();
-            if let Some(pos) = depths.iter().position(|(k, _)| *k == key) {
-                if depths[pos].1 > 1 {
-                    depths[pos].1 -= 1;
+        let _ = CALLBACK_BARRIER_FAST_DEPTH.try_with(|fast| {
+            let (fk, fd) = fast.get();
+            if fk == key && fd > 0 {
+                if fd == 1 {
+                    fast.set((0, 0));
                 } else {
-                    depths.swap_remove(pos);
+                    fast.set((key, fd - 1));
                 }
+            } else {
+                let _ = CALLBACK_BARRIER_OVERFLOW.try_with(|ov| {
+                    let mut depths = ov.borrow_mut();
+                    if let Some(pos) = depths.iter().position(|(k, _)| *k == key) {
+                        if depths[pos].1 > 1 {
+                            depths[pos].1 -= 1;
+                        } else {
+                            depths.swap_remove(pos);
+                            let _ = CALLBACK_BARRIER_OVERFLOW_LEN.try_with(|n| n.set(depths.len()));
+                        }
+                    }
+                });
             }
         });
     }
 
+    #[inline]
     fn current_thread_depth(key: usize) -> usize {
-        CALLBACK_BARRIER_DEPTHS
-            .try_with(|cell| {
-                cell.borrow()
+        let fast_d = CALLBACK_BARRIER_FAST_DEPTH
+            .try_with(|fast| {
+                let (fk, fd) = fast.get();
+                if fk == key { fd } else { 0 }
+            })
+            .unwrap_or(0);
+        let ov_len = CALLBACK_BARRIER_OVERFLOW_LEN
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(0);
+        if ov_len == 0 {
+            return fast_d;
+        }
+        let ov_d = CALLBACK_BARRIER_OVERFLOW
+            .try_with(|ov| {
+                ov.borrow()
                     .iter()
                     .find(|(k, _)| *k == key)
                     .map_or(0, |(_, count)| *count)
             })
-            .unwrap_or(0)
+            .unwrap_or(0);
+        fast_d + ov_d
     }
 
-    /// Executes `f` while counted in `active`, or returns `false` without invoking `f` once stopped.
+    #[inline]
+    fn notify_drain_waiters(&self) {
+        let _guard = self.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_cvar.notify_all();
+    }
+
+    /// Executes `f` while counted in `state`, or returns `false` without invoking `f` once stopped.
+    #[inline]
     pub(crate) fn run<F: FnOnce()>(&self, f: F) -> bool {
-        if self.stopped.load(Ordering::Acquire) {
+        if (self.state.load(Ordering::Acquire) & Self::STOPPED_BIT) != 0 {
+            return false;
+        }
+        let prev = self.state.fetch_add(1, Ordering::AcqRel);
+        if (prev & Self::STOPPED_BIT) != 0 {
+            self.state.fetch_sub(1, Ordering::AcqRel);
+            self.notify_drain_waiters();
             return false;
         }
         let key = self.key();
-        {
-            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            if self.stopped.load(Ordering::Acquire) {
-                return false;
-            }
-            *active += 1;
-        }
         Self::inc_thread_depth(key);
         let _guard = CallbackBarrierGuard { barrier: self, key };
         f();
@@ -533,21 +648,27 @@ impl CallbackBarrier {
     }
 
     /// Marks the barrier stopped (if not already) and waits until all sibling threads have exited
-    /// their callbacks (`active <= current_thread_depth`), draining all sibling callback threads
+    /// their callbacks (`in_flight <= current_thread_depth`), draining all sibling callback threads
     /// deterministically without self-deadlock even on re-entrant teardown.
     pub(crate) fn drain(&self) {
         let key = self.key();
         let self_depth = Self::current_thread_depth(key);
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        self.stopped.store(true, Ordering::Release);
-        while *active > self_depth {
-            active = self.cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        let prev = self.state.fetch_or(Self::STOPPED_BIT, Ordering::AcqRel);
+        if (prev & Self::COUNT_MASK) <= self_depth {
+            return;
+        }
+        let mut guard = self.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while (self.state.load(Ordering::Acquire) & Self::COUNT_MASK) > self_depth {
+            guard = self
+                .drain_cvar
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 
     #[cfg(test)]
     fn active_count(&self) -> usize {
-        *self.active.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.load(Ordering::Acquire) & Self::COUNT_MASK
     }
 
     #[cfg(test)]
@@ -562,16 +683,173 @@ struct CallbackBarrierGuard<'a> {
 }
 
 impl Drop for CallbackBarrierGuard<'_> {
+    #[inline]
     fn drop(&mut self) {
         CallbackBarrier::dec_thread_depth(self.key);
-        let mut active = self
-            .barrier
-            .active
+        let prev = self.barrier.state.fetch_sub(1, Ordering::AcqRel);
+        if (prev & CallbackBarrier::STOPPED_BIT) != 0 {
+            self.barrier.notify_drain_waiters();
+        }
+    }
+}
+
+/// Tight per-session host video queue ceiling (8 frames ≈ 66–133ms) preventing 0.5–1.0s stale
+/// video pileups under congestion while preserving short-burst absorption.
+pub(crate) const HOST_VIDEO_QUEUE_CAPACITY: usize = 8;
+/// Tight per-session host audio freshness queue ceiling (8 × 20ms = 160ms max queued latency)
+/// with head-drop semantics so stale audio can never accumulate multi-second lip-sync drift.
+pub(crate) const HOST_AUDIO_QUEUE_CAPACITY: usize = 8;
+
+struct AudioFreshQueueInner {
+    queue: VecDeque<(AudioFrameHeader, Bytes)>,
+    capacity: usize,
+    sender_closed: bool,
+    receiver_closed: bool,
+    dropped_stale: u64,
+}
+
+struct AudioFreshQueueShared {
+    inner: Mutex<AudioFreshQueueInner>,
+    receiver_closed: AtomicBool,
+    sender_count: AtomicUsize,
+    notify: Notify,
+}
+
+struct AudioFreshSender {
+    shared: Arc<AudioFreshQueueShared>,
+}
+
+impl Clone for AudioFreshSender {
+    fn clone(&self) -> Self {
+        self.shared.sender_count.fetch_add(1, Ordering::Relaxed);
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl Drop for AudioFreshSender {
+    fn drop(&mut self) {
+        if self.shared.sender_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.sender_closed = true;
+            drop(inner);
+            self.shared.notify.notify_waiters();
+        }
+    }
+}
+
+struct AudioFreshPermit<'a> {
+    sender: &'a AudioFreshSender,
+}
+
+impl AudioFreshSender {
+    /// Checks queue liveness BEFORE the caller copies FFI audio bytes into a `Bytes` buffer.
+    #[inline]
+    fn try_reserve(&self) -> Result<AudioFreshPermit<'_>, ()> {
+        if self.shared.receiver_closed.load(Ordering::Acquire) {
+            return Err(());
+        }
+        Ok(AudioFreshPermit { sender: self })
+    }
+
+    #[cfg(test)]
+    fn dropped_stale_count(&self) -> u64 {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_stale
+    }
+}
+
+impl AudioFreshPermit<'_> {
+    fn send(self, item: (AudioFrameHeader, Bytes)) -> bool {
+        let mut inner = self
+            .sender
+            .shared
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *active = active.saturating_sub(1);
-        self.barrier.cvar.notify_all();
+        if inner.receiver_closed {
+            return false;
+        }
+        while inner.queue.len() >= inner.capacity {
+            inner.queue.pop_front();
+            inner.dropped_stale = inner.dropped_stale.saturating_add(1);
+        }
+        inner.queue.push_back(item);
+        drop(inner);
+        self.sender.shared.notify.notify_one();
+        true
     }
+}
+
+struct AudioFreshReceiver {
+    shared: Arc<AudioFreshQueueShared>,
+}
+
+impl AudioFreshReceiver {
+    async fn recv(&mut self) -> Option<(AudioFrameHeader, Bytes)> {
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            // Register waiter BEFORE inspecting `sender_closed` so `notify_waiters()` on the
+            // final `AudioFreshSender::drop` can never be missed between unlock and `.await`.
+            notified.as_mut().enable();
+            {
+                let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(item) = inner.queue.pop_front() {
+                    return Some(item);
+                }
+                if inner.sender_closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn try_recv(&mut self) -> Option<(AudioFrameHeader, Bytes)> {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .pop_front()
+    }
+}
+
+impl Drop for AudioFreshReceiver {
+    fn drop(&mut self) {
+        self.shared.receiver_closed.store(true, Ordering::Release);
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.receiver_closed = true;
+        inner.queue.clear();
+    }
+}
+
+fn audio_fresh_channel(capacity: usize) -> (AudioFreshSender, AudioFreshReceiver) {
+    let cap = capacity.max(1);
+    let shared = Arc::new(AudioFreshQueueShared {
+        inner: Mutex::new(AudioFreshQueueInner {
+            queue: VecDeque::with_capacity(cap),
+            capacity: cap,
+            sender_closed: false,
+            receiver_closed: false,
+            dropped_stale: 0,
+        }),
+        receiver_closed: AtomicBool::new(false),
+        sender_count: AtomicUsize::new(1),
+        notify: Notify::new(),
+    });
+    (
+        AudioFreshSender {
+            shared: shared.clone(),
+        },
+        AudioFreshReceiver { shared },
+    )
 }
 
 #[derive(Clone)]
@@ -598,7 +876,7 @@ impl CallbackCtx {
 struct ActiveSessionSlot {
     session: Arc<VelaSession>,
     control_tx: mpsc::Sender<ControlMessage>,
-    audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
+    audio_tx: AudioFreshSender,
     video_tx: mpsc::Sender<(VideoFrameHeader, Bytes)>,
     still_tx: mpsc::Sender<(StillFrameHeader, Bytes)>,
     cursor_tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>,
@@ -1047,8 +1325,9 @@ pub unsafe extern "C" fn vela_server_start_ex(
 
                     // Bounded ordered FIFO per-session sender pumps (zero per-message `rt.spawn`).
                     let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(256);
-                    let (audio_tx, mut audio_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(256);
-                    let (video_tx, video_rx) = mpsc::channel::<(VideoFrameHeader, Bytes)>(64);
+                    let (audio_tx, mut audio_rx) = audio_fresh_channel(HOST_AUDIO_QUEUE_CAPACITY);
+                    let (video_tx, video_rx) =
+                        mpsc::channel::<(VideoFrameHeader, Bytes)>(HOST_VIDEO_QUEUE_CAPACITY);
                     let (still_tx, mut still_rx) = mpsc::channel::<(StillFrameHeader, Bytes)>(4);
                     let (cursor_tx, mut cursor_rx) =
                         mpsc::channel::<(CursorUpdateHeader, Bytes)>(64);
@@ -2204,6 +2483,9 @@ pub unsafe extern "C" fn vela_server_send_still(
         else {
             return false;
         };
+        let Ok(permit) = still_tx.try_reserve() else {
+            return false;
+        };
         let data = Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, payload_len) });
         let header = StillFrameHeader {
             gop_id,
@@ -2212,11 +2494,13 @@ pub unsafe extern "C" fn vela_server_send_still(
             height,
             format,
         };
-        still_tx.try_send((header, data)).is_ok()
+        permit.send((header, data));
+        true
     })
 }
 
-/// Enqueues a single encoded audio frame (Opus or PCM16) onto the active session's ordered FIFO pump.
+/// Enqueues a single encoded audio frame (Opus or PCM16) onto the active session's ordered FIFO
+/// freshness pump (head-drops oldest stale audio when the 8-frame ceiling fills).
 ///
 /// # Safety
 /// `handle` must be null or a live server handle; `payload` must be readable for `len` bytes.
@@ -2250,6 +2534,9 @@ pub unsafe extern "C" fn vela_server_send_audio_frame(
         else {
             return false;
         };
+        let Ok(permit) = audio_tx.try_reserve() else {
+            return false;
+        };
         let data = Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, len) });
         let header = AudioFrameHeader {
             seq,
@@ -2258,7 +2545,7 @@ pub unsafe extern "C" fn vela_server_send_audio_frame(
             channels,
             codec,
         };
-        audio_tx.try_send((header, data)).is_ok()
+        permit.send((header, data))
     })
 }
 
@@ -2331,6 +2618,9 @@ pub unsafe extern "C" fn vela_server_send_cursor_update_ex(
         else {
             return false;
         };
+        let Ok(permit) = cursor_tx.try_reserve() else {
+            return false;
+        };
         let png = if png_len > 0 {
             Bytes::copy_from_slice(unsafe { slice::from_raw_parts(png_bytes, png_len) })
         } else {
@@ -2349,7 +2639,8 @@ pub unsafe extern "C" fn vela_server_send_cursor_update_ex(
             in_bounds: visible || in_bounds,
             input_echo_seq,
         };
-        cursor_tx.try_send((hdr, png)).is_ok()
+        permit.send((hdr, png));
+        true
     })
 }
 
@@ -2439,6 +2730,9 @@ pub unsafe extern "C" fn vela_server_send_binary_asset(
         else {
             return false;
         };
+        let Ok(permit) = asset_tx.try_reserve() else {
+            return false;
+        };
         let data = if payload_len > 0 {
             Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, payload_len) })
         } else {
@@ -2450,7 +2744,8 @@ pub unsafe extern "C" fn vela_server_send_binary_asset(
             flags,
             payload_len: data.len() as u32,
         };
-        asset_tx.try_send((hdr, data)).is_ok()
+        permit.send((hdr, data));
+        true
     })
 }
 
@@ -4083,9 +4378,11 @@ mod tests {
                 assert_eq!(msg, ControlMessage::Ping { ts_us: expected });
             }
 
-            // Fire 10 audio frames rapidly; bounded FIFO pump opens QUIC streams in strict call order
+            // Fire HOST_AUDIO_QUEUE_CAPACITY (8) audio frames rapidly; bounded FIFO pump opens
+            // QUIC streams in strict call order without exceeding the 8-frame freshness cap.
             let audio_payload = b"OPUS20MS";
-            for seq in 1..=10u32 {
+            let count = HOST_AUDIO_QUEUE_CAPACITY as u32;
+            for seq in 1..=count {
                 assert!(unsafe {
                     vela_server_send_audio_frame(
                         handle,
@@ -4100,7 +4397,7 @@ mod tests {
                 });
             }
             let mut got_seqs = Vec::new();
-            for _ in 0..10 {
+            for _ in 0..count {
                 match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
                     .await
                     .unwrap()
@@ -4111,7 +4408,7 @@ mod tests {
                 }
             }
             got_seqs.sort_unstable();
-            assert_eq!(got_seqs, (1..=10).collect::<Vec<u32>>());
+            assert_eq!(got_seqs, (1..=count).collect::<Vec<u32>>());
 
             client.close();
         });
@@ -7260,7 +7557,7 @@ mod tests {
             let srv_sess = Arc::new(accept_task.await.unwrap());
 
             let (control_tx, _control_rx) = mpsc::channel(4);
-            let (audio_tx, _audio_rx) = mpsc::channel(4);
+            let (audio_tx, _audio_rx) = audio_fresh_channel(4);
             let (video_tx, video_rx) = mpsc::channel(4);
             let (still_tx, _still_rx) = mpsc::channel(4);
             let (cursor_tx, _cursor_rx) = mpsc::channel(4);
@@ -7922,5 +8219,207 @@ mod tests {
         assert_eq!(n_live, 32);
 
         unsafe { vela_server_stop(handle) };
+    }
+
+    #[test]
+    fn callback_barrier_lock_free_reentrant_drain_waits_for_sibling_without_self_deadlock() {
+        let barrier = Arc::new(CallbackBarrier::new());
+        let sibling_entered = Arc::new(AtomicBool::new(false));
+        let sibling_done = Arc::new(AtomicBool::new(false));
+        let reentrant_drain_done = Arc::new(AtomicBool::new(false));
+
+        let b_sib = barrier.clone();
+        let sib_in = sibling_entered.clone();
+        let sib_out = sibling_done.clone();
+        let sibling = std::thread::spawn(move || {
+            let ran = b_sib.run(|| {
+                sib_in.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(80));
+                sib_out.store(true, Ordering::Release);
+            });
+            assert!(ran);
+        });
+
+        for _ in 0..200 {
+            if sibling_entered.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(sibling_entered.load(Ordering::Acquire));
+
+        // Re-entrant drain from inside `barrier.run(...)` on this thread must wait for sibling
+        // to exit (active_count drops 2 -> 1), then return immediately without deadlocking on self.
+        let ran = barrier.run(|| {
+            assert_eq!(barrier.current_thread_depth_for_test(), 1);
+            barrier.drain();
+            assert!(
+                sibling_done.load(Ordering::Acquire),
+                "re-entrant drain must wait until sibling thread finishes its callback"
+            );
+            reentrant_drain_done.store(true, Ordering::Release);
+        });
+        assert!(ran);
+        sibling.join().unwrap();
+        assert!(reentrant_drain_done.load(Ordering::Acquire));
+        assert!(barrier.is_stopped());
+        assert_eq!(barrier.active_count(), 0);
+        assert_eq!(barrier.current_thread_depth_for_test(), 0);
+        assert!(!barrier.run(|| panic!("must never invoke callback after drain")));
+    }
+
+    #[test]
+    fn audio_fresh_queue_capacity_8_head_drops_stale_frames_and_rejects_after_close() {
+        let (tx, mut rx) = audio_fresh_channel(HOST_AUDIO_QUEUE_CAPACITY);
+        assert_eq!(HOST_AUDIO_QUEUE_CAPACITY, 8);
+        assert_eq!(HOST_VIDEO_QUEUE_CAPACITY, 8);
+
+        for seq in 1..=20u32 {
+            let permit = tx.try_reserve().expect("open audio queue reserves permit");
+            let hdr = AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 20_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Opus,
+            };
+            assert!(permit.send((hdr, Bytes::from_static(b"OPUS"))));
+        }
+        assert_eq!(
+            tx.dropped_stale_count(),
+            12,
+            "20 frames pushed into capacity-8 queue must head-drop 12 oldest stale frames"
+        );
+
+        let mut received = Vec::new();
+        while let Some((hdr, _)) = rx.try_recv() {
+            received.push(hdr.seq);
+        }
+        assert_eq!(
+            received,
+            (13..=20).collect::<Vec<u32>>(),
+            "only the freshest 8 audio frames must survive in strict FIFO order"
+        );
+
+        drop(rx);
+        assert!(
+            tx.try_reserve().is_err(),
+            "try_reserve must fail BEFORE payload copy once audio receiver is closed"
+        );
+    }
+
+    #[test]
+    fn audio_fresh_and_fast_input_receivers_never_lose_sender_drop_wakeup() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for _ in 0..200 {
+                // AudioFreshReceiver: drop last cloned sender concurrently with recv().await
+                let (tx1, mut rx) = audio_fresh_channel(HOST_AUDIO_QUEUE_CAPACITY);
+                let tx2 = tx1.clone();
+                let dropper = tokio::spawn(async move {
+                    drop(tx1);
+                    tokio::task::yield_now().await;
+                    drop(tx2);
+                });
+                let res = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("AudioFreshReceiver::recv must not hang on concurrent last sender drop");
+                assert!(res.is_none());
+                dropper.await.unwrap();
+
+                // FastInputReceiver: drop sender concurrently with recv().await
+                let (ftx, mut frx) = fast_input_channel(64);
+                let fdropper = tokio::spawn(async move {
+                    drop(ftx);
+                });
+                let fres = tokio::time::timeout(Duration::from_secs(2), frx.recv())
+                    .await
+                    .expect("FastInputReceiver::recv must not hang on concurrent sender drop");
+                assert!(fres.is_none());
+                fdropper.await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn fast_input_o1_last_pointer_delta_idx_tracks_modes_and_pop_invalidation() {
+        // Capacity 36 -> coalescable_limit = 36 - 32 = 4 slots before reliable reserve.
+        let (tx, mut rx) = fast_input_channel(36);
+        let mk_pd = |dx: f32, dy: f32, raw: bool| FastInputPacket {
+            op: FastInputOp::PointerDelta as u8,
+            flags: if raw {
+                POINTER_DELTA_FLAG_RAW_RELATIVE
+            } else {
+                0
+            },
+            aux: 0,
+            f0: dx,
+            f1: dy,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        let scroll = FastInputPacket {
+            op: FastInputOp::Scroll as u8,
+            flags: 0,
+            aux: 0,
+            f0: 0.5,
+            f1: 0.5,
+            f2: 0.0,
+            f3: -1.0,
+            f4: 0.0,
+        };
+
+        // Fill all 4 coalescable slots: [desktop_pd(1), scroll, raw_pd(2), scroll]
+        assert!(tx.enqueue(mk_pd(1.0, 2.0, false)));
+        assert!(tx.enqueue(scroll));
+        assert!(tx.enqueue(mk_pd(10.0, 20.0, true)));
+        assert!(tx.enqueue(scroll));
+
+        // Now queue.len() == coalescable_limit (4):
+        // Desktop PD must O(1)-coalesce into slot 0; Raw PD must O(1)-coalesce into slot 2!
+        assert!(tx.enqueue(mk_pd(3.0, 4.0, false)));
+        assert!(tx.enqueue(mk_pd(5.0, 6.0, true)));
+
+        // Pop slot 0 (desktop PD) -> desktop PD index invalidated!
+        let p0 = rx.try_recv().unwrap();
+        assert_eq!(p0.op, FastInputOp::PointerDelta as u8);
+        assert_eq!(p0.flags & POINTER_DELTA_FLAG_RAW_RELATIVE, 0);
+        assert!((p0.f0 - 4.0).abs() < 1e-5 && (p0.f1 - 6.0).abs() < 1e-5);
+
+        // Refill slot 4 with scroll so queue is back at limit 4 with NO desktop PD inside.
+        assert!(tx.enqueue(scroll));
+        // Incoming desktop PD has no queued desktop PD -> lands in overflow_pointer_delta!
+        assert!(tx.enqueue(mk_pd(7.0, 8.0, false)));
+        // Follow-up desktop PD coalesces into overflow_pointer_delta!
+        assert!(tx.enqueue(mk_pd(2.0, 1.0, false)));
+
+        let mut remaining = Vec::new();
+        while let Some(p) = rx.try_recv() {
+            remaining.push(p);
+        }
+        // Raw PD (slot 2 originally) accumulated 10+5=15, 20+6=26; overflow desktop PD accumulated 7+2=9, 8+1=9.
+        let raw_pds: Vec<_> = remaining
+            .iter()
+            .filter(|p| {
+                p.op == FastInputOp::PointerDelta as u8
+                    && (p.flags & POINTER_DELTA_FLAG_RAW_RELATIVE) != 0
+            })
+            .collect();
+        let desk_pds: Vec<_> = remaining
+            .iter()
+            .filter(|p| {
+                p.op == FastInputOp::PointerDelta as u8
+                    && (p.flags & POINTER_DELTA_FLAG_RAW_RELATIVE) == 0
+            })
+            .collect();
+        assert_eq!(raw_pds.len(), 1);
+        assert!((raw_pds[0].f0 - 15.0).abs() < 1e-5 && (raw_pds[0].f1 - 26.0).abs() < 1e-5);
+        assert_eq!(desk_pds.len(), 1);
+        assert!((desk_pds[0].f0 - 9.0).abs() < 1e-5 && (desk_pds[0].f1 - 9.0).abs() < 1e-5);
     }
 }

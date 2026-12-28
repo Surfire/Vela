@@ -171,7 +171,7 @@ public final class HostSessionController: @unchecked Sendable {
     private var serverHandle: OpaquePointer?
     private var callbackBoxPtr: UnsafeMutableRawPointer?
     public let displayManager = VirtualDisplayManager()
-    public let inputEngine = InputAndAXEngine()
+    public let inputEngine: InputAndAXEngine
     public let p2pBridge = VelaP2PBridge()
     public let workspaceProfileStore: WorkspaceProfileStore
     public let windowOrchestrator = WindowOrchestrator()
@@ -199,10 +199,16 @@ public final class HostSessionController: @unchecked Sendable {
     private var sentMediaCapsV2: Bool = false
     private let workQueue = DispatchQueue(label: "app.vela.host.ctrl", qos: .userInitiated)
     private let inputFastQueue = DispatchQueue(label: "app.vela.host.input.fast", qos: .userInteractive)
+    private let textInjectQueue = DispatchQueue(label: "app.vela.host.text.inject", qos: .userInteractive)
     private let fastControlQueue = DispatchQueue(label: "app.vela.host.ctrl.fast", qos: .userInteractive)
     private static let workQueueKey = DispatchSpecificKey<UInt8>()
     private static let fastControlQueueKey = DispatchSpecificKey<UInt8>()
     private static let inputFastQueueKey = DispatchSpecificKey<UInt8>()
+    private static let textInjectQueueKey = DispatchSpecificKey<UInt8>()
+    /// Serializes causal FIFO handoff when `.key` (e.g. Return/Enter) immediately follows an
+    /// in-flight `.textCommit` on `textInjectQueue` without ever blocking `.key` behind `workQueue`.
+    private let textOrderLock = NSLock()
+    private var pendingTextChainCount: Int = 0
     private let audioSendLock = NSLock()
     private var outboundAudioSeq: UInt32 = 0
     private var droppedOutboundAudioFrames: UInt64 = 0
@@ -658,17 +664,20 @@ public final class HostSessionController: @unchecked Sendable {
     public init(
         workspaceProfileStore: WorkspaceProfileStore = WorkspaceProfileStore(),
         telemetry: SessionTelemetry? = nil,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        inputEngine: InputAndAXEngine = InputAndAXEngine()
     ) {
         let resolvedTelemetry = telemetry ?? SessionTelemetry(
             enabled: SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: environment)
         )
         resolvedTelemetry.setTargetRefreshHz(60)
         self.workspaceProfileStore = workspaceProfileStore
+        self.inputEngine = inputEngine
         self.telemetry = resolvedTelemetry
         self.workQueue.setSpecific(key: Self.workQueueKey, value: 1)
         self.fastControlQueue.setSpecific(key: Self.fastControlQueueKey, value: 1)
         self.inputFastQueue.setSpecific(key: Self.inputFastQueueKey, value: 1)
+        self.textInjectQueue.setSpecific(key: Self.textInjectQueueKey, value: 1)
         self.capturePipeline = CapturePipeline(callbacks: EncodedVideoCallback(
             onVideoBuffer: { [weak self] gopId, frameId, ptsUs, w, h, codec, flags, annexB in
                 self?.sendVideoBuffer(gopId: gopId, frameId: frameId, ptsUs: ptsUs, width: w, height: h, codec: codec, flags: flags, annexB: annexB)
@@ -801,6 +810,9 @@ public final class HostSessionController: @unchecked Sendable {
         }
         if DispatchQueue.getSpecific(key: Self.fastControlQueueKey) == nil {
             fastControlQueue.sync {}
+        }
+        if DispatchQueue.getSpecific(key: Self.textInjectQueueKey) == nil {
+            textInjectQueue.sync {}
         }
         if DispatchQueue.getSpecific(key: Self.inputFastQueueKey) == nil {
             inputFastQueue.sync {}
@@ -1299,6 +1311,9 @@ public final class HostSessionController: @unchecked Sendable {
         if DispatchQueue.getSpecific(key: Self.fastControlQueueKey) == nil {
             fastControlQueue.sync {}
         }
+        if DispatchQueue.getSpecific(key: Self.textInjectQueueKey) == nil {
+            textInjectQueue.sync {}
+        }
         if DispatchQueue.getSpecific(key: Self.inputFastQueueKey) == nil {
             inputFastQueue.sync {}
         }
@@ -1412,6 +1427,13 @@ public final class HostSessionController: @unchecked Sendable {
                 inputFastQueue.async { [weak self] in
                     self?.handleFastPointerControl(msg)
                 }
+            case let .key(code, mods, down):
+                // Route keystrokes onto `.userInteractive` `inputFastQueue` so typing never stalls
+                // 80-240ms behind `workQueue` AX/display/window ops, while preserving strict causal
+                // FIFO ordering after any in-flight `.textCommit` on `textInjectQueue`.
+                enqueueFastKeyControl(code: code, mods: mods, down: down)
+            case let .textCommit(text, bracketed):
+                enqueueTextCommitControl(text: text, bracketed: bracketed)
             default:
                 workQueue.async { [weak self] in
                     self?.handleControl(msg)
@@ -1659,6 +1681,107 @@ public final class HostSessionController: @unchecked Sendable {
         default:
             break
         }
+    }
+
+    /// Dispatches `.key` directly onto `.userInteractive` `inputFastQueue` (zero `workQueue` blocking)
+    /// unless a preceding `.textCommit` is currently in flight on `textInjectQueue`, in which case
+    /// the key waits strictly behind that `.textCommit` in causal FIFO order before executing on `inputFastQueue`.
+    internal func enqueueFastKeyControl(code: UInt16, mods: UInt32, down: Bool) {
+        let shouldChainBehindText: Bool = textOrderLock.withLock {
+            if pendingTextChainCount > 0 {
+                pendingTextChainCount += 1
+                return true
+            }
+            return false
+        }
+        if shouldChainBehindText {
+            textInjectQueue.async { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.textOrderLock.withLock {
+                        self.pendingTextChainCount = max(0, self.pendingTextChainCount - 1)
+                    }
+                }
+                if DispatchQueue.getSpecific(key: Self.inputFastQueueKey) != nil {
+                    self.handleFastKeyControl(code: code, mods: mods, down: down)
+                } else {
+                    self.inputFastQueue.sync {
+                        self.handleFastKeyControl(code: code, mods: mods, down: down)
+                    }
+                }
+            }
+        } else {
+            inputFastQueue.async { [weak self] in
+                self?.handleFastKeyControl(code: code, mods: mods, down: down)
+            }
+        }
+    }
+
+    /// Dispatches `.textCommit` onto dedicated serial `.userInteractive` `textInjectQueue`, keeping
+    /// slow `workQueue` jobs decoupled while maintaining causal FIFO ordering for immediately following keys.
+    internal func enqueueTextCommitControl(text: String, bracketed: Bool) {
+        guard !text.isEmpty else { return }
+        textOrderLock.withLock {
+            pendingTextChainCount += 1
+        }
+        textInjectQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.textOrderLock.withLock {
+                    self.pendingTextChainCount = max(0, self.pendingTextChainCount - 1)
+                }
+            }
+            self.handleTextCommitControl(text: text, bracketed: bracketed)
+        }
+    }
+
+    private func handleFastKeyControl(code: UInt16, mods: UInt32, down: Bool) {
+        if down {
+            workQueue.async { [weak self] in
+                self?.baselineKnownWindowsIfRemoteWasIdle()
+            }
+        }
+        if inputEngine.handleKey(macKeycode: code, modifiers: mods, down: down) {
+            workQueue.async { [weak self] in
+                self?.recordRemoteInput(scheduleAutoFollow: true)
+            }
+        }
+    }
+
+    private func handleTextCommitControl(text: String, bracketed: Bool) {
+        guard !text.isEmpty else { return }
+        if !inputEngine.isMacPhysicalHidActive() {
+            workQueue.async { [weak self] in
+                self?.baselineKnownWindowsIfRemoteWasIdle()
+            }
+        }
+        let injectionResult = inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: bracketed)
+        if injectionResult.didInject {
+            let hasNewline = text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
+            workQueue.async { [weak self] in
+                self?.recordRemoteInput(scheduleAutoFollow: hasNewline)
+            }
+        } else if injectionResult.shouldNotifyFocusRequired {
+            if let notice = ProtocolCodec.focusRequiredNotice(
+                reason: "Mac 物理键鼠活跃中，远端文字已保留在草稿，未写入本机窗口",
+                xNorm: -1.0,
+                yNorm: -1.0
+            ) {
+                sendControl(notice)
+            }
+        }
+    }
+
+    /// Test helper: enqueues an arbitrary closure on `workQueue` to verify `.key`/`.textCommit`
+    /// isolation from slow `workQueue` AX/display jobs.
+    internal func testEnqueueOnWorkQueue(_ block: @escaping @Sendable () -> Void) {
+        workQueue.async(execute: block)
+    }
+
+    /// Test helper: drains `textInjectQueue` and `inputFastQueue` deterministically.
+    internal func testDrainFastInputAndTextQueues() {
+        textInjectQueue.sync {}
+        inputFastQueue.sync {}
     }
 
     private func resolvedVideoColorMode() -> VelaVideoColorMode {

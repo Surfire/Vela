@@ -2874,3 +2874,213 @@ fn gilbert_elliott_correlated_burst_loss_baseline_b3_b6_b12() {
         r_b3.observed_mean_burst
     );
 }
+
+#[test]
+fn handover_30ms_to_250ms_reanchors_baseline_without_20s_collapse() {
+    // End-to-end closed-loop 5G / relay step-function handover test:
+    // Start smoothly at 30ms RTT for 1.5s, then abruptly step RTT to 250ms (8.3x jump) and run
+    // for 4.0s (well below the 20s BASELINE_RTT_WINDOW). Verifies GCC re-anchors baseline_rtt_ms
+    // within ~500ms-1.5s instead of collapsing bitrate for 20 seconds!
+    let t0 = Instant::now();
+    let handover_at = t0 + Duration::from_millis(1_500);
+    let sim_end = handover_at + Duration::from_secs(4);
+    let drain_end = sim_end + Duration::from_millis(400);
+    let frame_interval = Duration::from_secs_f64(1.0 / 60.0);
+
+    let mut sender = RtcSenderEngine::new(
+        20_000,
+        50_000,
+        60,
+        RtcRoutingPolicy::ForceRtcIfNegotiated,
+        t0,
+    );
+    sender.set_peer_capabilities(
+        RTC_PROTOCOL_VERSION,
+        RTC_MAX_DATAGRAM_BYTES as u16,
+        RTC_FEC_XOR | RTC_FEC_RS_GF256,
+        true,
+    );
+    assert_eq!(
+        sender.evaluate_mode(t0, Duration::from_millis(30), 0.0, Some(1150)),
+        VideoTransportMode::VelaRtc
+    );
+    let mut receiver = RtcReceiverEngine::new(t0);
+
+    let mut fwd_q: BinaryHeap<Reverse<InFlightPacket>> = BinaryHeap::new();
+    let mut rev_q: BinaryHeap<Reverse<InFlightPacket>> = BinaryHeap::new();
+    let mut wire_order = 0u64;
+
+    let mut now = t0;
+    let mut next_frame_at = t0;
+    let mut next_fb_poll = t0 + Duration::from_millis(10);
+    let mut gop_id = 1u32;
+    let mut frame_id = 0u32;
+    let mut frames_in_gop = 0u32;
+    let mut sent_payloads: HashMap<(u32, u32), (VideoFrameHeader, Vec<u8>)> = HashMap::new();
+    let mut post_handover_delivered = 0u64;
+    let mut post_handover_min_kbps = u32::MAX;
+    let mut post_handover_final_kbps = 0u32;
+    let mut reanchored_at: Option<Duration> = None;
+
+    let current_rtt = |ts: Instant| -> Duration {
+        if ts < handover_at {
+            Duration::from_millis(30)
+        } else {
+            Duration::from_millis(250)
+        }
+    };
+
+    loop {
+        let mut made_progress = false;
+        let rtt = current_rtt(now);
+        let one_way = rtt / 2;
+
+        while next_frame_at <= now && next_frame_at < sim_end {
+            made_progress = true;
+            let is_idr = frame_id == 0 || frames_in_gop >= 120;
+            if is_idr && frame_id > 0 {
+                gop_id += 1;
+                frames_in_gop = 0;
+            }
+            let payload_len = if is_idr { 40_000 } else { 12_000 };
+            let hdr = VideoFrameHeader {
+                gop_id,
+                frame_id,
+                pts_us: now.saturating_duration_since(t0).as_micros() as u64,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                flags: if is_idr { VIDEO_FLAG_KEYFRAME } else { 0 },
+            };
+            let payload = build_frame_payload(gop_id, frame_id, payload_len);
+            let _ = sender.enqueue_video_frame(&hdr, &payload, now).expect("ho enqueue");
+            sent_payloads.insert((gop_id, frame_id), (hdr, payload));
+            frame_id += 1;
+            frames_in_gop += 1;
+            next_frame_at += frame_interval;
+        }
+
+        while let Some(dg) = sender.poll_next_datagram(now).expect("ho poll") {
+            made_progress = true;
+            wire_order += 1;
+            fwd_q.push(Reverse(InFlightPacket {
+                deliver_at: now + one_way,
+                order_seq: wire_order,
+                bytes: dg,
+            }));
+        }
+
+        while fwd_q.peek().is_some_and(|p| p.0.deliver_at <= now) {
+            made_progress = true;
+            let pkt = fwd_q.pop().unwrap().0;
+            if let Some(frame) = receiver.on_shard_bytes(pkt.bytes, now).expect("ho recv") {
+                let key = (frame.header.gop_id, frame.header.frame_id);
+                let (exp_hdr, exp_pay) = sent_payloads.get(&key).expect("sent frame");
+                assert_eq!(&frame.header, exp_hdr);
+                assert_eq!(frame.payload.as_ref(), exp_pay.as_slice());
+                if now >= handover_at && now < sim_end {
+                    post_handover_delivered += 1;
+                }
+            }
+            if let Some(fb) = receiver.poll_feedback_datagram(now, rtt).expect("ho fb") {
+                wire_order += 1;
+                rev_q.push(Reverse(InFlightPacket {
+                    deliver_at: now + one_way,
+                    order_seq: wire_order,
+                    bytes: fb,
+                }));
+            }
+        }
+
+        if next_fb_poll <= now {
+            made_progress = true;
+            if let Some(fb) = receiver
+                .poll_feedback_datagram(now, rtt)
+                .expect("ho periodic fb")
+            {
+                wire_order += 1;
+                rev_q.push(Reverse(InFlightPacket {
+                    deliver_at: now + one_way,
+                    order_seq: wire_order,
+                    bytes: fb,
+                }));
+            }
+            next_fb_poll = now + Duration::from_millis(10);
+        }
+
+        while rev_q.peek().is_some_and(|p| p.0.deliver_at <= now) {
+            made_progress = true;
+            let pkt = rev_q.pop().unwrap().0;
+            let fb = VideoFeedbackDatagram::decode(&pkt.bytes).expect("ho decode fb");
+            let act = sender.on_feedback(&fb, now, rtt);
+            if now >= handover_at {
+                post_handover_min_kbps = post_handover_min_kbps.min(act.target_bitrate_kbps);
+                post_handover_final_kbps = act.target_bitrate_kbps;
+                if reanchored_at.is_none() && sender.gcc().baseline_rtt_ms() >= 200.0 {
+                    reanchored_at = Some(now.saturating_duration_since(handover_at));
+                }
+            }
+        }
+
+        let mut next_event: Option<Instant> = None;
+        let mut consider = |ts: Instant| {
+            next_event = Some(match next_event {
+                Some(cur) => cur.min(ts),
+                None => ts,
+            });
+        };
+        if next_frame_at < sim_end {
+            consider(next_frame_at);
+        }
+        if let Some(d) = sender.next_send_deadline() {
+            consider(d);
+        }
+        if let Some(p) = fwd_q.peek() {
+            consider(p.0.deliver_at);
+        }
+        if let Some(p) = rev_q.peek() {
+            consider(p.0.deliver_at);
+        }
+        if now < drain_end {
+            consider(next_fb_poll);
+        }
+        match next_event {
+            Some(ts) if ts <= drain_end => {
+                if ts > now {
+                    now = ts;
+                } else if !made_progress {
+                    now += Duration::from_micros(250);
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let post_fps = post_handover_delivered as f64 / 4.0;
+    println!(
+        "[Handover 30ms->250ms] baseline_rtt={:.1}ms reanchored_in={:?} post_fps={:.1}/60 min_kbps={} final_kbps={}",
+        sender.gcc().baseline_rtt_ms(),
+        reanchored_at,
+        post_fps,
+        post_handover_min_kbps,
+        post_handover_final_kbps
+    );
+    let reanchor_dur = reanchored_at.expect("GCC must re-anchor baseline_rtt_ms after 30ms->250ms handover");
+    assert!(
+        reanchor_dur <= Duration::from_millis(1_500),
+        "handover baseline re-anchor must finish within 1.5s (not 20s!), got {reanchor_dur:?}"
+    );
+    assert!(
+        sender.gcc().baseline_rtt_ms() >= 240.0,
+        "post-handover baseline_rtt_ms should track 250ms, got {:.1}ms",
+        sender.gcc().baseline_rtt_ms()
+    );
+    assert!(
+        post_handover_min_kbps >= 12_000,
+        "30ms->250ms handover must not collapse bitrate: min_kbps={post_handover_min_kbps}"
+    );
+    assert!(
+        post_fps >= 54.0,
+        "post-handover stream must stay smooth: post_fps={post_fps:.1}"
+    );
+}

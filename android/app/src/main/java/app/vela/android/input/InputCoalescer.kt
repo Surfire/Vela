@@ -29,12 +29,33 @@ sealed class CoalescedInputEvent {
 }
 
 /**
+ * Zero-allocation primitive input sink eliminating per-frame [CoalescedInputEvent] and
+ * `ArrayList` heap boxing on the 120–360Hz pointer/scroll/stylus hot path.
+ */
+interface PrimitiveInputSink {
+    fun onPointerMove(xNorm: Float, yNorm: Float, inputSeq: Int)
+    fun onPointerDelta(dx: Float, dy: Float, inputSeq: Int, rawRelative: Boolean)
+    fun onScroll(xNorm: Float, yNorm: Float, dx: Float, dy: Float, phase: String)
+    fun onStylus(
+        xNorm: Float,
+        yNorm: Float,
+        pressure: Float,
+        tiltX: Float,
+        tiltY: Float,
+        flags: Int,
+        inputSeq: Int
+    )
+}
+
+/**
  * Pure JVM-testable per-VSYNC input coalescer:
  * - Accumulates `PointerDelta(dx, dy)` sums within a frame.
  * - Replaces pending `PointerMove(x, y)` with the latest coordinate.
  * - Accumulates `Scroll(dx, dy)` sums while preserving latest `(xNorm, yNorm)` and `phase`.
- * - Coalesces continuous `Stylus` samples that share the same `flags` bitmask; flushes
- *   pending state before flag transitions so pen-down/pen-up/barrel edges are never lost.
+ * - Coalesces continuous `Stylus` samples in primitive fields without allocating intermediate
+ *   [CoalescedInputEvent.Stylus] wrappers; materializes pending state before flag transitions so
+ *   pen-down/pen-up/barrel edges are never lost.
+ * - Supports zero-boxing [flushPrimitive] and backwards-compatible [flush] / [drainPending].
  * - Supports immediate pre-click / pre-key flush so discrete event ordering is 100% preserved.
  */
 class InputCoalescer {
@@ -56,12 +77,19 @@ class InputCoalescer {
     private var scrollDy = 0f
     private var scrollPhase = "Changed"
 
-    private var pendingStylus: CoalescedInputEvent.Stylus? = null
+    private var hasStylus = false
+    private var stylusX = 0f
+    private var stylusY = 0f
+    private var stylusPressure = 0f
+    private var stylusTiltX = 0f
+    private var stylusTiltY = 0f
+    private var stylusFlags = 0
+    private var stylusSeq = 0
 
     private val orderedEvents = ArrayList<CoalescedInputEvent>(4)
 
     val hasPending: Boolean
-        get() = orderedEvents.isNotEmpty() || hasMove || hasDelta || hasScroll || pendingStylus != null
+        get() = orderedEvents.isNotEmpty() || hasMove || hasDelta || hasScroll || hasStylus
 
     fun enqueuePointerMove(xNorm: Float, yNorm: Float, inputSeq: Int = 0) {
         // If we had an accumulated relative delta before an absolute move, materialize it first.
@@ -115,20 +143,18 @@ class InputCoalescer {
         flags: Int,
         inputSeq: Int = 0
     ) {
-        val prev = pendingStylus
-        if (prev != null && prev.flags != flags) {
-            orderedEvents.add(prev)
+        if (hasStylus && stylusFlags != flags) {
+            commitPendingStylus()
         }
-        val effectiveSeq = if (inputSeq != 0) inputSeq else (prev?.inputSeq ?: 0)
-        pendingStylus = CoalescedInputEvent.Stylus(
-            xNorm = xNorm,
-            yNorm = yNorm,
-            pressure = pressure,
-            tiltX = tiltX,
-            tiltY = tiltY,
-            flags = flags,
-            inputSeq = effectiveSeq
-        )
+        val effectiveSeq = if (inputSeq != 0) inputSeq else if (hasStylus) stylusSeq else 0
+        hasStylus = true
+        stylusX = xNorm
+        stylusY = yNorm
+        stylusPressure = pressure
+        stylusTiltX = tiltX
+        stylusTiltY = tiltY
+        stylusFlags = flags
+        stylusSeq = effectiveSeq
     }
 
     /**
@@ -147,11 +173,116 @@ class InputCoalescer {
     }
 
     /**
+     * Immediately flushes all coalesced events to [sink] with ZERO `ArrayList` or
+     * [CoalescedInputEvent] heap allocations on the common single-mode path.
+     */
+    fun flushPrimitive(sink: PrimitiveInputSink) {
+        if (!hasPending) return
+        if (orderedEvents.isNotEmpty()) {
+            val count = orderedEvents.size
+            for (i in 0 until count) {
+                dispatchBoxedToPrimitive(orderedEvents[i], sink)
+            }
+            orderedEvents.clear()
+        }
+        if (hasMove) {
+            val x = moveX
+            val y = moveY
+            val seq = moveSeq
+            hasMove = false
+            moveSeq = 0
+            sink.onPointerMove(x, y, seq)
+        }
+        if (hasDelta) {
+            val dx = deltaX
+            val dy = deltaY
+            val seq = deltaSeq
+            val rawRel = deltaRawRelative
+            hasDelta = false
+            deltaX = 0f
+            deltaY = 0f
+            deltaSeq = 0
+            deltaRawRelative = false
+            if (dx != 0f || dy != 0f) {
+                sink.onPointerDelta(dx, dy, seq, rawRel)
+            }
+        }
+        if (hasScroll) {
+            val x = scrollX
+            val y = scrollY
+            val dx = scrollDx
+            val dy = scrollDy
+            val phase = scrollPhase
+            hasScroll = false
+            scrollDx = 0f
+            scrollDy = 0f
+            sink.onScroll(x, y, dx, dy, phase)
+        }
+        if (hasStylus) {
+            val x = stylusX
+            val y = stylusY
+            val pressure = stylusPressure
+            val tx = stylusTiltX
+            val ty = stylusTiltY
+            val flags = stylusFlags
+            val seq = stylusSeq
+            hasStylus = false
+            stylusSeq = 0
+            sink.onStylus(x, y, pressure, tx, ty, flags, seq)
+        }
+    }
+
+    /**
      * Immediately flushes all coalesced events to [sink]. Must be called before dispatching
      * discrete button clicks or key presses so pointer arrival strictly precedes clicks.
      */
     fun flush(sink: (CoalescedInputEvent) -> Unit) {
         if (!hasPending) return
+        if (orderedEvents.isEmpty()) {
+            // Avoid intermediate ArrayList allocation on single-mode frames.
+            if (hasMove) {
+                val ev = CoalescedInputEvent.PointerMove(moveX, moveY, moveSeq)
+                hasMove = false
+                moveSeq = 0
+                sink(ev)
+            }
+            if (hasDelta) {
+                val dx = deltaX
+                val dy = deltaY
+                val seq = deltaSeq
+                val rawRel = deltaRawRelative
+                hasDelta = false
+                deltaX = 0f
+                deltaY = 0f
+                deltaSeq = 0
+                deltaRawRelative = false
+                if (dx != 0f || dy != 0f) {
+                    sink(CoalescedInputEvent.PointerDelta(dx, dy, seq, rawRel))
+                }
+            }
+            if (hasScroll) {
+                val ev = CoalescedInputEvent.Scroll(scrollX, scrollY, scrollDx, scrollDy, scrollPhase)
+                hasScroll = false
+                scrollDx = 0f
+                scrollDy = 0f
+                sink(ev)
+            }
+            if (hasStylus) {
+                val ev = CoalescedInputEvent.Stylus(
+                    xNorm = stylusX,
+                    yNorm = stylusY,
+                    pressure = stylusPressure,
+                    tiltX = stylusTiltX,
+                    tiltY = stylusTiltY,
+                    flags = stylusFlags,
+                    inputSeq = stylusSeq
+                )
+                hasStylus = false
+                stylusSeq = 0
+                sink(ev)
+            }
+            return
+        }
         val events = drainPending()
         for (ev in events) {
             sink(ev)
@@ -174,8 +305,32 @@ class InputCoalescer {
         scrollDx = 0f
         scrollDy = 0f
         scrollPhase = "Changed"
-        pendingStylus = null
+        hasStylus = false
+        stylusX = 0f
+        stylusY = 0f
+        stylusPressure = 0f
+        stylusTiltX = 0f
+        stylusTiltY = 0f
+        stylusFlags = 0
+        stylusSeq = 0
         orderedEvents.clear()
+    }
+
+    private fun dispatchBoxedToPrimitive(ev: CoalescedInputEvent, sink: PrimitiveInputSink) {
+        when (ev) {
+            is CoalescedInputEvent.PointerMove -> sink.onPointerMove(ev.xNorm, ev.yNorm, ev.inputSeq)
+            is CoalescedInputEvent.PointerDelta -> sink.onPointerDelta(ev.dx, ev.dy, ev.inputSeq, ev.rawRelative)
+            is CoalescedInputEvent.Scroll -> sink.onScroll(ev.xNorm, ev.yNorm, ev.dx, ev.dy, ev.phase)
+            is CoalescedInputEvent.Stylus -> sink.onStylus(
+                ev.xNorm,
+                ev.yNorm,
+                ev.pressure,
+                ev.tiltX,
+                ev.tiltY,
+                ev.flags,
+                ev.inputSeq
+            )
+        }
     }
 
     private fun commitPendingMove() {
@@ -221,25 +376,60 @@ class InputCoalescer {
     }
 
     private fun commitPendingStylus() {
-        val st = pendingStylus ?: return
-        orderedEvents.add(st)
-        pendingStylus = null
+        if (!hasStylus) return
+        orderedEvents.add(
+            CoalescedInputEvent.Stylus(
+                xNorm = stylusX,
+                yNorm = stylusY,
+                pressure = stylusPressure,
+                tiltX = stylusTiltX,
+                tiltY = stylusTiltY,
+                flags = stylusFlags,
+                inputSeq = stylusSeq
+            )
+        )
+        hasStylus = false
+        stylusSeq = 0
     }
 }
 
 /**
  * Main-thread adaptive input scheduler binding [InputCoalescer] to Android [Choreographer].
- * - Touch motion (already batched by Android per VSYNC) flushes immediately with **0ms extra wait**
- *   whenever `nowMs - lastFlushMs >= immediateIntervalMs` (4ms default).
+ * - Touch pointer moves/deltas, two-finger scroll, AND stylus samples all flush immediately with
+ *   **0ms extra Choreographer wait** whenever `nowMs - lastFlushMs >= immediateIntervalMs` (4ms),
+ *   bypassing [CoalescedInputEvent] and `ArrayList` heap boxing completely on the immediate fast path.
  * - High-rate external mouse / gaming polling (`< 4ms` between events) coalesces cleanly onto the
  *   next Choreographer VSYNC frame so we never flood the wire.
  * - Guarantees immediate pre-click / pre-key flushing for discrete events.
  */
-class VsyncInputDispatcher(
-    private val sink: (CoalescedInputEvent) -> Unit,
-    private val immediateIntervalMs: Long = DEFAULT_IMMEDIATE_INTERVAL_MS,
-    private val uptimeMsProvider: () -> Long = { android.os.SystemClock.uptimeMillis() }
+class VsyncInputDispatcher private constructor(
+    private val boxedSink: ((CoalescedInputEvent) -> Unit)?,
+    private val primitiveSink: PrimitiveInputSink?,
+    private val immediateIntervalMs: Long,
+    private val uptimeMsProvider: () -> Long
 ) {
+    constructor(
+        sink: (CoalescedInputEvent) -> Unit,
+        immediateIntervalMs: Long = DEFAULT_IMMEDIATE_INTERVAL_MS,
+        uptimeMsProvider: () -> Long = { android.os.SystemClock.uptimeMillis() }
+    ) : this(
+        boxedSink = sink,
+        primitiveSink = null,
+        immediateIntervalMs = immediateIntervalMs,
+        uptimeMsProvider = uptimeMsProvider
+    )
+
+    constructor(
+        primitiveSink: PrimitiveInputSink,
+        immediateIntervalMs: Long = DEFAULT_IMMEDIATE_INTERVAL_MS,
+        uptimeMsProvider: () -> Long = { android.os.SystemClock.uptimeMillis() }
+    ) : this(
+        boxedSink = null,
+        primitiveSink = primitiveSink,
+        immediateIntervalMs = immediateIntervalMs,
+        uptimeMsProvider = uptimeMsProvider
+    )
+
     private val coalescer = InputCoalescer()
     private var frameScheduled = false
     private var released = false
@@ -249,7 +439,7 @@ class VsyncInputDispatcher(
         frameScheduled = false
         if (!released) {
             lastFlushMs = uptimeMsProvider()
-            coalescer.flush(sink)
+            flushCoalescer()
         }
     }
 
@@ -259,15 +449,77 @@ class VsyncInputDispatcher(
         return prev == Long.MIN_VALUE || (nowMs - prev) >= immediateIntervalMs
     }
 
+    private fun flushCoalescer() {
+        val prim = primitiveSink
+        if (prim != null) {
+            coalescer.flushPrimitive(prim)
+        } else {
+            boxedSink?.let { coalescer.flush(it) }
+        }
+    }
+
+    private fun dispatchPointerMoveDirect(xNorm: Float, yNorm: Float, inputSeq: Int) {
+        val prim = primitiveSink
+        if (prim != null) {
+            prim.onPointerMove(xNorm, yNorm, inputSeq)
+        } else {
+            boxedSink?.invoke(CoalescedInputEvent.PointerMove(xNorm, yNorm, inputSeq))
+        }
+    }
+
+    private fun dispatchPointerDeltaDirect(dx: Float, dy: Float, inputSeq: Int, rawRelative: Boolean) {
+        val prim = primitiveSink
+        if (prim != null) {
+            prim.onPointerDelta(dx, dy, inputSeq, rawRelative)
+        } else {
+            boxedSink?.invoke(CoalescedInputEvent.PointerDelta(dx, dy, inputSeq, rawRelative))
+        }
+    }
+
+    private fun dispatchScrollDirect(xNorm: Float, yNorm: Float, dx: Float, dy: Float, phase: String) {
+        val prim = primitiveSink
+        if (prim != null) {
+            prim.onScroll(xNorm, yNorm, dx, dy, phase)
+        } else {
+            boxedSink?.invoke(CoalescedInputEvent.Scroll(xNorm, yNorm, dx, dy, phase))
+        }
+    }
+
+    private fun dispatchStylusDirect(
+        xNorm: Float,
+        yNorm: Float,
+        pressure: Float,
+        tiltX: Float,
+        tiltY: Float,
+        flags: Int,
+        inputSeq: Int
+    ) {
+        val prim = primitiveSink
+        if (prim != null) {
+            prim.onStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags, inputSeq)
+        } else {
+            boxedSink?.invoke(
+                CoalescedInputEvent.Stylus(
+                    xNorm = xNorm,
+                    yNorm = yNorm,
+                    pressure = pressure,
+                    tiltX = tiltX,
+                    tiltY = tiltY,
+                    flags = flags,
+                    inputSeq = inputSeq
+                )
+            )
+        }
+    }
+
     fun enqueuePointerMove(xNorm: Float, yNorm: Float, inputSeq: Int = 0) {
         if (released) return
         val nowMs = uptimeMsProvider()
-        val immediate = canFlushImmediately(nowMs)
-        coalescer.enqueuePointerMove(xNorm, yNorm, inputSeq)
-        if (immediate) {
+        if (canFlushImmediately(nowMs)) {
             lastFlushMs = nowMs
-            coalescer.flush(sink)
+            dispatchPointerMoveDirect(xNorm, yNorm, inputSeq)
         } else {
+            coalescer.enqueuePointerMove(xNorm, yNorm, inputSeq)
             scheduleFrame()
         }
     }
@@ -278,24 +530,33 @@ class VsyncInputDispatcher(
         inputSeq: Int = 0,
         rawRelative: Boolean = false
     ) {
-        if (released) return
+        if (released || (dx == 0f && dy == 0f)) return
         val nowMs = uptimeMsProvider()
-        val immediate = canFlushImmediately(nowMs)
-        coalescer.enqueuePointerDelta(dx, dy, inputSeq, rawRelative)
-        if (immediate) {
+        if (canFlushImmediately(nowMs)) {
             lastFlushMs = nowMs
-            coalescer.flush(sink)
+            dispatchPointerDeltaDirect(dx, dy, inputSeq, rawRelative)
         } else {
+            coalescer.enqueuePointerDelta(dx, dy, inputSeq, rawRelative)
             scheduleFrame()
         }
     }
 
     fun enqueueScroll(xNorm: Float, yNorm: Float, dx: Float, dy: Float, phase: String) {
         if (released) return
-        coalescer.enqueueScroll(xNorm, yNorm, dx, dy, phase)
+        val nowMs = uptimeMsProvider()
         if (phase == "Ended") {
-            flushNow()
+            if (!frameScheduled && !coalescer.hasPending) {
+                lastFlushMs = nowMs
+                dispatchScrollDirect(xNorm, yNorm, dx, dy, phase)
+            } else {
+                coalescer.enqueueScroll(xNorm, yNorm, dx, dy, phase)
+                flushNow()
+            }
+        } else if (canFlushImmediately(nowMs)) {
+            lastFlushMs = nowMs
+            dispatchScrollDirect(xNorm, yNorm, dx, dy, phase)
         } else {
+            coalescer.enqueueScroll(xNorm, yNorm, dx, dy, phase)
             scheduleFrame()
         }
     }
@@ -311,10 +572,20 @@ class VsyncInputDispatcher(
         inputSeq: Int = 0
     ) {
         if (released) return
-        coalescer.enqueueStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags, inputSeq)
+        val nowMs = uptimeMsProvider()
         if (immediate) {
-            flushNow()
+            if (!frameScheduled && !coalescer.hasPending) {
+                lastFlushMs = nowMs
+                dispatchStylusDirect(xNorm, yNorm, pressure, tiltX, tiltY, flags, inputSeq)
+            } else {
+                coalescer.enqueueStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags, inputSeq)
+                flushNow()
+            }
+        } else if (canFlushImmediately(nowMs)) {
+            lastFlushMs = nowMs
+            dispatchStylusDirect(xNorm, yNorm, pressure, tiltX, tiltY, flags, inputSeq)
         } else {
+            coalescer.enqueueStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags, inputSeq)
             scheduleFrame()
         }
     }
@@ -329,7 +600,7 @@ class VsyncInputDispatcher(
             }
         }
         lastFlushMs = uptimeMsProvider()
-        coalescer.flush(sink)
+        flushCoalescer()
     }
 
     fun release() {
@@ -352,7 +623,7 @@ class VsyncInputDispatcher(
         } catch (_: Throwable) {
             frameScheduled = false
             lastFlushMs = uptimeMsProvider()
-            coalescer.flush(sink)
+            flushCoalescer()
         }
     }
 

@@ -89,9 +89,9 @@ class VelaAudioPlayerTest {
     }
 
     @Test
-    fun jitterBufferReordersOutOfOrderPacketsDropsDuplicatesAndClampsDelayTo40To80Ms() {
+    fun jitterBufferReordersOutOfOrderPacketsDropsDuplicatesAndClampsDelayTo25To60Ms() {
         val jb = AudioJitterBuffer()
-        assertTrue(jb.targetDelayMs in 40..80)
+        assertTrue(jb.targetDelayMs in 25..60)
 
         fun pkt(seq: Int, ptsMs: Long): AudioPacket = AudioPacket(
             seq = seq,
@@ -103,7 +103,8 @@ class VelaAudioPlayerTest {
             durationMs = 20
         )
 
-        // Arrival order: 2, 1, 3 (each 20ms) -> should prime once 40ms buffered and emit 1, 2, 3!
+        // Arrival order: 2, 1, 3 (each 20ms) -> 1 packet (20ms < 25ms) waits briefly so out-of-order
+        // packet 1 can arrive and reorder cleanly to 1, 2, 3!
         jb.offer(pkt(2, 40L), nowMs = 100L)
         assertTrue(jb.pollNext(nowMs = 105L) is AudioPlayoutStep.Wait)
 
@@ -125,14 +126,14 @@ class VelaAudioPlayerTest {
         assertTrue(step3 is AudioPlayoutStep.Play)
         assertEquals(3, (step3 as AudioPlayoutStep.Play).packet.seq)
 
-        // Heavy network jitter must adapt targetDelayMs upward but stay strictly clamped to [40, 80]ms
+        // Heavy network jitter must adapt targetDelayMs upward but stay strictly clamped to [25, 60]ms
         var t = 200L
         for (s in 4..40) {
             t += if (s % 2 == 0) 2L else 55L
             jb.offer(pkt(s, s * 20L), nowMs = t)
-            assertTrue("Target delay must remain within 40..80ms, got ${jb.targetDelayMs}", jb.targetDelayMs in 40..80)
+            assertTrue("Target delay must remain within 25..60ms, got ${jb.targetDelayMs}", jb.targetDelayMs in 25..60)
         }
-        assertEquals(80, jb.targetDelayMs)
+        assertEquals(60, jb.targetDelayMs)
     }
 
     @Test
@@ -979,5 +980,65 @@ class VelaAudioPlayerTest {
         } finally {
             stopExec.shutdownNow()
         }
+    }
+
+    @Test
+    fun directNativeAudioAttachDetachPropagatesMuteAndDetachesOnVariableSpeedOrRelease() {
+        val attachEvents = CopyOnWriteArrayList<Pair<Long, Long>>()
+        val muteEvents = CopyOnWriteArrayList<Boolean>()
+        val closedHandles = CopyOnWriteArrayList<Long>()
+        val bridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long = 707L
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = count
+            override fun setMuted(handle: Long, muted: Boolean) {
+                muteEvents += muted
+            }
+            override fun close(handle: Long) {
+                closedHandles += handle
+            }
+            override fun attachDirectClient(clientHandle: Long, aaudioHandle: Long): Boolean {
+                attachEvents += (clientHandle to aaudioHandle)
+                return true
+            }
+        }
+        val fakeFallback = object : AudioPcmSink {
+            override fun configure(sampleRate: Int, channels: Int): Boolean = true
+            override fun ensurePlaying(): Boolean = true
+            override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean = true
+            override fun pauseAndFlush() {}
+            override fun release() {}
+        }
+
+        val sink = AaudioPcmSink(bridge = bridge, fallbackSink = fakeFallback)
+        val player = VelaAudioPlayer(initialMuted = true, pcmSink = sink)
+        try {
+            // Attach desktop 48kHz stereo direct Rust pipeline -> propagates initial muted=true immediately
+            assertTrue(player.attachDirectNativeClient(clientHandle = 42L))
+            assertTrue(player.isDirectNativeAudioActive)
+            assertEquals(listOf(42L to 707L), attachEvents)
+            assertEquals(listOf(true), muteEvents)
+
+            // Unmute & mute propagate straight to native AAudio without waking Kotlin worker
+            player.setMuted(false)
+            player.setMuted(true)
+            assertEquals(listOf(true, false, true), muteEvents)
+
+            // Switching to variable speed (1.25x) immediately detaches direct Rust pipeline for AudioTrack
+            player.setPlaybackSpeed(1.25f)
+            assertFalse(player.isDirectNativeAudioActive)
+            assertEquals(42L to 0L, attachEvents.last())
+            assertFalse(player.attachDirectNativeClient(clientHandle = 42L))
+
+            // Restoring 1.0x re-enables direct Rust attachment cleanly
+            player.setPlaybackSpeed(1.0f)
+            assertTrue(player.attachDirectNativeClient(clientHandle = 43L))
+            assertTrue(player.isDirectNativeAudioActive)
+            assertEquals(43L to 707L, attachEvents.last())
+        } finally {
+            player.release()
+        }
+        assertFalse(player.isDirectNativeAudioActive)
+        assertEquals(43L to 0L, attachEvents.last())
+        assertTrue(closedHandles.contains(707L))
     }
 }

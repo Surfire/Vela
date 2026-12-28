@@ -4184,6 +4184,12 @@ impl VelaSession {
                             }
                         }
                     }
+                    Ok(
+                        DatagramKind::AudioFrame
+                        | DatagramKind::ClientAudioFrame
+                        | DatagramKind::InputBundle
+                        | DatagramKind::InputAck,
+                    ) => {}
                     Err(_) => {}
                 }
             }

@@ -453,7 +453,7 @@ fn main() {
         bench_reassembler_on_shard_bytes("on_shard_bytes 120KB IDR (RS-2/blk)", 120 * 1024, true, 0.03, 2, 300),
     ];
 
-    println!("=== Vela-RTC Hot-Path Benchmark (Wave 0 Baseline) ===");
+    println!("=== Vela-RTC Hot-Path Benchmark (Wave 1A) ===");
     println!(
         "{:<42} {:>10} {:>12} {:>12}  Details",
         "Benchmark", "Iters", "Latency", "Throughput"
