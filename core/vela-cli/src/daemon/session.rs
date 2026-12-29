@@ -111,6 +111,10 @@ pub struct StepSpec {
     pub display: Option<String>,
 }
 
+/// Maximum number of auto-saved `vela_shot_*` PNG/WebP/JPEG files retained in
+/// `~/.local/state/vela-cli/shots/` before oldest files are pruned automatically.
+pub const MAX_RETAINED_SHOT_FILES: usize = 16;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotMeta {
     pub path: String,
@@ -119,6 +123,53 @@ pub struct SnapshotMeta {
     pub format: String,
     pub bytes: usize,
     pub gridded: bool,
+}
+
+/// In-memory snapshot payload returned by [`RemoteAgentSession::fetch_snapshot_bytes`].
+#[derive(Debug, Clone)]
+pub struct SnapshotBytes {
+    pub bytes: Vec<u8>,
+    pub width: u16,
+    pub height: u16,
+    pub format: StillFormat,
+    pub gridded: bool,
+}
+
+/// Prunes auto-generated `vela_shot_*` files inside `dir`, retaining at most `max_files` newest
+/// entries so long-running agent sessions never leak disk unboundedly. Unrelated files in `dir`
+/// are untouched. Returns the number of deleted files.
+pub fn prune_shot_dir(dir: &Path, max_files: usize) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut shots: Vec<(std::time::SystemTime, String, PathBuf)> = entries
+        .filter_map(|res| res.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("vela_shot_") || !path.is_file() {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, name, path))
+        })
+        .collect();
+    if shots.len() <= max_files {
+        return 0;
+    }
+    shots.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let to_remove = shots.len().saturating_sub(max_files);
+    let mut removed = 0usize;
+    for (_, _, path) in shots.into_iter().take(to_remove) {
+        if fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,7 +191,7 @@ enum SnapshotReply {
 }
 
 enum AxTreeReply {
-    Tree(AxTreePayload),
+    Tree(Arc<AxTreePayload>),
     Error {
         code: String,
         message: String,
@@ -203,7 +254,7 @@ struct SharedState {
     last_focus_notice: Option<FocusNoticeState>,
     last_unsolicited_error: Option<AgentErrorState>,
     last_clipboard: String,
-    last_ax_tree: Option<AxTreePayload>,
+    last_ax_tree: Option<Arc<AxTreePayload>>,
     last_idle_still: Option<(StillFrameHeader, Bytes)>,
     recent_typed_text: String,
     disconnected_reason: Option<String>,
@@ -934,15 +985,16 @@ impl RemoteAgentSession {
         }
     }
 
-    async fn fetch_snapshot_raw(
+    /// Fetches a snapshot frame purely in memory (optionally overlaying the `norm1000` grid)
+    /// without forcing temporary disk writes.
+    pub async fn fetch_snapshot_bytes(
         &self,
         display_id: Option<String>,
         window_id: Option<u32>,
         max_width: u16,
         format: StillFormat,
-        out_path: Option<PathBuf>,
         grid: bool,
-    ) -> Result<(SnapshotMeta, f64), Box<ApiResponse>> {
+    ) -> Result<(SnapshotBytes, f64), Box<ApiResponse>> {
         let t0 = Instant::now();
         let req_id = self.alloc_req_id();
         let (tx, rx) = oneshot::channel();
@@ -1016,34 +1068,65 @@ impl RemoteAgentSession {
                 (raw_bytes.to_vec(), false, hdr.format)
             };
 
-        let ext = match saved_format {
+        Ok((
+            SnapshotBytes {
+                bytes: final_bytes,
+                width: hdr.width,
+                height: hdr.height,
+                format: saved_format,
+                gridded,
+            },
+            capture_and_transport_ms,
+        ))
+    }
+
+    async fn fetch_snapshot_raw(
+        &self,
+        display_id: Option<String>,
+        window_id: Option<u32>,
+        max_width: u16,
+        format: StillFormat,
+        out_path: Option<PathBuf>,
+        grid: bool,
+    ) -> Result<(SnapshotMeta, f64), Box<ApiResponse>> {
+        let (snap, capture_and_transport_ms) = self
+            .fetch_snapshot_bytes(display_id, window_id, max_width, format, grid)
+            .await?;
+
+        let ext = match snap.format {
             StillFormat::Png => "png",
             StillFormat::WebP => "webp",
             StillFormat::Jpeg => "jpg",
         };
+        let managed_shots_dir = out_path.is_none().then(|| state_dir().join("shots"));
         let dest = out_path.unwrap_or_else(|| {
-            state_dir()
-                .join("shots")
+            let req_id = self.alloc_req_id();
+            managed_shots_dir
+                .as_ref()
+                .expect("managed_shots_dir present when out_path is None")
                 .join(format!("vela_shot_{}_{}.{ext}", now_unix_ms(), req_id))
         });
         if let Some(parent) = dest.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        fs::write(&dest, &final_bytes).map_err(|e| {
+        fs::write(&dest, &snap.bytes).map_err(|e| {
             Box::new(ApiResponse::err(
                 "IO_ERROR",
                 format!("failed writing snapshot: {e}"),
                 false,
             ))
         })?;
+        if let Some(ref shots_dir) = managed_shots_dir {
+            let _ = prune_shot_dir(shots_dir, MAX_RETAINED_SHOT_FILES);
+        }
 
         let meta = SnapshotMeta {
             path: dest.display().to_string(),
-            width: hdr.width,
-            height: hdr.height,
-            format: format!("{saved_format:?}").to_ascii_lowercase(),
-            bytes: final_bytes.len(),
-            gridded,
+            width: snap.width,
+            height: snap.height,
+            format: format!("{:?}", snap.format).to_ascii_lowercase(),
+            bytes: snap.bytes.len(),
+            gridded: snap.gridded,
         };
         Ok((meta, capture_and_transport_ms))
     }
@@ -1054,7 +1137,7 @@ impl RemoteAgentSession {
         window_id: Option<u32>,
         max_depth: u8,
         max_nodes: u16,
-    ) -> Result<(AxTreePayload, f64), Box<ApiResponse>> {
+    ) -> Result<(Arc<AxTreePayload>, f64), Box<ApiResponse>> {
         let t0 = Instant::now();
         let req_id = self.alloc_req_id();
         let (tx, rx) = oneshot::channel();
@@ -1085,13 +1168,7 @@ impl RemoteAgentSession {
         }
 
         match tokio::time::timeout(Duration::from_secs(5), rx).await {
-            Ok(Ok(AxTreeReply::Tree(tree))) => {
-                self.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .last_ax_tree = Some(tree.clone());
-                Ok((tree, ms_since(t0)))
-            }
+            Ok(Ok(AxTreeReply::Tree(tree))) => Ok((tree, ms_since(t0))),
             Ok(Ok(AxTreeReply::Error {
                 code,
                 message,
@@ -3181,14 +3258,14 @@ fn handle_host_control(state: &Arc<Mutex<SharedState>>, msg: ControlMessage) {
             elapsed_ms,
             elements,
         } => {
-            let payload = AxTreePayload {
+            let payload = Arc::new(AxTreePayload {
                 generation,
                 window_id,
                 truncated,
                 elapsed_ms,
                 elements,
-            };
-            st.last_ax_tree = Some(payload.clone());
+            });
+            st.last_ax_tree = Some(Arc::clone(&payload));
             if let Some(tx) = st.ax_tree_waiters.remove(&request_id) {
                 let _ = tx.send(AxTreeReply::Tree(payload));
             }
@@ -3391,6 +3468,119 @@ fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_tree_response_shares_arc_without_deep_clone() {
+        let state = Arc::new(Mutex::new(SharedState::default()));
+        let (tx, mut rx) = oneshot::channel();
+        state.lock().unwrap().ax_tree_waiters.insert(7, tx);
+
+        let elem = AxElementNode {
+            token: "ax_btn_1".to_string(),
+            role: "AXButton".to_string(),
+            subrole: String::new(),
+            name: "Save".to_string(),
+            value: String::new(),
+            rect_norm: [0.1, 0.2, 0.3, 0.1],
+            actions: vec!["AXPress".to_string()],
+            enabled: true,
+            focused: false,
+            is_secure: false,
+        };
+        handle_host_control(
+            &state,
+            ControlMessage::AxTreeResponse {
+                request_id: 7,
+                generation: 42,
+                window_id: Some(100),
+                truncated: false,
+                elapsed_ms: 9,
+                elements: vec![elem],
+            },
+        );
+
+        let Ok(AxTreeReply::Tree(reply_arc)) = rx.try_recv() else {
+            panic!("expected AxTreeReply::Tree");
+        };
+        let cached_arc = state
+            .lock()
+            .unwrap()
+            .last_ax_tree
+            .clone()
+            .expect("last_ax_tree cached");
+        assert!(
+            Arc::ptr_eq(&reply_arc, &cached_arc),
+            "last_ax_tree and waiter reply must share the exact same Arc<AxTreePayload>"
+        );
+        assert_eq!(cached_arc.generation, 42);
+        assert_eq!(cached_arc.elements.len(), 1);
+        assert_eq!(cached_arc.elements[0].token, "ax_btn_1");
+    }
+
+    #[test]
+    fn prune_shot_dir_caps_retained_shots_and_preserves_unrelated_files() {
+        let dir =
+            std::env::temp_dir().join(format!("vela-cli-shots-prune-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Unrelated file must never be removed.
+        let keep_note = dir.join("user_notes.png");
+        fs::write(&keep_note, b"keep-me").unwrap();
+
+        // Write 20 lexicographically ordered shot files with identical/monotonic mtime.
+        for i in 1..=20u32 {
+            let p = dir.join(format!("vela_shot_{i:06}_{i}.png"));
+            fs::write(&p, format!("shot-{i}")).unwrap();
+        }
+
+        let removed = prune_shot_dir(&dir, 16);
+        assert_eq!(removed, 4);
+        assert!(keep_note.exists(), "unrelated files must remain untouched");
+        for i in 1..=4u32 {
+            assert!(!dir.join(format!("vela_shot_{i:06}_{i}.png")).exists());
+        }
+        for i in 5..=20u32 {
+            assert!(dir.join(format!("vela_shot_{i:06}_{i}.png")).exists());
+        }
+
+        // Idempotent when already <= max_files.
+        assert_eq!(prune_shot_dir(&dir, 16), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_tree_with_norm1000_and_mouse_button_parser_behave_cleanly() {
+        let tree = AxTreePayload {
+            generation: 3,
+            window_id: Some(9),
+            truncated: true,
+            elapsed_ms: 12,
+            elements: vec![AxElementNode {
+                token: "t1".into(),
+                role: "AXTextField".into(),
+                subrole: String::new(),
+                name: "Search".into(),
+                value: "hello".into(),
+                rect_norm: [0.25, 0.5, 0.5, 0.1],
+                actions: vec!["AXPress".into()],
+                enabled: true,
+                focused: true,
+                is_secure: false,
+            }],
+        };
+        let formatted = format_tree_with_norm1000(&tree);
+        assert_eq!(formatted["generation"], 3);
+        assert_eq!(formatted["truncated"], true);
+        assert_eq!(formatted["elements"][0]["token"], "t1");
+        assert_eq!(formatted["elements"][0]["center_1000"][0], 500);
+        assert_eq!(formatted["elements"][0]["center_1000"][1], 550);
+
+        assert_eq!(parse_mouse_button("left").unwrap(), MouseButton::Left);
+        assert_eq!(parse_mouse_button("R").unwrap(), MouseButton::Right);
+        assert_eq!(parse_mouse_button("middle").unwrap(), MouseButton::Middle);
+        assert!(parse_mouse_button("unknown").is_err());
+    }
 
     #[test]
     fn only_auth_errors_stop_dial_or_handshake_retries() {

@@ -114,6 +114,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     // Full-screen HUD state
     @Published var isFullScreen: Bool = false
+    @Published var isRawMouseModeEnabled: Bool = false
     @Published var showFullScreenHud: Bool = false
 
     // Gamepad passthrough & USB GIP conflict state
@@ -349,8 +350,14 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     private func wireCanvasInputs() {
-        canvasView.onPointerMove = { [weak self] x, y in
-            _ = self?.activeBridge?.sendFastInput(op: .pointerMove, flags: 0, a: x, b: y)
+        canvasView.onPointerMove = { [weak self] x, y, seq in
+            _ = self?.activeBridge?.sendFastInputEx(op: .pointerMove, flags: 0, aux: seq, f0: x, f1: y)
+        }
+        canvasView.onPointerDelta = { [weak self] dx, dy, seq in
+            _ = self?.activeBridge?.sendFastInputEx(op: .pointerDelta, flags: 0, aux: seq, f0: dx, f1: dy)
+        }
+        canvasView.onRawMouseStateChanged = { [weak self] enabled in
+            self?.isRawMouseModeEnabled = enabled
         }
         canvasView.onMouseButton = { [weak self] x, y, btn, down in
             guard let data = ProtocolCodec.pointerButton(xNorm: x, yNorm: y, button: btn, down: down) else { return }
@@ -699,29 +706,35 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         // Route hot-path media frames strictly through both connection epoch and mutable `SlotRouteHandle`
         // so rekeyed slots keep receiving frames while stale / cancelled / standby / unauthenticated
         // connections stay completely isolated.
-        let bridge = VelaClientBridge { [weak self] event in
-            guard let self, route.isValid else { return }
-            switch event {
-            case let .videoFrame(frame):
-                guard self.sessionPool.isEpochActive(epoch) else { return }
-                self.videoPipeline.enqueueVideoFrame(frame)
-            case let .stillFrame(still):
-                guard self.sessionPool.isEpochActive(epoch) else { return }
-                self.videoPipeline.enqueueStillFrame(still)
-            case let .audioFrame(audio):
-                guard self.sessionPool.isEpochActiveAndConnected(epoch) else { return }
-                self.audioPlayer.enqueue(audio)
-            case let .cursorUpdate(data):
-                guard self.sessionPool.isEpochActiveAndConnected(epoch) else { return }
-                self.handleCursorUpdateBackground(data, route: route, epoch: epoch)
-            case .connected, .disconnected, .controlJSON, .binaryAsset, .fileReceived:
-                let senderBridge = bridgeBox.bridge
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, let senderBridge else { return }
-                    self.handleMainActorClientEvent(event, route: route, epoch: epoch, from: senderBridge)
+        let bridge = VelaClientBridge(
+            onEvent: { [weak self] event in
+                guard let self, route.isValid else { return }
+                switch event {
+                case let .videoFrame(frame):
+                    guard self.sessionPool.isEpochActive(epoch) else { return }
+                    self.videoPipeline.enqueueVideoFrame(frame)
+                case let .stillFrame(still):
+                    guard self.sessionPool.isEpochActive(epoch) else { return }
+                    self.videoPipeline.enqueueStillFrame(still)
+                case let .audioFrame(audio):
+                    guard self.sessionPool.isEpochActiveAndConnected(epoch) else { return }
+                    self.audioPlayer.enqueue(audio)
+                case let .cursorUpdate(data):
+                    guard self.sessionPool.isEpochActiveAndConnected(epoch) else { return }
+                    self.handleCursorUpdateBackground(data, route: route, epoch: epoch)
+                case .connected, .disconnected, .controlJSON, .binaryAsset, .fileReceived:
+                    let senderBridge = bridgeBox.bridge
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, let senderBridge else { return }
+                        self.handleMainActorClientEvent(event, route: route, epoch: epoch, from: senderBridge)
+                    }
                 }
+            },
+            onBorrowedVideoFrame: { [weak self] header, annexB in
+                guard let self, route.isValid, self.sessionPool.isEpochActive(epoch) else { return }
+                self.videoPipeline.enqueueBorrowedVideoFrame(header: header, annexB: annexB)
             }
-        }
+        )
         bridgeBox.bridge = bridge
         slotRoutes[slotId]?.invalidate()
         slotRoutes[slotId] = route
@@ -790,7 +803,19 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
     }
 
+    func toggleRawMouseMode() {
+        let next = !isRawMouseModeEnabled
+        isRawMouseModeEnabled = next
+        canvasView.isRawMouseModeEnabled = next
+        if next {
+            canvasView.window?.makeFirstResponder(canvasView)
+            canvasView.setWindowKeyState(canvasView.window?.isKeyWindow ?? false)
+        }
+    }
+
     func flushHeldInputsForFocusLoss() {
+        canvasView.setWindowKeyState(false)
+        canvasView.releaseRawMouseModeIfActive()
         canvasView.flushSyntheticScrollGestureIfActive()
         inputLifecycleCoordinator.flushActiveSlotForFocusLoss { [weak self] slotId, release in
             self?.sendReleasedInput(release, toSlotId: slotId)
@@ -799,6 +824,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     func handleViewerFocusRegained() {
+        canvasView.setWindowKeyState(true)
         gamepadBridge?.setInputPaused(false)
     }
 
@@ -1322,6 +1348,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         isFullScreen = fullScreen
         canvasView.isFullScreenMode = fullScreen
         if !fullScreen {
+            canvasView.releaseRawMouseModeIfActive()
             hudHideWorkItem?.cancel()
             showFullScreenHud = false
         } else {
@@ -1638,11 +1665,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             let stillActive = sessionPool.isSlotActive(finalSlotId)
             ensureSessionSidecarsRunning()
 
-            // Negotiate v0.9+ ext_v4 capabilities (DesktopStateV2 / DisplayGeometryV2 / 10ms audio
-            // datagram / binary input / dual-path gamepad) BEFORE sending AudioControl so the host
-            // starts directly in 10ms audio mode without a redundant 20ms -> 10ms teardown/restart.
+            // Negotiate v0.9+ ext_v5 capabilities (DesktopStateV2 / DisplayGeometryV2 / 10ms audio
+            // datagram / binary input / dual-path gamepad / MediaCapabilitiesV2) BEFORE sending
+            // AudioControl so the host starts directly in 10ms audio mode without a redundant restart.
             if let extCaps = ProtocolCodec.protocolExtensionCapabilitiesJSON(
-                version: 4,
+                version: ProtocolCodec.protocolExtensionVersionV5,
                 supportsDesktopStateV2: true,
                 supportsDisplayGeometryV2: true
             ) {
@@ -1935,7 +1962,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 )
             }
 
-        case .displayGeometryV2, .protocolExtensionCapabilities:
+        case .displayGeometryV2, .protocolExtensionCapabilities, .mediaCapabilitiesV2:
             break
 
         case let .fileOffer(transferId, filename, sizeBytes, sha256Hex):
@@ -3293,6 +3320,14 @@ struct VelaDesktopViewerView: View {
                 help: model.clipboardSyncEnabled ? "双向剪贴板已开启" : "双向剪贴板已暂停"
             ) {
                 model.toggleClipboardSync()
+            }
+
+            toolbarIconButton(
+                icon: "scope",
+                active: model.isRawMouseModeEnabled,
+                help: model.isRawMouseModeEnabled ? "关闭原始 FPS 鼠标锁定 (⌃⌥G)" : "开启原始 FPS 鼠标锁定 (⌃⌥G 释放)"
+            ) {
+                model.toggleRawMouseMode()
             }
 
             toolbarIconButton(

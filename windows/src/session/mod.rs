@@ -65,7 +65,7 @@ use crate::windows_mgr::{
 use crate::windows_mgr::{SavedWindowRect, resolve_strict_display_target};
 use anyhow::Result;
 use base64::Engine as _;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use input_worker::{
     FastInputTaskHooks, SessionInputState, elapsed_ms, spawn_fast_input_task_with_hooks,
 };
@@ -77,9 +77,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use vela_protocol::{
-    AppIconEntry, AudioCodec, ControlMessage, CursorUpdateHeader, DisplayThumbnailEntry,
-    FastInputPacket, GamepadKind, GuideAnnotation, InputEvent, Orientation, PROTOCOL_VERSION,
-    StillFormat, VideoCodec, WindowInfo, WindowLocationEntry, WindowThumbnailEntry,
+    AppIconEntry, AssetFrameHeader, AssetKind, AudioCodec, ControlMessage, CursorUpdateHeader,
+    DisplayThumbnailEntry, FastInputPacket, GamepadKind, GuideAnnotation, InputEvent,
+    MEDIA_CAP_AUDIO_DATAGRAM_V1, MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1, MEDIA_CAP_INPUT_BUNDLE_V1,
+    Orientation, PROTOCOL_EXTENSION_VERSION_V5, PROTOCOL_VERSION, StillFormat, VideoCodec,
+    WindowInfo, WindowLocationEntry, WindowThumbnailEntry,
 };
 use vela_transport::abr::{ABR_HARD_MAX_KBPS, AbrAction, TransportStatsSample};
 use vela_transport::rtc::VideoTransportMode;
@@ -89,6 +91,271 @@ use vela_transport::{
 
 /// Maximum decoded clipboard image size (16 MiB).
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Bidirectional media capability flags advertised by Windows Host in `MediaCapabilitiesV2`.
+pub const HOST_MEDIA_CAPABILITIES_V2_FLAGS: u32 =
+    MEDIA_CAP_AUDIO_DATAGRAM_V1 | MEDIA_CAP_INPUT_BUNDLE_V1 | MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1;
+/// `AssetFrameHeader.flags` bit tagging a display thumbnail carried over `AssetKind::WindowThumbnail`.
+pub const BINARY_ASSET_FLAG_DISPLAY_THUMBNAIL: u16 = 0x0001;
+
+/// Encodes an offloaded `AssetKind::AppIcon` payload: `[bundle_len: u16 BE][bundle UTF-8][raw PNG]`.
+pub fn encode_app_icon_binary_asset(bundle_id: &str, raw_png: &[u8]) -> Option<(u64, Bytes)> {
+    let id_bytes = bundle_id.as_bytes();
+    let id_len = u16::try_from(id_bytes.len()).ok()?;
+    if raw_png.is_empty() {
+        return None;
+    }
+    let mut out = BytesMut::with_capacity(2 + id_bytes.len() + raw_png.len());
+    out.put_u16(id_len);
+    out.extend_from_slice(id_bytes);
+    out.extend_from_slice(raw_png);
+    Some((crate::cursor::fnv1a64(id_bytes), out.freeze()))
+}
+
+/// Encodes an offloaded `AssetKind::WindowThumbnail` payload: `[width: u16 BE][height: u16 BE][raw bytes]`.
+pub fn encode_window_thumbnail_binary_asset(
+    width: u16,
+    height: u16,
+    raw_image: &[u8],
+) -> Option<Bytes> {
+    if raw_image.is_empty() {
+        return None;
+    }
+    let mut out = BytesMut::with_capacity(4 + raw_image.len());
+    out.put_u16(width);
+    out.put_u16(height);
+    out.extend_from_slice(raw_image);
+    Some(out.freeze())
+}
+
+/// Encodes an offloaded display thumbnail (`AssetKind::WindowThumbnail`, `flags = 0x0001`):
+/// `[display_id_len: u16 BE][display_id UTF-8][width: u16 BE][height: u16 BE][raw bytes]`.
+pub fn encode_display_thumbnail_binary_asset(
+    display_id: &str,
+    width: u16,
+    height: u16,
+    raw_image: &[u8],
+) -> Option<(u64, Bytes)> {
+    let id_bytes = display_id.as_bytes();
+    let id_len = u16::try_from(id_bytes.len()).ok()?;
+    if raw_image.is_empty() {
+        return None;
+    }
+    let mut out = BytesMut::with_capacity(6 + id_bytes.len() + raw_image.len());
+    out.put_u16(id_len);
+    out.extend_from_slice(id_bytes);
+    out.put_u16(width);
+    out.put_u16(height);
+    out.extend_from_slice(raw_image);
+    Some((crate::cursor::fnv1a64(id_bytes), out.freeze()))
+}
+
+/// Encodes an offloaded `AssetKind::ClipboardImage` payload:
+/// `[mime_len: u16 BE][mime UTF-8][hash_len: u16 BE][content_hash UTF-8][raw bytes]`.
+pub fn encode_clipboard_image_binary_asset(
+    mime: &str,
+    content_hash: &str,
+    raw_image: &[u8],
+) -> Option<(u64, Bytes)> {
+    let mime_bytes = mime.as_bytes();
+    let hash_bytes = content_hash.as_bytes();
+    let mime_len = u16::try_from(mime_bytes.len()).ok()?;
+    let hash_len = u16::try_from(hash_bytes.len()).ok()?;
+    if raw_image.is_empty() {
+        return None;
+    }
+    let mut out =
+        BytesMut::with_capacity(4 + mime_bytes.len() + hash_bytes.len() + raw_image.len());
+    out.put_u16(mime_len);
+    out.extend_from_slice(mime_bytes);
+    out.put_u16(hash_len);
+    out.extend_from_slice(hash_bytes);
+    out.extend_from_slice(raw_image);
+    Some((crate::cursor::fnv1a64(hash_bytes), out.freeze()))
+}
+
+/// Decodes an offloaded `AssetKind::ClipboardImage` payload into `(mime, content_hash, raw_image)`.
+pub fn decode_clipboard_image_binary_asset(payload: &[u8]) -> Option<(String, String, Bytes)> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let mime_len = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
+    let mime_end = 2usize.checked_add(mime_len)?;
+    if mime_end + 2 > payload.len() {
+        return None;
+    }
+    let mime = std::str::from_utf8(&payload[2..mime_end]).ok()?.to_string();
+    let hash_len = usize::from(u16::from_be_bytes([
+        payload[mime_end],
+        payload[mime_end + 1],
+    ]));
+    let hash_start = mime_end + 2;
+    let hash_end = hash_start.checked_add(hash_len)?;
+    if hash_end >= payload.len() {
+        return None;
+    }
+    let content_hash = std::str::from_utf8(&payload[hash_start..hash_end])
+        .ok()?
+        .to_string();
+    let raw = Bytes::copy_from_slice(&payload[hash_end..]);
+    if raw.is_empty() {
+        return None;
+    }
+    Some((mime, content_hash, raw))
+}
+
+#[inline]
+fn peer_supports_binary_asset_offload(session: &VelaSession) -> bool {
+    (session.peer_media_flags() & MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1) != 0
+}
+
+async fn send_app_icons_or_offload(
+    session: &Arc<VelaSession>,
+    icons: Vec<AppIconEntry>,
+) -> Result<()> {
+    if icons.is_empty() {
+        return Ok(());
+    }
+    if peer_supports_binary_asset_offload(session) {
+        for icon in icons {
+            let Ok(raw_png) = base64::engine::general_purpose::STANDARD.decode(&icon.png_base64)
+            else {
+                continue;
+            };
+            let Some((asset_id, payload)) = encode_app_icon_binary_asset(&icon.bundle_id, &raw_png)
+            else {
+                continue;
+            };
+            session
+                .send_binary_asset(
+                    AssetFrameHeader {
+                        asset_kind: AssetKind::AppIcon,
+                        asset_id,
+                        flags: 0,
+                        payload_len: payload.len() as u32,
+                    },
+                    payload,
+                )
+                .await?;
+        }
+        return Ok(());
+    }
+    session
+        .send_control(&ControlMessage::AppIconsResponse { icons })
+        .await?;
+    Ok(())
+}
+
+async fn send_window_thumbnails_or_offload(
+    session: &Arc<VelaSession>,
+    thumbnails: Vec<WindowThumbnailEntry>,
+) -> Result<()> {
+    if peer_supports_binary_asset_offload(session) && !thumbnails.is_empty() {
+        for thumb in thumbnails {
+            let Ok(raw_img) = base64::engine::general_purpose::STANDARD.decode(&thumb.jpeg_base64)
+            else {
+                continue;
+            };
+            let Some(payload) =
+                encode_window_thumbnail_binary_asset(thumb.width, thumb.height, &raw_img)
+            else {
+                continue;
+            };
+            session
+                .send_binary_asset(
+                    AssetFrameHeader {
+                        asset_kind: AssetKind::WindowThumbnail,
+                        asset_id: u64::from(thumb.window_id),
+                        flags: 0,
+                        payload_len: payload.len() as u32,
+                    },
+                    payload,
+                )
+                .await?;
+        }
+        return Ok(());
+    }
+    session
+        .send_control(&ControlMessage::WindowThumbnailsResponse { thumbnails })
+        .await?;
+    Ok(())
+}
+
+async fn send_display_thumbnails_or_offload(
+    session: &Arc<VelaSession>,
+    thumbnails: Vec<DisplayThumbnailEntry>,
+) -> Result<()> {
+    if peer_supports_binary_asset_offload(session) && !thumbnails.is_empty() {
+        for thumb in thumbnails {
+            let Ok(raw_img) = base64::engine::general_purpose::STANDARD.decode(&thumb.jpeg_base64)
+            else {
+                continue;
+            };
+            let Some((asset_id, payload)) = encode_display_thumbnail_binary_asset(
+                &thumb.display_id,
+                thumb.width,
+                thumb.height,
+                &raw_img,
+            ) else {
+                continue;
+            };
+            session
+                .send_binary_asset(
+                    AssetFrameHeader {
+                        asset_kind: AssetKind::WindowThumbnail,
+                        asset_id,
+                        flags: BINARY_ASSET_FLAG_DISPLAY_THUMBNAIL,
+                        payload_len: payload.len() as u32,
+                    },
+                    payload,
+                )
+                .await?;
+        }
+        return Ok(());
+    }
+    session
+        .send_control(&ControlMessage::DisplayThumbnailsResponse { thumbnails })
+        .await?;
+    Ok(())
+}
+
+/// Sends an outbound clipboard image over low-priority `BinaryAsset (0x07)` when negotiated
+/// (raw bytes, zero base64 bloat), falling back to Stream 0 `ControlMessage::ClipboardImage` for
+/// legacy v0.8.x peers.
+pub async fn send_clipboard_image_or_offload(
+    session: &Arc<VelaSession>,
+    mime: &str,
+    raw_image: &[u8],
+    content_hash: &str,
+) -> Result<()> {
+    if raw_image.is_empty() || raw_image.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Ok(());
+    }
+    if peer_supports_binary_asset_offload(session)
+        && let Some((asset_id, payload)) =
+            encode_clipboard_image_binary_asset(mime, content_hash, raw_image)
+    {
+        session
+            .send_binary_asset(
+                AssetFrameHeader {
+                    asset_kind: AssetKind::ClipboardImage,
+                    asset_id,
+                    flags: 0,
+                    payload_len: payload.len() as u32,
+                },
+                payload,
+            )
+            .await?;
+        return Ok(());
+    }
+    session
+        .send_control(&ControlMessage::ClipboardImage {
+            mime: mime.to_string(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(raw_image),
+            content_hash: content_hash.to_string(),
+        })
+        .await?;
+    Ok(())
+}
 /// Target active-change poll cadence for the Winlogon GDI lock-screen still pump (~6 FPS).
 pub const LOCK_GDI_FALLBACK_INTERVAL: Duration = Duration::from_millis(166);
 /// Faster active-change poll cadence (~10 FPS) during UAC `DesktopState::SecurePrompt` while
@@ -1541,9 +1808,7 @@ async fn push_window_list_and_icons(
         .await
         .unwrap_or_default();
         if !icons.is_empty() {
-            session
-                .send_control(&ControlMessage::AppIconsResponse { icons })
-                .await?;
+            send_app_icons_or_offload(session, icons).await?;
         }
     }
     Ok(())
@@ -1680,6 +1945,7 @@ struct ActiveVideoHandles {
     desktop_coordinator: Arc<DesktopCoordinator>,
     keyframe_unfrozen_tx: mpsc::Sender<u64>,
     peer_ext_caps: Arc<Mutex<(u16, bool, bool)>>,
+    peer_supports_unlocked_still_overlay: Arc<AtomicBool>,
     is_wan_flag: Arc<AtomicBool>,
     is_desktop_client_flag: Arc<AtomicBool>,
 }
@@ -1690,6 +1956,7 @@ impl ActiveVideoHandles {
         desktop_coordinator: Arc<DesktopCoordinator>,
         keyframe_unfrozen_tx: mpsc::Sender<u64>,
         peer_ext_caps: Arc<Mutex<(u16, bool, bool)>>,
+        peer_supports_unlocked_still_overlay: Arc<AtomicBool>,
         is_wan_flag: Arc<AtomicBool>,
         is_desktop_client_flag: Arc<AtomicBool>,
     ) -> Self {
@@ -1705,8 +1972,24 @@ impl ActiveVideoHandles {
             desktop_coordinator,
             keyframe_unfrozen_tx,
             peer_ext_caps,
+            peer_supports_unlocked_still_overlay,
             is_wan_flag,
             is_desktop_client_flag,
+        }
+    }
+
+    fn set_unlocked_still_overlay_enabled(&mut self, enabled: bool) {
+        self.peer_supports_unlocked_still_overlay
+            .store(enabled, Ordering::Release);
+        if !enabled {
+            if let Some(ctrl) = self.control() {
+                ctrl.set_still_overlay_enabled(false);
+            }
+            // Abort `still_pump` immediately so `s_rx` drops and `StillFrameWorker` sees
+            // `still_tx.is_closed() == true`, skipping both CPU PNG encoding and QUIC upload.
+            if let Some(task) = self.still_pump.take() {
+                task.abort();
+            }
         }
     }
 
@@ -1772,12 +2055,20 @@ impl ActiveVideoHandles {
             display_color_metadata_for_profile(color_profile);
 
         let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(VIDEO_FRAME_CHANNEL_CAPACITY);
-        let (s_tx, mut s_rx) = mpsc::channel::<EncodedStillFrame>(2);
+        let allow_unlocked_still = self
+            .peer_supports_unlocked_still_overlay
+            .load(Ordering::Acquire);
+        let (still_tx_opt, still_rx_opt) = if allow_unlocked_still {
+            let (s_tx, s_rx) = mpsc::channel::<EncodedStillFrame>(2);
+            (Some(s_tx), Some(s_rx))
+        } else {
+            (None, None)
+        };
         let is_wan = self.is_wan_flag.load(Ordering::Acquire);
         crate::capture::set_session_wan_hint(is_wan);
         let target_dev_v = req.target_device_name.clone();
         info!(
-            "Restarting capture pipeline: {}x{} @ {}fps {}kbps codec={:?} color={:?} hide_cursor={} wan={} target={:?}",
+            "Restarting capture pipeline: {}x{} @ {}fps {}kbps codec={:?} color={:?} hide_cursor={} wan={} unlocked_still={} target={:?}",
             req.width,
             req.height,
             req.fps,
@@ -1786,16 +2077,18 @@ impl ActiveVideoHandles {
             req.color_mode,
             req.hide_cursor,
             is_wan,
+            allow_unlocked_still,
             req.target_device_name
         );
         if let Some(started) = ctx.platform.start_video_session_with_events(
             req,
             v_tx,
-            Some(s_tx),
+            still_tx_opt,
             Some(ctx.capture_target_tx.clone()),
         ) {
             started.control.set_is_wan(is_wan);
-            let still_overlay_enabled = self.is_desktop_client_flag.load(Ordering::Acquire)
+            let still_overlay_enabled = allow_unlocked_still
+                && self.is_desktop_client_flag.load(Ordering::Acquire)
                 && !color_profile.is_hdr_pq()
                 && !self.video_paused_flag.load(Ordering::Acquire)
                 && self.desktop_coordinator.state().is_interactive();
@@ -1969,29 +2262,33 @@ impl ActiveVideoHandles {
                 }
             }));
 
-            let sess_s = Arc::clone(ctx.session);
-            let paused_s = Arc::clone(&self.video_paused_flag);
-            let coord_s = Arc::clone(&self.desktop_coordinator);
-            let profile_is_hdr = color_profile.is_hdr_pq();
-            self.still_pump = Some(tokio::spawn(async move {
-                while let Some(mut still) = s_rx.recv().await {
-                    if paused_s.load(Ordering::Acquire)
-                        || profile_is_hdr
-                        || !coord_s.can_publish_video(capture_epoch)
-                    {
-                        continue;
+            self.still_pump = still_rx_opt.map(|mut s_rx| {
+                let sess_s = Arc::clone(ctx.session);
+                let paused_s = Arc::clone(&self.video_paused_flag);
+                let coord_s = Arc::clone(&self.desktop_coordinator);
+                let allow_still_s = Arc::clone(&self.peer_supports_unlocked_still_overlay);
+                let profile_is_hdr = color_profile.is_hdr_pq();
+                tokio::spawn(async move {
+                    while let Some(mut still) = s_rx.recv().await {
+                        if paused_s.load(Ordering::Acquire)
+                            || profile_is_hdr
+                            || !allow_still_s.load(Ordering::Acquire)
+                            || !coord_s.can_publish_video(capture_epoch)
+                        {
+                            continue;
+                        }
+                        still.header.gop_id = still.header.gop_id.saturating_add(base_gop);
+                        still.header.frame_id = still.header.frame_id.saturating_add(base_frame);
+                        if sess_s
+                            .send_still_frame(still.header, still.payload)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                    still.header.gop_id = still.header.gop_id.saturating_add(base_gop);
-                    still.header.frame_id = still.header.frame_id.saturating_add(base_frame);
-                    if sess_s
-                        .send_still_frame(still.header, still.payload)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }));
+                })
+            });
 
             self.active_sig = Some(sig);
             self.started = Some(started);
@@ -2344,7 +2641,9 @@ async fn handle_session_with_endpoints(
         !desktop_coordinator.state().is_interactive(),
     ));
     let peer_ext_caps = Arc::new(Mutex::new((0u16, false, false)));
+    let peer_supports_unlocked_still_overlay = Arc::new(AtomicBool::new(true));
     let mut sent_ext_caps_ack = false;
+    let mut sent_media_caps_v2 = false;
     let (desktop_transition_tx, mut desktop_transition_rx) =
         mpsc::unbounded_channel::<(LockStateSnapshot, DesktopTransitionAction)>();
     let (keyframe_unfrozen_tx, mut keyframe_unfrozen_rx) = mpsc::channel::<u64>(8);
@@ -2544,6 +2843,31 @@ async fn handle_session_with_endpoints(
         })
     };
 
+    let binary_asset_recv_task = {
+        let sess = Arc::clone(&session);
+        let plat = Arc::clone(&platform);
+        let dedup_ref = Arc::clone(&dedup);
+        tokio::spawn(async move {
+            while let Ok((hdr, payload)) = sess.recv_binary_asset().await {
+                if hdr.asset_kind != AssetKind::ClipboardImage || !plat.clipboard_sync_enabled() {
+                    continue;
+                }
+                if let Some((mime, content_hash, bytes)) =
+                    decode_clipboard_image_binary_asset(&payload)
+                    && bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES
+                {
+                    let should_apply = dedup_ref
+                        .lock()
+                        .map(|mut d| d.record_image(&content_hash, &bytes))
+                        .unwrap_or(false);
+                    if should_apply {
+                        plat.set_clipboard_image(&mime, &bytes);
+                    }
+                }
+            }
+        })
+    };
+
     let host_clip_task = platform.subscribe_host_clipboard().map(|mut rx| {
         let sess = Arc::clone(&session);
         let plat = Arc::clone(&platform);
@@ -2598,6 +2922,7 @@ async fn handle_session_with_endpoints(
         Arc::clone(&desktop_coordinator),
         keyframe_unfrozen_tx.clone(),
         Arc::clone(&peer_ext_caps),
+        Arc::clone(&peer_supports_unlocked_still_overlay),
         Arc::clone(&is_wan_flag),
         Arc::clone(&is_desktop_client_flag),
     );
@@ -4407,12 +4732,13 @@ async fn handle_session_with_endpoints(
                     );
                     if let Some(ctrl) = video_handles.control() {
                         ctrl.set_still_overlay_enabled(
-                            crate::capture::should_enable_still_overlay(
-                                &form_factor,
-                                new_profile.is_hdr_pq(),
-                                video_paused,
-                                is_interactive_now,
-                            ),
+                            peer_supports_unlocked_still_overlay.load(Ordering::Acquire)
+                                && crate::capture::should_enable_still_overlay(
+                                    &form_factor,
+                                    new_profile.is_hdr_pq(),
+                                    video_paused,
+                                    is_interactive_now,
+                                ),
                         );
                     }
                     if has_completed_hello
@@ -4539,12 +4865,22 @@ async fn handle_session_with_endpoints(
                     if !sent_ext_caps_ack {
                         session
                             .send_control(&ControlMessage::ProtocolExtensionCapabilities {
-                                version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V4,
+                                version: PROTOCOL_EXTENSION_VERSION_V5,
                                 supports_desktop_state_v2: true,
                                 supports_display_geometry_v2: true,
                             })
                             .await?;
                         sent_ext_caps_ack = true;
+                    }
+                    if version >= PROTOCOL_EXTENSION_VERSION_V5 && !sent_media_caps_v2 {
+                        session
+                            .send_control(&ControlMessage::MediaCapabilitiesV2 {
+                                supports_unlocked_still_overlay: None,
+                                color_range: Some("limited".to_string()),
+                                media_flags: HOST_MEDIA_CAPABILITIES_V2_FLAGS,
+                            })
+                            .await?;
+                        sent_media_caps_v2 = true;
                     }
                     if supports_desktop_state_v2 {
                         session
@@ -4560,8 +4896,23 @@ async fn handle_session_with_endpoints(
                     }
                     info!(
                         "Negotiated ProtocolExtensionCapabilities: peer_v{version} (ack=v{}), desktop_v2={supports_desktop_state_v2}, geometry_v2={supports_display_geometry_v2}, audio_10ms={}",
-                        vela_protocol::PROTOCOL_EXTENSION_VERSION_V4,
+                        PROTOCOL_EXTENSION_VERSION_V5,
                         audio_frame_10ms_flag.load(Ordering::Acquire),
+                    );
+                }
+                ControlMessage::MediaCapabilitiesV2 {
+                    supports_unlocked_still_overlay,
+                    color_range,
+                    media_flags,
+                } => {
+                    if let Some(allow_still) = supports_unlocked_still_overlay {
+                        video_handles.set_unlocked_still_overlay_enabled(allow_still);
+                    }
+                    let negotiated_flags = media_flags & HOST_MEDIA_CAPABILITIES_V2_FLAGS;
+                    session.set_peer_media_flags(negotiated_flags);
+                    info!(
+                        "Negotiated MediaCapabilitiesV2: unlocked_still={:?}, color_range={:?}, media_flags=0x{:x}",
+                        supports_unlocked_still_overlay, color_range, negotiated_flags
                     );
                 }
                 ControlMessage::RtcMediaCapabilities {
@@ -4944,11 +5295,8 @@ async fn handle_session_with_endpoints(
                             if !coord_inner.can_publish_thumbnails(captured_epoch) {
                                 return;
                             }
-                            let _ = sess_inner
-                                .send_control(&ControlMessage::WindowThumbnailsResponse {
-                                    thumbnails,
-                                })
-                                .await;
+                            let _ =
+                                send_window_thumbnails_or_offload(&sess_inner, thumbnails).await;
                         }
                     });
                 }
@@ -4982,11 +5330,8 @@ async fn handle_session_with_endpoints(
                             if !coord_inner.can_publish_thumbnails(captured_epoch) {
                                 return;
                             }
-                            let _ = sess_inner
-                                .send_control(&ControlMessage::DisplayThumbnailsResponse {
-                                    thumbnails,
-                                })
-                                .await;
+                            let _ =
+                                send_display_thumbnails_or_offload(&sess_inner, thumbnails).await;
                         }
                     });
                 }
@@ -6252,7 +6597,8 @@ async fn handle_session_with_endpoints(
                                         desktop_is_hdr,
                                     );
                                     ctrl.set_still_overlay_enabled(
-                                        is_desktop_client_flag.load(Ordering::Acquire)
+                                        peer_supports_unlocked_still_overlay.load(Ordering::Acquire)
+                                            && is_desktop_client_flag.load(Ordering::Acquire)
                                             && !profile.is_hdr_pq(),
                                     );
                                     ctrl.set_target_fps(abr_max_fps);
@@ -6425,6 +6771,7 @@ async fn handle_session_with_endpoints(
     client_mic_task.abort();
     client_mic.on_session_ended();
     auto_follow_task.abort();
+    binary_asset_recv_task.abort();
     if let Some(task) = host_clip_task {
         task.abort();
     }
@@ -8300,13 +8647,15 @@ mod tests {
             })
             .await
             .unwrap();
+        // On an SDR desktop (`desktop_is_hdr == false`), 10-bit HEVC resolves to Main10 SDR BT.709
+        // (`Sdr10Bit420Bt709`) rather than falsely tagging an SDR monitor as BT.2020 PQ HDR.
         assert!(matches!(
             client.recv_control().await.unwrap(),
             ControlMessage::DisplayChanged {
                 color_primaries: Some(ref p),
                 color_transfer: Some(ref t),
                 ..
-            } if p == "bt2020" && t == "pq"
+            } if p == "bt709" && t == "sdr"
         ));
         let ten_bit_video = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
@@ -9838,7 +10187,7 @@ mod tests {
                 color_primaries: Some(ref p),
                 color_transfer: Some(ref t),
                 ..
-            } if p == "bt2020" && t == "pq"
+            } if p == "bt709" && t == "sdr"
         ));
         assert_eq!(
             platform.video_requests.lock().unwrap().len(),
@@ -10889,8 +11238,9 @@ mod tests {
             })
             .await
             .unwrap();
-        // Drain HelloAck, HostCapabilities, HostDisplaysUpdate, ScreenLockState, DisplayChanged (HDR)
-        for _ in 0..5 {
+        // Drain HelloAck, HostCapabilities, HostDisplaysUpdate, ScreenLockState
+        // (restored 10bit_420 on an SDR desktop resolves to Main10 SDR BT.709, not HDR PQ).
+        for _ in 0..4 {
             let _ = client.recv_control().await.unwrap();
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
@@ -14202,6 +14552,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_capabilities_v2_disables_unlocked_still_uploads_and_advertises_limited_range() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        platform.emit_synthetic_still.store(true, Ordering::SeqCst);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let plat_srv = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let conn = Arc::new(server.accept().await.unwrap());
+            handle_session(conn, plat_srv, status_tx).await
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Android-NDK-Client".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+        // Drain initial video + unlocked still emitted before MediaCapabilitiesV2 arrives.
+        let mut saw_initial_still = false;
+        for _ in 0..2 {
+            if let Ok(Ok(ReceivedMedia::Still { .. })) =
+                tokio::time::timeout(Duration::from_millis(500), client.recv_media()).await
+            {
+                saw_initial_still = true;
+            }
+        }
+        assert!(
+            saw_initial_still,
+            "legacy default before MediaCapabilitiesV2 must still emit unlocked still frames"
+        );
+
+        // Negotiate ProtocolExtensionCapabilities v5 -> host advertises MediaCapabilitiesV2(color_range="limited").
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: PROTOCOL_EXTENSION_VERSION_V5,
+                supports_desktop_state_v2: false,
+                supports_display_geometry_v2: false,
+            })
+            .await
+            .unwrap();
+        let mut saw_ext_v5 = false;
+        let mut saw_limited_range = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(saw_ext_v5 && saw_limited_range) && Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ControlMessage::ProtocolExtensionCapabilities { version, .. }
+                    if version >= PROTOCOL_EXTENSION_VERSION_V5 =>
+                {
+                    saw_ext_v5 = true;
+                }
+                ControlMessage::MediaCapabilitiesV2 {
+                    color_range: Some(ref r),
+                    ..
+                } if r == "limited" => {
+                    saw_limited_range = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_ext_v5 && saw_limited_range);
+
+        // Client advertises NDK active -> supports_unlocked_still_overlay = false.
+        client
+            .send_control(&ControlMessage::MediaCapabilitiesV2 {
+                supports_unlocked_still_overlay: Some(false),
+                color_range: None,
+                media_flags: 0,
+            })
+            .await
+            .unwrap();
+        // Trigger a fresh capture restart (resolution/orientation change) and assert video arrives
+        // with ZERO unlocked StillFrame PNGs.
+        client
+            .send_control(&ControlMessage::SetOrientation {
+                orientation: Orientation::Portrait,
+                width: 1080,
+                height: 1920,
+                scale: 1,
+            })
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let first_after = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(first_after, ReceivedMedia::Video { .. }),
+            "expected video frame after restart, got {first_after:?}"
+        );
+        let unexpected_still =
+            tokio::time::timeout(Duration::from_millis(250), client.recv_media()).await;
+        assert!(
+            !matches!(unexpected_still, Ok(Ok(ReceivedMedia::Still { .. }))),
+            "unlocked desktop StillFrame PNG MUST NOT be sent when supports_unlocked_still_overlay == false"
+        );
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[tokio::test]
     async fn prelogon_enforces_primary_only_invariant_handles_unlock_session_request_and_restores_vdd_on_interactive()
      {
         let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
@@ -14285,7 +14764,8 @@ mod tests {
             "PreLogon must NEVER start wasted WgcMfPipeline"
         );
 
-        // 2. Negotiate ProtocolExtensionCapabilities v3 -> ack is v3 and DesktopStateV2 reports PreLogon!
+        // 2. Negotiate ProtocolExtensionCapabilities v3 -> ack is v5, DesktopStateV2 reports PreLogon,
+        //    and host MUST NOT send MediaCapabilitiesV2 (disc 67) to a v3 peer!
         client
             .send_control(&ControlMessage::ProtocolExtensionCapabilities {
                 version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
@@ -14294,20 +14774,23 @@ mod tests {
             })
             .await
             .unwrap();
-        let mut saw_v3_ack = false;
+        let mut saw_ext_ack = false;
         let mut saw_prelogon = false;
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !(saw_v3_ack && saw_prelogon) && Instant::now() < deadline {
+        while !(saw_ext_ack && saw_prelogon) && Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(500), client.recv_control())
                 .await
                 .unwrap()
                 .unwrap()
             {
                 ControlMessage::ProtocolExtensionCapabilities {
-                    version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V4,
+                    version: PROTOCOL_EXTENSION_VERSION_V5,
                     ..
                 } => {
-                    saw_v3_ack = true;
+                    saw_ext_ack = true;
+                }
+                ControlMessage::MediaCapabilitiesV2 { .. } => {
+                    panic!("host must never send MediaCapabilitiesV2 (V5) to a V3 peer");
                 }
                 ControlMessage::DesktopStateV2 {
                     state: vela_protocol::DesktopStateKind::PreLogon,
@@ -14319,7 +14802,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(saw_v3_ack && saw_prelogon);
+        assert!(saw_ext_ack && saw_prelogon);
 
         // 3. SetOrientation & DisplayTargetControl("virtual") while PreLogon save desired spec
         //    WITHOUT calling ensure_virtual_display or starting WgcMfPipeline.
@@ -14688,6 +15171,7 @@ mod tests {
             )),
             keyframe_unfrozen_tx,
             Arc::new(Mutex::new((0, false, false))),
+            Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         );
@@ -15148,5 +15632,224 @@ mod tests {
         client.close();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
         server.close();
+    }
+
+    #[tokio::test]
+    async fn wave1b_binary_asset_offload_and_legacy_stream0_fallback() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let plat_bg = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server.accept().await.unwrap());
+            let _ = handle_session(sess, plat_bg, status_tx).await;
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Wave1BClient".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+
+        // Phase 1 (legacy peer): before MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1, window & display
+        // thumbnails stay on Stream 0.
+        client
+            .send_control(&ControlMessage::WindowThumbnailsRequest {
+                max_width: 320,
+                max_height: 180,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::WindowThumbnailsResponse { thumbnails } if thumbnails.len() == 1
+        ));
+
+        client
+            .send_control(&ControlMessage::DisplayThumbnailsRequest {
+                max_width: 320,
+                max_height: 180,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::DisplayThumbnailsResponse { thumbnails } if !thumbnails.is_empty()
+        ));
+
+        // Phase 2: negotiate ProtocolExtensionCapabilities v5 and verify host advertises
+        // MediaCapabilitiesV2 with HOST_MEDIA_CAPABILITIES_V2_FLAGS (0x07).
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: PROTOCOL_EXTENSION_VERSION_V5,
+                supports_desktop_state_v2: false,
+                supports_display_geometry_v2: false,
+            })
+            .await
+            .unwrap();
+        let mut saw_media_flags = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !saw_media_flags && Instant::now() < deadline {
+            if let ControlMessage::MediaCapabilitiesV2 { media_flags, .. } =
+                tokio::time::timeout(Duration::from_millis(500), client.recv_control())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                && media_flags == HOST_MEDIA_CAPABILITIES_V2_FLAGS
+            {
+                saw_media_flags = true;
+            }
+        }
+        assert!(
+            saw_media_flags,
+            "host must advertise all Wave 1B media_flags (0x07) in MediaCapabilitiesV2"
+        );
+
+        // Client enables MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1.
+        client
+            .send_control(&ControlMessage::MediaCapabilitiesV2 {
+                supports_unlocked_still_overlay: Some(false),
+                color_range: None,
+                media_flags: HOST_MEDIA_CAPABILITIES_V2_FLAGS,
+            })
+            .await
+            .unwrap();
+
+        // Phase 3: AppIcons, WindowThumbnails, and DisplayThumbnails now offload to BinaryAsset (0x07)
+        // with raw binary bytes and ZERO Stream 0 bulk responses!
+        client
+            .send_control(&ControlMessage::WindowListRequest)
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::WindowListResponse { windows } if windows.len() == 1
+        ));
+        let (icon_hdr, icon_payload) =
+            tokio::time::timeout(Duration::from_secs(2), client.recv_binary_asset())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(icon_hdr.asset_kind, AssetKind::AppIcon);
+        assert_eq!(icon_hdr.flags, 0);
+        assert!(icon_payload.ends_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]));
+
+        client
+            .send_control(&ControlMessage::WindowThumbnailsRequest {
+                max_width: 320,
+                max_height: 180,
+            })
+            .await
+            .unwrap();
+        let (wthumb_hdr, wthumb_payload) =
+            tokio::time::timeout(Duration::from_secs(2), client.recv_binary_asset())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(wthumb_hdr.asset_kind, AssetKind::WindowThumbnail);
+        assert_eq!(wthumb_hdr.asset_id, 101);
+        assert_eq!(wthumb_hdr.flags, 0);
+        assert!(wthumb_payload.ends_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]));
+
+        client
+            .send_control(&ControlMessage::DisplayThumbnailsRequest {
+                max_width: 320,
+                max_height: 180,
+            })
+            .await
+            .unwrap();
+        let (dthumb_hdr, dthumb_payload) =
+            tokio::time::timeout(Duration::from_secs(2), client.recv_binary_asset())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(dthumb_hdr.asset_kind, AssetKind::WindowThumbnail);
+        assert_eq!(dthumb_hdr.flags, BINARY_ASSET_FLAG_DISPLAY_THUMBNAIL);
+        assert!(dthumb_payload.len() > 12);
+
+        // Verify ZERO Stream 0 bulk responses leaked while offloading.
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 77 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::Pong { ts_us: 77, .. }
+        ));
+
+        // Bidirectional client -> host ClipboardImage over BinaryAsset (0x07).
+        let raw_clip = b"\x89PNG\r\n\x1a\nclip-bytes";
+        let (clip_id, clip_payload) =
+            encode_clipboard_image_binary_asset("image/png", "clip-hash-1", raw_clip).unwrap();
+        client
+            .send_binary_asset(
+                AssetFrameHeader {
+                    asset_kind: AssetKind::ClipboardImage,
+                    asset_id: clip_id,
+                    flags: 0,
+                    payload_len: clip_payload.len() as u32,
+                },
+                clip_payload,
+            )
+            .await
+            .unwrap();
+        let clip_deadline = Instant::now() + Duration::from_secs(2);
+        while platform.clip_images.lock().unwrap().is_empty() && Instant::now() < clip_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let received_clips = platform.clip_images.lock().unwrap().clone();
+        assert_eq!(received_clips.len(), 1);
+        assert_eq!(received_clips[0].0, "image/png");
+        assert_eq!(received_clips[0].1.as_slice(), raw_clip);
+
+        // Also verify outbound helper sends BinaryAsset when peer_media_flags is set on client.
+        client.set_peer_media_flags(HOST_MEDIA_CAPABILITIES_V2_FLAGS);
+        let client_arc = Arc::new(client);
+        send_clipboard_image_or_offload(&client_arc, "image/webp", b"RIFFWEBP", "clip-hash-2")
+            .await
+            .unwrap();
+        let clip_deadline2 = Instant::now() + Duration::from_secs(2);
+        while platform.clip_images.lock().unwrap().len() < 2 && Instant::now() < clip_deadline2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let received_clips2 = platform.clip_images.lock().unwrap().clone();
+        assert_eq!(received_clips2.len(), 2);
+        assert_eq!(received_clips2[1].0, "image/webp");
+        assert_eq!(received_clips2[1].1.as_slice(), b"RIFFWEBP");
+
+        client_arc
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
     }
 }

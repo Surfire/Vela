@@ -136,20 +136,8 @@ fn downscale_bgra_if_needed<'a>(
     }
 
     let out_stride = (out_w as usize) * 4;
-    let mut scaled = vec![0u8; out_stride * (out_h as usize)];
-    for dy in 0..out_h {
-        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(out_h)).min(u64::from(src_h - 1))
-            as usize;
-        let src_row = &bgra[sy * stride..sy * stride + src_row_bytes];
-        let dst_row = &mut scaled[(dy as usize) * out_stride..(dy as usize + 1) * out_stride];
-        for dx in 0..out_w {
-            let sx = ((u64::from(dx) * u64::from(src_w)) / u64::from(out_w))
-                .min(u64::from(src_w - 1)) as usize;
-            let s0 = sx * 4;
-            let d0 = (dx as usize) * 4;
-            dst_row[d0..d0 + 4].copy_from_slice(&src_row[s0..s0 + 4]);
-        }
-    }
+    let scaled =
+        super::scale_bgra_nearest_fixed16(bgra, src_w, src_h, stride, out_w, out_h, false)?;
     Ok((Cow::Owned(scaled), out_w, out_h, out_stride))
 }
 
@@ -800,35 +788,48 @@ mod tests {
         (width, height, color_type, idat)
     }
 
-    /// Reconstructs RGBA pixels from zlib-compressed PNG scanlines (supporting None + Sub filters).
+    /// Reconstructs RGBA pixels from zlib-compressed PNG scanlines (supporting color type 2 RGB24
+    /// with opaque alpha=255 and color type 6 RGBA32, under None + Sub filters).
     fn decode_png_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
         let (w, h, color_type, idat) = parse_and_verify_png(png);
-        assert_eq!(color_type, 6, "expected RGBA color type 6");
+        let bpp = match color_type {
+            2 => 3usize,
+            6 => 4usize,
+            other => panic!("expected RGB24 (2) or RGBA32 (6) color type, got {other}"),
+        };
         let mut raw = Vec::new();
         ZlibDecoder::new(idat.as_slice())
             .read_to_end(&mut raw)
             .expect("zlib decompress IDAT");
 
-        let row_bytes = (w as usize) * 4;
+        let row_bytes = (w as usize) * bpp;
         assert_eq!(raw.len(), (h as usize) * (1 + row_bytes));
 
-        let mut rgba = vec![0u8; (h as usize) * row_bytes];
+        let mut unfiltered = vec![0u8; (h as usize) * row_bytes];
         for y in 0..(h as usize) {
             let filter = raw[y * (1 + row_bytes)];
             let src = &raw[y * (1 + row_bytes) + 1..(y + 1) * (1 + row_bytes)];
-            let dst = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+            let dst = &mut unfiltered[y * row_bytes..(y + 1) * row_bytes];
             match filter {
                 0 => dst.copy_from_slice(src),
                 1 => {
                     for i in 0..row_bytes {
-                        let left = if i >= 4 { dst[i - 4] } else { 0 };
+                        let left = if i >= bpp { dst[i - bpp] } else { 0 };
                         dst[i] = src[i].wrapping_add(left);
                     }
                 }
                 other => panic!("unexpected PNG filter byte {other}"),
             }
         }
-        (w, h, rgba)
+        if bpp == 4 {
+            (w, h, unfiltered)
+        } else {
+            let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for rgb in unfiltered.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            (w, h, rgba)
+        }
     }
 
     #[test]

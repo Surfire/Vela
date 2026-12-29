@@ -17,7 +17,41 @@ pub const PROTOCOL_EXTENSION_VERSION_V3: u16 = 3;
 /// Minimum `ProtocolExtensionCapabilities.version` gating v4 dual-path speculative `0x15` +
 /// reliable `0x05` gamepad edge delivery with unwrapped generation deduplication on the receiver.
 pub const PROTOCOL_EXTENSION_VERSION_V4: u16 = 4;
+/// Minimum `ProtocolExtensionCapabilities.version` gating v5 trailing
+/// `ControlMessage::MediaCapabilitiesV2` (discriminant `67`) and its negotiated Wave 1A/1B
+/// capabilities (`0x19`/`0x1A` adaptive RED `AudioDatagram`, `0x1B`/`0x1C` `InputBundle`/`InputAck`,
+/// `0x07` `BinaryAsset` offload, and explicit YCbCr `color_range`).
+///
+/// v0.8.0–v0.8.7 GA peers advertise `version <= 4` and MUST NEVER receive discriminant `67`.
+pub const PROTOCOL_EXTENSION_VERSION_V5: u16 = 5;
 pub const DEFAULT_PORT: u16 = 47890;
+
+/// Legacy v0.8.6 extension version constant (`2`). Do NOT gate `MediaCapabilitiesV2` (discriminant `67`)
+/// on `V2`; gate strictly on [`PROTOCOL_EXTENSION_VERSION_V5`] (`>= 5`).
+pub const PROTOCOL_EXTENSION_VERSION_V2: u16 = 2;
+
+/// `ControlMessage::MediaCapabilitiesV2.media_flags` bit 0: enables `0x19` (`AudioFrame`)
+/// and `0x1A` (`ClientAudioFrame`) QUIC audio datagrams with adaptive 0..=2-frame RED.
+pub const MEDIA_CAP_AUDIO_DATAGRAM_V1: u32 = 1 << 0;
+/// `ControlMessage::MediaCapabilitiesV2.media_flags` bit 1: enables `0x1B` (`InputBundle`)
+/// redundant state + discrete edge-ring datagrams and `0x1C` (`InputAck`) edge ack + rumble datagrams.
+pub const MEDIA_CAP_INPUT_BUNDLE_V1: u32 = 1 << 1;
+/// `ControlMessage::MediaCapabilitiesV2.media_flags` bit 2: enables offloading thumbnails,
+/// app icons, and clipboard images off Stream 0 onto low-priority `UniStreamKind::BinaryAsset (0x07)`.
+pub const MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1: u32 = 1 << 2;
+
+/// Normalizes an optional wire `color_range` string into canonical `"full"` or `"limited"`.
+pub fn normalize_color_range(raw: Option<&str>) -> Option<&'static str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "full" | "pc" | "jpeg" => Some("full"),
+        "limited" | "studio" | "tv" | "mpeg" => Some("limited"),
+        _ => None,
+    }
+}
 
 /// RFC 9000 §14 minimum QUIC UDP payload floor (1200 B).
 ///
@@ -903,8 +937,28 @@ impl GamepadState {
 ///   client `FastInputPacket.aux` sequence number (`1..=65535`).
 /// - `META_FLAG_IN_BOUNDS` (`0x02`): the cursor's geometric coordinate lies inside the streamed
 ///   display bounds even if `visible == false` (e.g. macOS typing auto-hide).
+/// - `META_FLAG_SETTLE` (`0x04`): reliable `0x06` post-motion settle anchor so the receiver can
+///   compare monotonic causality instead of relying on a wall-clock cutoff.
+///
+/// When `has_image != 0` (`img_len > 0`), `encode()` writes legacy byte 1 = `0x01`
+/// (`HAS_IMAGE_FLAG_PNG`) for byte-for-byte v0.8.x compatibility. Peers that negotiate sprite echo
+/// trailers use [`CursorUpdateHeader::encode_sprite_packet`] with `with_echo_trailer = true`,
+/// which sets byte 1 = `HAS_IMAGE_FLAG_PNG | HAS_IMAGE_FLAG_ECHO_TRAILER` (`0x03`) and appends a
+/// 2-byte big-endian `input_echo_seq` immediately after the `img_len` PNG bytes while keeping
+/// `CursorUpdateHeader::WIRE_LEN == 30` and leaving the PNG payload untouched.
 ///
 /// Legacy peers that write `0x0000_0000` decode cleanly as `(in_bounds = visible, input_echo_seq = 0)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CursorHeaderMeta {
+    /// True when `META_FLAG_SETTLE` (`0x04`) was set on a reliable `0x06` settle anchor.
+    pub is_settle: bool,
+    /// True when a sprite PNG header (`img_len > 0`) is followed by a 2-byte big-endian
+    /// `input_echo_seq` trailer immediately after the `img_len` PNG bytes.
+    pub has_sprite_echo_trailer: bool,
+    /// Raw metadata flags byte (`META_FLAG_*` when `img_len == 0`, `0` otherwise).
+    pub raw_meta_flags: u8,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CursorUpdateHeader {
     pub visible: bool,
@@ -926,11 +980,25 @@ impl CursorUpdateHeader {
     pub const META_MAGIC_VALUE: u32 = 0xAC00_0000;
     pub const META_FLAG_HAS_INPUT_ECHO: u8 = 0x01;
     pub const META_FLAG_IN_BOUNDS: u8 = 0x02;
+    pub const META_FLAG_SETTLE: u8 = 0x04;
+    pub const HAS_IMAGE_FLAG_PNG: u8 = 0x01;
+    pub const HAS_IMAGE_FLAG_ECHO_TRAILER: u8 = 0x02;
+    pub const SPRITE_ECHO_TRAILER_LEN: usize = 2;
 
     pub fn encode(&self, dst: &mut BytesMut) {
+        self.encode_with_meta_flags(0, dst);
+    }
+
+    /// Encodes the 30-byte header, OR-ing `extra_meta_flags` (e.g. [`Self::META_FLAG_SETTLE`])
+    /// into the `[0xAC, flags, echo]` metadata word when `img_len == 0`.
+    pub fn encode_with_meta_flags(&self, extra_meta_flags: u8, dst: &mut BytesMut) {
         dst.reserve(Self::WIRE_LEN);
         dst.put_u8(u8::from(self.visible));
-        dst.put_u8(u8::from(self.img_len > 0));
+        dst.put_u8(if self.img_len > 0 {
+            Self::HAS_IMAGE_FLAG_PNG
+        } else {
+            0
+        });
         dst.put_u16(self.hot_x);
         dst.put_u16(self.hot_y);
         dst.put_u16(self.width);
@@ -941,7 +1009,7 @@ impl CursorUpdateHeader {
         if self.img_len > 0 {
             dst.put_u32(self.img_len);
         } else {
-            let mut flags: u8 = 0;
+            let mut flags: u8 = extra_meta_flags;
             if self.input_echo_seq != 0 {
                 flags |= Self::META_FLAG_HAS_INPUT_ECHO;
             }
@@ -954,7 +1022,69 @@ impl CursorUpdateHeader {
         }
     }
 
-    pub fn decode_body(mut src: &[u8]) -> Result<Self, ProtocolError> {
+    /// Encodes a 30-byte position-only reliable `0x06` settle anchor (`img_len = 0` with
+    /// [`Self::META_FLAG_SETTLE`] set). Legacy v0.8.x peers ignore bit `0x04` and decode cleanly.
+    pub fn encode_settle(&self, dst: &mut BytesMut) {
+        let mut settle_hdr = *self;
+        settle_hdr.img_len = 0;
+        settle_hdr.encode_with_meta_flags(Self::META_FLAG_SETTLE, dst);
+    }
+
+    /// Encodes a full framed `0x06` cursor update (`30 B header + PNG bytes + optional 2 B
+    /// big-endian input_echo_seq trailer`).
+    ///
+    /// When `with_echo_trailer` is `true`, `png` is non-empty, and `self.input_echo_seq != 0`,
+    /// byte 1 is set to `HAS_IMAGE_FLAG_PNG | HAS_IMAGE_FLAG_ECHO_TRAILER` (`0x03`) and the
+    /// 2-byte big-endian `input_echo_seq` is appended immediately after `png`. When
+    /// `with_echo_trailer` is `false` (v0.8.x compatibility), output is byte-for-byte identical
+    /// to legacy `encode()` + `png`.
+    pub fn encode_sprite_packet(
+        &self,
+        png: &[u8],
+        with_echo_trailer: bool,
+        dst: &mut BytesMut,
+    ) -> Result<(), ProtocolError> {
+        let img_len =
+            u32::try_from(png.len()).map_err(|_| ProtocolError::MessageTooLarge(png.len()))?;
+        let emit_trailer = with_echo_trailer && !png.is_empty() && self.input_echo_seq != 0;
+        let extra = if emit_trailer {
+            Self::SPRITE_ECHO_TRAILER_LEN
+        } else {
+            0
+        };
+        dst.reserve(Self::WIRE_LEN + png.len() + extra);
+        if png.is_empty() {
+            let mut pos_hdr = *self;
+            pos_hdr.img_len = 0;
+            pos_hdr.encode(dst);
+            return Ok(());
+        }
+        let has_image_byte = if emit_trailer {
+            Self::HAS_IMAGE_FLAG_PNG | Self::HAS_IMAGE_FLAG_ECHO_TRAILER
+        } else {
+            Self::HAS_IMAGE_FLAG_PNG
+        };
+        dst.put_u8(u8::from(self.visible));
+        dst.put_u8(has_image_byte);
+        dst.put_u16(self.hot_x);
+        dst.put_u16(self.hot_y);
+        dst.put_u16(self.width);
+        dst.put_u16(self.height);
+        dst.put_f32(self.x_norm);
+        dst.put_f32(self.y_norm);
+        dst.put_u64(self.shape_hash);
+        dst.put_u32(img_len);
+        dst.extend_from_slice(png);
+        if emit_trailer {
+            dst.put_u16(self.input_echo_seq);
+        }
+        Ok(())
+    }
+
+    /// Decodes a 30-byte `CursorUpdateHeader` body along with its parsed [`CursorHeaderMeta`].
+    pub fn decode_body_with_meta(
+        mut src: &[u8],
+    ) -> Result<(Self, CursorHeaderMeta), ProtocolError> {
         if src.len() < Self::WIRE_LEN {
             return Err(ProtocolError::TruncatedHeader {
                 expected: Self::WIRE_LEN,
@@ -962,7 +1092,8 @@ impl CursorUpdateHeader {
             });
         }
         let visible = src.get_u8() != 0;
-        let has_image = src.get_u8() != 0;
+        let has_image_byte = src.get_u8();
+        let has_image = has_image_byte != 0;
         let hot_x = src.get_u16();
         let hot_y = src.get_u16();
         let width = src.get_u16();
@@ -971,8 +1102,19 @@ impl CursorUpdateHeader {
         let y_norm = src.get_f32();
         let shape_hash = src.get_u64();
         let raw_img_len = src.get_u32();
-        let (img_len, in_bounds, input_echo_seq) = if has_image {
-            (raw_img_len, visible, 0)
+        let (img_len, in_bounds, input_echo_seq, meta) = if has_image {
+            let has_trailer =
+                raw_img_len > 0 && (has_image_byte & Self::HAS_IMAGE_FLAG_ECHO_TRAILER) != 0;
+            (
+                raw_img_len,
+                visible,
+                0,
+                CursorHeaderMeta {
+                    is_settle: false,
+                    has_sprite_echo_trailer: has_trailer,
+                    raw_meta_flags: 0,
+                },
+            )
         } else if (raw_img_len & Self::META_MAGIC_MASK) == Self::META_MAGIC_VALUE {
             let flags = ((raw_img_len >> 16) & 0xFF) as u8;
             let ib = visible || (flags & Self::META_FLAG_IN_BOUNDS) != 0;
@@ -981,23 +1123,77 @@ impl CursorUpdateHeader {
             } else {
                 0
             };
-            (0, ib, echo)
+            (
+                0,
+                ib,
+                echo,
+                CursorHeaderMeta {
+                    is_settle: (flags & Self::META_FLAG_SETTLE) != 0,
+                    has_sprite_echo_trailer: false,
+                    raw_meta_flags: flags,
+                },
+            )
         } else {
-            (0, visible, 0)
+            (0, visible, 0, CursorHeaderMeta::default())
         };
-        Ok(Self {
-            visible,
-            hot_x,
-            hot_y,
-            width,
-            height,
-            x_norm,
-            y_norm,
-            shape_hash,
-            img_len,
-            in_bounds,
-            input_echo_seq,
-        })
+        Ok((
+            Self {
+                visible,
+                hot_x,
+                hot_y,
+                width,
+                height,
+                x_norm,
+                y_norm,
+                shape_hash,
+                img_len,
+                in_bounds,
+                input_echo_seq,
+            },
+            meta,
+        ))
+    }
+
+    pub fn decode_body(src: &[u8]) -> Result<Self, ProtocolError> {
+        Self::decode_body_with_meta(src).map(|(hdr, _)| hdr)
+    }
+
+    /// Decodes a complete framed `0x06` cursor update (`30 B header + PNG + optional 2 B
+    /// big-endian input_echo_seq trailer`), populating `header.input_echo_seq` from the trailer
+    /// when `meta.has_sprite_echo_trailer` is set and failing closed on truncation or extra bytes.
+    pub fn decode_sprite_packet(
+        src: &[u8],
+    ) -> Result<(Self, CursorHeaderMeta, &[u8]), ProtocolError> {
+        let (mut hdr, meta) = Self::decode_body_with_meta(src)?;
+        let img_len = hdr.img_len as usize;
+        let trailer_len = if meta.has_sprite_echo_trailer {
+            Self::SPRITE_ECHO_TRAILER_LEN
+        } else {
+            0
+        };
+        let expected_total = Self::WIRE_LEN
+            .checked_add(img_len)
+            .and_then(|n| n.checked_add(trailer_len))
+            .ok_or(ProtocolError::InvalidDatagram(
+                "cursor sprite packet length overflow",
+            ))?;
+        if src.len() < expected_total {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: expected_total,
+                actual: src.len(),
+            });
+        }
+        if src.len() != expected_total {
+            return Err(ProtocolError::InvalidDatagram(
+                "cursor sprite packet has trailing bytes",
+            ));
+        }
+        let png_end = Self::WIRE_LEN + img_len;
+        let png = &src[Self::WIRE_LEN..png_end];
+        if meta.has_sprite_echo_trailer {
+            hdr.input_echo_seq = u16::from_be_bytes([src[png_end], src[png_end + 1]]);
+        }
+        Ok((hdr, meta, png))
     }
 }
 
@@ -1009,8 +1205,12 @@ pub enum DatagramKind {
     CursorPosition = 0x16,
     VideoShard = 0x17,
     VideoFeedback = 0x18,
-    /// Redundant low-latency Opus audio datagram (`curr_opus + prev_opus`, gated on `ext_version >= 3`).
+    /// Low-latency Opus audio datagram (`AudioFrameDatagram` on `ext_version >= 3` / `AudioDatagram`
+    /// with adaptive 0..=2x RED when `MEDIA_CAP_AUDIO_DATAGRAM_V1` is negotiated via `V5`).
     AudioFrame = 0x19,
+    ClientAudioFrame = 0x1A,
+    InputBundle = 0x1B,
+    InputAck = 0x1C,
 }
 
 impl TryFrom<u8> for DatagramKind {
@@ -1023,6 +1223,9 @@ impl TryFrom<u8> for DatagramKind {
             0x17 => Ok(Self::VideoShard),
             0x18 => Ok(Self::VideoFeedback),
             0x19 => Ok(Self::AudioFrame),
+            0x1A => Ok(Self::ClientAudioFrame),
+            0x1B => Ok(Self::InputBundle),
+            0x1C => Ok(Self::InputAck),
             _ => Err(ProtocolError::UnknownDatagramKind(v)),
         }
     }
@@ -1564,7 +1767,9 @@ pub const AUDIO_DGRAM_FLAG_FRAME_10MS: u8 = 0x02;
 /// `[0x19:u8, flags:u8, sample_rate_khz:u8, channels:u8, seq:u32, pts_us:u64, curr_len:u16,
 ///   prev_len:u16, curr_opus[curr_len], prev_opus[prev_len]]`.
 ///
-/// Gated strictly on `peer_ext_version >= PROTOCOL_EXTENSION_VERSION_V3 && max_datagram >= 1080`.
+/// Gated strictly on `peer_ext_version >= PROTOCOL_EXTENSION_VERSION_V3 && max_datagram >= 1080`
+/// for v0.8.7 GA peers (`V3`/`V4`). V5 peers negotiating `MEDIA_CAP_AUDIO_DATAGRAM_V1` upgrade to
+/// [`AudioDatagram`] (adaptive 0..=2x RED).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioFrameDatagram {
     pub seq: u32,
@@ -1738,6 +1943,1069 @@ impl AudioFrameDatagram {
         };
         dg.validate()?;
         Ok(dg)
+    }
+}
+
+/// Maximum number of redundant prior audio frames (RED) carried in one `0x19` / `0x1A`
+/// [`AudioDatagram`].
+pub const AUDIO_DATAGRAM_MAX_RED_FRAMES: usize = 2;
+/// Maximum supported audio channel count inside an [`AudioDatagram`].
+pub const AUDIO_DATAGRAM_MAX_CHANNELS: u8 = 8;
+
+/// Redundant prior audio frame carried inside an [`AudioDatagram`] (`0x19` or `0x1A`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioRedFrame {
+    /// Positive sequence distance behind `AudioDatagram::primary_seq` (`>= 1`, typically `1` or `2`).
+    pub seq_offset: u8,
+    /// Presentation timestamp delta in microseconds prior to `AudioDatagram::pts_us`.
+    pub pts_delta_us: u32,
+    /// Encoded prior audio payload bytes (non-empty).
+    pub payload: Bytes,
+}
+
+impl AudioRedFrame {
+    /// Fixed 7-byte header per RED entry: `[seq_offset:u8, pts_delta_us:u32, payload_len:u16]`.
+    pub const HEADER_WIRE_LEN: usize = 7;
+}
+
+/// Compact QUIC unreliable audio datagram carrying a primary audio frame plus `0..=2` redundant
+/// prior frames (adaptive RED) for both Host -> Client audio (`0x19`) and Client -> Host mic
+/// uplink (`0x1A`), strictly capped at `<= RTC_MAX_DATAGRAM_BYTES` (`1080 B`) on encode & decode.
+///
+/// Negotiated via `ControlMessage::MediaCapabilitiesV2` (`V5`, `MEDIA_CAP_AUDIO_DATAGRAM_V1`).
+///
+/// Big-endian wire layout:
+/// - Fixed header (`22 B`): `[kind:u8 (0x19|0x1A), primary_seq:u32, pts_us:u64, sample_rate:u32,
+///   channels:u8, codec:u8, red_count:u8 (0..=2), primary_len:u16]`
+/// - `primary_payload` (`primary_len` bytes, `>= 1`)
+/// - Repeated `red_count` times: `[seq_offset:u8 (>=1), pts_delta_us:u32, red_len:u16 (>=1),
+///   red_payload (red_len bytes)]`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDatagram {
+    /// Must be [`DatagramKind::AudioFrame`] (`0x19`) or [`DatagramKind::ClientAudioFrame`] (`0x1A`).
+    pub kind: DatagramKind,
+    pub primary_seq: u32,
+    pub pts_us: u64,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub codec: AudioCodec,
+    pub primary_payload: Bytes,
+    pub red_frames: Vec<AudioRedFrame>,
+}
+
+impl AudioDatagram {
+    pub const FIXED_HEADER_LEN: usize = 22;
+    pub const MAX_PRIMARY_ONLY_PAYLOAD: usize = RTC_MAX_DATAGRAM_BYTES - Self::FIXED_HEADER_LEN;
+
+    pub fn host_audio(
+        primary_seq: u32,
+        pts_us: u64,
+        sample_rate: u32,
+        channels: u8,
+        codec: AudioCodec,
+        primary_payload: Bytes,
+        red_frames: Vec<AudioRedFrame>,
+    ) -> Self {
+        Self {
+            kind: DatagramKind::AudioFrame,
+            primary_seq,
+            pts_us,
+            sample_rate,
+            channels,
+            codec,
+            primary_payload,
+            red_frames,
+        }
+    }
+
+    pub fn client_audio(
+        primary_seq: u32,
+        pts_us: u64,
+        sample_rate: u32,
+        channels: u8,
+        codec: AudioCodec,
+        primary_payload: Bytes,
+        red_frames: Vec<AudioRedFrame>,
+    ) -> Self {
+        Self {
+            kind: DatagramKind::ClientAudioFrame,
+            primary_seq,
+            pts_us,
+            sample_rate,
+            channels,
+            codec,
+            primary_payload,
+            red_frames,
+        }
+    }
+
+    pub fn primary_header(&self) -> AudioFrameHeader {
+        AudioFrameHeader {
+            seq: self.primary_seq,
+            pts_us: self.pts_us,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            codec: self.codec,
+        }
+    }
+
+    pub fn red_header(&self, red: &AudioRedFrame) -> AudioFrameHeader {
+        AudioFrameHeader {
+            seq: self.primary_seq.wrapping_sub(u32::from(red.seq_offset)),
+            pts_us: self.pts_us.saturating_sub(u64::from(red.pts_delta_us)),
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            codec: self.codec,
+        }
+    }
+
+    pub fn wire_len(&self) -> usize {
+        let mut total = Self::FIXED_HEADER_LEN.saturating_add(self.primary_payload.len());
+        for red in &self.red_frames {
+            total = total
+                .saturating_add(AudioRedFrame::HEADER_WIRE_LEN)
+                .saturating_add(red.payload.len());
+        }
+        total
+    }
+
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !matches!(
+            self.kind,
+            DatagramKind::AudioFrame | DatagramKind::ClientAudioFrame
+        ) {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram kind must be 0x19 AudioFrame or 0x1A ClientAudioFrame",
+            ));
+        }
+        if self.sample_rate == 0 {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram sample_rate must be non-zero",
+            ));
+        }
+        if self.channels == 0 || self.channels > AUDIO_DATAGRAM_MAX_CHANNELS {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram channels out of bounds",
+            ));
+        }
+        if self.red_frames.len() > AUDIO_DATAGRAM_MAX_RED_FRAMES {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram red_count exceeds max 2",
+            ));
+        }
+        if self.primary_payload.is_empty() || self.primary_payload.len() > usize::from(u16::MAX) {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram primary payload length out of bounds",
+            ));
+        }
+        for (idx, red) in self.red_frames.iter().enumerate() {
+            if red.seq_offset == 0 {
+                return Err(ProtocolError::InvalidDatagram(
+                    "audio datagram RED seq_offset must be >= 1",
+                ));
+            }
+            if red.payload.is_empty() || red.payload.len() > usize::from(u16::MAX) {
+                return Err(ProtocolError::InvalidDatagram(
+                    "audio datagram RED payload length out of bounds",
+                ));
+            }
+            if self.red_frames[..idx]
+                .iter()
+                .any(|prev| prev.seq_offset == red.seq_offset)
+            {
+                return Err(ProtocolError::InvalidDatagram(
+                    "audio datagram contains duplicate RED seq_offset",
+                ));
+            }
+        }
+        if self.wire_len() > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram exceeds 1080B wire cap",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self, dst: &mut BytesMut) -> Result<(), ProtocolError> {
+        self.validate()?;
+        let total = self.wire_len();
+        dst.reserve(total);
+        dst.put_u8(self.kind as u8);
+        dst.put_u32(self.primary_seq);
+        dst.put_u64(self.pts_us);
+        dst.put_u32(self.sample_rate);
+        dst.put_u8(self.channels);
+        dst.put_u8(self.codec as u8);
+        dst.put_u8(self.red_frames.len() as u8);
+        dst.put_u16(self.primary_payload.len() as u16);
+        dst.extend_from_slice(&self.primary_payload);
+        for red in &self.red_frames {
+            dst.put_u8(red.seq_offset);
+            dst.put_u32(red.pts_delta_us);
+            dst.put_u16(red.payload.len() as u16);
+            dst.extend_from_slice(&red.payload);
+        }
+        Ok(())
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtocolError> {
+        Self::decode_inner(src, None)
+    }
+
+    /// Zero-copy decoder slicing payloads directly out of an incoming `Bytes` datagram buffer.
+    pub fn decode_bytes(src: &Bytes) -> Result<Self, ProtocolError> {
+        Self::decode_inner(src.as_ref(), Some(src))
+    }
+
+    fn decode_inner(src: &[u8], owned: Option<&Bytes>) -> Result<Self, ProtocolError> {
+        if src.len() < Self::FIXED_HEADER_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::FIXED_HEADER_LEN,
+                actual: src.len(),
+            });
+        }
+        if src.len() > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram exceeds 1080B wire cap",
+            ));
+        }
+        let kind = DatagramKind::try_from(src[0])?;
+        if !matches!(
+            kind,
+            DatagramKind::AudioFrame | DatagramKind::ClientAudioFrame
+        ) {
+            return Err(ProtocolError::UnknownDatagramKind(src[0]));
+        }
+        let primary_seq = u32::from_be_bytes([src[1], src[2], src[3], src[4]]);
+        let pts_us = u64::from_be_bytes([
+            src[5], src[6], src[7], src[8], src[9], src[10], src[11], src[12],
+        ]);
+        let sample_rate = u32::from_be_bytes([src[13], src[14], src[15], src[16]]);
+        let channels = src[17];
+        let codec = AudioCodec::try_from(src[18])?;
+        let red_count = usize::from(src[19]);
+        let primary_len = usize::from(u16::from_be_bytes([src[20], src[21]]));
+        if red_count > AUDIO_DATAGRAM_MAX_RED_FRAMES {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram red_count exceeds max 2",
+            ));
+        }
+        if primary_len == 0 {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram primary_len must be > 0",
+            ));
+        }
+        let mut pos = Self::FIXED_HEADER_LEN;
+        let primary_end = pos
+            .checked_add(primary_len)
+            .ok_or(ProtocolError::InvalidDatagram("audio primary_len overflow"))?;
+        if primary_end > src.len() {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram truncated inside primary payload",
+            ));
+        }
+        let slice_bytes = |start: usize, end: usize| -> Bytes {
+            match owned {
+                Some(b) => b.slice(start..end),
+                None => Bytes::copy_from_slice(&src[start..end]),
+            }
+        };
+        let primary_payload = slice_bytes(pos, primary_end);
+        pos = primary_end;
+
+        let mut red_frames = Vec::with_capacity(red_count);
+        for _ in 0..red_count {
+            let hdr_end = pos
+                .checked_add(AudioRedFrame::HEADER_WIRE_LEN)
+                .ok_or(ProtocolError::InvalidDatagram("audio RED header overflow"))?;
+            if hdr_end > src.len() {
+                return Err(ProtocolError::InvalidDatagram(
+                    "audio datagram truncated inside RED header",
+                ));
+            }
+            let seq_offset = src[pos];
+            let pts_delta_us =
+                u32::from_be_bytes([src[pos + 1], src[pos + 2], src[pos + 3], src[pos + 4]]);
+            let red_len = usize::from(u16::from_be_bytes([src[pos + 5], src[pos + 6]]));
+            pos = hdr_end;
+            let red_end = pos
+                .checked_add(red_len)
+                .ok_or(ProtocolError::InvalidDatagram("audio RED length overflow"))?;
+            if red_end > src.len() {
+                return Err(ProtocolError::InvalidDatagram(
+                    "audio datagram truncated inside RED payload",
+                ));
+            }
+            red_frames.push(AudioRedFrame {
+                seq_offset,
+                pts_delta_us,
+                payload: slice_bytes(pos, red_end),
+            });
+            pos = red_end;
+        }
+        if pos != src.len() {
+            return Err(ProtocolError::InvalidDatagram(
+                "audio datagram has trailing bytes",
+            ));
+        }
+        let dg = Self {
+            kind,
+            primary_seq,
+            pts_us,
+            sample_rate,
+            channels,
+            codec,
+            primary_payload,
+            red_frames,
+        };
+        dg.validate()?;
+        Ok(dg)
+    }
+}
+
+/// Maximum discrete edge entries carried in one `0x1B` [`InputBundleDatagram`].
+pub const INPUT_BUNDLE_MAX_EDGES: usize = 6;
+/// `InputBundleDatagram` flags bit 0: includes 18-byte [`InputBundlePointerState`].
+pub const INPUT_BUNDLE_FLAG_POINTER_STATE: u8 = 0x01;
+/// `InputBundleDatagram` flags bit 1: includes 13-byte [`InputBundleGamepadState`].
+pub const INPUT_BUNDLE_FLAG_GAMEPAD_STATE: u8 = 0x02;
+/// `InputBundleDatagram` flags bit 2: pointer motion is raw relative (3D game camera).
+pub const INPUT_BUNDLE_FLAG_POINTER_RAW_RELATIVE: u8 = 0x04;
+const INPUT_BUNDLE_FLAGS_MASK: u8 = INPUT_BUNDLE_FLAG_POINTER_STATE
+    | INPUT_BUNDLE_FLAG_GAMEPAD_STATE
+    | INPUT_BUNDLE_FLAG_POINTER_RAW_RELATIVE;
+
+const INPUT_EDGE_BTN_FLAG_DOWN: u8 = 0x01;
+const INPUT_EDGE_BTN_FLAG_USE_CURRENT_POS: u8 = 0x02;
+const INPUT_EDGE_BTN_FLAGS_MASK: u8 =
+    INPUT_EDGE_BTN_FLAG_DOWN | INPUT_EDGE_BTN_FLAG_USE_CURRENT_POS;
+const INPUT_EDGE_GAMEPAD_FLAG_NEUTRAL_RESET: u8 = 0x01;
+
+/// Compact 18-byte latest pointer snapshot carried inside `0x1B` [`InputBundleDatagram`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputBundlePointerState {
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub cum_dx: f32,
+    pub cum_dy: f32,
+    pub input_seq: u16,
+}
+
+impl InputBundlePointerState {
+    pub const WIRE_LEN: usize = 18;
+}
+
+/// Compact 13-byte latest gamepad snapshot carried inside `0x1B` [`InputBundleDatagram`].
+/// Stick axes use signed 16-bit precision (`-32767..=32767` matching XInput/DS4 hardware range).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InputBundleGamepadState {
+    pub slot: u8,
+    pub buttons: u16,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+    pub lt: u8,
+    pub rt: u8,
+}
+
+impl InputBundleGamepadState {
+    pub const WIRE_LEN: usize = 13;
+
+    #[inline]
+    fn f32_to_i16_axis(v: f32) -> i16 {
+        (sanitize_gamepad_axis(v) * 32767.0).round() as i16
+    }
+
+    #[inline]
+    fn i16_to_f32_axis(v: i16) -> f32 {
+        (f32::from(v) / 32767.0).clamp(-1.0, 1.0)
+    }
+
+    pub fn from_gamepad_state(st: &GamepadState) -> Self {
+        Self {
+            slot: st.slot & GAMEPAD_FLAG_SLOT_MASK,
+            buttons: st.buttons,
+            lx: Self::f32_to_i16_axis(st.lx),
+            ly: Self::f32_to_i16_axis(st.ly),
+            rx: Self::f32_to_i16_axis(st.rx),
+            ry: Self::f32_to_i16_axis(st.ry),
+            lt: st.lt,
+            rt: st.rt,
+        }
+    }
+
+    pub fn to_gamepad_state(&self) -> GamepadState {
+        GamepadState {
+            slot: self.slot & GAMEPAD_FLAG_SLOT_MASK,
+            buttons: self.buttons,
+            lx: Self::i16_to_f32_axis(self.lx),
+            ly: Self::i16_to_f32_axis(self.ly),
+            rx: Self::i16_to_f32_axis(self.rx),
+            ry: Self::i16_to_f32_axis(self.ry),
+            lt: self.lt,
+            rt: self.rt,
+        }
+    }
+}
+
+/// Discriminator for compact discrete edge entries inside `0x1B` [`InputBundleDatagram`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEdgeKind {
+    PointerButton = 1,
+    Key = 2,
+    Scroll = 3,
+    GamepadEdge = 4,
+}
+
+impl TryFrom<u8> for InputEdgeKind {
+    type Error = ProtocolError;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            1 => Ok(Self::PointerButton),
+            2 => Ok(Self::Key),
+            3 => Ok(Self::Scroll),
+            4 => Ok(Self::GamepadEdge),
+            _ => Err(ProtocolError::InvalidDatagram(
+                "unknown input bundle edge kind",
+            )),
+        }
+    }
+}
+
+/// Compact discrete input edge payload carried inside `0x1B` [`InputBundleDatagram`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputEdgePayload {
+    /// 10-byte payload (`15 B` total edge): `[button:u8, flags:u8, x_norm:f32, y_norm:f32]`.
+    PointerButton {
+        button: MouseButton,
+        down: bool,
+        use_current_pos: bool,
+        x_norm: f32,
+        y_norm: f32,
+    },
+    /// 7-byte payload (`12 B` total edge): `[mac_keycode:u16, modifiers:u32, down:u8]`.
+    Key {
+        mac_keycode: u16,
+        modifiers: u32,
+        down: bool,
+    },
+    /// 17-byte payload (`22 B` total edge): `[phase:u8, x_norm:f32, y_norm:f32, dx:f32, dy:f32]`.
+    Scroll {
+        x_norm: f32,
+        y_norm: f32,
+        dx: f32,
+        dy: f32,
+        phase: ScrollPhase,
+    },
+    /// 6-byte payload (`11 B` total edge): `[slot:u8, buttons:u16, lt:u8, rt:u8, flags:u8]`.
+    GamepadEdge {
+        slot: u8,
+        buttons: u16,
+        lt: u8,
+        rt: u8,
+        neutral_reset: bool,
+    },
+}
+
+impl InputEdgePayload {
+    pub fn kind(&self) -> InputEdgeKind {
+        match self {
+            Self::PointerButton { .. } => InputEdgeKind::PointerButton,
+            Self::Key { .. } => InputEdgeKind::Key,
+            Self::Scroll { .. } => InputEdgeKind::Scroll,
+            Self::GamepadEdge { .. } => InputEdgeKind::GamepadEdge,
+        }
+    }
+
+    pub fn payload_wire_len(&self) -> usize {
+        match self {
+            Self::PointerButton { .. } => 10,
+            Self::Key { .. } => 7,
+            Self::Scroll { .. } => 17,
+            Self::GamepadEdge { .. } => 6,
+        }
+    }
+}
+
+/// Monotonically sequenced discrete input edge replicated across 2-3 consecutive `0x1B`
+/// [`InputBundleDatagram`]s to eliminate 5G click/key/gamepad stalls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputBundleEdge {
+    pub edge_seq: u32,
+    pub payload: InputEdgePayload,
+}
+
+impl InputBundleEdge {
+    /// Fixed 5-byte edge prefix: `[edge_seq:u32, edge_kind:u8]`.
+    pub const PREFIX_WIRE_LEN: usize = 5;
+
+    pub fn wire_len(&self) -> usize {
+        Self::PREFIX_WIRE_LEN + self.payload.payload_wire_len()
+    }
+}
+
+fn mouse_button_to_u8(btn: MouseButton) -> u8 {
+    match btn {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+    }
+}
+
+fn mouse_button_from_u8(v: u8) -> Result<MouseButton, ProtocolError> {
+    match v {
+        0 => Ok(MouseButton::Left),
+        1 => Ok(MouseButton::Right),
+        2 => Ok(MouseButton::Middle),
+        _ => Err(ProtocolError::InvalidDatagram(
+            "invalid mouse button in input bundle",
+        )),
+    }
+}
+
+fn scroll_phase_to_u8(phase: ScrollPhase) -> u8 {
+    match phase {
+        ScrollPhase::Began => 0,
+        ScrollPhase::Changed => 1,
+        ScrollPhase::Ended => 2,
+        ScrollPhase::Momentum => 3,
+    }
+}
+
+fn scroll_phase_from_u8(v: u8) -> Result<ScrollPhase, ProtocolError> {
+    match v {
+        0 => Ok(ScrollPhase::Began),
+        1 => Ok(ScrollPhase::Changed),
+        2 => Ok(ScrollPhase::Ended),
+        3 => Ok(ScrollPhase::Momentum),
+        _ => Err(ProtocolError::InvalidDatagram(
+            "invalid scroll phase in input bundle",
+        )),
+    }
+}
+
+/// Compact Client -> Host `0x1B InputBundle` QUIC datagram combining latest pointer/button/gamepad
+/// state snapshots with `K <= 6` monotonically sequenced discrete edges (typically `36..64 B` on
+/// the wire, strictly capped at `<= RTC_MAX_DATAGRAM_BYTES = 1080 B`).
+///
+/// Big-endian wire layout:
+/// - Fixed header (`10 B`): `[0x1B, flags:u8, bundle_seq:u32, ack_feedback_seq:u16,
+///   button_mask:u8, edge_count:u8 (0..=6)]`
+/// - Optional `InputBundlePointerState` (`18 B`, when `flags & 0x01 != 0`)
+/// - Optional `InputBundleGamepadState` (`13 B`, when `flags & 0x02 != 0`)
+/// - Repeated `edge_count` times: `[edge_seq:u32, edge_kind:u8, kind-specific compact payload]`
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputBundleDatagram {
+    pub bundle_seq: u32,
+    pub ack_feedback_seq: u16,
+    pub button_mask: u8,
+    pub pointer_raw_relative: bool,
+    pub pointer_state: Option<InputBundlePointerState>,
+    pub gamepad_state: Option<InputBundleGamepadState>,
+    pub edges: Vec<InputBundleEdge>,
+}
+
+impl InputBundleDatagram {
+    pub const FIXED_HEADER_LEN: usize = 10;
+
+    pub fn wire_len(&self) -> usize {
+        let mut total = Self::FIXED_HEADER_LEN;
+        if self.pointer_state.is_some() {
+            total += InputBundlePointerState::WIRE_LEN;
+        }
+        if self.gamepad_state.is_some() {
+            total += InputBundleGamepadState::WIRE_LEN;
+        }
+        for edge in &self.edges {
+            total = total.saturating_add(edge.wire_len());
+        }
+        total
+    }
+
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.pointer_raw_relative && self.pointer_state.is_none() {
+            return Err(ProtocolError::InvalidDatagram(
+                "input bundle raw_relative flag requires pointer_state",
+            ));
+        }
+        if let Some(gp) = self.gamepad_state
+            && gp.slot >= GAMEPAD_MAX_SLOTS
+        {
+            return Err(ProtocolError::InvalidDatagram(
+                "input bundle gamepad slot out of bounds",
+            ));
+        }
+        if self.edges.len() > INPUT_BUNDLE_MAX_EDGES {
+            return Err(ProtocolError::InvalidDatagram(
+                "input bundle edge_count exceeds max 6",
+            ));
+        }
+        for edge in &self.edges {
+            if let InputEdgePayload::GamepadEdge { slot, .. } = edge.payload
+                && slot >= GAMEPAD_MAX_SLOTS
+            {
+                return Err(ProtocolError::InvalidDatagram(
+                    "input bundle gamepad edge slot out of bounds",
+                ));
+            }
+        }
+        if self.wire_len() > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "input bundle datagram exceeds 1080B wire cap",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self, dst: &mut BytesMut) -> Result<(), ProtocolError> {
+        self.validate()?;
+        let total = self.wire_len();
+        dst.reserve(total);
+        let mut flags = 0u8;
+        if self.pointer_state.is_some() {
+            flags |= INPUT_BUNDLE_FLAG_POINTER_STATE;
+            if self.pointer_raw_relative {
+                flags |= INPUT_BUNDLE_FLAG_POINTER_RAW_RELATIVE;
+            }
+        }
+        if self.gamepad_state.is_some() {
+            flags |= INPUT_BUNDLE_FLAG_GAMEPAD_STATE;
+        }
+        dst.put_u8(DatagramKind::InputBundle as u8);
+        dst.put_u8(flags);
+        dst.put_u32(self.bundle_seq);
+        dst.put_u16(self.ack_feedback_seq);
+        dst.put_u8(self.button_mask);
+        dst.put_u8(self.edges.len() as u8);
+
+        if let Some(p) = self.pointer_state {
+            dst.put_f32(p.x_norm);
+            dst.put_f32(p.y_norm);
+            dst.put_f32(p.cum_dx);
+            dst.put_f32(p.cum_dy);
+            dst.put_u16(p.input_seq);
+        }
+        if let Some(gp) = self.gamepad_state {
+            dst.put_u8(gp.slot);
+            dst.put_u16(gp.buttons);
+            dst.put_i16(gp.lx);
+            dst.put_i16(gp.ly);
+            dst.put_i16(gp.rx);
+            dst.put_i16(gp.ry);
+            dst.put_u8(gp.lt);
+            dst.put_u8(gp.rt);
+        }
+        for edge in &self.edges {
+            dst.put_u32(edge.edge_seq);
+            dst.put_u8(edge.payload.kind() as u8);
+            match edge.payload {
+                InputEdgePayload::PointerButton {
+                    button,
+                    down,
+                    use_current_pos,
+                    x_norm,
+                    y_norm,
+                } => {
+                    let mut bflags = 0u8;
+                    if down {
+                        bflags |= INPUT_EDGE_BTN_FLAG_DOWN;
+                    }
+                    if use_current_pos {
+                        bflags |= INPUT_EDGE_BTN_FLAG_USE_CURRENT_POS;
+                    }
+                    dst.put_u8(mouse_button_to_u8(button));
+                    dst.put_u8(bflags);
+                    dst.put_f32(x_norm);
+                    dst.put_f32(y_norm);
+                }
+                InputEdgePayload::Key {
+                    mac_keycode,
+                    modifiers,
+                    down,
+                } => {
+                    dst.put_u16(mac_keycode);
+                    dst.put_u32(modifiers);
+                    dst.put_u8(u8::from(down));
+                }
+                InputEdgePayload::Scroll {
+                    x_norm,
+                    y_norm,
+                    dx,
+                    dy,
+                    phase,
+                } => {
+                    dst.put_u8(scroll_phase_to_u8(phase));
+                    dst.put_f32(x_norm);
+                    dst.put_f32(y_norm);
+                    dst.put_f32(dx);
+                    dst.put_f32(dy);
+                }
+                InputEdgePayload::GamepadEdge {
+                    slot,
+                    buttons,
+                    lt,
+                    rt,
+                    neutral_reset,
+                } => {
+                    dst.put_u8(slot);
+                    dst.put_u16(buttons);
+                    dst.put_u8(lt);
+                    dst.put_u8(rt);
+                    dst.put_u8(if neutral_reset {
+                        INPUT_EDGE_GAMEPAD_FLAG_NEUTRAL_RESET
+                    } else {
+                        0
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::FIXED_HEADER_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::FIXED_HEADER_LEN,
+                actual: src.len(),
+            });
+        }
+        if src.len() > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "input bundle datagram exceeds 1080B wire cap",
+            ));
+        }
+        if DatagramKind::try_from(src[0])? != DatagramKind::InputBundle {
+            return Err(ProtocolError::UnknownDatagramKind(src[0]));
+        }
+        let mut cur = &src[1..];
+        let flags = cur.get_u8();
+        if (flags & !INPUT_BUNDLE_FLAGS_MASK) != 0 {
+            return Err(ProtocolError::InvalidDatagram(
+                "input bundle has reserved flag bits set",
+            ));
+        }
+        let bundle_seq = cur.get_u32();
+        let ack_feedback_seq = cur.get_u16();
+        let button_mask = cur.get_u8();
+        let edge_count = usize::from(cur.get_u8());
+        if edge_count > INPUT_BUNDLE_MAX_EDGES {
+            return Err(ProtocolError::InvalidDatagram(
+                "input bundle edge_count exceeds max 6",
+            ));
+        }
+        let has_pointer = (flags & INPUT_BUNDLE_FLAG_POINTER_STATE) != 0;
+        let has_gamepad = (flags & INPUT_BUNDLE_FLAG_GAMEPAD_STATE) != 0;
+        let pointer_raw_relative = (flags & INPUT_BUNDLE_FLAG_POINTER_RAW_RELATIVE) != 0;
+        if pointer_raw_relative && !has_pointer {
+            return Err(ProtocolError::InvalidDatagram(
+                "input bundle raw_relative flag requires pointer_state",
+            ));
+        }
+
+        let pointer_state = if has_pointer {
+            if cur.len() < InputBundlePointerState::WIRE_LEN {
+                return Err(ProtocolError::InvalidDatagram(
+                    "input bundle truncated in pointer_state",
+                ));
+            }
+            Some(InputBundlePointerState {
+                x_norm: cur.get_f32(),
+                y_norm: cur.get_f32(),
+                cum_dx: cur.get_f32(),
+                cum_dy: cur.get_f32(),
+                input_seq: cur.get_u16(),
+            })
+        } else {
+            None
+        };
+
+        let gamepad_state = if has_gamepad {
+            if cur.len() < InputBundleGamepadState::WIRE_LEN {
+                return Err(ProtocolError::InvalidDatagram(
+                    "input bundle truncated in gamepad_state",
+                ));
+            }
+            let slot = cur.get_u8();
+            if slot >= GAMEPAD_MAX_SLOTS {
+                return Err(ProtocolError::InvalidDatagram(
+                    "input bundle gamepad slot out of bounds",
+                ));
+            }
+            Some(InputBundleGamepadState {
+                slot,
+                buttons: cur.get_u16(),
+                lx: cur.get_i16(),
+                ly: cur.get_i16(),
+                rx: cur.get_i16(),
+                ry: cur.get_i16(),
+                lt: cur.get_u8(),
+                rt: cur.get_u8(),
+            })
+        } else {
+            None
+        };
+
+        let mut edges = Vec::with_capacity(edge_count);
+        for _ in 0..edge_count {
+            if cur.len() < InputBundleEdge::PREFIX_WIRE_LEN {
+                return Err(ProtocolError::InvalidDatagram(
+                    "input bundle truncated in edge prefix",
+                ));
+            }
+            let edge_seq = cur.get_u32();
+            let kind = InputEdgeKind::try_from(cur.get_u8())?;
+            let payload = match kind {
+                InputEdgeKind::PointerButton => {
+                    if cur.len() < 10 {
+                        return Err(ProtocolError::InvalidDatagram(
+                            "input bundle truncated in PointerButton edge",
+                        ));
+                    }
+                    let button = mouse_button_from_u8(cur.get_u8())?;
+                    let bflags = cur.get_u8();
+                    if (bflags & !INPUT_EDGE_BTN_FLAGS_MASK) != 0 {
+                        return Err(ProtocolError::InvalidDatagram(
+                            "input bundle PointerButton has reserved flag bits",
+                        ));
+                    }
+                    InputEdgePayload::PointerButton {
+                        button,
+                        down: (bflags & INPUT_EDGE_BTN_FLAG_DOWN) != 0,
+                        use_current_pos: (bflags & INPUT_EDGE_BTN_FLAG_USE_CURRENT_POS) != 0,
+                        x_norm: cur.get_f32(),
+                        y_norm: cur.get_f32(),
+                    }
+                }
+                InputEdgeKind::Key => {
+                    if cur.len() < 7 {
+                        return Err(ProtocolError::InvalidDatagram(
+                            "input bundle truncated in Key edge",
+                        ));
+                    }
+                    let mac_keycode = cur.get_u16();
+                    let modifiers = cur.get_u32();
+                    let down_raw = cur.get_u8();
+                    if down_raw > 1 {
+                        return Err(ProtocolError::InvalidDatagram(
+                            "input bundle Key edge down byte must be 0 or 1",
+                        ));
+                    }
+                    InputEdgePayload::Key {
+                        mac_keycode,
+                        modifiers,
+                        down: down_raw != 0,
+                    }
+                }
+                InputEdgeKind::Scroll => {
+                    if cur.len() < 17 {
+                        return Err(ProtocolError::InvalidDatagram(
+                            "input bundle truncated in Scroll edge",
+                        ));
+                    }
+                    let phase = scroll_phase_from_u8(cur.get_u8())?;
+                    InputEdgePayload::Scroll {
+                        x_norm: cur.get_f32(),
+                        y_norm: cur.get_f32(),
+                        dx: cur.get_f32(),
+                        dy: cur.get_f32(),
+                        phase,
+                    }
+                }
+                InputEdgeKind::GamepadEdge => {
+                    if cur.len() < 6 {
+                        return Err(ProtocolError::InvalidDatagram(
+                            "input bundle truncated in GamepadEdge",
+                        ));
+                    }
+                    let slot = cur.get_u8();
+                    if slot >= GAMEPAD_MAX_SLOTS {
+                        return Err(ProtocolError::InvalidDatagram(
+                            "input bundle gamepad edge slot out of bounds",
+                        ));
+                    }
+                    let buttons = cur.get_u16();
+                    let lt = cur.get_u8();
+                    let rt = cur.get_u8();
+                    let gflags = cur.get_u8();
+                    if (gflags & !INPUT_EDGE_GAMEPAD_FLAG_NEUTRAL_RESET) != 0 {
+                        return Err(ProtocolError::InvalidDatagram(
+                            "input bundle GamepadEdge has reserved flag bits",
+                        ));
+                    }
+                    InputEdgePayload::GamepadEdge {
+                        slot,
+                        buttons,
+                        lt,
+                        rt,
+                        neutral_reset: (gflags & INPUT_EDGE_GAMEPAD_FLAG_NEUTRAL_RESET) != 0,
+                    }
+                }
+            };
+            edges.push(InputBundleEdge { edge_seq, payload });
+        }
+
+        if !cur.is_empty() {
+            return Err(ProtocolError::InvalidDatagram(
+                "input bundle has trailing bytes",
+            ));
+        }
+
+        Ok(Self {
+            bundle_seq,
+            ack_feedback_seq,
+            button_mask,
+            pointer_raw_relative,
+            pointer_state,
+            gamepad_state,
+            edges,
+        })
+    }
+}
+
+/// `InputAckDatagram` flags bit 0: carries optional dual-motor gamepad rumble command.
+pub const INPUT_ACK_FLAG_HAS_RUMBLE: u8 = 0x01;
+/// `InputAckDatagram` flags bit 1: `echo_seq` carries a valid client echo sequence.
+pub const INPUT_ACK_FLAG_HAS_ECHO_SEQ: u8 = 0x02;
+const INPUT_ACK_FLAGS_MASK: u8 = INPUT_ACK_FLAG_HAS_RUMBLE | INPUT_ACK_FLAG_HAS_ECHO_SEQ;
+
+/// Compact dual-motor gamepad rumble command optionally piggybacked on `0x1C` [`InputAckDatagram`]
+/// so haptic feedback escapes Stream 0 head-of-line blocking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputAckRumble {
+    pub slot: u8,
+    pub low_freq: u8,
+    pub high_freq: u8,
+    pub duration_ms: u16,
+}
+
+/// Fixed 16-byte Host -> Client `0x1C InputAck` datagram acknowledging applied `0x1B InputBundle`
+/// edges and optionally piggybacking a dual-motor gamepad rumble command off Stream 0.
+///
+/// Big-endian 16-byte wire layout:
+/// `[0x1C, flags:u8, ack_edge_seq:u32, echo_seq:u16, selective_ack_bitmap:u16,
+///   rumble_slot:u8, rumble_low_freq:u8, rumble_high_freq:u8, rumble_duration_ms:u16, reserved:u8]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputAckDatagram {
+    pub ack_edge_seq: u32,
+    pub selective_ack_bitmap: u16,
+    pub echo_seq: u16,
+    pub rumble: Option<InputAckRumble>,
+}
+
+impl InputAckDatagram {
+    pub const WIRE_LEN: usize = 16;
+
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if let Some(r) = self.rumble
+            && r.slot >= GAMEPAD_MAX_SLOTS
+        {
+            return Err(ProtocolError::InvalidDatagram(
+                "input ack rumble slot out of bounds",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self, dst: &mut [u8; Self::WIRE_LEN]) -> Result<(), ProtocolError> {
+        self.validate()?;
+        let mut flags = 0u8;
+        if self.rumble.is_some() {
+            flags |= INPUT_ACK_FLAG_HAS_RUMBLE;
+        }
+        if self.echo_seq != 0 {
+            flags |= INPUT_ACK_FLAG_HAS_ECHO_SEQ;
+        }
+        dst[0] = DatagramKind::InputAck as u8;
+        dst[1] = flags;
+        dst[2..6].copy_from_slice(&self.ack_edge_seq.to_be_bytes());
+        dst[6..8].copy_from_slice(&self.echo_seq.to_be_bytes());
+        dst[8..10].copy_from_slice(&self.selective_ack_bitmap.to_be_bytes());
+        if let Some(r) = self.rumble {
+            dst[10] = r.slot;
+            dst[11] = r.low_freq;
+            dst[12] = r.high_freq;
+            dst[13..15].copy_from_slice(&r.duration_ms.to_be_bytes());
+        } else {
+            dst[10..15].fill(0);
+        }
+        dst[15] = 0; // reserved
+        Ok(())
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::WIRE_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::WIRE_LEN,
+                actual: src.len(),
+            });
+        }
+        if src.len() != Self::WIRE_LEN || src.len() > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "input ack datagram must be exactly 16 bytes",
+            ));
+        }
+        if DatagramKind::try_from(src[0])? != DatagramKind::InputAck {
+            return Err(ProtocolError::UnknownDatagramKind(src[0]));
+        }
+        let flags = src[1];
+        if (flags & !INPUT_ACK_FLAGS_MASK) != 0 {
+            return Err(ProtocolError::InvalidDatagram(
+                "input ack datagram has reserved flag bits set",
+            ));
+        }
+        if src[15] != 0 {
+            return Err(ProtocolError::InvalidDatagram(
+                "input ack datagram reserved byte must be zero",
+            ));
+        }
+        let ack_edge_seq = u32::from_be_bytes([src[2], src[3], src[4], src[5]]);
+        let raw_echo_seq = u16::from_be_bytes([src[6], src[7]]);
+        let echo_seq = if (flags & INPUT_ACK_FLAG_HAS_ECHO_SEQ) != 0 {
+            if raw_echo_seq == 0 {
+                return Err(ProtocolError::InvalidDatagram(
+                    "input ack HAS_ECHO_SEQ flag requires non-zero echo_seq",
+                ));
+            }
+            raw_echo_seq
+        } else {
+            if raw_echo_seq != 0 {
+                return Err(ProtocolError::InvalidDatagram(
+                    "input ack echo_seq bytes must be zero without HAS_ECHO_SEQ",
+                ));
+            }
+            0
+        };
+        let selective_ack_bitmap = u16::from_be_bytes([src[8], src[9]]);
+        let rumble = if (flags & INPUT_ACK_FLAG_HAS_RUMBLE) != 0 {
+            let slot = src[10];
+            if slot >= GAMEPAD_MAX_SLOTS {
+                return Err(ProtocolError::InvalidDatagram(
+                    "input ack rumble slot out of bounds",
+                ));
+            }
+            Some(InputAckRumble {
+                slot,
+                low_freq: src[11],
+                high_freq: src[12],
+                duration_ms: u16::from_be_bytes([src[13], src[14]]),
+            })
+        } else {
+            if src[10..15] != [0, 0, 0, 0, 0] {
+                return Err(ProtocolError::InvalidDatagram(
+                    "input ack rumble bytes must be zero without HAS_RUMBLE",
+                ));
+            }
+            None
+        };
+        Ok(Self {
+            ack_edge_seq,
+            selective_ack_bitmap,
+            echo_seq,
+            rumble,
+        })
     }
 }
 
@@ -2478,8 +3746,9 @@ pub enum ControlMessage {
         target_reselect_required: bool,
     },
     /// Discriminant 63 — Bidirectional: explicit capability negotiation for v0.9+ trailing
-    /// protocol extensions (`DesktopStateV2`, `DisplayGeometryV2`). Older clients never send this
-    /// variant, guaranteeing zero unsolicited trailing discriminants on legacy sessions.
+    /// protocol extensions (`DesktopStateV2`, `DisplayGeometryV2`, v3/v4 extensions, and
+    /// `MediaCapabilitiesV2` when `version >= PROTOCOL_EXTENSION_VERSION_V5`). Older clients never
+    /// send this variant, guaranteeing zero unsolicited trailing discriminants on legacy sessions.
     ProtocolExtensionCapabilities {
         version: u16,
         #[serde(default)]
@@ -2534,18 +3803,93 @@ pub enum ControlMessage {
         #[serde(default)]
         pointer_delta_stream_sent: u32,
     },
+    /// Discriminant 67 — Bidirectional: optional media/rendering capability & video color-range
+    /// metadata. Sent ONLY after both peers negotiate `ProtocolExtensionCapabilities` (`63`) with
+    /// `version >= PROTOCOL_EXTENSION_VERSION_V5` (`5`), keeping frozen postcard variants `0..=66`
+    /// byte-for-byte compatible with v0.1..v0.8.7 GA peers.
+    MediaCapabilitiesV2 {
+        /// Client -> Host: whether the client renders unlocked-desktop StillFrame PNG overlays
+        /// (`Some(false)` on Android NDK zero-GC SurfaceView; `None` / `Some(true)` preserves
+        /// legacy unlocked-still overlays). Locked-screen Winlogon GDI preview stills remain
+        /// permitted regardless of this flag.
+        #[serde(default)]
+        supports_unlocked_still_overlay: Option<bool>,
+        /// Host -> Client: explicit encoded YCbCr color range (`Some("full")` for macOS
+        /// VideoToolbox Full-Range; `Some("limited")` for Windows Media Foundation Studio-Range;
+        /// `None` preserves legacy peer heuristic).
+        #[serde(default)]
+        color_range: Option<String>,
+        /// Bidirectional bitflags (`MEDIA_CAP_AUDIO_DATAGRAM_V1`, `MEDIA_CAP_INPUT_BUNDLE_V1`,
+        /// `MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1`) enabling zero-HOL datagram/offload upgrades.
+        #[serde(default)]
+        media_flags: u32,
+    },
 }
 
 pub const MAX_CONTROL_MSG_BYTES: usize = 2 * 1024 * 1024;
+const CONTROL_ENCODE_INITIAL_CAP: usize = 64;
+
+/// Single-allocation `postcard` serializer writing directly into a length-prefixed `BytesMut`
+/// (eliminates intermediate `postcard::to_allocvec` heap allocation + copy while aborting early
+/// if serialized payload size exceeds `MAX_CONTROL_MSG_BYTES`).
+struct BytesMutControlFlavor<'a> {
+    buf: BytesMut,
+    max_payload: usize,
+    overflow_len: &'a mut usize,
+}
+
+impl postcard::ser_flavors::Flavor for BytesMutControlFlavor<'_> {
+    type Output = BytesMut;
+
+    #[inline]
+    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+        let next_len = (self.buf.len() - 4).saturating_add(1);
+        if next_len > self.max_payload {
+            *self.overflow_len = next_len;
+            return Err(postcard::Error::SerializeBufferFull);
+        }
+        self.buf.put_u8(data);
+        Ok(())
+    }
+
+    #[inline]
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+        let next_len = (self.buf.len() - 4).saturating_add(data.len());
+        if next_len > self.max_payload {
+            *self.overflow_len = next_len;
+            return Err(postcard::Error::SerializeBufferFull);
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    #[inline]
+    fn finalize(self) -> postcard::Result<Self::Output> {
+        Ok(self.buf)
+    }
+}
 
 pub fn encode_control(msg: &ControlMessage) -> Result<Bytes, ProtocolError> {
-    let payload = postcard::to_allocvec(msg)?;
-    if payload.len() > MAX_CONTROL_MSG_BYTES {
-        return Err(ProtocolError::MessageTooLarge(payload.len()));
+    let mut buf = BytesMut::with_capacity(CONTROL_ENCODE_INITIAL_CAP);
+    buf.put_u32(0); // 4-byte big-endian length prefix placeholder
+    let mut overflow_len = 0usize;
+    let flavor = BytesMutControlFlavor {
+        buf,
+        max_payload: MAX_CONTROL_MSG_BYTES,
+        overflow_len: &mut overflow_len,
+    };
+    let mut buf = match postcard::serialize_with_flavor(msg, flavor) {
+        Ok(b) => b,
+        Err(postcard::Error::SerializeBufferFull) if overflow_len > MAX_CONTROL_MSG_BYTES => {
+            return Err(ProtocolError::MessageTooLarge(overflow_len));
+        }
+        Err(err) => return Err(ProtocolError::Postcard(err)),
+    };
+    let payload_len = buf.len() - 4;
+    if payload_len > MAX_CONTROL_MSG_BYTES {
+        return Err(ProtocolError::MessageTooLarge(payload_len));
     }
-    let mut buf = BytesMut::with_capacity(4 + payload.len());
-    buf.put_u32(payload.len() as u32);
-    buf.extend_from_slice(&payload);
+    buf[0..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
     Ok(buf.freeze())
 }
 
@@ -3469,8 +4813,13 @@ mod tests {
             let _ = AssetFrameHeader::decode_body(&buf);
             let _ = FileStreamHeader::decode_body(&buf);
             let _ = CursorUpdateHeader::decode_body(&buf);
+            let _ = CursorUpdateHeader::decode_body_with_meta(&buf);
+            let _ = CursorUpdateHeader::decode_sprite_packet(&buf);
             let _ = FastInputDatagram::decode(&buf);
             let _ = CursorPositionDatagram::decode(&buf);
+            let _ = AudioDatagram::decode(&buf);
+            let _ = InputBundleDatagram::decode(&buf);
+            let _ = InputAckDatagram::decode(&buf);
             let _ = decode_control(&buf);
             if buf.len() >= FastInputPacket::WIRE_LEN {
                 let arr: [u8; FastInputPacket::WIRE_LEN] =
@@ -4102,6 +5451,117 @@ mod tests {
     }
 
     #[test]
+    fn v09_trailing_media_capabilities_v2_discriminant_67_roundtrip_and_compat() {
+        assert_eq!(PROTOCOL_EXTENSION_VERSION_V5, 5);
+        // ProtocolExtensionCapabilities with version=5 keeps exact 3-field 4-byte wire layout.
+        let caps_v5 = ControlMessage::ProtocolExtensionCapabilities {
+            version: PROTOCOL_EXTENSION_VERSION_V5,
+            supports_desktop_state_v2: false,
+            supports_display_geometry_v2: true,
+        };
+        let caps_v5_wire = encode_control(&caps_v5).unwrap();
+        assert_eq!(&caps_v5_wire[4..], &[63, 5, 0, 1]);
+        assert_eq!(decode_control(&caps_v5_wire[4..]).unwrap(), caps_v5);
+
+        // Client -> Host: disable unlocked still overlay on Android NDK + advertise Wave 1A flags.
+        let client_media = ControlMessage::MediaCapabilitiesV2 {
+            supports_unlocked_still_overlay: Some(false),
+            color_range: None,
+            media_flags: 0,
+        };
+        let client_wire = encode_control(&client_media).unwrap();
+        assert_eq!(
+            &client_wire[4..],
+            &[67, 1, 0, 0, 0],
+            "MediaCapabilitiesV2 MUST be trailing discriminant 67 (v0.8.7 GA froze 64..=66)"
+        );
+        assert_eq!(decode_control(&client_wire[4..]).unwrap(), client_media);
+
+        // Host -> Client: macOS full-range / Windows limited-range advertisement + media_flags.
+        let host_full = ControlMessage::MediaCapabilitiesV2 {
+            supports_unlocked_still_overlay: None,
+            color_range: Some("full".into()),
+            media_flags: 0,
+        };
+        let host_full_wire = encode_control(&host_full).unwrap();
+        assert_eq!(
+            &host_full_wire[4..],
+            &[67, 0, 1, 4, b'f', b'u', b'l', b'l', 0]
+        );
+        assert_eq!(decode_control(&host_full_wire[4..]).unwrap(), host_full);
+
+        let all_flags = MEDIA_CAP_AUDIO_DATAGRAM_V1
+            | MEDIA_CAP_INPUT_BUNDLE_V1
+            | MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1;
+        assert_eq!(MEDIA_CAP_AUDIO_DATAGRAM_V1, 1 << 0);
+        assert_eq!(MEDIA_CAP_INPUT_BUNDLE_V1, 1 << 1);
+        assert_eq!(MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1, 1 << 2);
+        let host_limited = ControlMessage::MediaCapabilitiesV2 {
+            supports_unlocked_still_overlay: Some(true),
+            color_range: Some("limited".into()),
+            media_flags: all_flags,
+        };
+        let host_limited_wire = encode_control(&host_limited).unwrap();
+        assert_eq!(host_limited_wire[4], 67);
+        assert_eq!(
+            decode_control(&host_limited_wire[4..]).unwrap(),
+            host_limited
+        );
+
+        // Truncated postcard & trailing garbage fail closed.
+        for wire in [&client_wire, &host_full_wire, &host_limited_wire] {
+            assert!(decode_control(&wire[4..wire.len() - 1]).is_err());
+            let mut trailing = wire[4..].to_vec();
+            trailing.push(0x00);
+            assert!(decode_control(&trailing).is_err());
+        }
+
+        // JSON bridge partial-field defaults work cleanly for both directions.
+        let parsed_client: ControlMessage = serde_json::from_str(
+            r#"{"MediaCapabilitiesV2":{"supports_unlocked_still_overlay":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed_client, client_media);
+
+        let parsed_host: ControlMessage =
+            serde_json::from_str(r#"{"MediaCapabilitiesV2":{"color_range":"full"}}"#).unwrap();
+        assert_eq!(parsed_host, host_full);
+
+        let parsed_flags: ControlMessage =
+            serde_json::from_str(r#"{"MediaCapabilitiesV2":{"media_flags":7}}"#).unwrap();
+        assert_eq!(
+            parsed_flags,
+            ControlMessage::MediaCapabilitiesV2 {
+                supports_unlocked_still_overlay: None,
+                color_range: None,
+                media_flags: all_flags,
+            }
+        );
+
+        let parsed_empty: ControlMessage =
+            serde_json::from_str(r#"{"MediaCapabilitiesV2":{}}"#).unwrap();
+        assert_eq!(
+            parsed_empty,
+            ControlMessage::MediaCapabilitiesV2 {
+                supports_unlocked_still_overlay: None,
+                color_range: None,
+                media_flags: 0,
+            }
+        );
+
+        // Canonical color_range normalization.
+        assert_eq!(normalize_color_range(Some("full")), Some("full"));
+        assert_eq!(normalize_color_range(Some(" FULL ")), Some("full"));
+        assert_eq!(normalize_color_range(Some("pc")), Some("full"));
+        assert_eq!(normalize_color_range(Some("limited")), Some("limited"));
+        assert_eq!(normalize_color_range(Some("studio")), Some("limited"));
+        assert_eq!(normalize_color_range(Some("tv")), Some("limited"));
+        assert_eq!(normalize_color_range(Some("")), None);
+        assert_eq!(normalize_color_range(Some("unknown")), None);
+        assert_eq!(normalize_color_range(None), None);
+    }
+
+    #[test]
     fn pointer_delta_cum_tracker_recovers_drops_rejects_stale_and_handles_u16_wrap() {
         let mut tracker = PointerDeltaCumTracker::new();
         let make = |seq: u16, dx: f32, dy: f32, cx: f32, cy: f32, raw: bool| FastInputPacket {
@@ -4169,6 +5629,148 @@ mod tests {
         };
         assert_eq!(tracker.resolve(&legacy), Some((-6.5, 9.25)));
         assert_eq!(tracker.last_seq(), None);
+    }
+
+    #[test]
+    fn cursor_settle_flag_and_sprite_echo_trailer_roundtrip_and_v08_compat() {
+        // 1. META_FLAG_SETTLE (0x04) roundtrips via encode_settle + decode_body_with_meta
+        //    while staying 30 bytes and remaining backward-compatible with decode_body().
+        let settle_hdr = CursorUpdateHeader {
+            visible: true,
+            hot_x: 0,
+            hot_y: 0,
+            width: 0,
+            height: 0,
+            x_norm: 0.625,
+            y_norm: 0.375,
+            shape_hash: 0xAABB_CCDD_EEFF_0011,
+            img_len: 99, // encode_settle forces img_len = 0
+            in_bounds: true,
+            input_echo_seq: 0x4321,
+        };
+        let mut settle_wire = BytesMut::new();
+        settle_hdr.encode_settle(&mut settle_wire);
+        assert_eq!(settle_wire.len(), CursorUpdateHeader::WIRE_LEN);
+        assert_eq!(settle_wire[1], 0);
+        assert_eq!(settle_wire[26], 0xAC);
+        assert_eq!(
+            settle_wire[27],
+            CursorUpdateHeader::META_FLAG_HAS_INPUT_ECHO
+                | CursorUpdateHeader::META_FLAG_IN_BOUNDS
+                | CursorUpdateHeader::META_FLAG_SETTLE
+        );
+        let (dec_settle, meta) = CursorUpdateHeader::decode_body_with_meta(&settle_wire).unwrap();
+        assert!(meta.is_settle);
+        assert!(!meta.has_sprite_echo_trailer);
+        assert_eq!(dec_settle.img_len, 0);
+        assert_eq!(dec_settle.input_echo_seq, 0x4321);
+        assert!(dec_settle.in_bounds);
+        // Legacy decode_body() ignores bit 0x04 and decodes cleanly.
+        assert_eq!(
+            CursorUpdateHeader::decode_body(&settle_wire).unwrap(),
+            dec_settle
+        );
+
+        // Non-settle position update does NOT set is_settle.
+        let mut non_settle_wire = BytesMut::new();
+        dec_settle.encode(&mut non_settle_wire);
+        let (_, non_settle_meta) =
+            CursorUpdateHeader::decode_body_with_meta(&non_settle_wire).unwrap();
+        assert!(!non_settle_meta.is_settle);
+
+        // 2. Sprite PNG packet WITH 2-byte echo trailer preserves untouched PNG + input_echo_seq.
+        let fake_png = b"\x89PNG\r\n\x1a\nfake-sprite-bytes";
+        let sprite_hdr = CursorUpdateHeader {
+            visible: true,
+            hot_x: 4,
+            hot_y: 8,
+            width: 32,
+            height: 32,
+            x_norm: 0.25,
+            y_norm: 0.75,
+            shape_hash: 0x1122_3344_5566_7788,
+            img_len: fake_png.len() as u32,
+            in_bounds: true,
+            input_echo_seq: 0xBEEF,
+        };
+        let mut sprite_wire = BytesMut::new();
+        sprite_hdr
+            .encode_sprite_packet(fake_png, true, &mut sprite_wire)
+            .unwrap();
+        assert_eq!(
+            sprite_wire.len(),
+            CursorUpdateHeader::WIRE_LEN
+                + fake_png.len()
+                + CursorUpdateHeader::SPRITE_ECHO_TRAILER_LEN
+        );
+        assert_eq!(
+            sprite_wire[1],
+            CursorUpdateHeader::HAS_IMAGE_FLAG_PNG
+                | CursorUpdateHeader::HAS_IMAGE_FLAG_ECHO_TRAILER
+        );
+        let (dec_sprite, sprite_meta, dec_png) =
+            CursorUpdateHeader::decode_sprite_packet(&sprite_wire).unwrap();
+        assert!(sprite_meta.has_sprite_echo_trailer);
+        assert!(!sprite_meta.is_settle);
+        assert_eq!(dec_sprite, sprite_hdr);
+        assert_eq!(dec_png, fake_png);
+
+        // Truncated trailer or trailing garbage on sprite packet fails closed.
+        assert!(
+            CursorUpdateHeader::decode_sprite_packet(&sprite_wire[..sprite_wire.len() - 1])
+                .is_err()
+        );
+        let mut sprite_extra = sprite_wire.to_vec();
+        sprite_extra.push(0x00);
+        assert!(CursorUpdateHeader::decode_sprite_packet(&sprite_extra).is_err());
+
+        // 3. v0.8.x sprite PNG packet (with_echo_trailer = false) stays byte-for-byte identical.
+        let mut legacy_sprite = BytesMut::new();
+        sprite_hdr
+            .encode_sprite_packet(fake_png, false, &mut legacy_sprite)
+            .unwrap();
+        let mut direct_legacy = BytesMut::new();
+        sprite_hdr.encode(&mut direct_legacy);
+        direct_legacy.extend_from_slice(fake_png);
+        assert_eq!(legacy_sprite, direct_legacy);
+        let (dec_leg, leg_meta, leg_png) =
+            CursorUpdateHeader::decode_sprite_packet(&legacy_sprite).unwrap();
+        assert!(!leg_meta.has_sprite_echo_trailer);
+        assert_eq!(dec_leg.input_echo_seq, 0);
+        assert_eq!(leg_png, fake_png);
+    }
+
+    #[test]
+    fn encode_control_single_alloc_matches_postcard_and_rejects_oversize() {
+        let msgs = [
+            ControlMessage::Ping { ts_us: 987_654_321 },
+            ControlMessage::ClipboardPush {
+                text: "x".repeat(4096),
+            },
+            ControlMessage::MediaCapabilitiesV2 {
+                supports_unlocked_still_overlay: Some(false),
+                color_range: Some("full".into()),
+                media_flags: MEDIA_CAP_AUDIO_DATAGRAM_V1 | MEDIA_CAP_INPUT_BUNDLE_V1,
+            },
+        ];
+        for msg in &msgs {
+            let wire = encode_control(msg).unwrap();
+            let reference = postcard::to_allocvec(msg).unwrap();
+            assert_eq!(
+                u32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]) as usize,
+                reference.len()
+            );
+            assert_eq!(&wire[4..], reference.as_slice());
+            assert_eq!(decode_control(&wire[4..]).unwrap(), *msg);
+        }
+
+        let huge = ControlMessage::ClipboardPush {
+            text: "A".repeat(MAX_CONTROL_MSG_BYTES + 1),
+        };
+        assert!(matches!(
+            encode_control(&huge),
+            Err(ProtocolError::MessageTooLarge(n)) if n > MAX_CONTROL_MSG_BYTES
+        ));
     }
 
     #[test]
@@ -4308,6 +5910,7 @@ mod tests {
     fn v3_client_media_telemetry_discriminant_66_roundtrip_and_version_gate() {
         assert_eq!(PROTOCOL_EXTENSION_VERSION_V3, 3);
         assert_eq!(PROTOCOL_EXTENSION_VERSION_V4, 4);
+        assert_eq!(PROTOCOL_EXTENSION_VERSION_V5, 5);
         let msg = ControlMessage::ClientMediaTelemetry {
             ndk_decoder_active: true,
             ultra_low_latency_active: true,

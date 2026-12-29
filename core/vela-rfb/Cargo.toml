@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 aes = "0.8"
-flate2 = "1.1"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 md-5 = "0.10"
 num-bigint = "0.4"
 rand = "0.8"

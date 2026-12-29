@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct VelaServerHandle VelaServerHandle;
 typedef struct VelaClientHandle VelaClientHandle;
+typedef struct VelaUpdaterWatchdogHandle VelaUpdaterWatchdogHandle;
 
 /// Event kinds pushed from Rust QUIC server into Swift/Windows Host.
 #define VELA_EVENT_CLIENT_CONNECTED    1
@@ -61,6 +62,10 @@ typedef struct VelaClientHandle VelaClientHandle;
 #define VELA_SEND_DISCONNECTED  2
 #define VELA_SEND_INVALID_ARG   3
 
+/// Watchdog actions returned by `vela_updater_watchdog_step`.
+#define VELA_WATCHDOG_CONTINUE    0
+#define VELA_WATCHDOG_STALL_ABORT 1
+
 typedef void (*VelaHostEventCallback)(
     void *userdata,
     uint32_t event_kind,
@@ -73,6 +78,21 @@ typedef void (*VelaClientEventCallback)(
     uint32_t event_kind,
     const uint8_t *data,
     size_t len
+);
+
+/// Zero-concat split-slice video callback passing header fields by value alongside a direct
+/// borrowed pointer to the Annex-B bitstream payload.
+typedef void (*VelaClientVideoSplitCallback)(
+    void *userdata,
+    uint32_t gop_id,
+    uint32_t frame_id,
+    uint64_t pts_us,
+    uint16_t width,
+    uint16_t height,
+    uint8_t codec,
+    uint8_t flags,
+    const uint8_t *payload,
+    size_t payload_len
 );
 
 typedef void (*VelaRfbEventCallback)(
@@ -364,6 +384,58 @@ size_t vela_domain_sanitize_filename(
     size_t out_len
 );
 
+// --- Shared `vela-domain::updater` C-ABI helpers ---
+
+/// Plans ordered, origin-pinned HTTPS update feed URLs for `channel` ("stable"/"prerelease") and
+/// `platform` ("macos"/"windows"/"android") with optional JSON `mirror_prefixes_json` (may be NULL
+/// or empty). Writes a NUL-terminated JSON string array into `out_buf`.
+/// Returns bytes written (excluding NUL), or 0 on error / invalid input / buffer too small.
+size_t vela_updater_plan_urls(
+    const char *channel,
+    const char *platform,
+    const char *mirror_prefixes_json,
+    char *out_buf,
+    size_t out_len
+);
+
+/// Validates an update download URL against pinned GitHub release origins and optional JSON
+/// `allowed_mirrors_json` (may be NULL or empty). Returns true iff allowed.
+bool vela_updater_validate_url(
+    const char *url,
+    const char *allowed_mirrors_json
+);
+
+/// Verifies detached Ed25519 signature (`signature_b64`, hex or base64) over `manifest_json`,
+/// validates channel/platform/SemVer/SHA-256/URL allowlist, and writes normalized compact JSON
+/// (`{"version","build","url","sha256","notes","min_os"}`) into `out_buf` (NUL-terminated).
+/// Returns bytes written (excluding NUL), or 0 on verification/validation failure or buffer too small.
+size_t vela_updater_verify_manifest(
+    const char *manifest_json,
+    const char *signature_b64,
+    const char *expected_channel,
+    const char *expected_platform,
+    char *out_buf,
+    size_t out_len
+);
+
+/// Creates a streaming download speed/stall watchdog handle backed by a thread-safe HandleTable.
+VelaUpdaterWatchdogHandle *vela_updater_watchdog_new(
+    uint64_t min_bytes_per_sec,
+    uint64_t grace_ms,
+    uint64_t stall_window_ms
+);
+
+/// Advances the download speed watchdog with monotonic `now_ms` and cumulative `total_bytes`.
+/// Returns `VELA_WATCHDOG_CONTINUE` (0) or `VELA_WATCHDOG_STALL_ABORT` (1); returns 0 on invalid handle.
+int32_t vela_updater_watchdog_step(
+    const VelaUpdaterWatchdogHandle *handle,
+    uint64_t now_ms,
+    uint64_t total_bytes
+);
+
+/// Destroys a watchdog handle. NULL or double-free is a safe no-op.
+void vela_updater_watchdog_free(VelaUpdaterWatchdogHandle *handle);
+
 // --- Desktop/Cross-Platform Client Mode C-ABI ---
 
 /// Connects a Vela QUIC client to `candidates_csv` (comma-separated `"ip:port"` list; may be NULL
@@ -376,6 +448,14 @@ VelaClientHandle *vela_client_connect(
     const char *pinned_fp_hex,
     const char *p2p_endpoint_id,
     VelaClientEventCallback cb,
+    void *userdata
+);
+
+/// Registers (or clears when `cb` is NULL) a zero-concat split-slice video callback on a live
+/// client handle, avoiding intermediate header+payload concatenation copies on video receive.
+bool vela_client_set_video_split_callback(
+    const VelaClientHandle *handle,
+    VelaClientVideoSplitCallback cb,
     void *userdata
 );
 
@@ -405,7 +485,7 @@ bool vela_client_send_fast_input(
 );
 
 /// Enqueues a full 24-byte binary `FastInputPacket` (op: 1=PointerMove, 2=PointerDelta, 3=Scroll,
-/// 4=Stylus, 5=GamepadState) preserving `flags`, `aux`, and `f0..f4`.
+/// 4=Stylus, 5=GamepadState, 6=PointerButton, 7=Key) preserving `flags`, `aux`, and `f0..f4`.
 bool vela_client_send_fast_input_ex(
     const VelaClientHandle *handle,
     uint8_t op,
@@ -417,6 +497,10 @@ bool vela_client_send_fast_input_ex(
     float f3,
     float f4
 );
+
+/// Returns the live QUIC transport smoothed RTT in milliseconds for an active client handle,
+/// or `0` if `handle` is NULL or disconnected.
+uint32_t vela_client_rtt_ms(const VelaClientHandle *handle);
 
 /// Enqueues a Client -> Host virtual-microphone Opus audio packet (`0x08`) onto the client's
 /// strictly ordered FIFO pump.

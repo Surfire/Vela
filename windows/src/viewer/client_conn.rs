@@ -22,8 +22,8 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc};
 use vela_protocol::{
-    AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket, PROTOCOL_VERSION,
-    StillFrameHeader, VideoFrameHeader,
+    AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket,
+    PROTOCOL_EXTENSION_VERSION_V5, PROTOCOL_VERSION, StillFrameHeader, VideoFrameHeader,
 };
 use vela_transport::{ReceivedMedia, TransportError, VelaSession};
 
@@ -641,7 +641,7 @@ where
         };
         let _ = session.send_control(&caps).await;
         let ext_caps = ControlMessage::ProtocolExtensionCapabilities {
-            version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V4,
+            version: PROTOCOL_EXTENSION_VERSION_V5,
             supports_desktop_state_v2: true,
             supports_display_geometry_v2: true,
         };
@@ -1419,7 +1419,7 @@ mod tests {
                     })
                     .await;
                 let mut seen = Vec::new();
-                for _ in 0..4 {
+                for _ in 0..6 {
                     match tokio::time::timeout(Duration::from_secs(3), sess.recv_control()).await {
                         Ok(Ok(msg)) => {
                             let stop = matches!(msg, ControlMessage::AudioControl { .. });
@@ -1481,6 +1481,16 @@ mod tests {
             seen.iter()
                 .any(|m| matches!(m, ControlMessage::ClientCapabilities { .. })),
             "expected ClientCapabilities first, got {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|m| matches!(
+                m,
+                ControlMessage::ProtocolExtensionCapabilities {
+                    version: PROTOCOL_EXTENSION_VERSION_V5,
+                    ..
+                }
+            )),
+            "expected ProtocolExtensionCapabilities v5 after ClientCapabilities, got {seen:?}"
         );
         let kf_idx = seen
             .iter()

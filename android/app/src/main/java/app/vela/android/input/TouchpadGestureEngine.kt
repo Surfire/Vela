@@ -831,6 +831,29 @@ class TouchpadGestureEngine internal constructor(
     private val scratchY = FloatArray(MAX_TRACKED_POINTERS)
     private val scratchIds = IntArray(MAX_TRACKED_POINTERS)
 
+    // Zero-allocation batch accumulators for 240-360Hz MotionEvent historical move samples so
+    // curved path velocity, slop, and sub-frame displacement are summed into ONE emission per frame.
+    private var batchMoveActive = false
+    private var batchRawDeltaActive = false
+    private var batchRawDx = 0f
+    private var batchRawDy = 0f
+    private var batchRawArcDistPx = 0f
+    private var batchRawStartTimeMs = Long.MIN_VALUE
+    private var batchRawEndTimeMs = Long.MIN_VALUE
+    private var batchScrollActive = false
+    private var batchScrollNx = 0f
+    private var batchScrollNy = 0f
+    private var batchScrollDx = 0f
+    private var batchScrollDy = 0f
+    private var batchScrollPhase = "Changed"
+    private var batchPinchActive = false
+    private var batchPinchDelta = 0f
+    private var batchPinchNx = 0f
+    private var batchPinchNy = 0f
+    private var batchAbsMoveActive = false
+    private var batchAbsNx = 0f
+    private var batchAbsNy = 0f
+
     private var downX = 0f
     private var downY = 0f
     private var downNx = 0f
@@ -1138,6 +1161,145 @@ class TouchpadGestureEngine internal constructor(
         }
     }
 
+    private fun emitOrBatchRawPointerDelta(dx: Float, dy: Float, prevTimeMs: Long, sampleTimeMs: Long) {
+        if (dx == 0f && dy == 0f) return
+        if (batchMoveActive) {
+            if (!batchRawDeltaActive) {
+                batchRawDeltaActive = true
+                batchRawStartTimeMs = prevTimeMs
+            }
+            batchRawDx += dx
+            batchRawDy += dy
+            batchRawArcDistPx += hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            batchRawEndTimeMs = sampleTimeMs
+            return
+        }
+        val dtMs = (sampleTimeMs - prevTimeMs).coerceAtLeast(1L)
+        val distDp = hypot(dx.toDouble(), dy.toDouble()).toFloat() / safeDensity
+        val smoothedVel = pointerVelocityFilter.filter(distDp, dtMs, sampleTimeMs)
+        val scale = TouchpadPhysics.computePointerScaleForVelocity(
+            velocityDpPerSec = smoothedVel,
+            density = safeDensity,
+            pointerSpeed = tuningConfig.pointerSpeed
+        )
+        if (scale != 0f) {
+            onMoveDelta(dx * scale, dy * scale)
+        }
+    }
+
+    private fun emitOrBatchScroll(nx: Float, ny: Float, dx: Float, dy: Float, phase: String) {
+        if (batchMoveActive && phase != "Ended") {
+            if (!batchScrollActive) {
+                batchScrollActive = true
+                batchScrollPhase = phase
+                batchScrollDx = 0f
+                batchScrollDy = 0f
+            }
+            batchScrollNx = nx
+            batchScrollNy = ny
+            batchScrollDx += dx
+            batchScrollDy += dy
+            return
+        }
+        if (batchScrollActive) {
+            flushMoveBatch()
+        }
+        onScroll(nx, ny, dx, dy, phase)
+    }
+
+    private fun emitOrBatchPinch(pinchDelta: Float, nx: Float, ny: Float) {
+        if (batchMoveActive) {
+            batchPinchActive = true
+            batchPinchDelta += pinchDelta
+            batchPinchNx = nx
+            batchPinchNy = ny
+            return
+        }
+        onPinchZoom(pinchDelta, nx, ny)
+    }
+
+    private fun emitOrBatchAbsoluteMove(nx: Float, ny: Float) {
+        if (batchMoveActive) {
+            batchAbsMoveActive = true
+            batchAbsNx = nx
+            batchAbsNy = ny
+            return
+        }
+        onMoveAbsolute(nx, ny)
+    }
+
+    private fun flushMoveBatch() {
+        if (batchRawDeltaActive) {
+            val rawDx = batchRawDx
+            val rawDy = batchRawDy
+            val arcDistPx = batchRawArcDistPx
+            val dtMs = (batchRawEndTimeMs - batchRawStartTimeMs).coerceAtLeast(1L)
+            val endTimeMs = batchRawEndTimeMs
+            batchRawDeltaActive = false
+            batchRawDx = 0f
+            batchRawDy = 0f
+            batchRawArcDistPx = 0f
+            batchRawStartTimeMs = Long.MIN_VALUE
+            batchRawEndTimeMs = Long.MIN_VALUE
+            if (rawDx != 0f || rawDy != 0f) {
+                val distDp = arcDistPx / safeDensity
+                val smoothedVel = pointerVelocityFilter.filter(distDp, dtMs, endTimeMs)
+                val scale = TouchpadPhysics.computePointerScaleForVelocity(
+                    velocityDpPerSec = smoothedVel,
+                    density = safeDensity,
+                    pointerSpeed = tuningConfig.pointerSpeed
+                )
+                if (scale != 0f) {
+                    onMoveDelta(rawDx * scale, rawDy * scale)
+                }
+            }
+        }
+        if (batchAbsMoveActive) {
+            val nx = batchAbsNx
+            val ny = batchAbsNy
+            batchAbsMoveActive = false
+            onMoveAbsolute(nx, ny)
+        }
+        if (batchScrollActive) {
+            val nx = batchScrollNx
+            val ny = batchScrollNy
+            val dx = batchScrollDx
+            val dy = batchScrollDy
+            val phase = batchScrollPhase
+            batchScrollActive = false
+            batchScrollDx = 0f
+            batchScrollDy = 0f
+            batchScrollPhase = "Changed"
+            onScroll(nx, ny, dx, dy, phase)
+        }
+        if (batchPinchActive) {
+            val delta = batchPinchDelta
+            val nx = batchPinchNx
+            val ny = batchPinchNy
+            batchPinchActive = false
+            batchPinchDelta = 0f
+            if (delta != 0f) {
+                onPinchZoom(delta, nx, ny)
+            }
+        }
+    }
+
+    private fun clearMoveBatch() {
+        batchRawDeltaActive = false
+        batchRawDx = 0f
+        batchRawDy = 0f
+        batchRawArcDistPx = 0f
+        batchRawStartTimeMs = Long.MIN_VALUE
+        batchRawEndTimeMs = Long.MIN_VALUE
+        batchScrollActive = false
+        batchScrollDx = 0f
+        batchScrollDy = 0f
+        batchScrollPhase = "Changed"
+        batchPinchActive = false
+        batchPinchDelta = 0f
+        batchAbsMoveActive = false
+    }
+
     fun onTouchEvent(event: MotionEvent): Boolean {
         val viewport = getViewportRect()
         if (!viewport.isValid) return false
@@ -1151,20 +1313,150 @@ class TouchpadGestureEngine internal constructor(
         val rawCount = event.pointerCount
         if (rawCount <= 0) return false
         val count = rawCount.coerceAtMost(MAX_TRACKED_POINTERS)
+        val actionMasked = event.actionMasked
+        val canceled = isCanceledEvent(event)
+
+        // Consume batched 240-360Hz historical samples on ACTION_MOVE before the current sample
+        // so high-rate touch velocity, curved paths, and sub-frame displacement aren't discarded.
+        if (actionMasked == MotionEvent.ACTION_MOVE && !canceled && event.historySize > 0) {
+            val historySize = event.historySize
+            for (i in 0 until count) {
+                scratchIds[i] = event.getPointerId(i)
+            }
+            batchMoveActive = true
+            try {
+                for (h in 0 until historySize) {
+                    for (i in 0 until count) {
+                        scratchX[i] = event.getHistoricalX(i, h)
+                        scratchY[i] = event.getHistoricalY(i, h)
+                    }
+                    processFingerTouch(
+                        actionMasked = MotionEvent.ACTION_MOVE,
+                        actionIndex = event.actionIndex,
+                        pointerCount = rawCount,
+                        trackedCount = count,
+                        eventTimeMs = event.getHistoricalEventTime(h),
+                        canceled = false,
+                        viewport = viewport
+                    )
+                }
+                for (i in 0 until count) {
+                    scratchX[i] = event.getX(i)
+                    scratchY[i] = event.getY(i)
+                }
+                val handled = processFingerTouch(
+                    actionMasked = MotionEvent.ACTION_MOVE,
+                    actionIndex = event.actionIndex,
+                    pointerCount = rawCount,
+                    trackedCount = count,
+                    eventTimeMs = event.eventTime,
+                    canceled = false,
+                    viewport = viewport
+                )
+                flushMoveBatch()
+                return handled
+            } finally {
+                batchMoveActive = false
+                clearMoveBatch()
+            }
+        }
+
         for (i in 0 until count) {
             scratchX[i] = event.getX(i)
             scratchY[i] = event.getY(i)
             scratchIds[i] = event.getPointerId(i)
         }
         return processFingerTouch(
-            actionMasked = event.actionMasked,
+            actionMasked = actionMasked,
             actionIndex = event.actionIndex,
             pointerCount = rawCount,
             trackedCount = count,
             eventTimeMs = event.eventTime,
-            canceled = isCanceledEvent(event),
+            canceled = canceled,
             viewport = viewport
         )
+    }
+
+    internal fun processFingerMoveBatchForTest(
+        xsBatch: Array<FloatArray>,
+        ysBatch: Array<FloatArray>,
+        ids: IntArray,
+        eventTimesMs: LongArray
+    ): Boolean {
+        val viewport = getViewportRect()
+        if (!viewport.isValid) return false
+        if (xsBatch.isEmpty() || xsBatch.size != ysBatch.size || xsBatch.size != eventTimesMs.size) {
+            return false
+        }
+        val rawCount = ids.size
+        if (rawCount <= 0) return false
+        val count = rawCount.coerceAtMost(MAX_TRACKED_POINTERS)
+        for (i in 0 until count) {
+            scratchIds[i] = ids[i]
+        }
+        batchMoveActive = xsBatch.size > 1
+        try {
+            var handled = false
+            for (s in xsBatch.indices) {
+                val xs = xsBatch[s]
+                val ys = ysBatch[s]
+                for (i in 0 until count) {
+                    scratchX[i] = xs[i]
+                    scratchY[i] = ys[i]
+                }
+                handled = processFingerTouch(
+                    actionMasked = MotionEvent.ACTION_MOVE,
+                    actionIndex = 0,
+                    pointerCount = rawCount,
+                    trackedCount = count,
+                    eventTimeMs = eventTimesMs[s],
+                    canceled = false,
+                    viewport = viewport
+                )
+            }
+            if (batchMoveActive) {
+                flushMoveBatch()
+            }
+            return handled
+        } finally {
+            batchMoveActive = false
+            clearMoveBatch()
+        }
+    }
+
+    internal fun processStylusMoveBatchForTest(
+        xs: FloatArray,
+        ys: FloatArray,
+        pressures: FloatArray,
+        tilts: FloatArray,
+        orientations: FloatArray,
+        eventTimesMs: LongArray,
+        isContact: Boolean = true,
+        isBarrel: Boolean = false,
+        isEraser: Boolean = false
+    ): Boolean {
+        val stylusHandler = onStylus ?: return false
+        val viewport = getViewportRect()
+        if (!viewport.isValid || xs.isEmpty()) return false
+        val flags = StylusTiltConverter.buildFlags(
+            isContact = isContact,
+            isHover = false,
+            isBarrelPressed = isBarrel,
+            isEraser = isEraser
+        )
+        val hasHistory = xs.size > 1
+        palmGuard.recordStylusActivity(eventTimesMs.last(), inContactOrHover = isContact)
+        for (i in xs.indices) {
+            val (nx, ny) = viewport.mapTouchToNormalized(xs[i], ys[i])
+            val (tiltX, tiltY) = StylusTiltConverter.computeNormalizedTilt(
+                tiltRad = tilts[i],
+                orientationRad = orientations[i]
+            )
+            val pressure = StylusTiltConverter.normalizePressure(pressures[i], isContact)
+            val immediate = isContact && hasHistory
+            stylusHandler(nx, ny, pressure, tiltX, tiltY, flags, immediate)
+        }
+        return true
     }
 
     internal fun processFingerTouchForTest(
@@ -1566,7 +1858,6 @@ class TouchpadGestureEngine internal constructor(
                         } else {
                             val dx = sx - secLastX
                             val dy = sy - secLastY
-                            val dtMs = (eventTimeMs - secLastTimeMs).coerceAtLeast(1L)
                             val totalDist = hypot((sx - secDownX).toDouble(), (sy - secDownY).toDouble())
                             if (chordedPrecisionDragMoved || totalDist > touchSlopPx * 0.5f) {
                                 chordedPrecisionDragMoved = true
@@ -1577,16 +1868,7 @@ class TouchpadGestureEngine internal constructor(
                                     sendRemoteLeftDown(downNx, downNy, useCurrentPos = true)
                                 }
                                 if (dx != 0f || dy != 0f) {
-                                    val distDp = hypot(dx.toDouble(), dy.toDouble()).toFloat() / safeDensity
-                                    val smoothedVel = pointerVelocityFilter.filter(distDp, dtMs, eventTimeMs)
-                                    val scale = TouchpadPhysics.computePointerScaleForVelocity(
-                                        velocityDpPerSec = smoothedVel,
-                                        density = safeDensity,
-                                        pointerSpeed = tuningConfig.pointerSpeed
-                                    )
-                                    if (scale != 0f) {
-                                        onMoveDelta(dx * scale, dy * scale)
-                                    }
+                                    emitOrBatchRawPointerDelta(dx, dy, secLastTimeMs, eventTimeMs)
                                 }
                             }
                             secLastX = sx
@@ -1608,7 +1890,6 @@ class TouchpadGestureEngine internal constructor(
                         if (threeFingerDragActive) {
                             val dx = cx - threeFingerLastX
                             val dy = cy - threeFingerLastY
-                            val dtMs = (eventTimeMs - threeFingerLastTimeMs).coerceAtLeast(1L)
                             if (dx != 0f || dy != 0f) {
                                 movedBeyondSlop = true
                                 if (!remoteLeftButtonDown) {
@@ -1621,16 +1902,7 @@ class TouchpadGestureEngine internal constructor(
                                     threeFingerTriggeredInGesture = true
                                     romConflictDetector.recordThreeFingerSuccess()
                                 }
-                                val distDp = hypot(dx.toDouble(), dy.toDouble()).toFloat() / safeDensity
-                                val smoothedVel = pointerVelocityFilter.filter(distDp, dtMs, eventTimeMs)
-                                val scale = TouchpadPhysics.computePointerScaleForVelocity(
-                                    velocityDpPerSec = smoothedVel,
-                                    density = safeDensity,
-                                    pointerSpeed = tuningConfig.pointerSpeed
-                                )
-                                if (scale != 0f) {
-                                    onMoveDelta(dx * scale, dy * scale)
-                                }
+                                emitOrBatchRawPointerDelta(dx, dy, threeFingerLastTimeMs, eventTimeMs)
                                 threeFingerLastX = cx
                                 threeFingerLastY = cy
                                 threeFingerLastTimeMs = eventTimeMs
@@ -1689,6 +1961,7 @@ class TouchpadGestureEngine internal constructor(
                             movedBeyondSlop = true
                             twoFingerBackForwardTriggered = true
                             val (nx, ny) = viewport.mapTouchToNormalized(cx, cy)
+                            flushMoveBatch()
                             endActiveScrollIfNeeded(nx, ny)
                             twoFingerClassifier.reset()
                             emitGestureAction(navAction, TouchpadHapticKind.BACK_FORWARD_DETENT)
@@ -1702,7 +1975,7 @@ class TouchpadGestureEngine internal constructor(
                             twoFingerBackForward.disqualify()
                             if (result.pinchDelta != 0f) {
                                 val (nx, ny) = viewport.mapTouchToNormalized(cx, cy)
-                                onPinchZoom(result.pinchDelta, nx, ny)
+                                emitOrBatchPinch(result.pinchDelta, nx, ny)
                             }
                             lastX = cx
                             lastY = cy
@@ -1729,7 +2002,7 @@ class TouchpadGestureEngine internal constructor(
                                 }
                                 val outDx = dx * scrollScale
                                 val outDy = dy * scrollScale
-                                onScroll(nx, ny, outDx, outDy, phase)
+                                emitOrBatchScroll(nx, ny, outDx, outDy, phase)
                                 // Exponential velocity smoothing for silky Choreographer release
                                 val instVx = (outDx * 16.667f) / dt
                                 val instVy = (outDy * 16.667f) / dt
@@ -1751,7 +2024,6 @@ class TouchpadGestureEngine internal constructor(
                     val y0 = scratchY[0]
                     val dx = x0 - lastX
                     val dy = y0 - lastY
-                    val dtMs = (eventTimeMs - lastMoveTimeMs).coerceAtLeast(1L)
                     val totalDist = hypot((x0 - downX).toDouble(), (y0 - downY).toDouble())
                     if (totalDist > touchSlopPx) {
                         movedBeyondSlop = true
@@ -1767,7 +2039,7 @@ class TouchpadGestureEngine internal constructor(
                             sendRemoteLeftDown(downNx, downNy, useCurrentPos = false)
                         }
                         val (nx, ny) = viewport.mapTouchToNormalized(x0, y0)
-                        onMoveAbsolute(nx, ny)
+                        emitOrBatchAbsoluteMove(nx, ny)
                     } else if (!isDirectMode() && (movedBeyondSlop || pointerMoveActive)) {
                         if (movedBeyondSlop && tuningConfig.preset == GesturePreset.CHORDED_MODIFIER && modifierArmed) {
                             if (!chordedSecondaryUsed) {
@@ -1791,16 +2063,7 @@ class TouchpadGestureEngine internal constructor(
                             sendRemoteLeftDown(downNx, downNy, useCurrentPos = true)
                         }
                         if (dx != 0f || dy != 0f) {
-                            val distDp = hypot(dx.toDouble(), dy.toDouble()).toFloat() / safeDensity
-                            val smoothedVel = pointerVelocityFilter.filter(distDp, dtMs, eventTimeMs)
-                            val scale = TouchpadPhysics.computePointerScaleForVelocity(
-                                velocityDpPerSec = smoothedVel,
-                                density = safeDensity,
-                                pointerSpeed = tuningConfig.pointerSpeed
-                            )
-                            if (scale != 0f) {
-                                onMoveDelta(dx * scale, dy * scale)
-                            }
+                            emitOrBatchRawPointerDelta(dx, dy, lastMoveTimeMs, eventTimeMs)
                         }
                     }
                     lastX = x0
@@ -2010,18 +2273,44 @@ class TouchpadGestureEngine internal constructor(
         }
         val isEraser = event.getToolType(stylusIdx) == MotionEvent.TOOL_TYPE_ERASER
         val isBarrel = isStylusBarrelPressed(event)
-        val (tiltX, tiltY) = StylusTiltConverter.computeNormalizedTilt(
-            tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT, stylusIdx),
-            orientationRad = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, stylusIdx)
-        )
-        val pressure = StylusTiltConverter.normalizePressure(event.getPressure(stylusIdx), isContact)
         val flags = StylusTiltConverter.buildFlags(
             isContact = isContact,
             isHover = false,
             isBarrelPressed = isBarrel,
             isEraser = isEraser
         )
-        val immediate = isStylusDown || isStylusUp
+
+        // Consume batched 240-360Hz historical stylus samples on ACTION_MOVE so curved ink
+        // strokes, pressure ramps, and tilt changes are never discarded between VSYNC frames.
+        val historySize = if (action == MotionEvent.ACTION_MOVE && !isCanceledEvent(event)) {
+            event.historySize
+        } else {
+            0
+        }
+        if (historySize > 0) {
+            for (h in 0 until historySize) {
+                val (hnx, hny) = viewport.mapTouchToNormalized(
+                    event.getHistoricalX(stylusIdx, h),
+                    event.getHistoricalY(stylusIdx, h)
+                )
+                val (hTiltX, hTiltY) = StylusTiltConverter.computeNormalizedTilt(
+                    tiltRad = event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, stylusIdx, h),
+                    orientationRad = event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, stylusIdx, h)
+                )
+                val hPressure = StylusTiltConverter.normalizePressure(
+                    event.getHistoricalPressure(stylusIdx, h),
+                    isContact
+                )
+                stylusHandler(hnx, hny, hPressure, hTiltX, hTiltY, flags, isContact)
+            }
+        }
+
+        val (tiltX, tiltY) = StylusTiltConverter.computeNormalizedTilt(
+            tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT, stylusIdx),
+            orientationRad = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, stylusIdx)
+        )
+        val pressure = StylusTiltConverter.normalizePressure(event.getPressure(stylusIdx), isContact)
+        val immediate = isStylusDown || isStylusUp || (isContact && historySize > 0)
         stylusHandler(nx, ny, pressure, tiltX, tiltY, flags, immediate)
         return true
     }

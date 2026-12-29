@@ -1253,19 +1253,37 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(lowRateLimits[0].intValue, 115_000)
         XCTAssertEqual(lowRateLimits[1].doubleValue, 0.20, accuracy: 0.001)
 
-        // Verify WAN encoder 0.85x motion headroom & 1.00x/1.65x post-scroll settle profile
+        // Verify WAN encoder 1.00x passthrough (no redundant 0.85x haircut) & <=120ms post-scroll settle cap
         let lanProfile = CapturePipeline.encoderBitrateProfile(forEffectiveBitrateKbps: 20_000, isPostScrollSettle: false)
         XCTAssertEqual(lanProfile.averageBitrateKbps, 20_000)
         XCTAssertEqual(lanProfile.dataRateLimits[0].intValue, 1_687_500)
 
         let wanMotion = CapturePipeline.encoderBitrateProfile(forEffectiveBitrateKbps: 10_000, isPostScrollSettle: false)
-        XCTAssertEqual(wanMotion.averageBitrateKbps, 8_500)
-        XCTAssertEqual(wanMotion.dataRateLimits[0].intValue, 717_188)
+        XCTAssertEqual(wanMotion.averageBitrateKbps, 10_000)
+        XCTAssertEqual(wanMotion.dataRateLimits[0].intValue, 843_750)
+        XCTAssertEqual(wanMotion.dataRateLimits[1].doubleValue, 0.5, accuracy: 0.001)
 
-        let wanSettle = CapturePipeline.encoderBitrateProfile(forEffectiveBitrateKbps: 10_000, isPostScrollSettle: true)
-        XCTAssertEqual(wanSettle.averageBitrateKbps, 10_000)
-        XCTAssertEqual(wanSettle.dataRateLimits[0].intValue, 1_031_250)
-        XCTAssertEqual(wanSettle.dataRateLimits[1].doubleValue, 0.5, accuracy: 0.001)
+        // At 60fps & 10 Mbps: 2.0 * frame_budget = 2 * (1_250_000 / 60) = 41_667 B (33.3ms wire drain <= 120ms)
+        let wanSettle60 = CapturePipeline.encoderBitrateProfile(
+            forEffectiveBitrateKbps: 10_000,
+            isPostScrollSettle: true,
+            targetFps: 60
+        )
+        XCTAssertEqual(wanSettle60.averageBitrateKbps, 10_000)
+        XCTAssertEqual(wanSettle60.dataRateLimits[0].intValue, 41_667)
+        XCTAssertLessThanOrEqual(wanSettle60.dataRateLimits[1].doubleValue, 0.12)
+        let drainSec60 = Double(wanSettle60.dataRateLimits[0].intValue) / (10_000.0 * 1000.0 / 8.0)
+        XCTAssertLessThanOrEqual(drainSec60, 0.12 + 0.0001)
+
+        // At 15fps & 10 Mbps: 2.0 * frame_budget (133ms) is capped to 0.12s * bitrate = 150_000 B (120ms exact)
+        let wanSettle15 = CapturePipeline.encoderBitrateProfile(
+            forEffectiveBitrateKbps: 10_000,
+            isPostScrollSettle: true,
+            targetFps: 15
+        )
+        XCTAssertEqual(wanSettle15.averageBitrateKbps, 10_000)
+        XCTAssertEqual(wanSettle15.dataRateLimits[0].intValue, 150_000)
+        XCTAssertLessThanOrEqual(wanSettle15.dataRateLimits[1].doubleValue, 0.12)
 
         // Verify bitrate clamping floor (2_000) and ceiling (25_000)
         XCTAssertEqual(CapturePipeline.clampBitrateKbps(500), 2_000)
@@ -3501,7 +3519,7 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testVelaUpdaterHostAllowlistDefaultVersionAndBundleBuildVerification() throws {
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.7")
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.9.0")
 
         // Strict GitHub host allowlist
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.4.0/Vela.zip")!))
@@ -7289,12 +7307,49 @@ final class VelaHostCoreTests: XCTestCase {
         }
         XCTAssertEqual(cprim, "display_p3")
         XCTAssertEqual(cxfer, "srgb")
+        XCTAssertEqual(ctrl.resolvedColorSpaceMetadata().range, "full")
+
+        // When client supports BOTH 4:4:4 and 10-bit at <=60Hz in .auto mode, prefer 4:4:4 for desktop text clarity.
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testProcessControlSync(.clientCapabilities(
+            maxRefreshHz: 60,
+            formFactor: "tablet",
+            displayPlacement: "right",
+            supportsHevc10Bit: true,
+            supportsHevc444: true,
+            supportsClientCursor: true,
+            supportsStylus: false,
+            supportsClientMic: false,
+            colorPrimaries: "display_p3",
+            colorTransfer: "pq"
+        ))
+        XCTAssertEqual(ctrl.testSessionSnapshot.resolvedColorMode, .chroma444)
+
+        // ProtocolExtensionCapabilities v5 triggers MediaCapabilitiesV2(colorRange: "full") advertisement.
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testProcessControlSync(.protocolExtensionCapabilities(
+            version: ProtocolCodec.protocolExtensionVersionV5,
+            supportsDesktopStateV2: false,
+            supportsDisplayGeometryV2: true
+        ))
+        let negotiatedMsgs = box.lock.withLock { box.sentControls }
+            .compactMap { ProtocolCodec.decodeControl($0) }
+        XCTAssertTrue(negotiatedMsgs.contains {
+            if case let .protocolExtensionCapabilities(v, _, _) = $0 { return v >= ProtocolCodec.protocolExtensionVersionV5 }
+            return false
+        })
+        XCTAssertTrue(negotiatedMsgs.contains {
+            if case let .mediaCapabilitiesV2(_, range, mediaFlags) = $0 {
+                return range == "full" && mediaFlags == ProtocolCodec.hostMediaCapabilitiesV2Flags
+            }
+            return false
+        })
     }
 
     func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {
-        // 1. defaultVersion & defaultBuild synced to "0.8.7" / "58"
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.8.7")
-        XCTAssertEqual(VelaUpdater.defaultBuild, "58")
+        // 1. defaultVersion & defaultBuild synced to "0.9.0" / "60"
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.9.0")
+        XCTAssertEqual(VelaUpdater.defaultBuild, "60")
 
         // 2. github.com pinned to /surfire/vela/releases/ in isAllowedDownloadURL
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-macos-arm64.zip")!))
@@ -8886,5 +8941,353 @@ final class VelaHostCoreTests: XCTestCase {
             "stopped server must never fall back to a stale cached pairing token"
         )
         XCTAssertNil(ctrl.rotatePairingToken())
+    }
+
+    func testWave1AKeyIsolationFromSlowWorkQueueAndCausalFifoAfterTextCommit() throws {
+        final class OrderTracker: @unchecked Sendable {
+            let lock = NSLock()
+            var events: [String] = []
+            func append(_ label: String) {
+                lock.withLock { events.append(label) }
+            }
+            func snapshot() -> [String] {
+                lock.withLock { events }
+            }
+        }
+
+        let tracker = OrderTracker()
+        let textStarted = DispatchSemaphore(value: 0)
+        let releaseText = DispatchSemaphore(value: 0)
+        let textDeps = InputAndAXEngine.TextInjectionDependencies(
+            frontmostApp: { (pid: 4242, bundleId: "com.apple.TextEdit") },
+            queryFocusedAX: {
+                InputAndAXEngine.AXTextFocusSnapshot(
+                    focusedPid: 4242,
+                    focusedBundleId: "com.apple.TextEdit",
+                    canUseAX: true,
+                    tryAXInsert: { text in
+                        tracker.append("text-begin:\(text)")
+                        textStarted.signal()
+                        _ = releaseText.wait(timeout: .now() + 2.0)
+                        tracker.append("text-end:\(text)")
+                        return true
+                    }
+                )
+            },
+            dispatchCGEventUnicode: { _, _ in true },
+            dispatchTransientClipboardPaste: { _, _, _, _ in .injected(.transientClipboardPaste(text: "")) }
+        )
+
+        let engine = InputAndAXEngine(hidIdleProvider: { 10.0 }, textInjectionDeps: textDeps)
+        let keyDone = DispatchSemaphore(value: 0)
+        engine.syntheticEventInterceptorForTest = { ev in
+            if case let .key(keycode, down, _) = ev {
+                tracker.append("key:\(keycode):\(down ? "down" : "up")")
+                if keycode == 0 && !down {
+                    keyDone.signal()
+                }
+            }
+        }
+
+        let ctrl = HostSessionController(inputEngine: engine)
+        let workQueueEntered = DispatchSemaphore(value: 0)
+        let releaseWorkQueue = DispatchSemaphore(value: 0)
+        ctrl.testEnqueueOnWorkQueue {
+            workQueueEntered.signal()
+            _ = releaseWorkQueue.wait(timeout: .now() + 2.0)
+        }
+        XCTAssertEqual(workQueueEntered.wait(timeout: .now() + 1.0), .success)
+
+        // 1. Keystroke MUST complete immediately on inputFastQueue even while workQueue is blocked!
+        ctrl.enqueueFastKeyControl(code: 0, mods: 0, down: true)
+        ctrl.enqueueFastKeyControl(code: 0, mods: 0, down: false)
+        XCTAssertEqual(
+            keyDone.wait(timeout: .now() + 0.5),
+            .success,
+            ".key must not stall behind a blocked workQueue"
+        )
+        releaseWorkQueue.signal()
+
+        // 2. Causal FIFO: Return key sent immediately after TextCommit MUST wait until TextCommit finishes!
+        ctrl.enqueueTextCommitControl(text: "hello", bracketed: true)
+        XCTAssertEqual(textStarted.wait(timeout: .now() + 1.0), .success)
+        ctrl.enqueueFastKeyControl(code: 36, mods: 0, down: true)
+        ctrl.enqueueFastKeyControl(code: 36, mods: 0, down: false)
+        // Before releasing text injection, Return key MUST NOT have fired yet.
+        Thread.sleep(forTimeInterval: 0.03)
+        XCTAssertFalse(tracker.snapshot().contains("key:36:down"), "Return key must wait behind in-flight TextCommit")
+        releaseText.signal()
+        ctrl.testDrainFastInputAndTextQueues()
+
+        let events = tracker.snapshot()
+        let textEndIdx = try XCTUnwrap(events.firstIndex(of: "text-end:hello"))
+        let returnDownIdx = try XCTUnwrap(events.firstIndex(of: "key:36:down"))
+        let returnUpIdx = try XCTUnwrap(events.firstIndex(of: "key:36:up"))
+        XCTAssertLessThan(textEndIdx, returnDownIdx)
+        XCTAssertLessThan(returnDownIdx, returnUpIdx)
+    }
+
+    func testWave1AHidCacheLiveCursorSkipAndPidWindowListCaches() {
+        final class CounterBox: @unchecked Sendable {
+            let lock = NSLock()
+            var now: TimeInterval = 100.0
+            var hidCalls: Int = 0
+            var hidVal: TimeInterval = 5.0
+            var liveCursorCalls: Int = 0
+            var windowListCalls: Int = 0
+            var bundleLookupCalls: Int = 0
+        }
+
+        let box = CounterBox()
+        let engine = InputAndAXEngine(
+            hidIdleProvider: {
+                box.lock.withLock {
+                    box.hidCalls += 1
+                    return box.hidVal
+                }
+            },
+            cacheHidIdleReads: true
+        )
+        engine.uptimeProviderForTest = { box.lock.withLock { box.now } }
+        engine.syntheticEventInterceptorForTest = { _ in }
+        engine.liveCursorLocationProviderForTest = {
+            box.lock.withLock {
+                box.liveCursorCalls += 1
+                return CGPoint(x: 100, y: 100)
+            }
+        }
+
+        // 1. 5ms HID cache coalesces rapid polls and refreshes after >= 5ms.
+        XCTAssertEqual(engine.currentPhysicalHidIdleSeconds(), 5.0, accuracy: 1e-6)
+        for _ in 0..<20 {
+            box.lock.withLock { box.now += 0.0002 } // +4ms total (< 5ms TTL)
+            XCTAssertEqual(engine.currentPhysicalHidIdleSeconds(), 5.0, accuracy: 1e-6)
+        }
+        XCTAssertEqual(box.lock.withLock { box.hidCalls }, 1, "HID idle reads within 5ms TTL must hit cache")
+
+        box.lock.withLock {
+            box.now = 100.010 // +10ms (> 5ms TTL)
+            box.hidVal = 0.25
+        }
+        XCTAssertTrue(engine.isMacPhysicalHidActive(), "HID cache must refresh after 5ms TTL and detect active physical HID")
+        XCTAssertEqual(box.lock.withLock { box.hidCalls }, 2)
+
+        // 2. Skip currentLiveCursorLocation() IPC inside 60ms syntheticCursorGraceSec.
+        box.lock.withLock {
+            box.now = 101.0
+            box.hidVal = 10.0
+        }
+        let bounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        _ = engine.movePointerAbsolute(xNorm: 0.5, yNorm: 0.5, displayBounds: bounds)
+        box.lock.withLock { box.liveCursorCalls = 0 }
+        // 10ms after synthetic write (< 60ms grace): movePointerDelta & click(useCurrentPos:true) skip IPC!
+        box.lock.withLock { box.now = 101.010 }
+        _ = engine.movePointerDelta(dx: 10, dy: 5, displayBounds: bounds)
+        _ = engine.dispatchPointerButton(
+            xNorm: 0, yNorm: 0, button: .left, down: true, useCurrentPos: true, displayBounds: bounds
+        )
+        XCTAssertEqual(box.lock.withLock { box.liveCursorCalls }, 0, "must skip live cursor IPC during 60ms synthetic grace")
+
+        // 100ms after synthetic write (>= 60ms grace): live cursor IPC runs to reconcile OS cursor.
+        box.lock.withLock { box.now = 101.150 }
+        _ = engine.movePointerDelta(dx: 2, dy: 2, displayBounds: bounds)
+        XCTAssertEqual(box.lock.withLock { box.liveCursorCalls }, 1)
+
+        // 3. 50ms CGWindowList hit-test cache + PID->bundleId cache + selfPid guard.
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        engine.bundleIdLookupForTest = { pid in
+            box.lock.withLock { box.bundleLookupCalls += 1 }
+            return pid == 9999 ? "com.example.Editor" : "app.vela.host"
+        }
+        engine.windowListProviderForTest = {
+            box.lock.withLock { box.windowListCalls += 1 }
+            return [
+                [
+                    kCGWindowLayer as String: 0,
+                    kCGWindowOwnerPID as String: selfPid,
+                    kCGWindowBounds as String: ["X": CGFloat(0), "Y": CGFloat(0), "Width": CGFloat(200), "Height": CGFloat(200)],
+                ],
+                [
+                    kCGWindowLayer as String: 0,
+                    kCGWindowOwnerPID as String: pid_t(9999),
+                    kCGWindowBounds as String: ["X": CGFloat(300), "Y": CGFloat(300), "Width": CGFloat(400), "Height": CGFloat(300)],
+                ],
+            ]
+        }
+        box.lock.withLock { box.now = 102.0 }
+        // Self-PID hit must return nil (AGENTS.md selfPid guard).
+        XCTAssertNil(engine.hitTestWindowOwner(at: CGPoint(x: 50, y: 50)))
+        // Real window hit reuses cached window list (<50ms) and caches PID->bundleId!
+        let owner1 = engine.hitTestWindowOwner(at: CGPoint(x: 400, y: 400))
+        XCTAssertEqual(owner1?.pid, 9999)
+        box.lock.withLock { box.now = 102.020 }
+        let owner2 = engine.hitTestWindowOwner(at: CGPoint(x: 410, y: 410))
+        XCTAssertEqual(owner2?.pid, 9999)
+        XCTAssertEqual(box.lock.withLock { box.windowListCalls }, 1, "window list within 50ms TTL must hit cache")
+        XCTAssertEqual(box.lock.withLock { box.bundleLookupCalls }, 2, "each PID bundleId should resolve once and cache")
+
+        // After 50ms TTL expires, window list refreshes while PID->bundleId stays cached.
+        box.lock.withLock { box.now = 102.060 }
+        _ = engine.hitTestWindowOwner(at: CGPoint(x: 410, y: 410))
+        XCTAssertEqual(box.lock.withLock { box.windowListCalls }, 2)
+        XCTAssertEqual(box.lock.withLock { box.bundleLookupCalls }, 2)
+
+        // Workspace invalidation drops cached PID entry cleanly.
+        engine.invalidateCachedPid(9999)
+        _ = engine.hitTestWindowOwner(at: CGPoint(x: 410, y: 410))
+        XCTAssertEqual(box.lock.withLock { box.bundleLookupCalls }, 3)
+    }
+
+    func testWave1BMediaCapsBinaryAssetOffloadAndCursorMetaFlagSettle() {
+        final class CaptureBox: @unchecked Sendable {
+            let lock = NSLock()
+            var controls: [Data] = []
+            var assets: [(kind: UInt8, assetId: UInt64, flags: UInt16, payload: Data)] = []
+        }
+
+        let box = CaptureBox()
+        let ctrl = HostSessionController()
+        ctrl.onControlSentForTest = { data in
+            box.lock.withLock { box.controls.append(data) }
+        }
+        ctrl.onBinaryAssetSentForTest = { kind, assetId, flags, payload in
+            box.lock.withLock { box.assets.append((kind, assetId, flags, payload)) }
+        }
+
+        let samplePng = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4])
+        let sampleJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 5, 6, 7, 8])
+        let sampleIcons = [(bundleId: "com.apple.Terminal", pngBase64: samplePng.base64EncodedString())]
+        let sampleWinThumbs = [
+            VelaWindowThumbnail(windowId: 42, width: 320, height: 180, jpegBase64: sampleJpeg.base64EncodedString())
+        ]
+        let sampleDispThumbs = [
+            VelaDisplayThumbnailEntry(displayId: "display:1", width: 480, height: 270, jpegBase64: sampleJpeg.base64EncodedString())
+        ]
+        let sampleClip = (mime: "image/png", dataBase64: samplePng.base64EncodedString(), contentHash: "deadbeef")
+
+        // 1. Legacy peer (before MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1): all 4 bulk types stay on Stream 0.
+        ctrl.testDispatchBulkAssetsSync(
+            icons: sampleIcons,
+            windowThumbnails: sampleWinThumbs,
+            displayThumbnails: sampleDispThumbs,
+            clipboardImage: sampleClip
+        )
+        let (legacyControls, legacyAssets) = box.lock.withLock { (box.controls.count, box.assets.count) }
+        XCTAssertEqual(legacyControls, 4, "legacy peer must receive all 4 bulk payloads on Stream 0")
+        XCTAssertEqual(legacyAssets, 0, "legacy peer must receive 0 BinaryAsset frames")
+
+        // 2. Peer negotiates ProtocolExtensionCapabilities v5 + MediaCapabilitiesV2 with offload bit.
+        box.lock.withLock {
+            box.controls.removeAll()
+            box.assets.removeAll()
+        }
+        ctrl.testProcessControlSync(.protocolExtensionCapabilities(
+            version: ProtocolCodec.protocolExtensionVersionV5,
+            supportsDesktopStateV2: false,
+            supportsDisplayGeometryV2: true
+        ))
+        let advMsgs = box.lock.withLock { box.controls }.compactMap { ProtocolCodec.decodeControl($0) }
+        XCTAssertTrue(advMsgs.contains {
+            if case let .mediaCapabilitiesV2(_, range, mediaFlags) = $0 {
+                return range == "full" && mediaFlags == ProtocolCodec.hostMediaCapabilitiesV2Flags
+            }
+            return false
+        })
+
+        ctrl.testProcessControlSync(.mediaCapabilitiesV2(
+            supportsUnlockedStillOverlay: false,
+            colorRange: "full",
+            mediaFlags: ProtocolCodec.hostMediaCapabilitiesV2Flags
+        ))
+        box.lock.withLock {
+            box.controls.removeAll()
+            box.assets.removeAll()
+        }
+
+        // 3. Negotiated peer: all 4 bulk types offload to BinaryAsset (0x07) with raw binary bytes.
+        ctrl.testDispatchBulkAssetsSync(
+            icons: sampleIcons,
+            windowThumbnails: sampleWinThumbs,
+            displayThumbnails: sampleDispThumbs,
+            clipboardImage: sampleClip
+        )
+        let (offloadControls, offloadAssets) = box.lock.withLock { (box.controls, box.assets) }
+        XCTAssertEqual(offloadControls.count, 0, "offloaded bulk payloads must not block Stream 0")
+        XCTAssertEqual(offloadAssets.count, 4)
+
+        XCTAssertEqual(offloadAssets[0].kind, ProtocolCodec.binaryAssetKindAppIcon)
+        XCTAssertEqual(offloadAssets[0].flags, 0)
+        XCTAssertTrue(offloadAssets[0].payload.suffix(samplePng.count) == samplePng)
+
+        XCTAssertEqual(offloadAssets[1].kind, ProtocolCodec.binaryAssetKindWindowThumbnail)
+        XCTAssertEqual(offloadAssets[1].assetId, 42)
+        XCTAssertEqual(offloadAssets[1].flags, 0)
+        XCTAssertTrue(offloadAssets[1].payload.suffix(sampleJpeg.count) == sampleJpeg)
+
+        XCTAssertEqual(offloadAssets[2].kind, ProtocolCodec.binaryAssetKindWindowThumbnail)
+        XCTAssertEqual(offloadAssets[2].flags, ProtocolCodec.binaryAssetFlagDisplayThumbnail)
+        XCTAssertTrue(offloadAssets[2].payload.suffix(sampleJpeg.count) == sampleJpeg)
+
+        XCTAssertEqual(offloadAssets[3].kind, ProtocolCodec.binaryAssetKindClipboardImage)
+        let decodedClip = ProtocolCodec.decodeClipboardImageBinaryAsset(offloadAssets[3].payload)
+        XCTAssertEqual(decodedClip?.mime, "image/png")
+        XCTAssertEqual(decodedClip?.contentHash, "deadbeef")
+        XCTAssertEqual(decodedClip?.rawImage, samplePng)
+
+        // 4. Cursor settle anchor carries META_FLAG_SETTLE (0x04) strictly on empty-PNG settle frames.
+        let settle = VelaCursorUpdate(
+            visible: true, hotX: 1, hotY: 2, width: 16, height: 16,
+            xNorm: 0.5, yNorm: 0.5, shapeHash: 99, pngBytes: Data(),
+            inBounds: true, inputEchoSeq: 7, isSettle: true
+        )
+        XCTAssertEqual(
+            settle.wireMetaFlags(),
+            VelaCursorUpdate.metaFlagSettle | VelaCursorUpdate.metaFlagInBounds | VelaCursorUpdate.metaFlagHasInputEcho
+        )
+        let motion = VelaCursorUpdate(
+            visible: true, hotX: 1, hotY: 2, width: 16, height: 16,
+            xNorm: 0.5, yNorm: 0.5, shapeHash: 99, pngBytes: Data(),
+            inBounds: true, inputEchoSeq: 7, isSettle: false
+        )
+        XCTAssertEqual(motion.wireMetaFlags() & VelaCursorUpdate.metaFlagSettle, 0)
+    }
+
+    func testWave3SharedRustUpdaterFfiPlanValidateVerifyAndWatchdog() {
+        let planned = VelaUpdater.planFeedURLs(channel: .stable)
+        XCTAssertNotNil(planned)
+        XCTAssertEqual(
+            planned?.first,
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/macos-stable.json"
+        )
+        XCTAssertTrue(
+            planned?.contains("https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-stable.json") == true
+        )
+        XCTAssertNil(VelaUpdater.planFeedURLs(channel: .stable, mirrorPrefixesJSON: #"["http://127.0.0.1/"]"#))
+        XCTAssertNil(VelaUpdater.planFeedURLs(channel: .stable, mirrorPrefixesJSON: #"["https://169.254.169.254/"]"#))
+
+        let official = "https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.zip"
+        XCTAssertTrue(VelaUpdater.validateDownloadURLNative(official))
+        XCTAssertFalse(VelaUpdater.validateDownloadURLNative("https://github.com/Surfire/Vela/releases/"))
+        XCTAssertFalse(VelaUpdater.validateDownloadURLNative("https://ghfast.top/\(official)"))
+        XCTAssertTrue(VelaUpdater.validateDownloadURLNative("https://ghfast.top/\(official)", allowedMirrorsJSON: #"["https://ghfast.top/"]"#))
+
+        // Fail-closed production Ed25519 manifest verification via Rust FFI
+        let unsignedJSON = #"{"version":"0.8.2","build":"43","url":"\#(official)","sha256":"\#(String(repeating: "a", count: 64))"}"#
+        XCTAssertNil(VelaUpdater.verifyManifestNative(unsignedJSON, signature: "", expectedChannel: "stable"))
+        XCTAssertNil(VelaUpdater.verifyManifestNative(unsignedJSON, signature: "not-a-valid-sig", expectedChannel: "stable"))
+
+        // Watchdog catches slow chunk arriving right at the windowResetSeconds boundary (8.0s)
+        var boundaryWd = VelaDownloadSpeedWatchdog(
+            startedAt: 0.0,
+            minThroughputBytesPerSec: 100 * 1024,
+            warmupSeconds: 4.0,
+            stallTimeoutSeconds: 10.0,
+            windowResetSeconds: 8.0,
+            enforceMinThroughput: true
+        )
+        XCTAssertNil(boundaryWd.onChunk(now: 3.0, bytesRead: 200 * 1024))
+        let boundaryAbort = boundaryWd.onChunk(now: 8.0, bytesRead: 200 * 1024) // 400 KB / 8s = 50 KB/s < 100 KB/s
+        XCTAssertNotNil(boundaryAbort)
+        XCTAssertTrue(boundaryAbort?.contains("速度过慢") == true)
     }
 }

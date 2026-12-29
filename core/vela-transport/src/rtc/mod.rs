@@ -29,16 +29,22 @@ use vela_protocol::{
 use crate::abr::{AbrAction, TransportStatsSample};
 use crate::rate_control::UnifiedRateController;
 
-pub use fec::{FecError, compute_parity_shards, decode_block, encode_block};
+pub use fec::{
+    FecError, compute_parity_shards, compute_parity_shards_for_burst, decode_block,
+    decode_block_bytes, encode_block, encode_block_into_flat,
+};
 pub use gcc::{BandwidthUsage, GccController};
 pub use nack::{DEFAULT_NACK_RING_MAX_BYTES, ShardRingBuffer};
 pub use pacer::{FramePacer, PacedItem};
 pub use packet::{
     BlockGeometry, PreparedShard, compute_block_count, compute_block_geometry,
-    deserialize_frame_envelope, deserialize_frame_envelope_bytes, serialize_frame_envelope,
-    shard_frame_with_fec,
+    deserialize_frame_envelope, deserialize_frame_envelope_bytes, deserialize_frame_envelope_owned,
+    serialize_frame_envelope, shard_frame_with_fec, shard_frame_with_fec_options,
 };
-pub use reassembler::{FrameReassembler, ReassembledFrame, ReassemblerStats};
+pub use reassembler::{
+    FeedbackCommitToken, FrameReassembler, GilbertElliottEstimate, PreparedFeedback,
+    ReassembledFrame, ReassemblerStats,
+};
 pub use router::{AdaptiveVideoRouter, RtcRoutingPolicy, VideoTransportMode};
 
 /// Minimum frame payload bytes for offloading non-zero FEC parity encoding to `spawn_blocking`.
@@ -53,6 +59,9 @@ pub struct FramePrepareSnapshot {
     pub path_epoch: u64,
     preparation_epoch: u64,
     pub fec_loss: f64,
+    pub burst_mean_len: f64,
+    pub max_fec_ratio: Option<f64>,
+    pub ulp_duplicate_idr_shard0: bool,
 }
 
 /// Fast-path decision returned by [`RtcSenderEngine::prepare_frame_snapshot`].
@@ -174,6 +183,19 @@ pub struct RtcSenderTelemetry {
     pub nack_ring_bytes: usize,
 }
 
+impl RtcSenderTelemetry {
+    /// Live active packet loss rate for congestion gating: prefers the latest `0x18` receiver
+    /// feedback window once real feedback has arrived, falling back to the asymmetric FEC EWMA
+    /// (`observed_loss_rate`) before the first feedback.
+    pub fn active_loss_rate(&self) -> f64 {
+        if self.feedback_received > 0 {
+            self.recent_feedback_loss_rate
+        } else {
+            self.observed_loss_rate
+        }
+    }
+}
+
 const RATE_ESTIMATE_WINDOW: Duration = Duration::from_millis(500);
 const RATE_ESTIMATE_MIN_SPAN: Duration = Duration::from_millis(250);
 /// Minimum idle gap (`max(250ms, 3 * rtt)`) between acknowledged bursts that resets the active
@@ -182,10 +204,361 @@ const RATE_ESTIMATE_MIN_SPAN: Duration = Duration::from_millis(250);
 const ACKED_IDLE_GAP_MIN_RESET: Duration = Duration::from_millis(250);
 const SENT_PACKET_SIZE_HISTORY_TTL: Duration = Duration::from_secs(3);
 const SENT_PACKET_SIZE_HISTORY_CAP: usize = 4096;
+const SENT_PACKET_RING_MASK: usize = SENT_PACKET_SIZE_HISTORY_CAP - 1;
+const SENDER_BURST_WINDOW_TTL: Duration = Duration::from_secs(2);
+const SENDER_BURST_REORDER_LAG_PKTS: u32 = 24;
+const SENDER_BURST_REORDER_LAG_MIN_TIME: Duration = Duration::from_millis(160);
 /// Bounded wire slab capacity (`64 KiB`) reused across paced datagram encodes in [`RtcSenderEngine`].
 /// Once QUIC drops outstanding `Bytes` slices from the slab, `BytesMut::reserve` reclaims the
 /// underlying allocation in place with zero heap churn.
 const TX_WIRE_SLAB_CAPACITY: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct SentPacketSlot {
+    epoch_gen: u32,
+    seq: u32,
+    wire_len: u16,
+    sent_at: Instant,
+    cum_wire_bytes: u64,
+}
+
+/// Fixed 4096-slot power-of-2 ring indexed by `(transport_seq & 4095)` providing O(1) TWCC
+/// packet-size lookup, O(1) roam reset (via generation bump), and O(log N) exact sliding-window
+/// wire-send rate queries via prefix-summed `cum_wire_bytes`.
+struct SentPacketRing {
+    slots: Option<Box<[SentPacketSlot; SENT_PACKET_SIZE_HISTORY_CAP]>>,
+    epoch_gen: u32,
+    oldest_seq: u32,
+    count: usize,
+    total_wire_bytes: u64,
+    last_ts: Option<Instant>,
+}
+
+impl SentPacketRing {
+    fn new(_now: Instant) -> Self {
+        // Lazily allocate the 4096-slot ring on the first `VelaRtc` datagram send so LAN
+        // `StreamPerFrame` sessions pay 0 bytes of preallocated RTC slab overhead.
+        Self {
+            slots: None,
+            epoch_gen: 1,
+            oldest_seq: 0,
+            count: 0,
+            total_wire_bytes: 0,
+            last_ts: None,
+        }
+    }
+
+    #[inline]
+    fn ensure_slots(
+        &mut self,
+        now: Instant,
+    ) -> &mut [SentPacketSlot; SENT_PACKET_SIZE_HISTORY_CAP] {
+        self.slots.get_or_insert_with(|| {
+            let empty = SentPacketSlot {
+                epoch_gen: 0,
+                seq: 0,
+                wire_len: 0,
+                sent_at: now,
+                cum_wire_bytes: 0,
+            };
+            vec![empty; SENT_PACKET_SIZE_HISTORY_CAP]
+                .into_boxed_slice()
+                .try_into()
+                .expect("4096 ring slots")
+        })
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.epoch_gen = self.epoch_gen.wrapping_add(1);
+        if self.epoch_gen == 0 {
+            self.epoch_gen = 1;
+        }
+        self.oldest_seq = 0;
+        self.count = 0;
+        self.total_wire_bytes = 0;
+        self.last_ts = None;
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    fn oldest_seq(&self) -> Option<u32> {
+        (self.count > 0).then_some(self.oldest_seq)
+    }
+
+    #[inline]
+    fn slot_at_offset(&self, offset: usize) -> &SentPacketSlot {
+        let seq = self.oldest_seq.wrapping_add(offset as u32);
+        &self
+            .slots
+            .as_deref()
+            .expect("ring allocated when count > 0")[(seq as usize) & SENT_PACKET_RING_MASK]
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        while self.count > 0 {
+            let oldest = self.slot_at_offset(0);
+            if oldest.epoch_gen != self.epoch_gen
+                || now.saturating_duration_since(oldest.sent_at) > SENT_PACKET_SIZE_HISTORY_TTL
+            {
+                self.oldest_seq = self.oldest_seq.wrapping_add(1);
+                self.count -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record(&mut self, seq: u32, wire_len: usize, now: Instant) {
+        self.prune_expired(now);
+        let mono_ts = self.last_ts.map_or(now, |prev| now.max(prev));
+        self.last_ts = Some(mono_ts);
+
+        if self.count > 0 {
+            let expected = self.oldest_seq.wrapping_add(self.count as u32);
+            if seq != expected {
+                self.clear();
+                self.last_ts = Some(mono_ts);
+            }
+        }
+        if self.count == 0 {
+            self.oldest_seq = seq;
+        } else if self.count >= SENT_PACKET_SIZE_HISTORY_CAP {
+            self.oldest_seq = self.oldest_seq.wrapping_add(1);
+            self.count -= 1;
+        }
+
+        let len_u16 = wire_len.min(usize::from(u16::MAX)) as u16;
+        self.total_wire_bytes = self.total_wire_bytes.wrapping_add(u64::from(len_u16));
+        let epoch_gen = self.epoch_gen;
+        let total_wire_bytes = self.total_wire_bytes;
+        let slots = self.ensure_slots(mono_ts);
+        slots[(seq as usize) & SENT_PACKET_RING_MASK] = SentPacketSlot {
+            epoch_gen,
+            seq,
+            wire_len: len_u16,
+            sent_at: mono_ts,
+            cum_wire_bytes: total_wire_bytes,
+        };
+        self.count += 1;
+    }
+
+    /// Strict O(1) lookup by `transport_seq` with u32 wraparound & TTL safety.
+    #[inline]
+    fn lookup(&self, seq: u32, now: Instant) -> Option<(u64, Instant)> {
+        if self.count == 0 {
+            return None;
+        }
+        let slots = self.slots.as_deref()?;
+        let slot = &slots[(seq as usize) & SENT_PACKET_RING_MASK];
+        if slot.epoch_gen == self.epoch_gen
+            && slot.seq == seq
+            && now.saturating_duration_since(slot.sent_at) <= SENT_PACKET_SIZE_HISTORY_TTL
+        {
+            Some((u64::from(slot.wire_len), slot.sent_at))
+        } else {
+            None
+        }
+    }
+
+    /// O(log N) exact sliding-window wire send rate (`[reference_ts - 500ms, reference_ts]`)
+    /// using binary search over the timestamp-monotonic ring and `cum_wire_bytes` prefix sums.
+    fn wire_send_kbps_at(&self, reference_ts: Instant) -> Option<u32> {
+        if self.count == 0 {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = self.count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.slot_at_offset(mid).sent_at <= reference_ts {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return None;
+        }
+        let end_idx = lo - 1;
+
+        let mut start_lo = 0usize;
+        let mut start_hi = end_idx + 1;
+        while start_lo < start_hi {
+            let mid = start_lo + (start_hi - start_lo) / 2;
+            if reference_ts.saturating_duration_since(self.slot_at_offset(mid).sent_at)
+                > RATE_ESTIMATE_WINDOW
+            {
+                start_lo = mid + 1;
+            } else {
+                start_hi = mid;
+            }
+        }
+        if start_lo > end_idx {
+            return None;
+        }
+        let start_slot = self.slot_at_offset(start_lo);
+        let end_slot = self.slot_at_offset(end_idx);
+        let bytes = end_slot
+            .cum_wire_bytes
+            .wrapping_sub(start_slot.cum_wire_bytes)
+            .saturating_add(u64::from(start_slot.wire_len));
+        if bytes == 0
+            || reference_ts.saturating_duration_since(start_slot.sent_at)
+                < Duration::from_millis(50)
+        {
+            return None;
+        }
+        let span = reference_ts
+            .saturating_duration_since(start_slot.sent_at)
+            .max(RATE_ESTIMATE_MIN_SPAN);
+        Some(
+            ((bytes as f64 * 8.0) / (span.as_secs_f64() * 1000.0))
+                .round()
+                .clamp(0.0, u32::MAX as f64) as u32,
+        )
+    }
+}
+
+/// Sender-side 2-state Gilbert-Elliott erasure-run estimator driven by finalized unacked runs in
+/// `AckedSeqTracker`, enabling burst-aware FEC sizing without wire-protocol changes.
+#[derive(Debug, Default)]
+struct SenderBurstEstimator {
+    eval_cursor: Option<u32>,
+    current_run_len: u32,
+    recent_runs: VecDeque<(Instant, u32)>,
+    run_sum: u64,
+}
+
+impl SenderBurstEstimator {
+    fn clear(&mut self) {
+        self.eval_cursor = None;
+        self.current_run_len = 0;
+        self.recent_runs.clear();
+        self.run_sum = 0;
+    }
+
+    fn push_run(&mut self, now: Instant, run_len: u32) {
+        if run_len == 0 {
+            return;
+        }
+        let capped = run_len.min(48);
+        self.recent_runs.push_back((now, capped));
+        self.run_sum = self.run_sum.saturating_add(u64::from(capped));
+        while self.recent_runs.len() > 128 {
+            if let Some((_, old)) = self.recent_runs.pop_front() {
+                self.run_sum = self.run_sum.saturating_sub(u64::from(old));
+            }
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(ts, old)) = self.recent_runs.front() {
+            if now.saturating_duration_since(ts) > SENDER_BURST_WINDOW_TTL {
+                self.recent_runs.pop_front();
+                self.run_sum = self.run_sum.saturating_sub(u64::from(old));
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn advance(
+        &mut self,
+        acked: &AckedSeqTracker,
+        sent_ring: &SentPacketRing,
+        now: Instant,
+        rtt: Duration,
+        blind_resume_seq: Option<u32>,
+    ) {
+        self.prune(now);
+        let Some(oldest_sent) = sent_ring.oldest_seq() else {
+            return;
+        };
+        if let Some(resume_seq) = blind_resume_seq
+            && self
+                .eval_cursor
+                .is_none_or(|cur| wrapping_seq_gt(resume_seq, cur))
+        {
+            // Skip blind gaps caused by 48-sample TWCC overflow (e.g. 50ms 5G stall release)
+            // or dropped reverse `0x18` feedback datagrams so they never fabricate forward bursts.
+            self.current_run_len = 0;
+            self.eval_cursor = Some(resume_seq);
+        }
+        let Some(highest) = acked.highest() else {
+            return;
+        };
+        let safe_end = highest.wrapping_sub(SENDER_BURST_REORDER_LAG_PKTS);
+        // Never wrap `safe_end` below `oldest_sent` during startup (< 24 packets sent), which
+        // would otherwise scan non-existent sequence numbers and fabricate a giant phantom burst.
+        if !wrapping_seq_gt(safe_end, oldest_sent) {
+            return;
+        }
+        let mut cursor = match self.eval_cursor {
+            Some(cur) if wrapping_seq_gt(oldest_sent, cur) => {
+                self.current_run_len = 0;
+                oldest_sent
+            }
+            Some(cur) => cur,
+            None => oldest_sent,
+        };
+        let lag = safe_end.wrapping_sub(cursor) as i32;
+        if lag <= 0 {
+            self.eval_cursor = Some(cursor);
+            return;
+        }
+        if lag > 512 {
+            self.current_run_len = 0;
+            self.eval_cursor = Some(safe_end);
+            return;
+        }
+        // Only finalize an unacked packet as lost once it is older than `max(2 * rtt + 60ms, 160ms)`
+        // so in-flight WAN packets and 50ms 5G radio scheduling stalls are NEVER hallucinated as bursts.
+        let min_loss_age = rtt
+            .saturating_mul(2)
+            .saturating_add(Duration::from_millis(60))
+            .max(SENDER_BURST_REORDER_LAG_MIN_TIME);
+        while wrapping_seq_gt(safe_end, cursor) {
+            let Some((_, sent_at)) = sent_ring.lookup(cursor, now) else {
+                // Sequence was never sent or already expired from `sent_ring`: never count as loss.
+                self.current_run_len = 0;
+                cursor = cursor.wrapping_add(1);
+                continue;
+            };
+            if now.saturating_duration_since(sent_at) < min_loss_age {
+                break;
+            }
+            if acked.is_acked(cursor) {
+                if self.current_run_len > 0 {
+                    let run = self.current_run_len;
+                    self.current_run_len = 0;
+                    self.push_run(now, run);
+                }
+            } else {
+                self.current_run_len = self.current_run_len.saturating_add(1);
+            }
+            cursor = cursor.wrapping_add(1);
+        }
+        self.eval_cursor = Some(cursor);
+    }
+
+    fn mean_burst_len(&self) -> f64 {
+        let active = usize::from(self.current_run_len > 0);
+        let total_runs = self.recent_runs.len() + active;
+        let total_lost = self.run_sum + u64::from(self.current_run_len);
+        // Require at least 2 observed erasure runs before departing from B=1.0 so a single
+        // coincidental adjacent drop on a clean 0.5% link never inflates FEC overhead.
+        if total_runs >= 2 && total_lost > 0 {
+            (total_lost as f64 / total_runs as f64).max(1.0)
+        } else {
+            1.0
+        }
+    }
+}
 
 #[inline]
 fn wrapping_seq_gt(a: u32, b: u32) -> bool {
@@ -321,8 +694,9 @@ pub struct RtcSenderEngine {
     pli_received: u64,
     send_samples: VecDeque<(Instant, u64)>,
     send_window_bytes: u64,
-    sent_packet_sizes: VecDeque<(u32, u16, Instant)>,
+    sent_packet_ring: SentPacketRing,
     acked_seq_tracker: AckedSeqTracker,
+    burst_estimator: SenderBurstEstimator,
     acked_samples: VecDeque<(Instant, u64)>,
     acked_window_bytes: u64,
     acked_first_at: Option<Instant>,
@@ -378,8 +752,9 @@ impl RtcSenderEngine {
             pli_received: 0,
             send_samples: VecDeque::with_capacity(64),
             send_window_bytes: 0,
-            sent_packet_sizes: VecDeque::with_capacity(256),
+            sent_packet_ring: SentPacketRing::new(now),
             acked_seq_tracker: AckedSeqTracker::default(),
+            burst_estimator: SenderBurstEstimator::default(),
             acked_samples: VecDeque::with_capacity(64),
             acked_window_bytes: 0,
             acked_first_at: None,
@@ -430,59 +805,16 @@ impl RtcSenderEngine {
     }
 
     fn record_sent_packet_size(&mut self, transport_seq: u32, wire_len: usize, now: Instant) {
-        while let Some(&(_, _, ts)) = self.sent_packet_sizes.front() {
-            if now.saturating_duration_since(ts) > SENT_PACKET_SIZE_HISTORY_TTL
-                || self.sent_packet_sizes.len() >= SENT_PACKET_SIZE_HISTORY_CAP
-            {
-                self.sent_packet_sizes.pop_front();
-            } else {
-                break;
-            }
-        }
-        self.sent_packet_sizes.push_back((
-            transport_seq,
-            wire_len.min(usize::from(u16::MAX)) as u16,
-            now,
-        ));
+        self.sent_packet_ring.record(transport_seq, wire_len, now);
     }
 
-    fn lookup_sent_packet(&self, transport_seq: u32) -> Option<(u64, Instant)> {
-        self.sent_packet_sizes
-            .iter()
-            .rev()
-            .find(|&&(seq, _, _)| seq == transport_seq)
-            .map(|&(_, len, ts)| (u64::from(len), ts))
+    #[inline]
+    fn lookup_sent_packet(&self, transport_seq: u32, now: Instant) -> Option<(u64, Instant)> {
+        self.sent_packet_ring.lookup(transport_seq, now)
     }
 
     fn wire_send_kbps_at(&self, reference_ts: Instant) -> Option<u32> {
-        let mut bytes = 0u64;
-        let mut earliest_ts: Option<Instant> = None;
-        for &(_, len, ts) in &self.sent_packet_sizes {
-            if ts > reference_ts {
-                continue;
-            }
-            if reference_ts.saturating_duration_since(ts) <= RATE_ESTIMATE_WINDOW {
-                bytes = bytes.saturating_add(u64::from(len));
-                earliest_ts = Some(match earliest_ts {
-                    Some(prev) if prev <= ts => prev,
-                    _ => ts,
-                });
-            }
-        }
-        let earliest = earliest_ts?;
-        if bytes == 0
-            || reference_ts.saturating_duration_since(earliest) < Duration::from_millis(50)
-        {
-            return None;
-        }
-        let span = reference_ts
-            .saturating_duration_since(earliest)
-            .max(RATE_ESTIMATE_MIN_SPAN);
-        Some(
-            ((bytes as f64 * 8.0) / (span.as_secs_f64() * 1000.0))
-                .round()
-                .clamp(0.0, u32::MAX as f64) as u32,
-        )
+        self.sent_packet_ring.wire_send_kbps_at(reference_ts)
     }
 
     fn update_acked_receive_kbps(
@@ -491,13 +823,7 @@ impl RtcSenderEngine {
         now: Instant,
         rtt: Duration,
     ) -> Option<u32> {
-        while let Some(&(_, _, ts)) = self.sent_packet_sizes.front() {
-            if now.saturating_duration_since(ts) > SENT_PACKET_SIZE_HISTORY_TTL {
-                self.sent_packet_sizes.pop_front();
-            } else {
-                break;
-            }
-        }
+        self.sent_packet_ring.prune_expired(now);
         while let Some(&(ts, bytes)) = self.acked_samples.front() {
             if now.saturating_duration_since(ts) > RATE_ESTIMATE_WINDOW {
                 self.acked_samples.pop_front();
@@ -507,7 +833,7 @@ impl RtcSenderEngine {
             }
         }
 
-        if self.sent_packet_sizes.is_empty() || feedback.twcc_samples.is_empty() {
+        if self.sent_packet_ring.is_empty() || feedback.twcc_samples.is_empty() {
             if self.acked_samples.is_empty() {
                 self.recent_acked_kbps = None;
             }
@@ -525,7 +851,8 @@ impl RtcSenderEngine {
         let mut first_sample_bytes = 0u64;
 
         for sample in &feedback.twcc_samples {
-            let Some((wire_len, sent_at)) = self.lookup_sent_packet(sample.transport_seq) else {
+            let Some((wire_len, sent_at)) = self.lookup_sent_packet(sample.transport_seq, now)
+            else {
                 continue;
             };
             if self.acked_seq_tracker.mark_acked(sample.transport_seq) {
@@ -552,10 +879,6 @@ impl RtcSenderEngine {
             self.last_acked_packet_sent_at = Some(sent_at);
         }
 
-        // Estimate delivered bytes for any sequence gap between `prev_highest` and `min_new_seq`
-        // ONLY when the 48-sample TWCC feedback cap overflowed OR a monotonic `feedback_seq`
-        // gap proves a reverse `0x18` feedback datagram was dropped (never hallucinating
-        // forward-dropped policer packets as delivered).
         let reverse_feedback_lost = self
             .last_feedback_seq
             .is_some_and(|prev_fb| wrapping_seq_gt(feedback.feedback_seq, prev_fb.wrapping_add(1)));
@@ -570,24 +893,49 @@ impl RtcSenderEngine {
             && let (Some(prev), Some(first_new)) = (prev_highest, min_new_seq)
             && wrapping_seq_gt(first_new, prev.wrapping_add(1))
         {
+            let gap_len = (first_new.wrapping_sub(prev.wrapping_add(1)) as usize)
+                .min(SENT_PACKET_SIZE_HISTORY_CAP);
             let mut gap_sent_bytes = 0u64;
-            let mut gap_seqs = Vec::new();
-            for &(seq, len, _) in &self.sent_packet_sizes {
-                if wrapping_seq_gt(seq, prev)
-                    && wrapping_seq_gt(first_new, seq)
-                    && !self.acked_seq_tracker.is_acked(seq)
+            for offset in 0..gap_len {
+                let seq = prev.wrapping_add(1 + offset as u32);
+                if !self.acked_seq_tracker.is_acked(seq)
+                    && let Some((wire_len, _)) = self.sent_packet_ring.lookup(seq, now)
                 {
-                    gap_sent_bytes = gap_sent_bytes.saturating_add(u64::from(len));
-                    gap_seqs.push(seq);
+                    gap_sent_bytes = gap_sent_bytes.saturating_add(wire_len);
+                    let _ = self.acked_seq_tracker.mark_acked(seq);
                 }
-            }
-            for seq in gap_seqs {
-                let _ = self.acked_seq_tracker.mark_acked(seq);
             }
             let survival = (1.0 - feedback.loss_rate().clamp(0.0, 1.0)).clamp(0.0, 1.0);
             gap_acked_bytes = ((gap_sent_bytes as f64) * survival).round() as u64;
             acked_bytes = acked_bytes.saturating_add(gap_acked_bytes);
         }
+
+        let blind_resume_seq = if feedback.twcc_samples.len() >= RTC_MAX_FEEDBACK_TWCC_SAMPLES
+            || reverse_feedback_lost
+        {
+            // When the 48-sample TWCC buffer saturated (evicting older arrivals) or a reverse
+            // `0x18` feedback datagram was dropped, any unacked gap up through `max_seq` may
+            // contain evicted packets reordered by jitter; skip past `max_seq` rather than
+            // fabricating a forward burst.
+            max_seq
+                .or_else(|| {
+                    feedback
+                        .twcc_samples
+                        .iter()
+                        .map(|s| s.transport_seq)
+                        .max_by(|&a, &b| (a.wrapping_sub(b) as i32).cmp(&0))
+                })
+                .map(|seq| seq.wrapping_add(1))
+        } else {
+            None
+        };
+        self.burst_estimator.advance(
+            &self.acked_seq_tracker,
+            &self.sent_packet_ring,
+            now,
+            rtt,
+            blind_resume_seq,
+        );
 
         if acked_bytes > 0 {
             let idle_gap_reset = rtt.saturating_mul(3).max(ACKED_IDLE_GAP_MIN_RESET);
@@ -790,8 +1138,9 @@ impl RtcSenderEngine {
         self.active_idr_payload_bytes = 0;
         self.send_samples.clear();
         self.send_window_bytes = 0;
-        self.sent_packet_sizes.clear();
+        self.sent_packet_ring.clear();
         self.acked_seq_tracker.clear();
+        self.burst_estimator.clear();
         self.acked_samples.clear();
         self.acked_window_bytes = 0;
         self.acked_first_at = None;
@@ -808,6 +1157,10 @@ impl RtcSenderEngine {
         self.pending_roam_idr
     }
 
+    pub fn burst_mean_len(&self) -> f64 {
+        self.burst_estimator.mean_burst_len()
+    }
+
     /// Arms a fresh GOP IDR fence on `StreamPerFrame -> VelaRtc` mode handoff so an orphaned
     /// mid-GOP P-frame is never transmitted after `abort_all_for_rtc_handoff()` resets prior streams.
     pub fn arm_handoff_idr(&mut self) {
@@ -820,25 +1173,106 @@ impl RtcSenderEngine {
         std::mem::take(&mut self.pending_stream_exit_idr)
     }
 
-    /// Smooth, monotonic effective loss rate passed to the FEC parity allocator: preserves 99.8%+
-    /// 0-RTT binomial recovery up to ~3% wireless erasures while smoothly capping P-frame overhead
-    /// at `<= 19–20%` (`effective_loss <= 2.2%`) with zero discontinuous spike at 3.5–5%.
-    fn effective_fec_loss_rate(&self) -> f64 {
-        const RTC_MAX_EFFECTIVE_FEC_LOSS_RATE: f64 = 0.022;
-        self.observed_loss_rate.min(RTC_MAX_EFFECTIVE_FEC_LOSS_RATE)
+    /// Smooth, monotonic effective loss rate passed to the FEC parity allocator:
+    /// - Under i.i.d. / non-bursty loss (`mean_burst <= 1.5`), caps at `2.2%` (`<= 20%` overhead)
+    ///   so shallow policers never get blasted with 40% parity.
+    /// - When correlated Gilbert-Elliott bursts (`mean_burst > 1.5`) are actively observed on an
+    ///   uncongested link, lifts the ceiling smoothly up to `6%` while [`Self::fec_congestion_ratio_cap`]
+    ///   strictly enforces `media + fec <= 0.95 * acked` whenever the path is congested.
+    fn effective_fec_loss_rate_at(&self, now: Instant) -> f64 {
+        const RTC_BASE_MAX_FEC_LOSS_RATE: f64 = 0.022;
+        const RTC_BURST_MAX_FEC_LOSS_RATE: f64 = 0.060;
+        let max_eff = if self.burst_estimator.mean_burst_len() > 1.5
+            && self.rate_ctrl.gcc().bandwidth_usage() != BandwidthUsage::Overusing
+            && self.observed_loss_rate <= gcc::GCC_SEVERE_LOSS_THRESHOLD
+            && self.fec_congestion_ratio_cap(now).is_none()
+        {
+            RTC_BURST_MAX_FEC_LOSS_RATE
+        } else {
+            RTC_BASE_MAX_FEC_LOSS_RATE
+        };
+        self.observed_loss_rate.min(max_eff)
+    }
+
+    /// Computes a strict `media + fec <= 0.95 * acked` parity ratio cap for burst FEC headroom
+    /// whenever the path is bandwidth/policer constrained, preventing burst FEC from amplifying
+    /// congestion tail-drop on shallow policers while keeping uncongested wireless burst recovery.
+    fn fec_congestion_ratio_cap(&self, now: Instant) -> Option<f64> {
+        let acked = self.effective_acked_kbps(now);
+        let wire_send = self
+            .last_acked_packet_sent_at
+            .and_then(|ts| self.wire_send_kbps_at(ts));
+        let wire_bottlenecked = wire_send.is_some_and(|send| {
+            send > 0 && acked.is_some_and(|a| u64::from(a) * 100 < u64::from(send) * 85)
+        });
+        let congested = self.rate_ctrl.gcc().bandwidth_usage() == BandwidthUsage::Overusing
+            || self.observed_loss_rate > gcc::GCC_SEVERE_LOSS_THRESHOLD
+            || wire_bottlenecked
+            || ((self.rate_ctrl.gcc().is_recently_backed_off(now)
+                || self.rate_ctrl.gcc().had_recent_real_congestion(now))
+                && self.last_rtt < router::ROUTER_WAN_RTT_TRIGGER);
+        if !congested {
+            return None;
+        }
+        let acked_kbps = acked?;
+        if acked_kbps == 0 {
+            return Some(0.0);
+        }
+        let media_kbps = self
+            .send_window_bytes
+            .checked_mul(8)
+            .map(|bits| {
+                let span_secs = self
+                    .send_samples
+                    .front()
+                    .map_or(RATE_ESTIMATE_MIN_SPAN, |&(ts, _)| {
+                        now.saturating_duration_since(ts)
+                            .max(RATE_ESTIMATE_MIN_SPAN)
+                    })
+                    .as_secs_f64();
+                (bits as f64 / (span_secs * 1000.0)).round() as u32
+            })
+            .filter(|&k| k > 0)
+            .unwrap_or_else(|| self.current_abr_action().target_bitrate_kbps)
+            .max(1);
+        let allowed =
+            ((f64::from(acked_kbps) * 0.95) / f64::from(media_kbps) - 1.0).clamp(0.0, 0.20);
+        Some(allowed)
     }
 
     fn estimated_fec_overhead_ratio(&self) -> f64 {
-        let eff_loss = self.effective_fec_loss_rate();
+        self.estimated_fec_overhead_ratio_at(self.last_feedback_at.unwrap_or(self.epoch))
+    }
+
+    fn estimated_fec_overhead_ratio_at(&self, now: Instant) -> f64 {
+        let eff_loss = self.effective_fec_loss_rate_at(now);
         if eff_loss <= 0.002 {
             return 0.0;
         }
-        let r = compute_parity_shards(16, eff_loss, false, false);
-        (f64::from(r) / 16.0).clamp(0.0, 0.20)
+        let max_fec_ratio = self.fec_congestion_ratio_cap(now);
+        let mean_burst = self.burst_estimator.mean_burst_len();
+        let cap = max_fec_ratio.unwrap_or(if mean_burst > 1.5 { 0.45 } else { 0.20 });
+        let r = compute_parity_shards_for_burst(
+            16,
+            1,
+            eff_loss,
+            mean_burst,
+            max_fec_ratio,
+            false,
+            false,
+        );
+        (f64::from(r) / 16.0).clamp(0.0, cap)
     }
 
     fn sync_pacer_rate(&mut self, media_bitrate_kbps: u32) {
-        self.sync_pacer_rate_with_acked(media_bitrate_kbps, self.recent_acked_kbps, true, false);
+        let now = self.last_feedback_at.unwrap_or(self.epoch);
+        self.sync_pacer_rate_with_acked(
+            media_bitrate_kbps,
+            self.recent_acked_kbps,
+            true,
+            false,
+            now,
+        );
     }
 
     fn sync_pacer_rate_with_acked(
@@ -847,16 +1281,18 @@ impl RtcSenderEngine {
         effective_acked: Option<u32>,
         allow_moderate_loss_cap: bool,
         unconstrained_wan_burst_headroom: bool,
+        now: Instant,
     ) {
         // Give FramePacer exact headroom for `media * (1 + fec)` so parity overhead never backlogs
         // the pacer queue, while bounding total wire rate against `effective_acked` under genuine
-        // congestion/policer overload (>8% loss, Overusing delay gradient, or moderate loss on
-        // non-WAN / recently-backed-off paths). On unconstrained healthy WAN/5G links (>= 14 Mbps,
-        // RTT >= 50ms, Normal, no recent backoff, loss <= 5%), grant 1.30x burst headroom
-        // (`1.30 * 1.25 = 1.625x`) to drain scene-cut IDRs without blowing 12 Mbps policers.
-        let fec_ratio = self.estimated_fec_overhead_ratio();
+        // congestion/policer overload. Tighten `wan_burst_mult` from `1.30` to `1.0` whenever
+        // `target * 1.25 > acked` so we never hammer carrier policers at `1.625x`.
+        let fec_ratio = self.estimated_fec_overhead_ratio_at(now);
         let floor_kbps = f64::from(media_bitrate_kbps).min(80_000.0);
-        let wan_burst_mult = if unconstrained_wan_burst_headroom {
+        let wan_burst_mult = if unconstrained_wan_burst_headroom
+            && effective_acked
+                .is_none_or(|acked| (f64::from(media_bitrate_kbps) * 1.25) <= f64::from(acked))
+        {
             1.30
         } else {
             1.0
@@ -1022,8 +1458,9 @@ impl RtcSenderEngine {
             self.last_feedback_at = None;
             self.send_samples.clear();
             self.send_window_bytes = 0;
-            self.sent_packet_sizes.clear();
+            self.sent_packet_ring.clear();
             self.acked_seq_tracker.clear();
+            self.burst_estimator.clear();
             self.acked_samples.clear();
             self.acked_window_bytes = 0;
             self.acked_first_at = None;
@@ -1040,8 +1477,9 @@ impl RtcSenderEngine {
         self.router.current_mode()
     }
 
-    /// Captures a short locked snapshot for unlocked frame sharding, checking `pending_roam_idr`
-    /// and obsolete `gop_id` fast paths without mutating frame/shard counters or pacer state.
+    /// Captures a short locked snapshot for unlocked frame sharding (including Gilbert-Elliott
+    /// burst length, congestion FEC ratio cap, and ULP IDR shard-0 protection), checking
+    /// `pending_roam_idr` and obsolete `gop_id` fast paths without mutating pacer state.
     pub fn prepare_frame_snapshot(
         &mut self,
         header: &VideoFrameHeader,
@@ -1058,27 +1496,41 @@ impl RtcSenderEngine {
             };
         }
 
-        let mut fec_loss = self.effective_fec_loss_rate();
+        let mut fec_loss = self.effective_fec_loss_rate_at(now);
         if !header.is_disposable()
             && payload_len <= 2 * vela_protocol::RTC_MAX_SHARD_PAYLOAD_BYTES
             && self.observed_loss_rate > 0.0
         {
             fec_loss = fec_loss.max(0.003);
         }
+        let max_fec_ratio = self.fec_congestion_ratio_cap(now);
+        let burst_mean_len = self.burst_estimator.mean_burst_len();
         FramePrepareDecision::Prepare(FramePrepareSnapshot {
             path_epoch: self.path_epoch(),
             preparation_epoch: self.preparation_epoch,
             fec_loss,
+            burst_mean_len,
+            max_fec_ratio,
+            ulp_duplicate_idr_shard0: fec_loss > 0.002,
         })
     }
 
-    /// Shards and FEC-encodes one video frame without holding any [`RtcSenderEngine`] lock.
+    /// Shards and FEC-encodes one video frame without holding any [`RtcSenderEngine`] lock,
+    /// applying SIMD RS/XOR FEC, Gilbert-Elliott burst sizing, congestion ratio capping, and ULP
+    /// IDR shard-0 protection from `snapshot`.
     pub fn prepare_frame_shards(
         header: VideoFrameHeader,
         payload: &[u8],
         snapshot: FramePrepareSnapshot,
     ) -> Result<PreparedVideoFrame, ProtocolError> {
-        let shards = shard_frame_with_fec(&header, payload, snapshot.fec_loss)?;
+        let shards = shard_frame_with_fec_options(
+            &header,
+            payload,
+            snapshot.fec_loss,
+            snapshot.burst_mean_len,
+            snapshot.max_fec_ratio,
+            snapshot.ulp_duplicate_idr_shard0,
+        )?;
         let parity_count = shards.iter().filter(|s| s.header.is_parity()).count() as u64;
         Ok(PreparedVideoFrame {
             header,
@@ -1313,7 +1765,7 @@ impl RtcSenderEngine {
         let pacer_delay_ms = self.pacer.queued_normal_delay_ms();
         self.rate_ctrl.set_gcc_pacer_queue_delay_ms(pacer_delay_ms);
         let effective_acked_kbps = self.effective_acked_kbps(now);
-        let fec_ratio = self.estimated_fec_overhead_ratio();
+        let fec_ratio = self.estimated_fec_overhead_ratio_at(now);
         let action = self.rate_ctrl.on_rtc_feedback_with_send_epoch(
             feedback,
             now,
@@ -1351,6 +1803,7 @@ impl RtcSenderEngine {
             effective_acked_kbps,
             allow_moderate_loss_cap,
             unconstrained_wan_burst_headroom,
+            now,
         );
 
         let mut ack = (
@@ -1440,8 +1893,9 @@ impl RtcSenderEngine {
         self.active_idr_payload_bytes = 0;
         self.send_samples.clear();
         self.send_window_bytes = 0;
-        self.sent_packet_sizes.clear();
+        self.sent_packet_ring.clear();
         self.acked_seq_tracker.clear();
+        self.burst_estimator.clear();
         self.acked_samples.clear();
         self.acked_window_bytes = 0;
         self.acked_first_at = None;
@@ -1511,6 +1965,14 @@ impl RtcSenderEngine {
     }
 }
 
+/// Wire-encoded `0x18` feedback datagram paired with its commit token so callers only consume
+/// NACK/PLI/TWCC state after local `send_datagram` succeeds.
+#[derive(Debug, Clone)]
+pub struct PreparedFeedbackDatagram {
+    pub bytes: Bytes,
+    pub token: FeedbackCommitToken,
+}
+
 /// Cohesive, clock-injectable receiver-side `vela-rtc` engine wrapping [`FrameReassembler`]
 /// with live `recv_ts_us` stamping and `0x18` feedback datagram serialization.
 pub struct RtcReceiverEngine {
@@ -1555,18 +2017,45 @@ impl RtcReceiverEngine {
         self.reassembler.on_shard(header, payload, now, recv_ts_us)
     }
 
+    /// Prepares a wire-encoded `0x18` feedback datagram without consuming NACK/PLI/TWCC state.
+    /// Call [`Self::commit_feedback`] strictly after `send_datagram` returns `Ok(())`.
+    pub fn prepare_feedback_datagram(
+        &mut self,
+        now: Instant,
+        rtt: Duration,
+    ) -> Result<Option<PreparedFeedbackDatagram>, ProtocolError> {
+        let Some(prepared) = self.reassembler.prepare_feedback(now, rtt) else {
+            return Ok(None);
+        };
+        let mut buf = BytesMut::with_capacity(prepared.datagram.wire_len());
+        prepared.datagram.encode(&mut buf)?;
+        Ok(Some(PreparedFeedbackDatagram {
+            bytes: buf.freeze(),
+            token: prepared.token,
+        }))
+    }
+
+    /// Commits a prepared feedback datagram after local `send_datagram` succeeded.
+    pub fn commit_feedback(&mut self, token: FeedbackCommitToken) {
+        if self.reassembler.commit_feedback(token) {
+            self.feedback_sent = self.feedback_sent.saturating_add(1);
+        }
+    }
+
     pub fn poll_feedback_datagram(
         &mut self,
         now: Instant,
         rtt: Duration,
     ) -> Result<Option<Bytes>, ProtocolError> {
-        let Some(fb) = self.reassembler.poll_feedback(now, rtt) else {
+        let Some(prepared) = self.prepare_feedback_datagram(now, rtt)? else {
             return Ok(None);
         };
-        let mut buf = BytesMut::with_capacity(fb.wire_len());
-        fb.encode(&mut buf)?;
-        self.feedback_sent = self.feedback_sent.saturating_add(1);
-        Ok(Some(buf.freeze()))
+        self.commit_feedback(prepared.token);
+        Ok(Some(prepared.bytes))
+    }
+
+    pub fn has_pending_pli_retry(&self) -> bool {
+        self.reassembler.has_pending_pli_retry()
     }
 
     pub fn reset_on_roam(&mut self, _now: Instant) {
@@ -1579,6 +2068,10 @@ impl RtcReceiverEngine {
 
     pub fn observed_loss_rate(&self) -> f64 {
         self.reassembler.observed_loss_rate()
+    }
+
+    pub fn gilbert_elliott_estimate(&self) -> GilbertElliottEstimate {
+        self.reassembler.gilbert_elliott_estimate()
     }
 
     pub fn estimated_jitter(&self) -> Duration {
@@ -2450,6 +2943,142 @@ mod tests {
     }
 
     #[test]
+    fn sent_packet_ring_handles_u32_wraparound_and_exact_window_rate() {
+        let t0 = Instant::now();
+        let mut ring = SentPacketRing::new(t0);
+        // Record 500 packets straddling u32::MAX -> 0 wraparound (1000 B every 1ms = 8 Mbps).
+        let start_seq = u32::MAX - 200;
+        for i in 0..500u32 {
+            let seq = start_seq.wrapping_add(i);
+            ring.record(seq, 1_000, t0 + Duration::from_millis(u64::from(i)));
+        }
+        let t_end = t0 + Duration::from_millis(499);
+        // Lookup across wrap boundary is O(1) and exact.
+        assert_eq!(
+            ring.lookup(u32::MAX, t_end),
+            Some((1_000, t0 + Duration::from_millis(200)))
+        );
+        assert_eq!(
+            ring.lookup(0, t_end),
+            Some((1_000, t0 + Duration::from_millis(201)))
+        );
+        assert_eq!(ring.lookup(start_seq.wrapping_sub(1), t_end), None);
+        let kbps = ring.wire_send_kbps_at(t_end).expect("window rate");
+        assert!(
+            (7_800..=8_200).contains(&kbps),
+            "expected ~8000 kbps wire send rate across wraparound, got {kbps}"
+        );
+        // O(1) generation clear invalidates all previous slots immediately.
+        ring.clear();
+        assert_eq!(ring.lookup(0, t_end), None);
+    }
+
+    #[test]
+    fn two_phase_lock_free_encode_and_tightened_wan_burst_mult() {
+        let t0 = Instant::now();
+        let mut sender = RtcSenderEngine::new(
+            20_000,
+            50_000,
+            60,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
+        sender.set_peer_capabilities(
+            vela_protocol::RTC_PROTOCOL_VERSION,
+            RTC_MAX_DATAGRAM_BYTES as u16,
+            vela_protocol::RTC_FEC_XOR | vela_protocol::RTC_FEC_RS_GF256,
+            true,
+        );
+        let _ = sender.evaluate_mode(t0, Duration::from_millis(80), 0.0, Some(1150));
+
+        // 2-phase lock-free encode roundtrip matches enqueue_video_frame cleanly.
+        let (hdr, pay) = make_frame(1, 0, true, 24_000);
+        let FramePrepareDecision::Prepare(snap) =
+            sender.prepare_frame_snapshot(&hdr, pay.len(), t0)
+        else {
+            panic!("expected Prepare decision");
+        };
+        let prepared = RtcSenderEngine::prepare_frame_shards(hdr, &pay, snap).unwrap();
+        assert!(!prepared.shards.is_empty());
+        let outcome = sender.commit_prepared_frame(prepared, t0);
+        assert!(outcome.is_committed());
+        assert!(!outcome.needs_idr());
+        assert_eq!(sender.telemetry().frames_enqueued, 1);
+
+        // Tightened `wan_burst_mult`: when `target * 1.25 > acked` (20_000 * 1.25 = 25_000 > 18_000),
+        // `wan_burst_mult` MUST stay `1.0` (never 1.30x = 32.5 Mbps hammering a 18 Mbps policer!).
+        sender.sync_pacer_rate_with_acked(20_000, Some(18_000), false, true, t0);
+        let tight_rate_bps = sender.pacer_rate_bps();
+        assert!(
+            tight_rate_bps <= 26_000_000,
+            "when target*1.25 > acked, wan_burst_mult must tighten to 1.0 (<=25 Mbps), got {tight_rate_bps} bps"
+        );
+        // When `acked >= target * 1.25` (30_000 >= 25_000), unconstrained 1.30x headroom is allowed.
+        sender.sync_pacer_rate_with_acked(20_000, Some(30_000), false, true, t0);
+        let headroom_rate_bps = sender.pacer_rate_bps();
+        assert!(
+            headroom_rate_bps > tight_rate_bps,
+            "when acked >= target*1.25, unconstrained WAN headroom should apply: {headroom_rate_bps} vs {tight_rate_bps}"
+        );
+    }
+
+    #[test]
+    fn sender_burst_estimator_ignores_startup_underflow_and_saturated_twcc_evictions() {
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(60);
+        let mut ring = SentPacketRing::new(t0);
+        let mut acked = AckedSeqTracker::default();
+        let mut est = SenderBurstEstimator::default();
+
+        // 1. Startup (< 24 packets sent): seq 1..=16 acked. `highest - 24` wraps below 0,
+        //    which MUST NOT scan non-existent seqs as a phantom burst.
+        for seq in 1..=16u32 {
+            let ts = t0 + Duration::from_millis(u64::from(seq));
+            ring.record(seq, 1_000, ts);
+            acked.mark_acked(seq);
+        }
+        est.advance(&acked, &ring, t0 + Duration::from_millis(300), rtt, None);
+        assert_eq!(est.mean_burst_len(), 1.0);
+
+        // Advance past 40 packets with 100% delivery -> still strictly B=1.0.
+        for seq in 17..=48u32 {
+            let ts = t0 + Duration::from_millis(u64::from(seq));
+            ring.record(seq, 1_000, ts);
+            acked.mark_acked(seq);
+        }
+        est.advance(&acked, &ring, t0 + Duration::from_millis(400), rtt, None);
+        assert_eq!(est.mean_burst_len(), 1.0);
+
+        // 2. Saturated 48-sample TWCC eviction + jitter: seqs 50..=64 were evicted from twcc_buf,
+        //    seq 49 arrived late alongside 65..=111 -> `blind_resume_seq = Some(112)` skips past
+        //    `max_seq` so 50..=64 NEVER fabricate a 15-packet burst.
+        for seq in 49..=140u32 {
+            let ts = t0 + Duration::from_millis(400 + u64::from(seq - 48));
+            ring.record(seq, 1_000, ts);
+        }
+        acked.mark_acked(49);
+        for seq in 65..=111u32 {
+            acked.mark_acked(seq);
+        }
+        est.advance(
+            &acked,
+            &ring,
+            t0 + Duration::from_millis(800),
+            rtt,
+            Some(112),
+        );
+        for seq in 112..=140u32 {
+            acked.mark_acked(seq);
+        }
+        est.advance(&acked, &ring, t0 + Duration::from_millis(900), rtt, None);
+        assert_eq!(
+            est.mean_burst_len(),
+            1.0,
+            "saturated TWCC evictions must never fabricate bursts"
+        );
+    }
+
+    #[test]
     fn rtc_exit_during_fec_resets_retransmits_and_requests_a_fresh_reference() {
         let now = Instant::now();
         for revoke_caps in [false, true] {
@@ -2896,7 +3525,7 @@ mod tests {
         assert!(sender.acked_samples.is_empty());
         assert_eq!(sender.acked_window_bytes, 0);
         assert!(sender.acked_first_at.is_none());
-        assert!(sender.sent_packet_sizes.is_empty());
+        assert!(sender.sent_packet_ring.is_empty());
 
         // Contrast: when genuine wire congestion occurs in VelaRtc, exit DOES record bottleneck ceiling.
         sender.set_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);

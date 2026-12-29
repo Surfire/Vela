@@ -28,6 +28,14 @@ class VelaNativeClientLockTest {
         val totalFileAuths = AtomicInteger(0)
         val totalClientAudio = AtomicInteger(0)
         @Volatile
+        var lastRebindSameInterface: Boolean? = null
+        @Volatile
+        var transportRttMs: Int = 14
+        @Volatile
+        var lastPeerMediaFlags: Int = 0
+        @Volatile
+        var fakeNdkTelemetry: LongArray? = longArrayOf(42L, 3L, 19L, 1L, 1920L, 1080L, 0L)
+        @Volatile
         var lastControlJson: String = ""
         @Volatile
         var currentPathLabel: String? = "p2p-direct:node-abc"
@@ -152,9 +160,24 @@ class VelaNativeClientLockTest {
 
         override fun rebindNetwork(handle: Long): Boolean = checkLive(handle)
 
+        override fun rebindNetwork(handle: Long, sameInterface: Boolean): Boolean {
+            if (!checkLive(handle)) return false
+            lastRebindSameInterface = sameInterface
+            return true
+        }
+
         override fun pollNdkTelemetry(handle: Long): LongArray? {
-            checkLive(handle)
-            return null
+            if (!checkLive(handle)) return null
+            return fakeNdkTelemetry?.copyOf()
+        }
+
+        override fun getTransportRttMs(handle: Long): Int =
+            if (checkLive(handle)) transportRttMs else 0
+
+        override fun setPeerMediaFlags(handle: Long, flags: Int): Boolean {
+            if (!checkLive(handle)) return false
+            lastPeerMediaFlags = flags
+            return true
         }
 
         override fun setNdkVideoConfig(
@@ -789,6 +812,42 @@ class VelaNativeClientLockTest {
         assertEquals(1, bridge.totalControlWrites.get())
 
         client.disconnect()
+        assertEquals(0, bridge.useAfterFreeViolations.get())
+        assertEquals(0, bridge.liveCount())
+    }
+
+    @Test
+    fun wave1bTransportHelpersRespectHandleLockAndEncodeMediaFlags() {
+        val bridge = FakeNativeBridge()
+        val client = VelaNativeClient(bridge)
+        assertTrue(client.connect(listOf("192.168.1.10:47890"), "", noopCallback))
+
+        assertTrue(client.sendMediaCapabilitiesV2(supportsUnlockedStillOverlay = false))
+        val caps = JSONObject(bridge.lastControlJson).getJSONObject("MediaCapabilitiesV2")
+        assertFalse(caps.getBoolean("supports_unlocked_still_overlay"))
+        assertEquals(VelaNativeClient.DEFAULT_MEDIA_FLAGS, caps.getInt("media_flags"))
+
+        assertTrue(client.setPeerMediaFlags(VelaNativeClient.DEFAULT_MEDIA_FLAGS))
+        assertEquals(VelaNativeClient.DEFAULT_MEDIA_FLAGS, bridge.lastPeerMediaFlags)
+        assertEquals(14, client.getTransportRttMs())
+
+        assertTrue(client.rebindNetwork(sameInterface = true))
+        assertEquals(true, bridge.lastRebindSameInterface)
+        assertTrue(client.rebindNetwork(sameInterface = false))
+        assertEquals(false, bridge.lastRebindSameInterface)
+
+        val scratch = LongArray(7)
+        assertTrue(client.pollNdkTelemetryInto(scratch))
+        assertEquals(42L, scratch[0])
+        assertEquals(1920L, scratch[4])
+        assertEquals(1080L, scratch[5])
+        assertFalse("Array smaller than 7 must fail safely", client.pollNdkTelemetryInto(LongArray(4)))
+
+        client.disconnect()
+        assertEquals(0, client.getTransportRttMs())
+        assertFalse(client.setPeerMediaFlags(0x07))
+        assertFalse(client.rebindNetwork(sameInterface = true))
+        assertFalse(client.pollNdkTelemetryInto(scratch))
         assertEquals(0, bridge.useAfterFreeViolations.get())
         assertEquals(0, bridge.liveCount())
     }

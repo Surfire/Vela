@@ -348,6 +348,72 @@ class StillFrameGuardTest {
     }
 
     @Test
+    fun stillBitmapPoolEvictUnusedAndEvictAllIfNotDisplayedPreserveActiveBitmaps() {
+        val pool = StillBitmapPoolTracker<String>(capacity = 3)
+
+        val s1 = pool.selectSlotForDecode { true }
+        val seq1 = pool.commitDecodedPending(s1.slotIndex, "bmp1")
+        assertTrue(pool.tryMarkDisplayed(seq1, "bmp1"))
+
+        // Decode bmp2 as pending without marking it displayed yet, then supersede it with bmp3
+        // while bmp1 is still displayed so all 3 triple-buffer slots are genuinely occupied.
+        val s2 = pool.selectSlotForDecode { true }
+        pool.commitDecodedPending(s2.slotIndex, "bmp2")
+
+        val s3 = pool.selectSlotForDecode { true }
+        val seq3 = pool.commitDecodedPending(s3.slotIndex, "bmp3")
+        // Now: bmp1 = displayed, bmp3 = pending, bmp2 = superseded/unused
+        org.junit.Assert.assertEquals(3, pool.pooledCount())
+
+        // evictUnused() drops ONLY idle bmp2, keeping displayed bmp1 and pending bmp3 intact.
+        org.junit.Assert.assertEquals(1, pool.evictUnused())
+        org.junit.Assert.assertEquals(2, pool.pooledCount())
+
+        // When still overlay is hidden (stillVisible = false), evictAllIfNotDisplayed drops old
+        // displayed bmp1 too while still preserving in-flight pending bmp3.
+        org.junit.Assert.assertEquals(1, pool.evictAllIfNotDisplayed(stillVisible = false))
+        org.junit.Assert.assertEquals(1, pool.pooledCount())
+
+        // Once pending completes and overlay stays hidden, evictAllIfNotDisplayed reclaims all slots.
+        pool.clearPendingIf(seq3, "bmp3")
+        org.junit.Assert.assertEquals(1, pool.evictAllIfNotDisplayed(stillVisible = false))
+        org.junit.Assert.assertEquals(0, pool.pooledCount())
+    }
+
+    @Test
+    fun shouldPostKotlinFrameRenderedToMainGatesSteadyMotionWakeups() {
+        assertFalse(
+            "Steady motion without size change or transition must NOT wake Main thread at 120Hz",
+            shouldPostKotlinFrameRenderedToMain(
+                isFirstFrame = false,
+                sizeChanged = false,
+                transitionActive = false
+            )
+        )
+        assertTrue(
+            shouldPostKotlinFrameRenderedToMain(
+                isFirstFrame = true,
+                sizeChanged = false,
+                transitionActive = false
+            )
+        )
+        assertTrue(
+            shouldPostKotlinFrameRenderedToMain(
+                isFirstFrame = false,
+                sizeChanged = true,
+                transitionActive = false
+            )
+        )
+        assertTrue(
+            shouldPostKotlinFrameRenderedToMain(
+                isFirstFrame = false,
+                sizeChanged = false,
+                transitionActive = true
+            )
+        )
+    }
+
+    @Test
     fun lockScreenStillFrameSurvivesReconnectAndResistsOldConnectionOverlayHide() {
         // Connection 1 renders high GOP/frame desktop video before disconnect.
         val conn1Guard = StillFrameGuard()

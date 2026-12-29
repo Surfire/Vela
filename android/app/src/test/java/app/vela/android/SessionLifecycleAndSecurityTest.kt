@@ -1397,5 +1397,39 @@ class SessionLifecycleAndSecurityTest {
                 socketRoutableOverVpn = false
             )
         )
+
+        // Same-interface CGNAT port churn detection vs real interface / VPN switch.
+        assertTrue(
+            NetworkRoamingPolicy.isSameInterfaceRebind(
+                previousNetworkHandle = 42L,
+                newNetworkHandle = 42L,
+                transportChanged = false,
+                vpnToggled = false
+            )
+        )
+        assertFalse(
+            NetworkRoamingPolicy.isSameInterfaceRebind(
+                previousNetworkHandle = 42L,
+                newNetworkHandle = 99L,
+                transportChanged = false,
+                vpnToggled = false
+            )
+        )
+        assertFalse(
+            NetworkRoamingPolicy.isSameInterfaceRebind(
+                previousNetworkHandle = 42L,
+                newNetworkHandle = 42L,
+                transportChanged = true,
+                vpnToggled = false
+            )
+        )
+        assertFalse(
+            NetworkRoamingPolicy.isSameInterfaceRebind(
+                previousNetworkHandle = 42L,
+                newNetworkHandle = 42L,
+                transportChanged = false,
+                vpnToggled = true
+            )
+        )
     }
 }

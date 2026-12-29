@@ -355,8 +355,9 @@ internal sealed class AudioPlayoutStep {
 }
 
 /**
- * Pure JVM-testable adaptive jitter buffer (40-80ms playout target) engineered for 20ms audio
- * frames over reliable QUIC uni-streams:
+ * Pure JVM-testable adaptive jitter buffer (25-60ms playout target on the Kotlin fallback /
+ * variable-speed / Live speech path; completely bypassed when direct pure-Rust AAudio is attached)
+ * engineered for 20ms audio frames over reliable QUIC uni-streams:
  * - Wrap-safe 32-bit sequence reordering
  * - RFC 3550 EWMA inter-arrival jitter tracking clamped cleanly to [minTargetDelayMs, maxTargetDelayMs]
  * - NEVER falsely advances `nextExpectedSeq` or conceals when the queue is simply empty awaiting
@@ -808,9 +809,12 @@ internal class AudioPcmConcealer {
 
 /**
  * Low-latency remote audio player supporting:
- * - codec = 1: Opus 48kHz stereo via native Android `MediaCodec("audio/opus")` (zero third-party libopus)
- * - codec = 2: Direct PCM16 little-endian passthrough
- * - Adaptive 15-25ms [AudioJitterBuffer] with sequence-gap PLC/crossfade smoothing ([AudioPcmConcealer])
+ * - Zero-JNI pure-Rust direct mode (`attachDirectNativeClient` -> Rust `rusty-opus` -> single
+ *   adaptive 8-35ms SPSC ring -> AAudio) for normal 1.0x desktop audio
+ * - Kotlin fallback / variable-speed / Live speech path:
+ *   - codec = 1: Opus 48kHz stereo via native Android `MediaCodec("audio/opus")`
+ *   - codec = 2: Direct PCM16 little-endian passthrough
+ *   - Adaptive 25-60ms [AudioJitterBuffer] with sequence-gap PLC/crossfade smoothing ([AudioPcmConcealer])
  * - Clean [AudioPcmSink] boundary preferring native low-latency [AaudioPcmSink] with instant
  *   fallback to [AudioTrackPcmSink]
  *
@@ -908,6 +912,52 @@ class VelaAudioPlayer internal constructor(
     }
 
     /**
+     * Returns `true` while incoming QUIC desktop audio frames are routed directly inside Rust
+     * (`rusty-opus` -> single adaptive SPSC ring -> AAudio) with zero JNI hops.
+     */
+    val isDirectNativeAudioActive: Boolean
+        get() = (pcmSink as? AaudioPcmSink)?.isDirectAudioAttached == true
+
+    /**
+     * Attaches this player's native AAudio handle directly onto the Rust QUIC client session handle
+     * (`SessionActivity.kt` Wave 1B hook). Automatically stays on Kotlin `AudioTrack` when variable
+     * playback speed (`!= 1.0x`) or Live 24kHz mono speech is active.
+     */
+    fun attachDirectNativeClient(
+        clientHandle: Long,
+        sampleRate: Int = DEFAULT_SAMPLE_RATE,
+        channels: Int = DEFAULT_CHANNELS
+    ): Boolean {
+        if (released.get() || clientHandle <= 0L) {
+            detachDirectNativeClient()
+            return false
+        }
+        if (abs(playbackSpeed - DEFAULT_PLAYBACK_SPEED) > 0.01f) {
+            detachDirectNativeClient()
+            return false
+        }
+        val aaudio = pcmSink as? AaudioPcmSink ?: return false
+        return synchronized(hwLock) {
+            if (released.get()) return@synchronized false
+            aaudio.setPlaybackSpeed(playbackSpeed)
+            aaudio.attachDirectClient(
+                clientHandle = clientHandle,
+                sampleRate = sampleRate,
+                channels = channels,
+                initialMuted = muted.get()
+            )
+        }
+    }
+
+    /**
+     * Detaches direct native Rust AAudio intake (e.g. on host switch, disconnect, or variable-speed
+     * activation) so incoming frames cleanly route through the JVM `onAudioFrame` path.
+     */
+    fun detachDirectNativeClient() {
+        (pcmSink as? AaudioPcmSink)?.detachDirectClient()
+    }
+
+    /**
      * Adjusts pitch-preserving speech playback rate (`0.85x..1.5x`) off the UI thread.
      * Stores the clamped target atomically and wakes the urgent-audio worker to apply it under `hwLock`
      * (never opening/closing AAudio/AudioTrack synchronously on the Android Main thread).
@@ -916,6 +966,9 @@ class VelaAudioPlayer internal constructor(
         val clamped = sanitizePlaybackSpeed(rate)
         val prev = playbackSpeed
         playbackSpeed = clamped
+        if (abs(clamped - DEFAULT_PLAYBACK_SPEED) > 0.01f) {
+            (pcmSink as? AaudioPcmSink)?.detachDirectClient()
+        }
         if (abs(clamped - prev) >= 0.005f || abs(clamped - appliedPlaybackSpeed) >= 0.005f) {
             playbackSpeedDirty.set(true)
             if (bufferLock.tryLock()) {
@@ -956,6 +1009,11 @@ class VelaAudioPlayer internal constructor(
      */
     fun setMuted(muted: Boolean) {
         val prev = this.muted.getAndSet(muted)
+        (pcmSink as? AaudioPcmSink)?.let { aaudio ->
+            if (aaudio.isDirectAudioAttached) {
+                aaudio.setDirectMuted(muted)
+            }
+        }
         if (muted && !prev) {
             flushRequested.set(true)
             pauseAndFlushTrackRequested.set(true)
@@ -1050,6 +1108,7 @@ class VelaAudioPlayer internal constructor(
 
     fun release() {
         if (!released.compareAndSet(false, true)) return
+        detachDirectNativeClient()
         streamGeneration.incrementAndGet()
         bufferLock.withLock {
             speechDrainRequested = false

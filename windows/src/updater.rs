@@ -14,11 +14,17 @@ use std::time::{Duration, Instant};
 pub use vela_domain::semver::{PreReleaseId, SemVer};
 pub use vela_domain::updater::{
     DEFAULT_GITHUB_MIRROR_PREFIXES, GITHUB_RELEASES_URL_PREFIX, UPDATE_FEED_CDN_BASES,
-    UPDATE_FEED_CDN_HOSTS, VELA_UPDATE_SIGNING_PUBKEY_HEX, apply_github_mirror_prefix,
-    parse_mirrors_manifest, validate_cdn_feed_url, validate_mirror_prefix,
+    UPDATE_FEED_CDN_HOSTS, VELA_UPDATE_SIGNING_PUBKEY_HEX, WatchdogAction,
+    apply_github_mirror_prefix, parse_mirrors_manifest, plan_feed_urls, validate_cdn_feed_url,
+    validate_mirror_prefix,
 };
 use vela_domain::updater::{
-    ReleaseUrlKind, validate_release_url, verify_manifest_ed25519, verify_manifest_ed25519_encoded,
+    DownloadSpeedWatchdog as DomainDownloadSpeedWatchdog, ReleaseUrlKind, WatchdogAbortReason,
+    parse_and_verify_manifest as domain_parse_and_verify_manifest,
+    parse_and_verify_manifest_with_key as domain_parse_and_verify_manifest_with_key,
+    validate_download_url as domain_validate_download_url, validate_mirror_request_url,
+    validate_raw_feed_url, validate_release_url, verify_manifest_ed25519,
+    verify_manifest_ed25519_encoded,
 };
 
 /// User-Agent header reported to GitHub Releases & update endpoints.
@@ -159,21 +165,14 @@ fn route_state() -> &'static Mutex<UpdaterRouteState> {
     STATE.get_or_init(|| Mutex::new(UpdaterRouteState::default()))
 }
 
-/// Deterministic streaming throughput & stall watchdog.
+/// Deterministic streaming throughput & stall watchdog backed by shared
+/// [`vela_domain::updater::DownloadSpeedWatchdog`].
 /// Enforces `min_throughput_bytes_per_sec` ONLY when `enforce_min_throughput` is true (i.e. untried
 /// fallback sources still exist), so slow-network users always complete on the final candidate.
 #[derive(Clone, Debug)]
 pub struct DownloadSpeedWatchdog {
-    started_at_ms: u64,
-    last_byte_at_ms: u64,
-    window_start_ms: u64,
-    window_bytes: u64,
+    inner: DomainDownloadSpeedWatchdog,
     total_bytes: u64,
-    min_throughput_bytes_per_sec: u64,
-    warmup_ms: u64,
-    stall_timeout_ms: u64,
-    window_reset_ms: u64,
-    enforce_min_throughput: bool,
 }
 
 impl DownloadSpeedWatchdog {
@@ -196,58 +195,41 @@ impl DownloadSpeedWatchdog {
         window_reset_ms: u64,
         enforce_min_throughput: bool,
     ) -> Self {
+        let min_bps = if enforce_min_throughput {
+            min_throughput_bytes_per_sec
+        } else {
+            0
+        };
         Self {
-            started_at_ms,
-            last_byte_at_ms: started_at_ms,
-            window_start_ms: started_at_ms,
-            window_bytes: 0,
+            inner: DomainDownloadSpeedWatchdog::new_at(
+                started_at_ms,
+                min_bps,
+                warmup_ms,
+                stall_timeout_ms,
+            )
+            .with_window_reset_ms(window_reset_ms),
             total_bytes: 0,
-            min_throughput_bytes_per_sec,
-            warmup_ms,
-            stall_timeout_ms,
-            window_reset_ms,
-            enforce_min_throughput,
         }
     }
 
     pub fn on_chunk(&mut self, now_ms: u64, bytes_read: usize) -> Option<String> {
-        if bytes_read > 0 {
-            self.last_byte_at_ms = now_ms;
-            let n = bytes_read as u64;
-            self.total_bytes = self.total_bytes.saturating_add(n);
-            self.window_bytes = self.window_bytes.saturating_add(n);
-        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes_read as u64);
         self.evaluate(now_ms)
     }
 
     pub fn evaluate(&mut self, now_ms: u64) -> Option<String> {
-        let stalled_ms = now_ms.saturating_sub(self.last_byte_at_ms);
-        if stalled_ms >= self.stall_timeout_ms {
-            return Some(format!(
-                "download stalled for {}s",
-                self.stall_timeout_ms / 1000
-            ));
+        match self.inner.step(now_ms, self.total_bytes) {
+            WatchdogAction::Continue => None,
+            WatchdogAction::StallAbort => match self.inner.last_abort_reason() {
+                Some(WatchdogAbortReason::Stalled { stall_window_ms }) => {
+                    Some(format!("download stalled for {}s", stall_window_ms / 1000))
+                }
+                Some(WatchdogAbortReason::TooSlow { bytes_per_sec, .. }) => {
+                    Some(format!("download too slow ({} KB/s)", bytes_per_sec / 1024))
+                }
+                None => Some("download aborted by speed watchdog".into()),
+            },
         }
-        if !self.enforce_min_throughput {
-            return None;
-        }
-        let elapsed_total = now_ms.saturating_sub(self.started_at_ms);
-        if elapsed_total < self.warmup_ms {
-            return None;
-        }
-        let window_elapsed = now_ms.saturating_sub(self.window_start_ms).max(1);
-        if window_elapsed >= self.warmup_ms {
-            let rate = self.window_bytes.saturating_mul(1000) / window_elapsed;
-            if rate < self.min_throughput_bytes_per_sec {
-                return Some(format!("download too slow ({} KB/s)", rate / 1024));
-            }
-            if window_elapsed >= self.window_reset_ms {
-                let half = self.warmup_ms / 2;
-                self.window_start_ms = now_ms.saturating_sub(half);
-                self.window_bytes = rate.saturating_mul(half) / 1000;
-            }
-        }
-        None
     }
 }
 
@@ -548,12 +530,11 @@ pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<Val
             ));
         }
     } else if !(allow_loopback_http && loopback) {
-        let kind = if host.eq_ignore_ascii_case("api.github.com") {
-            ReleaseUrlKind::Api
+        if host.eq_ignore_ascii_case("api.github.com") {
+            validate_release_url(trimmed, ReleaseUrlKind::Api)?;
         } else {
-            ReleaseUrlKind::Download
-        };
-        validate_release_url(trimmed, kind)?;
+            domain_validate_download_url(trimmed, None).map_err(security_policy_err)?;
+        }
     }
 
     Ok(ValidatedDownloadUrl {
@@ -565,139 +546,42 @@ pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<Val
 }
 
 /// Returns `true` when `url` is strictly HTTPS on `raw.githubusercontent.com` under Vela's
-/// pinned `/Surfire/Vela/update-feed/` branch with no userinfo, custom port, percent-encoding,
-/// or `.`/`..` path traversal segments.
+/// pinned `/Surfire/Vela/update-feed/` branch (delegated to shared `vela-domain`).
 pub fn is_pinned_raw_update_feed_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
-    {
-        return false;
-    }
-    let Ok(parts) = parse_https_parts(trimmed) else {
-        return false;
-    };
-    if !parts.host.eq_ignore_ascii_case("raw.githubusercontent.com") {
-        return false;
-    }
-    let path_only = parts
-        .path_and_query
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(&parts.path_and_query);
-    if path_only.contains('%') || path_only.split('/').any(|seg| seg == "." || seg == "..") {
-        return false;
-    }
-    let lower = path_only.to_ascii_lowercase();
-    let prefix = "/surfire/vela/update-feed/";
-    lower.starts_with(prefix) && lower.len() > prefix.len()
+    validate_raw_feed_url(url).is_ok()
 }
 
 /// Rewrites an official `https://github.com/Surfire/Vela/releases/...` URL or a pinned
 /// `https://raw.githubusercontent.com/Surfire/Vela/update-feed/...` URL through a validated
-/// HTTPS mirror prefix.
+/// HTTPS mirror prefix (delegated to shared `vela-domain`).
 pub fn apply_mirror_prefix_for_update_url(mirror_prefix: &str, target_url: &str) -> Result<String> {
-    let prefix = validate_mirror_prefix(mirror_prefix)?;
-    let trimmed = target_url.trim();
-    if is_official_github_release_url(trimmed) {
-        return Ok(apply_github_mirror_prefix(&prefix, trimmed)?);
-    }
-    if is_pinned_raw_update_feed_url(trimmed) {
-        return Ok(format!("{prefix}{trimmed}"));
-    }
-    Err(security_policy_err(
-        "only official GitHub Releases or pinned raw update-feed URLs may be mirrored",
-    ))
+    Ok(apply_github_mirror_prefix(mirror_prefix, target_url)?)
 }
 
 /// Validates `raw` against an explicit [`FetchOriginPolicy`] (enforced on both the initial
-/// request and every manual HTTP `Location` redirect hop in WinHTTP).
+/// request and every manual HTTP `Location` redirect hop in WinHTTP), delegating origin and
+/// mirror allowlist checks to shared `vela-domain`.
 pub fn validate_url_for_policy(
     raw: &str,
     policy: &FetchOriginPolicy,
 ) -> Result<ValidatedDownloadUrl> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
-    {
-        return Err(security_policy_err(
-            "URL must be non-empty without whitespace, control, or backslash characters",
-        ));
-    }
-
     match policy {
         FetchOriginPolicy::DirectApi => {
             validate_release_url(trimmed, ReleaseUrlKind::Api)?;
             parse_https_parts(trimmed)
         }
         FetchOriginPolicy::DirectDownload => {
-            validate_release_url(trimmed, ReleaseUrlKind::Download)?;
+            domain_validate_download_url(trimmed, None).map_err(security_policy_err)?;
             parse_https_parts(trimmed)
         }
         FetchOriginPolicy::CdnFeed => {
             validate_cdn_feed_url(trimmed)?;
-            let parts = parse_https_parts(trimmed)?;
-            let path_only = parts
-                .path_and_query
-                .split(['?', '#'])
-                .next()
-                .unwrap_or(&parts.path_and_query);
-            let prefix = "/gh/surfire/vela@update-feed/";
-            if path_only.to_ascii_lowercase().len() <= prefix.len() {
-                return Err(security_policy_err(
-                    "CDN feed URL must include a manifest filename under /gh/Surfire/Vela@update-feed/",
-                ));
-            }
-            Ok(parts)
+            parse_https_parts(trimmed)
         }
         FetchOriginPolicy::Mirror { host: allowed_host } => {
-            let parts = parse_https_parts(trimmed)?;
-            let is_mirror_host = parts.host.eq_ignore_ascii_case(allowed_host);
-            let is_direct_release = validate_release_url(trimmed, ReleaseUrlKind::Download).is_ok();
-            let is_pinned_raw_feed = is_pinned_raw_update_feed_url(trimmed);
-            if !(is_mirror_host || is_direct_release || is_pinned_raw_feed) {
-                return Err(security_policy_err(format!(
-                    "redirected mirror URL host '{}' is neither mirror '{}' nor pinned GitHub release/update-feed origin",
-                    parts.host, allowed_host
-                )));
-            }
-            let path_only = parts
-                .path_and_query
-                .split(['?', '#'])
-                .next()
-                .unwrap_or(&parts.path_and_query);
-            if path_only.len() <= 1
-                || path_only.contains('%')
-                || path_only.split('/').any(|seg| seg == ".." || seg == ".")
-            {
-                return Err(security_policy_err(
-                    "mirror URL must contain a non-empty path without percent-encoding or '.'/'..' traversal segments",
-                ));
-            }
-            if is_mirror_host && let Some(scheme_sep) = parts.path_and_query.find("://") {
-                let prefix_before = &parts.path_and_query[..scheme_sep];
-                let scheme_start = prefix_before.rfind('/').map(|i| i + 1).unwrap_or(0);
-                let embedded_url = &parts.path_and_query[scheme_start..];
-                if !embedded_url.starts_with("https://")
-                    || embedded_url["https://".len()..].contains("://")
-                {
-                    return Err(security_policy_err(
-                        "mirror embedded upstream URL must use a single https:// scheme",
-                    ));
-                }
-                if !(is_official_github_release_url(embedded_url)
-                    || is_pinned_raw_update_feed_url(embedded_url))
-                {
-                    return Err(security_policy_err(
-                        "mirror embedded upstream URL is not in pinned Vela GitHub release or update-feed allowlist",
-                    ));
-                }
-            }
-            Ok(parts)
+            validate_mirror_request_url(trimmed, allowed_host, true)?;
+            parse_https_parts(trimmed)
         }
         FetchOriginPolicy::LoopbackTest => validate_download_url(trimmed, true),
     }
@@ -1300,7 +1184,8 @@ pub fn check_for_updates_with_build(
     }
 }
 
-/// Verifies a raw manifest payload + optional detached `.sig` against `public_key_hex`.
+/// Verifies a raw manifest payload + optional detached `.sig` against `public_key_hex` via
+/// shared `vela_domain::updater::parse_and_verify_manifest[_with_key]`.
 /// When `require_signature` is `true` (all CDN & mirror paths), missing or invalid signatures
 /// strictly fail closed.
 pub fn parse_and_verify_manifest(
@@ -1310,18 +1195,46 @@ pub fn parse_and_verify_manifest(
     require_signature: bool,
     allow_loopback_http: bool,
 ) -> Result<WindowsReleaseManifest> {
-    let manifest = parse_release_manifest(manifest_bytes, allow_loopback_http)?;
     if let Some(sig_bytes) = detached_sig_bytes {
         let sig_text = std::str::from_utf8(sig_bytes)
-            .context("detached .sig file is not valid UTF-8")?
+            .map_err(|e| {
+                security_policy_err(format!("detached .sig file is not valid UTF-8: {e}"))
+            })?
             .trim();
-        ensure!(!sig_text.is_empty(), "detached .sig file is empty");
-        verify_manifest_ed25519_signature(public_key_hex, manifest_bytes, sig_text)
-            .context("manifest Ed25519 detached signature verification failed")?;
+        if sig_text.is_empty() {
+            return Err(security_policy_err("detached .sig file is empty"));
+        }
+        if !allow_loopback_http {
+            let manifest_str = std::str::from_utf8(manifest_bytes).map_err(|e| {
+                security_policy_err(format!("release manifest is not valid UTF-8: {e}"))
+            })?;
+            let verified = if public_key_hex.eq_ignore_ascii_case(VELA_UPDATE_SIGNING_PUBKEY_HEX) {
+                domain_parse_and_verify_manifest(manifest_str, sig_text, "prerelease", "windows")
+            } else {
+                domain_parse_and_verify_manifest_with_key(
+                    manifest_str,
+                    sig_text,
+                    "prerelease",
+                    "windows",
+                    public_key_hex,
+                )
+            };
+            verified.map_err(security_policy_err)?;
+        } else {
+            verify_manifest_ed25519_signature(public_key_hex, manifest_bytes, sig_text).map_err(
+                |e| {
+                    security_policy_err(format!(
+                        "manifest Ed25519 detached signature verification failed: {e}"
+                    ))
+                },
+            )?;
+        }
     } else if require_signature {
-        bail!("manifest is missing required detached Ed25519 signature");
+        return Err(security_policy_err(
+            "manifest is missing required detached Ed25519 signature",
+        ));
     }
-    Ok(manifest)
+    parse_release_manifest(manifest_bytes, allow_loopback_http)
 }
 
 enum DirectCheckFailure {
@@ -1508,16 +1421,21 @@ fn check_for_updates_inner(
         )));
     });
 
-    for &base in UPDATE_FEED_CDN_BASES {
+    let cdn_urls: Vec<String> = plan_feed_urls(channel.as_str(), "windows", Some("[]"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| validate_cdn_feed_url(u).is_ok())
+        .collect();
+    let cdn_count = cdn_urls.len();
+    for manifest_url in cdn_urls {
         let ver_cdn = current_version.to_string();
         let build_cdn = current_build.map(str::to_string);
         let tx_cdn = tx.clone();
         std::thread::spawn(move || {
-            let _ = tx_cdn.send(RaceMsg::Cdn(check_signed_cdn_feed_from_base(
-                base,
+            let _ = tx_cdn.send(RaceMsg::Cdn(check_signed_cdn_feed_url(
+                &manifest_url,
                 &ver_cdn,
                 build_cdn.as_deref(),
-                channel,
             )));
         });
     }
@@ -1526,7 +1444,7 @@ fn check_for_updates_inner(
     match race_update_check_channel(
         &rx,
         true,
-        UPDATE_FEED_CDN_BASES.len(),
+        cdn_count,
         Duration::from_secs(10),
         CDN_FRESHNESS_GRACE,
         STALE_CDN_DIRECT_WAIT,
@@ -1725,17 +1643,14 @@ where
     ))
 }
 
-fn check_signed_cdn_feed_from_base(
-    base: &str,
+fn check_signed_cdn_feed_url(
+    manifest_url: &str,
     current_version: &str,
     current_build: Option<&str>,
-    channel: UpdateChannel,
 ) -> Result<UpdateCheckOutcome> {
-    let file_name = format!("windows-{}.json", channel.as_str());
-    let manifest_url = format!("{base}{file_name}");
-    let sig_url = format!("{base}{file_name}.sig");
+    let sig_url = format!("{manifest_url}.sig");
     let manifest_bytes = http_get_bytes_with_policy(
-        &manifest_url,
+        manifest_url,
         MAX_MANIFEST_BYTES,
         &FetchOriginPolicy::CdnFeed,
         CDN_PROBE_TIMEOUTS,
@@ -1776,12 +1691,15 @@ fn check_signed_cdn_feed_with_fetcher<F>(
 where
     F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
 {
-    let file_name = format!("windows-{}.json", channel.as_str());
+    let cdn_urls: Vec<String> = plan_feed_urls(channel.as_str(), "windows", Some("[]"))
+        .map_err(security_policy_err)?
+        .into_iter()
+        .filter(|u| validate_cdn_feed_url(u).is_ok())
+        .collect();
     let mut best: Option<UpdateCheckOutcome> = None;
     let mut last_err = anyhow::anyhow!("no jsDelivr CDN feed succeeded");
-    for base in UPDATE_FEED_CDN_BASES {
-        let manifest_url = format!("{base}{file_name}");
-        let sig_url = format!("{base}{file_name}.sig");
+    for manifest_url in cdn_urls {
+        let sig_url = format!("{manifest_url}.sig");
         let Ok(manifest_bytes) = fetch_bytes(
             &manifest_url,
             MAX_MANIFEST_BYTES,
@@ -2960,10 +2878,11 @@ mod tests {
             .is_err()
         );
 
-        // Fail-closed manifest verification: missing/tampered detached signature must fail
+        // Fail-closed manifest verification: missing/tampered detached signature must fail,
+        // and explicit `"channel": "stable"` manifests MUST verify cleanly.
         let (signer, _) = vela_domain::Ed25519SigningKey::generate().unwrap();
         let pub_hex = signer.public_key_hex();
-        let payload = br#"{"version":"0.6.0","url":"https://github.com/Surfire/Vela/releases/download/v0.6.0/Vela-0.6.0-win64-setup.exe","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#;
+        let payload = br#"{"channel":"stable","version":"0.6.0","url":"https://github.com/Surfire/Vela/releases/download/v0.6.0/Vela-0.6.0-win64-setup.exe","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#;
         let sig = format!("{}\n", signer.sign_base64(payload));
 
         let ok = parse_and_verify_manifest(payload, Some(sig.as_bytes()), &pub_hex, true, false)

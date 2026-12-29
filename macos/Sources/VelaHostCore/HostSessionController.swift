@@ -181,7 +181,7 @@ public final class HostSessionController: @unchecked Sendable {
     private var serverHandle: OpaquePointer?
     private var callbackBoxPtr: UnsafeMutableRawPointer?
     public let displayManager = VirtualDisplayManager()
-    public let inputEngine = InputAndAXEngine()
+    public let inputEngine: InputAndAXEngine
     public let p2pBridge = VelaP2PBridge()
     public let workspaceProfileStore: WorkspaceProfileStore
     public let windowOrchestrator = WindowOrchestrator()
@@ -205,12 +205,21 @@ public final class HostSessionController: @unchecked Sendable {
     private var clientSupportsHevc10Bit: Bool = false
     private var clientSupportsHevc444: Bool = false
     private var clientSupportsCursor: Bool = false
+    private var sentProtocolExtCapsAck: Bool = false
+    private var sentMediaCapsV2: Bool = false
+    private var peerMediaFlags: UInt32 = 0
     private let workQueue = DispatchQueue(label: "app.vela.host.ctrl", qos: .userInitiated)
     private let inputFastQueue = DispatchQueue(label: "app.vela.host.input.fast", qos: .userInteractive)
+    private let textInjectQueue = DispatchQueue(label: "app.vela.host.text.inject", qos: .userInteractive)
     private let fastControlQueue = DispatchQueue(label: "app.vela.host.ctrl.fast", qos: .userInteractive)
     private static let workQueueKey = DispatchSpecificKey<UInt8>()
     private static let fastControlQueueKey = DispatchSpecificKey<UInt8>()
     private static let inputFastQueueKey = DispatchSpecificKey<UInt8>()
+    private static let textInjectQueueKey = DispatchSpecificKey<UInt8>()
+    /// Serializes causal FIFO handoff when `.key` (e.g. Return/Enter) immediately follows an
+    /// in-flight `.textCommit` on `textInjectQueue` without ever blocking `.key` behind `workQueue`.
+    private let textOrderLock = NSLock()
+    private var pendingTextChainCount: Int = 0
     private let audioSendLock = NSLock()
     private var outboundAudioSeq: UInt32 = 0
     private var droppedOutboundAudioFrames: UInt64 = 0
@@ -293,6 +302,7 @@ public final class HostSessionController: @unchecked Sendable {
     internal var fileSha256ProviderForTest: (@Sendable (URL) throws -> String)?
     internal var onCaptureStartInvokedForTest: (@Sendable (Int) -> Void)?
     internal var onControlSentForTest: (@Sendable (Data) -> Void)?
+    internal var onBinaryAssetSentForTest: (@Sendable (_ assetKind: UInt8, _ assetId: UInt64, _ flags: UInt16, _ payload: Data) -> Void)?
     internal var onStillSentForTest: (@Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ data: Data) -> Void)?
     internal var onAudioPcmSubmittedForTest: (@Sendable (_ ptsUs: UInt64, _ sampleRate: UInt32, _ channels: UInt8, _ samples: [Float], _ numFrames: Int) -> Void)?
     internal var onClientMediaTelemetryForTest: (@Sendable (_ telemetry: VelaClientMediaTelemetry, _ formattedLog: String) -> Void)?
@@ -782,17 +792,20 @@ public final class HostSessionController: @unchecked Sendable {
     public init(
         workspaceProfileStore: WorkspaceProfileStore = WorkspaceProfileStore(),
         telemetry: SessionTelemetry? = nil,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        inputEngine: InputAndAXEngine = InputAndAXEngine()
     ) {
         let resolvedTelemetry = telemetry ?? SessionTelemetry(
             enabled: SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: environment)
         )
         resolvedTelemetry.setTargetRefreshHz(60)
         self.workspaceProfileStore = workspaceProfileStore
+        self.inputEngine = inputEngine
         self.telemetry = resolvedTelemetry
         self.workQueue.setSpecific(key: Self.workQueueKey, value: 1)
         self.fastControlQueue.setSpecific(key: Self.fastControlQueueKey, value: 1)
         self.inputFastQueue.setSpecific(key: Self.inputFastQueueKey, value: 1)
+        self.textInjectQueue.setSpecific(key: Self.textInjectQueueKey, value: 1)
         self.capturePipeline = CapturePipeline(callbacks: EncodedVideoCallback(
             onVideoBuffer: { [weak self] gopId, frameId, ptsUs, w, h, codec, flags, annexB in
                 self?.sendVideoBuffer(gopId: gopId, frameId: frameId, ptsUs: ptsUs, width: w, height: h, codec: codec, flags: flags, annexB: annexB)
@@ -834,9 +847,7 @@ public final class HostSessionController: @unchecked Sendable {
                         self.sendControl(data)
                     }
                 case let .image(mime, dataBase64, contentHash):
-                    if let data = ProtocolCodec.clipboardImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash) {
-                        self.sendControl(data)
-                    }
+                    self.sendOutboundClipboardImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash)
                 }
             }
         }
@@ -954,6 +965,9 @@ public final class HostSessionController: @unchecked Sendable {
         }
         if DispatchQueue.getSpecific(key: Self.fastControlQueueKey) == nil {
             fastControlQueue.sync {}
+        }
+        if DispatchQueue.getSpecific(key: Self.textInjectQueueKey) == nil {
+            textInjectQueue.sync {}
         }
         if DispatchQueue.getSpecific(key: Self.inputFastQueueKey) == nil {
             inputFastQueue.sync {}
@@ -1568,6 +1582,9 @@ public final class HostSessionController: @unchecked Sendable {
         if DispatchQueue.getSpecific(key: Self.fastControlQueueKey) == nil {
             fastControlQueue.sync {}
         }
+        if DispatchQueue.getSpecific(key: Self.textInjectQueueKey) == nil {
+            textInjectQueue.sync {}
+        }
         if DispatchQueue.getSpecific(key: Self.inputFastQueueKey) == nil {
             inputFastQueue.sync {}
         }
@@ -1600,7 +1617,9 @@ public final class HostSessionController: @unchecked Sendable {
             return
 
         case UInt32(VELA_EVENT_BINARY_ASSET):
-            // Reserved for offloaded peer binary assets (0x07); handled off the control hot path.
+            workQueue.async { [weak self] in
+                self?.handleIncomingBinaryAsset(data)
+            }
             return
 
         case UInt32(VELA_EVENT_ABR_UPDATE):
@@ -1675,14 +1694,24 @@ public final class HostSessionController: @unchecked Sendable {
                 return
             }
             switch msg {
-            case .pointerMove, .pointerDelta, .pointerButton, .confirmFocusBorrow, .scroll, .pinchZoom, .switchSpace, .key:
-                // Keep pointer, gesture, and discrete key mutations strictly FIFO with binary `FastInput`
-                // on `inputFastQueue` so clicks, drags, and keys are never blocked by 80-240ms synchronous
-                // AX/window IPC on `workQueue`. `.textCommit` stays on `workQueue` (fencing `inputFastQueue`
-                // first) because Tier-1/Tier-3 text injection may synchronously query AX or MainThread pasteboard.
+            case .pointerMove, .pointerDelta, .pointerButton, .confirmFocusBorrow, .scroll, .pinchZoom, .switchSpace:
+                // Keep pointer and gesture mutations strictly FIFO with binary `FastInput`
+                // on `inputFastQueue` so clicks and drags are never blocked by 80-240ms synchronous
+                // AX/window IPC on `workQueue`.
                 inputFastQueue.async { [weak self] in
                     self?.handleFastPointerControl(msg)
                 }
+            case let .key(code, mods, down):
+                // Route keystrokes onto `.userInteractive` `inputFastQueue` so typing never stalls
+                // 80-240ms behind `workQueue` AX/display/window ops, while preserving strict causal
+                // FIFO ordering after any in-flight `.textCommit` on `textInjectQueue` AND enforcing
+                // full emergency-stop / permission-tier (`AgentError(TIER_DENIED)`) / RFB checks.
+                enqueueFastKeyControl(code: code, mods: mods, down: down)
+            case let .textCommit(text, bracketed):
+                // Route `.textCommit` onto dedicated serial `.userInteractive` `textInjectQueue`
+                // (never on `inputFastQueue` and never stalled behind `workQueue` AX/display jobs),
+                // fencing preceding `inputFastQueue` events and enforcing permission-tier + secure-input guards.
+                enqueueTextCommitControl(text: text, bracketed: bracketed)
             default:
                 workQueue.async { [weak self] in
                     self?.handleControl(msg)
@@ -1735,6 +1764,9 @@ public final class HostSessionController: @unchecked Sendable {
                 self.clientSupportsHevc10Bit = false
                 self.clientSupportsHevc444 = false
                 self.clientSupportsCursor = false
+                self.sentProtocolExtCapsAck = false
+                self.sentMediaCapsV2 = false
+                self.peerMediaFlags = 0
                 self.currentClientDeviceKey = nil
                 self.restoredSavedWorkspaceProfile = false
                 self.activeDisplayTargetId = "virtual"
@@ -2075,6 +2107,62 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    /// Dispatches `.key` directly onto `.userInteractive` `inputFastQueue` (zero `workQueue` blocking)
+    /// unless a preceding `.textCommit` is currently in flight on `textInjectQueue`, in which case
+    /// the key waits strictly behind that `.textCommit` in causal FIFO order before executing on `inputFastQueue`.
+    /// Always routes through `handleFastPointerControl(.key(...))` so emergency-stop, permission-tier
+    /// (`AgentError(TIER_DENIED)`), and locked/preLogon RFB forwarding remain 100% enforced.
+    internal func enqueueFastKeyControl(code: UInt16, mods: UInt32, down: Bool) {
+        let msg = IncomingControl.key(macKeycode: code, modifiers: mods, down: down)
+        let shouldChainBehindText: Bool = textOrderLock.withLock {
+            if pendingTextChainCount > 0 {
+                pendingTextChainCount += 1
+                return true
+            }
+            return false
+        }
+        if shouldChainBehindText {
+            textInjectQueue.async { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.textOrderLock.withLock {
+                        self.pendingTextChainCount = max(0, self.pendingTextChainCount - 1)
+                    }
+                }
+                if DispatchQueue.getSpecific(key: Self.inputFastQueueKey) != nil {
+                    self.handleFastPointerControl(msg)
+                } else {
+                    self.inputFastQueue.sync {
+                        self.handleFastPointerControl(msg)
+                    }
+                }
+            }
+        } else {
+            inputFastQueue.async { [weak self] in
+                self?.handleFastPointerControl(msg)
+            }
+        }
+    }
+
+    /// Dispatches `.textCommit` onto dedicated serial `.userInteractive` `textInjectQueue`, keeping
+    /// slow `workQueue` jobs decoupled and `inputFastQueue` unblocked while maintaining strict causal
+    /// FIFO ordering with both preceding and immediately following keys.
+    internal func enqueueTextCommitControl(text: String, bracketed: Bool) {
+        guard !text.isEmpty else { return }
+        textOrderLock.withLock {
+            pendingTextChainCount += 1
+        }
+        textInjectQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.textOrderLock.withLock {
+                    self.pendingTextChainCount = max(0, self.pendingTextChainCount - 1)
+                }
+            }
+            self.handleTextCommitControl(text: text, bracketed: bracketed)
+        }
+    }
+
     private func processKeyControl(
         macKeycode code: UInt16,
         modifiers mods: UInt32,
@@ -2099,6 +2187,39 @@ public final class HostSessionController: @unchecked Sendable {
                 recordRemoteInput(scheduleAutoFollow: true)
             }
         }
+    }
+
+    private func handleTextCommitControl(text: String, bracketed: Bool) {
+        guard !text.isEmpty else { return }
+        guard !isEmergencyStopInputBlocked() else { return }
+        let msg = IncomingControl.textCommit(text: text, bracketedPasteIfMultiline: bracketed)
+        let liveTier = activeClientPermissionTier()
+        if let denial = Self.checkPermissionTier(liveTier, for: msg, activeDisplayTargetId: activeDisplayTargetId) {
+            print("[vela-host] Permission tier \(liveTier.wireName) blocked textCommit control message: \(denial)")
+            if let err = ProtocolCodec.agentErrorJSON(
+                requestId: 0,
+                code: "TIER_DENIED",
+                message: denial,
+                retryable: false
+            ) {
+                sendControl(err)
+            }
+            return
+        }
+        let desktopState = fastDesktopStateLock.withLock { $0 }
+        guard MacDesktopStateMachine.allowsNormalUserSessionInput(desktopState) else { return }
+        // Fence preceding pointer/key mutations on `inputFastQueue` in strict DAG order
+        // (`textInjectQueue -> inputFastQueue`) so clicks/focus shifts land before text injection.
+        if DispatchQueue.getSpecific(key: Self.inputFastQueueKey) == nil {
+            inputFastQueue.sync {}
+        }
+        onNormalUserInputInvokedForTest?("textCommit")
+        processTextCommitControl(
+            text: text,
+            bracketed: bracketed,
+            desktopState: desktopState,
+            dispatchWorkToWorkQueue: true
+        )
     }
 
     private func processTextCommitControl(
@@ -2144,6 +2265,17 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    /// Test helper: enqueues an arbitrary closure on `workQueue` to verify `.key`/`.textCommit`
+    /// isolation from slow `workQueue` AX/display jobs.
+    internal func testEnqueueOnWorkQueue(_ block: @escaping @Sendable () -> Void) {
+        workQueue.async(execute: block)
+    }
+
+    /// Test helper: drains `textInjectQueue` and `inputFastQueue` deterministically.
+    internal func testDrainFastInputAndTextQueues() {
+        textInjectQueue.sync {}
+        inputFastQueue.sync {}
+    }
     private func resolvedVideoColorMode() -> VelaVideoColorMode {
         guard currentCodec == .hevc else { return .sdr8Bit420 }
         switch requestedColorMode {
@@ -2158,26 +2290,28 @@ public final class HostSessionController: @unchecked Sendable {
             // OMX.qcom) stay comfortably under the 8.33ms frame budget (~28% less memory bandwidth than
             // 10-bit P010); explicit 10-bit / 4:4:4 selection in the More sheet is always honored.
             if targetRefreshHz > 60 { return .sdr8Bit420 }
-            if clientSupportsHevc10Bit { return .hdr10Bit420 }
+            // At <=60Hz desktop streaming, prefer crisp chroma 4:4:4 over 10-bit 4:2:0 for sharp UI/code text.
             if clientSupportsHevc444 { return .chroma444 }
+            if clientSupportsHevc10Bit { return .hdr10Bit420 }
             return .sdr8Bit420
         }
     }
 
-    /// Returns the wire `color_primaries` and `color_transfer` metadata matching `CapturePipeline`'s
-    /// active ScreenCaptureKit & VideoToolbox color configuration (`display_p3`/`srgb` for HEVC wide-gamut
-    /// 10-bit / 4:4:4 modes; `bt709`/`bt709` for SDR 8-bit 4:2:0 or H.264).
+    /// Returns the wire `color_primaries`, `color_transfer`, and `color_range` metadata matching
+    /// `CapturePipeline`'s active ScreenCaptureKit & VideoToolbox color configuration
+    /// (`display_p3`/`srgb` for HEVC wide-gamut 10-bit / 4:4:4 modes; `bt709`/`bt709` for SDR
+    /// 8-bit 4:2:0 or H.264; always `"full"` range for macOS VideoToolbox full-range pixel formats).
     internal func resolvedColorSpaceMetadata(
         colorMode: VelaVideoColorMode? = nil,
         codec: VelaVideoCodec? = nil
-    ) -> (primaries: String, transfer: String) {
+    ) -> (primaries: String, transfer: String, range: String) {
         let mode = colorMode ?? resolvedVideoColorMode()
         let activeCodec = codec ?? currentCodec
         let isWideGamut = (activeCodec == .hevc) && (mode == .hdr10Bit420 || mode == .chroma444)
         if isWideGamut {
-            return ("display_p3", "srgb")
+            return ("display_p3", "srgb", "full")
         }
-        return ("bt709", "bt709")
+        return ("bt709", "bt709", "full")
     }
 
     private func emitDisplayChanged(
@@ -2477,7 +2611,7 @@ public final class HostSessionController: @unchecked Sendable {
                  .windowLocationsRequest,
                  .axInspectRequest, .snapshotRequest, .axTreeRequest, .guideOverlay,
                  .videoStreamControl, .clientCapabilities, .rtcMediaCapabilities,
-                 .protocolExtensionCapabilities, .clientMediaTelemetry, .requestKeyframe, .ping, .disconnect,
+                 .protocolExtensionCapabilities, .mediaCapabilitiesV2, .clientMediaTelemetry, .requestKeyframe, .ping, .disconnect,
                  .audioControl, .audioMicControl, .refreshRateControl, .videoQualityControl:
                 return nil
             case let .liveSessionControl(ctrl):
@@ -2871,10 +3005,10 @@ public final class HostSessionController: @unchecked Sendable {
             let gen = self.sessionGeneration
             Task.detached(priority: .utility) { [weak self] in
                 let thumbs = await CapturePipeline.captureWindowThumbnails(maxWidth: maxW, maxHeight: maxH)
-                guard let self, let payload = ProtocolCodec.windowThumbnailsResponse(thumbs) else { return }
+                guard let self else { return }
                 self.workQueue.async { [weak self] in
                     guard let self, self.sessionGeneration == gen else { return }
-                    self.sendControl(payload)
+                    self.sendWindowThumbnails(thumbs)
                 }
             }
 
@@ -2887,10 +3021,10 @@ public final class HostSessionController: @unchecked Sendable {
                     maxWidth: maxW,
                     maxHeight: maxH
                 )
-                guard let self, let payload = ProtocolCodec.displayThumbnailsResponseJSON(thumbs) else { return }
+                guard let self else { return }
                 self.workQueue.async { [weak self] in
                     guard let self, self.sessionGeneration == gen, self.isClientConnected else { return }
-                    self.sendControl(payload)
+                    self.sendDisplayThumbnails(thumbs)
                 }
             }
 
@@ -3383,16 +3517,35 @@ public final class HostSessionController: @unchecked Sendable {
             self.peerSupportsDesktopStateV2 = supportsDesktopStateV2
             self.peerSupportsDisplayGeometryV2 = supportsDisplayGeometryV2
             print("[vela-host] Negotiated ProtocolExtensionCapabilities v\(version) desktopV2=\(supportsDesktopStateV2) displayGeomV2=\(supportsDisplayGeometryV2)")
-            if let ack = ProtocolCodec.protocolExtensionCapabilitiesJSON(
-                version: 4,
-                supportsDesktopStateV2: true,
-                supportsDisplayGeometryV2: true
-            ) {
-                sendControl(ack)
+            if !sentProtocolExtCapsAck {
+                if let ack = ProtocolCodec.protocolExtensionCapabilitiesJSON(
+                    version: ProtocolCodec.protocolExtensionVersionV5,
+                    supportsDesktopStateV2: true,
+                    supportsDisplayGeometryV2: true
+                ) {
+                    sendControl(ack)
+                }
+                sentProtocolExtCapsAck = true
+            }
+            if version >= ProtocolCodec.protocolExtensionVersionV5 && !sentMediaCapsV2 {
+                let color = resolvedColorSpaceMetadata()
+                if let mediaCaps = ProtocolCodec.mediaCapabilitiesV2JSON(
+                    supportsUnlockedStillOverlay: nil,
+                    colorRange: color.range,
+                    mediaFlags: ProtocolCodec.hostMediaCapabilitiesV2Flags
+                ) {
+                    sendControl(mediaCaps)
+                }
+                sentMediaCapsV2 = true
             }
             if supportsDesktopStateV2 {
                 emitDesktopStateV2IfNegotiated()
             }
+
+        case let .mediaCapabilitiesV2(supportsUnlockedStillOverlay, colorRange, mediaFlags):
+            let negotiated = mediaFlags & ProtocolCodec.hostMediaCapabilitiesV2Flags
+            self.peerMediaFlags = negotiated
+            print("[vela-host] Peer MediaCapabilitiesV2 unlockedStill=\(String(describing: supportsUnlockedStillOverlay)) colorRange=\(colorRange ?? "none") mediaFlags=0x\(String(negotiated, radix: 16))")
 
         case let .unlockSessionRequest(requestId, username, secret, autoSubmit):
             handleUnlockSessionRequest(
@@ -5727,10 +5880,154 @@ public final class HostSessionController: @unchecked Sendable {
         iconQueue.async { [weak self] in
             guard let self else { return }
             let icons = self.inputEngine.extractAppIconsBase64(for: batchBundleIds, pidMap: batchPidMap)
-            guard !icons.isEmpty, let payload = ProtocolCodec.appIconsResponse(icons) else { return }
+            guard !icons.isEmpty else { return }
             self.workQueue.async { [weak self] in
                 guard let self, self.sessionGeneration == generation else { return }
-                self.sendControl(payload)
+                self.sendAppIcons(icons)
+            }
+        }
+    }
+
+    private var peerSupportsBinaryAssetOffload: Bool {
+        (peerMediaFlags & ProtocolCodec.mediaCapBinaryAssetOffloadV1) != 0
+    }
+
+    private func sendBinaryAsset(kind: UInt8, assetId: UInt64, flags: UInt16, payload: Data) {
+        onBinaryAssetSentForTest?(kind, assetId, flags, payload)
+        guard let h = currentServerHandle() else { return }
+        payload.withUnsafeBytes { buf in
+            let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            _ = vela_server_send_binary_asset(h, kind, assetId, flags, base, payload.count)
+        }
+    }
+
+    private func sendAppIcons(_ icons: [(bundleId: String, pngBase64: String)]) {
+        guard !icons.isEmpty else { return }
+        if peerSupportsBinaryAssetOffload {
+            for icon in icons {
+                guard let rawPng = Data(base64Encoded: icon.pngBase64),
+                      let encoded = ProtocolCodec.encodeAppIconBinaryAsset(bundleId: icon.bundleId, rawPng: rawPng)
+                else { continue }
+                sendBinaryAsset(
+                    kind: ProtocolCodec.binaryAssetKindAppIcon,
+                    assetId: encoded.assetId,
+                    flags: 0,
+                    payload: encoded.payload
+                )
+            }
+            return
+        }
+        if let payload = ProtocolCodec.appIconsResponse(icons) {
+            sendControl(payload)
+        }
+    }
+
+    private func sendWindowThumbnails(_ thumbs: [VelaWindowThumbnail]) {
+        if peerSupportsBinaryAssetOffload && !thumbs.isEmpty {
+            for thumb in thumbs {
+                guard let rawImg = Data(base64Encoded: thumb.jpegBase64),
+                      let payload = ProtocolCodec.encodeWindowThumbnailBinaryAsset(
+                        width: thumb.width,
+                        height: thumb.height,
+                        rawImage: rawImg
+                      )
+                else { continue }
+                sendBinaryAsset(
+                    kind: ProtocolCodec.binaryAssetKindWindowThumbnail,
+                    assetId: UInt64(thumb.windowId),
+                    flags: 0,
+                    payload: payload
+                )
+            }
+            return
+        }
+        if let payload = ProtocolCodec.windowThumbnailsResponse(thumbs) {
+            sendControl(payload)
+        }
+    }
+
+    private func sendDisplayThumbnails(_ thumbs: [VelaDisplayThumbnailEntry]) {
+        if peerSupportsBinaryAssetOffload && !thumbs.isEmpty {
+            for thumb in thumbs {
+                guard let rawImg = Data(base64Encoded: thumb.jpegBase64),
+                      let encoded = ProtocolCodec.encodeDisplayThumbnailBinaryAsset(
+                        displayId: thumb.displayId,
+                        width: thumb.width,
+                        height: thumb.height,
+                        rawImage: rawImg
+                      )
+                else { continue }
+                sendBinaryAsset(
+                    kind: ProtocolCodec.binaryAssetKindWindowThumbnail,
+                    assetId: encoded.assetId,
+                    flags: ProtocolCodec.binaryAssetFlagDisplayThumbnail,
+                    payload: encoded.payload
+                )
+            }
+            return
+        }
+        if let payload = ProtocolCodec.displayThumbnailsResponseJSON(thumbs) {
+            sendControl(payload)
+        }
+    }
+
+    private func sendOutboundClipboardImage(mime: String, dataBase64: String, contentHash: String) {
+        if peerSupportsBinaryAssetOffload,
+           let rawImg = Data(base64Encoded: dataBase64),
+           let encoded = ProtocolCodec.encodeClipboardImageBinaryAsset(
+            mime: mime,
+            contentHash: contentHash,
+            rawImage: rawImg
+           ) {
+            sendBinaryAsset(
+                kind: ProtocolCodec.binaryAssetKindClipboardImage,
+                assetId: encoded.assetId,
+                flags: 0,
+                payload: encoded.payload
+            )
+            return
+        }
+        if let data = ProtocolCodec.clipboardImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash) {
+            sendControl(data)
+        }
+    }
+
+    private func handleIncomingBinaryAsset(_ framed: Data) {
+        // Wire format from `vela-ffi`: 15-byte `AssetFrameHeader` body + payload bytes.
+        guard framed.count > 15 else { return }
+        let kind = framed[0]
+        guard kind == ProtocolCodec.binaryAssetKindClipboardImage else { return }
+        let payload = framed.subdata(in: 15..<framed.count)
+        guard let decoded = ProtocolCodec.decodeClipboardImageBinaryAsset(payload) else { return }
+        clipboardSync?.handleIncomingImage(
+            mime: decoded.mime,
+            dataBase64: decoded.rawImage.base64EncodedString(),
+            contentHash: decoded.contentHash
+        )
+    }
+
+    internal func testDispatchBulkAssetsSync(
+        icons: [(bundleId: String, pngBase64: String)],
+        windowThumbnails: [VelaWindowThumbnail],
+        displayThumbnails: [VelaDisplayThumbnailEntry],
+        clipboardImage: (mime: String, dataBase64: String, contentHash: String)?
+    ) {
+        workQueue.sync {
+            if !icons.isEmpty {
+                self.sendAppIcons(icons)
+            }
+            if !windowThumbnails.isEmpty {
+                self.sendWindowThumbnails(windowThumbnails)
+            }
+            if !displayThumbnails.isEmpty {
+                self.sendDisplayThumbnails(displayThumbnails)
+            }
+            if let clip = clipboardImage {
+                self.sendOutboundClipboardImage(
+                    mime: clip.mime,
+                    dataBase64: clip.dataBase64,
+                    contentHash: clip.contentHash
+                )
             }
         }
     }
@@ -6042,6 +6339,7 @@ public final class HostSessionController: @unchecked Sendable {
 
     internal func testHandleFfiEventSync(kind: UInt32, data: Data = Data()) {
         handleFfiEvent(kind: kind, data: data)
+        textInjectQueue.sync {}
         inputFastQueue.sync {}
         workQueue.sync {}
     }

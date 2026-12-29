@@ -9,6 +9,7 @@
 
 use crate::viewer::client_conn::DisconnectKind;
 use crate::viewer::display_planner::{ViewerDisplayMode, ViewerDisplayTarget};
+use crate::viewer::renderer::{VideoColorRange, resolve_video_color_range};
 use crate::viewer::saved_hosts::SavedHost;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -59,11 +60,14 @@ pub struct ViewerHostSlotState {
     pub pending_focus_notice_point: (f64, f64),
     pub remote_screen_locked: bool,
     pub color_is_hdr_pq: bool,
+    pub negotiated_color_range: Option<String>,
+    pub color_range: VideoColorRange,
 }
 
 impl ViewerHostSlotState {
     pub fn new(saved_host: SavedHost) -> Self {
         let active_display_id = saved_host.resolved_display_target().to_string();
+        let initial_color_range = resolve_video_color_range(None, Some(&saved_host.host_os));
         Self {
             id: saved_host.id.clone(),
             host_name: saved_host.name.clone(),
@@ -101,7 +105,18 @@ impl ViewerHostSlotState {
             pending_focus_notice_point: (0.5, 0.5),
             remote_screen_locked: false,
             color_is_hdr_pq: false,
+            negotiated_color_range: None,
+            color_range: initial_color_range,
         }
+    }
+
+    /// Recomputes and stores `self.color_range` from `negotiated_color_range` (if received via
+    /// `MediaCapabilitiesV2`) with legacy `host_os` fallback (`"macos"` -> `Full`, else `Limited`).
+    pub fn refresh_color_range(&mut self) -> VideoColorRange {
+        let resolved =
+            resolve_video_color_range(self.negotiated_color_range.as_deref(), Some(&self.host_os));
+        self.color_range = resolved;
+        resolved
     }
 
     pub fn should_apply_display_target(&self, planned: ViewerDisplayTarget, force: bool) -> bool {
@@ -155,6 +170,8 @@ impl ViewerHostSlotState {
         self.pending_focus_notice_point = (0.5, 0.5);
         self.remote_screen_locked = false;
         self.color_is_hdr_pq = false;
+        self.negotiated_color_range = None;
+        self.color_range = resolve_video_color_range(None, Some(&self.host_os));
     }
 }
 

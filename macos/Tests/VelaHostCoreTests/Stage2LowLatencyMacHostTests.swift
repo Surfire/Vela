@@ -4,14 +4,14 @@ import XCTest
 @testable import VelaHostCore
 
 final class Stage2LowLatencyMacHostTests: XCTestCase {
-    // MARK: - ProtocolExtensionCapabilities v4
+    // MARK: - ProtocolExtensionCapabilities v5 (backward-compatible with v4)
 
     func testProtocolExtensionCapabilitiesDefaultAndHostAckAdvertiseVersion4() throws {
         let defaultCaps = try XCTUnwrap(ProtocolCodec.protocolExtensionCapabilitiesJSON())
         guard case let .protocolExtensionCapabilities(ver, desktopV2, geomV2) = ProtocolCodec.decodeControl(defaultCaps) else {
             return XCTFail("Expected .protocolExtensionCapabilities")
         }
-        XCTAssertEqual(ver, 4)
+        XCTAssertEqual(ver, ProtocolCodec.protocolExtensionVersionV5)
         XCTAssertTrue(desktopV2)
         XCTAssertTrue(geomV2)
 
@@ -25,15 +25,26 @@ final class Stage2LowLatencyMacHostTests: XCTestCase {
         let ctrl = HostSessionController()
         ctrl.onControlSentForTest = { sink.append($0) }
         ctrl.testProcessControlSync(.protocolExtensionCapabilities(
-            version: 4,
+            version: ProtocolCodec.protocolExtensionVersionV4,
             supportsDesktopStateV2: true,
             supportsDisplayGeometryV2: true
         ))
 
         let acks = sink.all.compactMap { ProtocolCodec.decodeHostControl($0) }
         XCTAssertTrue(
-            acks.contains(.protocolExtensionCapabilities(version: 4, supportsDesktopStateV2: true, supportsDisplayGeometryV2: true)),
-            "macOS host must advertise ProtocolExtensionCapabilities v4 with desktopV2=true and displayGeomV2=true; got \(acks)"
+            acks.contains(.protocolExtensionCapabilities(
+                version: ProtocolCodec.protocolExtensionVersionV5,
+                supportsDesktopStateV2: true,
+                supportsDisplayGeometryV2: true
+            )),
+            "macOS host must advertise ProtocolExtensionCapabilities v5 with desktopV2=true and displayGeomV2=true; got \(acks)"
+        )
+        XCTAssertFalse(
+            acks.contains {
+                if case .mediaCapabilitiesV2 = $0 { return true }
+                return false
+            },
+            "macOS host MUST NOT send MediaCapabilitiesV2 (disc 67) to v4 (v0.8.7 GA) peers; got \(acks)"
         )
     }
 
@@ -165,14 +176,12 @@ final class Stage2LowLatencyMacHostTests: XCTestCase {
         ctrl.testDispatchFfiEventAsync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: keyJSON)
         ctrl.testDispatchFfiEventAsync(kind: UInt32(VELA_EVENT_CONTROL_JSON), data: textJSON)
 
-        wait(for: [keyHandled], timeout: 1.0)
+        wait(for: [keyHandled, textHandled], timeout: 1.0)
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
-        XCTAssertLessThan(elapsedMs, 1000.0, ".key must complete while workQueue is still blocked on 2s semaphore (took \(elapsedMs)ms)")
-        // `.textCommit` must NOT have executed on `inputFastQueue` while `workQueue` is stalled.
-        XCTAssertFalse(recorder.all.contains("textCommit"))
+        XCTAssertLessThan(elapsedMs, 1000.0, ".key and .textCommit must complete while workQueue is still blocked on 2s semaphore (took \(elapsedMs)ms)")
 
         releaseWorkQueue.signal()
-        wait(for: [textHandled], timeout: 1.0)
+        ctrl.testDrainFastInputAndTextQueues()
         ctrl.testWaitForWorkQueueSync()
         XCTAssertEqual(recorder.all, ["fast_control", "textCommit"])
     }
