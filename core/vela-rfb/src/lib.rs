@@ -1549,12 +1549,7 @@ impl AdaptiveRequestCadence {
         Duration::from_millis(self.current_ms)
     }
 
-    fn on_update(
-        &mut self,
-        had_pixels: bool,
-        had_input: bool,
-        wait_elapsed: Duration,
-    ) -> Duration {
+    fn on_update(&mut self, had_pixels: bool, had_input: bool, wait_elapsed: Duration) -> Duration {
         if had_input || (had_pixels && wait_elapsed < RFB_CADENCE_SLOW_UPDATE_THRESHOLD) {
             self.current_ms = RFB_CADENCE_MIN_MS;
         } else {
@@ -1720,7 +1715,12 @@ fn blit_scaled_row(
         }
         let s = (sx - rx) * 4;
         let d = dst_row_off + ox * 4;
-        let px = [row_rgba[s], row_rgba[s + 1], row_rgba[s + 2], row_rgba[s + 3]];
+        let px = [
+            row_rgba[s],
+            row_rgba[s + 1],
+            row_rgba[s + 2],
+            row_rgba[s + 3],
+        ];
         fb[d..d + 4].copy_from_slice(&(u32::from_ne_bytes(px) | ALPHA_MASK_U32).to_ne_bytes());
     }
 }
@@ -4003,7 +4003,12 @@ mod tests {
                 let off = (y * rw + x) * 4;
                 assert_eq!(
                     &fb[off..off + 4],
-                    &[(x & 0xFF) as u8, (y & 0xFF) as u8, ((x ^ y) & 0xFF) as u8, 0xFF]
+                    &[
+                        (x & 0xFF) as u8,
+                        (y & 0xFF) as u8,
+                        ((x ^ y) & 0xFF) as u8,
+                        0xFF
+                    ]
                 );
             }
         }
@@ -4029,7 +4034,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(calls2 <= 4, "64x64 rect fits in 16 KiB -> <=4 calls (got {calls2})");
+        assert!(
+            calls2 <= 4,
+            "64x64 rect fits in 16 KiB -> <=4 calls (got {calls2})"
+        );
         assert_eq!(&fb2[0..4], &[0x12, 0x34, 0x56, 0xFF]);
         assert_eq!(&fb2[fb2.len() - 4..], &[0x12, 0x34, 0x56, 0xFF]);
     }
@@ -4110,41 +4118,36 @@ mod tests {
             })
             .collect();
 
-        let reference_copy_rect = |fb: &mut [u8],
-                                   sx: usize,
-                                   sy: usize,
-                                   dx: usize,
-                                   dy: usize,
-                                   rw: usize,
-                                   rh: usize| {
-            let cw = rw.min(fb_w - sx).min(fb_w - dx);
-            let ch = rh.min(fb_h - sy).min(fb_h - dy);
-            let mut tmp = vec![0u8; cw * ch * 4];
-            for r in 0..ch {
-                let s = ((sy + r) * fb_w + sx) * 4;
-                let t = r * cw * 4;
-                tmp[t..t + cw * 4].copy_from_slice(&fb[s..s + cw * 4]);
-            }
-            for r in 0..ch {
-                let t = r * cw * 4;
-                let d = ((dy + r) * fb_w + dx) * 4;
-                fb[d..d + cw * 4].copy_from_slice(&tmp[t..t + cw * 4]);
-            }
-        };
+        let reference_copy_rect =
+            |fb: &mut [u8], sx: usize, sy: usize, dx: usize, dy: usize, rw: usize, rh: usize| {
+                let cw = rw.min(fb_w - sx).min(fb_w - dx);
+                let ch = rh.min(fb_h - sy).min(fb_h - dy);
+                let mut tmp = vec![0u8; cw * ch * 4];
+                for r in 0..ch {
+                    let s = ((sy + r) * fb_w + sx) * 4;
+                    let t = r * cw * 4;
+                    tmp[t..t + cw * 4].copy_from_slice(&fb[s..s + cw * 4]);
+                }
+                for r in 0..ch {
+                    let t = r * cw * 4;
+                    let d = ((dy + r) * fb_w + dx) * 4;
+                    fb[d..d + cw * 4].copy_from_slice(&tmp[t..t + cw * 4]);
+                }
+            };
 
         // Exhaustively test all 9 directional shifts (same, left, right, up, down, 4 diagonals)
         // with heavy overlap + non-overlapping + clamped edge copy.
         let cases = [
-            (4, 4, 4, 4, 10, 8),   // identical
-            (6, 4, 3, 4, 10, 8),   // left overlap (same Y)
-            (3, 4, 6, 4, 10, 8),   // right overlap (same Y)
-            (4, 6, 4, 3, 10, 8),   // up overlap (same X)
-            (4, 3, 4, 6, 10, 8),   // down overlap (same X)
-            (6, 6, 3, 3, 10, 8),   // up-left overlap
-            (3, 6, 6, 3, 10, 8),   // up-right overlap
-            (6, 3, 3, 6, 10, 8),   // down-left overlap
-            (3, 3, 6, 6, 10, 8),   // down-right overlap
-            (0, 0, 12, 10, 10, 8), // non-overlapping
+            (4, 4, 4, 4, 10, 8),      // identical
+            (6, 4, 3, 4, 10, 8),      // left overlap (same Y)
+            (3, 4, 6, 4, 10, 8),      // right overlap (same Y)
+            (4, 6, 4, 3, 10, 8),      // up overlap (same X)
+            (4, 3, 4, 6, 10, 8),      // down overlap (same X)
+            (6, 6, 3, 3, 10, 8),      // up-left overlap
+            (3, 6, 6, 3, 10, 8),      // up-right overlap
+            (6, 3, 3, 6, 10, 8),      // down-left overlap
+            (3, 3, 6, 6, 10, 8),      // down-right overlap
+            (0, 0, 12, 10, 10, 8),    // non-overlapping
             (18, 15, 20, 16, 10, 10), // clamped at right/bottom edge
         ];
         for (sx, sy, dx, dy, rw, rh) in cases {

@@ -3138,7 +3138,8 @@ mod tests {
     }
 
     #[test]
-    fn feeder_worker_uses_fourth_bare_fallback_when_hal_rejects_vendor_keys_and_direct_lan_release() {
+    fn feeder_worker_uses_fourth_bare_fallback_when_hal_rejects_vendor_keys_and_direct_lan_release()
+    {
         use std::cell::RefCell;
         use std::collections::HashSet;
         use std::ffi::{CStr, c_char, c_long, c_void};
@@ -3198,7 +3199,9 @@ mod tests {
             _: *const c_char,
         ) {
             let f = unsafe { &*(fmt.cast::<MockFormat>()) };
-            let k = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+            let k = unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned();
             f.keys.lock().unwrap().insert(k);
         }
         unsafe extern "C" fn b_format_set_i32(
@@ -3207,7 +3210,9 @@ mod tests {
             _: i32,
         ) {
             let f = unsafe { &*(fmt.cast::<MockFormat>()) };
-            let k = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+            let k = unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned();
             f.keys.lock().unwrap().insert(k);
         }
         unsafe extern "C" fn b_configure(
@@ -3285,12 +3290,16 @@ mod tests {
         }
         unsafe extern "C" fn b_rel_out(codec: *mut imp::AMediaCodec, _: usize, _: bool) -> i32 {
             let inst = unsafe { &*(codec.cast::<BareMockCodec>()) };
-            inst.state.direct_release_calls.fetch_add(1, Ordering::SeqCst);
+            inst.state
+                .direct_release_calls
+                .fetch_add(1, Ordering::SeqCst);
             imp::AMEDIA_OK
         }
         unsafe extern "C" fn b_rel_out_at(codec: *mut imp::AMediaCodec, _: usize, _: i64) -> i32 {
             let inst = unsafe { &*(codec.cast::<BareMockCodec>()) };
-            inst.state.timed_release_calls.fetch_add(1, Ordering::SeqCst);
+            inst.state
+                .timed_release_calls
+                .fetch_add(1, Ordering::SeqCst);
             imp::AMEDIA_OK
         }
 

@@ -3519,10 +3519,8 @@ mod tests {
 
     #[test]
     fn prune_shot_dir_caps_retained_shots_and_preserves_unrelated_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "vela-cli-shots-prune-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vela-cli-shots-prune-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

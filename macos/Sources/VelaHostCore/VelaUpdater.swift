@@ -513,8 +513,8 @@ public enum VelaAutoUpdateDecision: Equatable, Sendable {
 // MARK: - Updater Core
 
 public final class VelaUpdater: Sendable {
-    public static let defaultVersion = "0.8.7"
-    public static let defaultBuild = "58"
+    public static let defaultVersion = "0.9.0"
+    public static let defaultBuild = "60"
     public static let autoUpdateMinIdleSeconds: TimeInterval = 60
     public static let backgroundPollInterval: TimeInterval = 6 * 60 * 60
     public static let pendingIdleRecheckInterval: TimeInterval = 30

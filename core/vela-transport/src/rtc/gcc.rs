@@ -2601,11 +2601,7 @@ mod tests {
                     recv_ts_us: recv_us,
                 }],
             );
-            let act = gcc.on_feedback(
-                &fb,
-                t0 + Duration::from_millis(u64::from(g + 1) * 15),
-                rtt,
-            );
+            let act = gcc.on_feedback(&fb, t0 + Duration::from_millis(u64::from(g + 1) * 15), rtt);
             assert_ne!(
                 gcc.bandwidth_usage(),
                 BandwidthUsage::Overusing,
@@ -2613,7 +2609,10 @@ mod tests {
             );
             min_kbps = min_kbps.min(act.target_bitrate_kbps);
         }
-        assert!(min_kbps >= 20_000, "DRX spike must hold bitrate: min={min_kbps}");
+        assert!(
+            min_kbps >= 20_000,
+            "DRX spike must hold bitrate: min={min_kbps}"
+        );
     }
 
     #[test]

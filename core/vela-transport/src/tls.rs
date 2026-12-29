@@ -1402,7 +1402,13 @@ impl PinnedClientSessionRegistry {
         &mut self,
         key: PinnedSessionCacheKey,
         build: F,
-    ) -> Result<(Arc<quinn::crypto::rustls::QuicClientConfig>, ObservedFingerprint), TransportError>
+    ) -> Result<
+        (
+            Arc<quinn::crypto::rustls::QuicClientConfig>,
+            ObservedFingerprint,
+        ),
+        TransportError,
+    >
     where
         F: FnOnce() -> Result<CachedPinnedClientCrypto, TransportError>,
     {
@@ -1439,7 +1445,13 @@ fn cached_pinned_client_crypto<F>(
     server_fp: [u8; 32],
     client_fp: [u8; 32],
     build: F,
-) -> Result<(Arc<quinn::crypto::rustls::QuicClientConfig>, ObservedFingerprint), TransportError>
+) -> Result<
+    (
+        Arc<quinn::crypto::rustls::QuicClientConfig>,
+        ObservedFingerprint,
+    ),
+    TransportError,
+>
 where
     F: FnOnce() -> Result<CachedPinnedClientCrypto, TransportError>,
 {

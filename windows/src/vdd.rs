@@ -2635,13 +2635,9 @@ where
     FProbe: FnMut() -> Vec<MonitorDescriptor>,
     FReady: FnMut(&str) -> bool,
 {
-    poll_until_virtual_monitor_ready_interruptible(
-        max_wait,
-        poll_interval,
-        probe,
-        is_ready,
-        || false,
-    )
+    poll_until_virtual_monitor_ready_interruptible(max_wait, poll_interval, probe, is_ready, || {
+        false
+    })
 }
 
 /// Polls `probe` in bounded intervals until an active virtual display appears with valid dimensions
@@ -8258,7 +8254,10 @@ mod tests {
                     || mgr_poll.op_generation.load(Ordering::Acquire) != my_gen,
                 )
             });
-            (matched, mgr_poll.op_generation.load(Ordering::Acquire) != my_gen)
+            (
+                matched,
+                mgr_poll.op_generation.load(Ordering::Acquire) != my_gen,
+            )
         });
 
         // Wait until poll_thread has released `op_lock` and entered the 400ms poll sleep.

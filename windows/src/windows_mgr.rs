@@ -1695,9 +1695,9 @@ mod windows_impl {
     use super::{
         APP_ICON_SIZE, CachedProcessIdentity, DisplayPlacementBounds, MAX_WINDOW_THUMBNAILS,
         MonitorDescriptor, ProcessIdentityCache, SavedWindowRect, bgra_to_rgba,
-        capture_display_thumbnails_with, compute_evacuated_rect,
-        compute_thumbnail_dimensions, encode_bgra_thumbnail_base64, encode_rgba_png_base64,
-        is_auto_follow_window_size, is_center_in_monitor, scale_rgba_bilinear,
+        capture_display_thumbnails_with, compute_evacuated_rect, compute_thumbnail_dimensions,
+        encode_bgra_thumbnail_base64, encode_rgba_png_base64, is_auto_follow_window_size,
+        is_center_in_monitor, scale_rgba_bilinear,
     };
     use crate::png_util;
     use std::collections::HashMap;
@@ -1893,15 +1893,14 @@ mod windows_impl {
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        let creation_time = if unsafe {
-            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
-        }
-        .is_ok()
-        {
-            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
-        } else {
-            0
-        };
+        let creation_time =
+            if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+                .is_ok()
+            {
+                (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+            } else {
+                0
+            };
 
         let mut cache = process_identity_cache()
             .lock()

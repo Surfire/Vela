@@ -644,29 +644,29 @@ pub(crate) mod win32 {
         CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
         CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoGradualIntraRefresh,
         CODECAPI_AVEncVideoLTRBufferControl, CODECAPI_AVEncVideoMaxNumRefFrame,
-        CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl,
-        IMFAsyncResult, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEvent,
-        IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
-        METransformHaveOutput, METransformNeedInput, MF_E_BUFFERTOOSMALL,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
-        MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateAttributes,
-        MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255,
-        MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-        MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-        MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnum2, MFTEnumEx,
-        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
-        MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020,
-        MFVideoTransFunc_709, MFVideoTransFunc_2084, MFVideoTransferMatrix_BT709,
-        MFVideoTransferMatrix_BT2020_10, eAVEncCommonRateControlMode_CBR,
-        eAVEncH265VProfile_Main_420_10,
+        CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI,
+        IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
+        IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType,
+        IMFSample, IMFShutdown, IMFTransform, METransformHaveOutput, METransformNeedInput,
+        MF_E_BUFFERTOOSMALL, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+        MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+        MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+        MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateAttributes, MFCreateDXGIDeviceManager,
+        MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_NOSOCKET,
+        MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
+        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute,
+        MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+        MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+        MFVideoPrimaries_BT2020, MFVideoTransFunc_709, MFVideoTransFunc_2084,
+        MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
+        eAVEncCommonRateControlMode_CBR, eAVEncH265VProfile_Main_420_10,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -1771,7 +1771,8 @@ pub(crate) mod win32 {
                 if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
                     let plan = super::plan_mf_quality_tuning(self.fps, is_wan);
                     let v_gop = VARIANT::from(gop_frames);
-                    let ok = unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop) }.is_ok();
+                    let ok =
+                        unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop) }.is_ok();
                     let max_qp_val = plan.max_qp.unwrap_or(51);
                     let max_qp_ok = unsafe {
                         codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp_val))
@@ -2602,8 +2603,14 @@ mod tests {
         assert_eq!(wan.min_qp, 18);
         assert_eq!(wan.max_qp, Some(38));
         assert_eq!(wan.gradual_intra_refresh_frames, Some(60));
-        assert_eq!(plan_mf_quality_tuning(120, true).gradual_intra_refresh_frames, Some(60));
-        assert_eq!(plan_mf_quality_tuning(10, true).gradual_intra_refresh_frames, Some(15));
+        assert_eq!(
+            plan_mf_quality_tuning(120, true).gradual_intra_refresh_frames,
+            Some(60)
+        );
+        assert_eq!(
+            plan_mf_quality_tuning(10, true).gradual_intra_refresh_frames,
+            Some(15)
+        );
 
         // Accepts 4 immediately when supported.
         let mut seen = Vec::new();

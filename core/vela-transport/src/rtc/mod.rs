@@ -236,7 +236,10 @@ impl SentPacketRing {
     }
 
     #[inline]
-    fn ensure_slots(&mut self, now: Instant) -> &mut [SentPacketSlot; SENT_PACKET_SIZE_HISTORY_CAP] {
+    fn ensure_slots(
+        &mut self,
+        now: Instant,
+    ) -> &mut [SentPacketSlot; SENT_PACKET_SIZE_HISTORY_CAP] {
         self.slots.get_or_insert_with(|| {
             let empty = SentPacketSlot {
                 epoch_gen: 0,
@@ -277,8 +280,10 @@ impl SentPacketRing {
     #[inline]
     fn slot_at_offset(&self, offset: usize) -> &SentPacketSlot {
         let seq = self.oldest_seq.wrapping_add(offset as u32);
-        &self.slots.as_deref().expect("ring allocated when count > 0")
-            [(seq as usize) & SENT_PACKET_RING_MASK]
+        &self
+            .slots
+            .as_deref()
+            .expect("ring allocated when count > 0")[(seq as usize) & SENT_PACKET_RING_MASK]
     }
 
     fn prune_expired(&mut self, now: Instant) {
@@ -892,25 +897,25 @@ impl RtcSenderEngine {
             acked_bytes = acked_bytes.saturating_add(gap_acked_bytes);
         }
 
-        let blind_resume_seq =
-            if feedback.twcc_samples.len() >= RTC_MAX_FEEDBACK_TWCC_SAMPLES || reverse_feedback_lost
-            {
-                // When the 48-sample TWCC buffer saturated (evicting older arrivals) or a reverse
-                // `0x18` feedback datagram was dropped, any unacked gap up through `max_seq` may
-                // contain evicted packets reordered by jitter; skip past `max_seq` rather than
-                // fabricating a forward burst.
-                max_seq
-                    .or_else(|| {
-                        feedback
-                            .twcc_samples
-                            .iter()
-                            .map(|s| s.transport_seq)
-                            .max_by(|&a, &b| (a.wrapping_sub(b) as i32).cmp(&0))
-                    })
-                    .map(|seq| seq.wrapping_add(1))
-            } else {
-                None
-            };
+        let blind_resume_seq = if feedback.twcc_samples.len() >= RTC_MAX_FEEDBACK_TWCC_SAMPLES
+            || reverse_feedback_lost
+        {
+            // When the 48-sample TWCC buffer saturated (evicting older arrivals) or a reverse
+            // `0x18` feedback datagram was dropped, any unacked gap up through `max_seq` may
+            // contain evicted packets reordered by jitter; skip past `max_seq` rather than
+            // fabricating a forward burst.
+            max_seq
+                .or_else(|| {
+                    feedback
+                        .twcc_samples
+                        .iter()
+                        .map(|s| s.transport_seq)
+                        .max_by(|&a, &b| (a.wrapping_sub(b) as i32).cmp(&0))
+                })
+                .map(|seq| seq.wrapping_add(1))
+        } else {
+            None
+        };
         self.burst_estimator.advance(
             &self.acked_seq_tracker,
             &self.sent_packet_ring,
@@ -1208,7 +1213,8 @@ impl RtcSenderEngine {
                     .send_samples
                     .front()
                     .map_or(RATE_ESTIMATE_MIN_SPAN, |&(ts, _)| {
-                        now.saturating_duration_since(ts).max(RATE_ESTIMATE_MIN_SPAN)
+                        now.saturating_duration_since(ts)
+                            .max(RATE_ESTIMATE_MIN_SPAN)
                     })
                     .as_secs_f64();
                 (bits as f64 / (span_secs * 1000.0)).round() as u32
@@ -1216,7 +1222,8 @@ impl RtcSenderEngine {
             .filter(|&k| k > 0)
             .unwrap_or_else(|| self.current_abr_action().target_bitrate_kbps)
             .max(1);
-        let allowed = ((f64::from(acked_kbps) * 0.95) / f64::from(media_kbps) - 1.0).clamp(0.0, 0.20);
+        let allowed =
+            ((f64::from(acked_kbps) * 0.95) / f64::from(media_kbps) - 1.0).clamp(0.0, 0.20);
         Some(allowed)
     }
 
@@ -1246,7 +1253,13 @@ impl RtcSenderEngine {
 
     fn sync_pacer_rate(&mut self, media_bitrate_kbps: u32) {
         let now = self.last_feedback_at.unwrap_or(self.epoch);
-        self.sync_pacer_rate_with_acked(media_bitrate_kbps, self.recent_acked_kbps, true, false, now);
+        self.sync_pacer_rate_with_acked(
+            media_bitrate_kbps,
+            self.recent_acked_kbps,
+            true,
+            false,
+            now,
+        );
     }
 
     fn sync_pacer_rate_with_acked(
@@ -1264,9 +1277,8 @@ impl RtcSenderEngine {
         let fec_ratio = self.estimated_fec_overhead_ratio_at(now);
         let floor_kbps = f64::from(media_bitrate_kbps).min(80_000.0);
         let wan_burst_mult = if unconstrained_wan_burst_headroom
-            && effective_acked.is_none_or(|acked| {
-                (f64::from(media_bitrate_kbps) * 1.25) <= f64::from(acked)
-            })
+            && effective_acked
+                .is_none_or(|acked| (f64::from(media_bitrate_kbps) * 1.25) <= f64::from(acked))
         {
             1.30
         } else {
@@ -2929,8 +2941,14 @@ mod tests {
         }
         let t_end = t0 + Duration::from_millis(499);
         // Lookup across wrap boundary is O(1) and exact.
-        assert_eq!(ring.lookup(u32::MAX, t_end), Some((1_000, t0 + Duration::from_millis(200))));
-        assert_eq!(ring.lookup(0, t_end), Some((1_000, t0 + Duration::from_millis(201))));
+        assert_eq!(
+            ring.lookup(u32::MAX, t_end),
+            Some((1_000, t0 + Duration::from_millis(200)))
+        );
+        assert_eq!(
+            ring.lookup(0, t_end),
+            Some((1_000, t0 + Duration::from_millis(201)))
+        );
         assert_eq!(ring.lookup(start_seq.wrapping_sub(1), t_end), None);
         let kbps = ring.wire_send_kbps_at(t_end).expect("window rate");
         assert!(
@@ -2962,7 +2980,8 @@ mod tests {
 
         // 2-phase lock-free encode roundtrip matches enqueue_video_frame cleanly.
         let (hdr, pay) = make_frame(1, 0, true, 24_000);
-        let FramePrepareDecision::Prepare(snap) = sender.prepare_frame_snapshot(&hdr, pay.len(), t0)
+        let FramePrepareDecision::Prepare(snap) =
+            sender.prepare_frame_snapshot(&hdr, pay.len(), t0)
         else {
             panic!("expected Prepare decision");
         };

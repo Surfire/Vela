@@ -8246,7 +8246,9 @@ mod tests {
         let tok_len = unsafe {
             vela_server_pairing_token(srv_handle, tok_buf.as_mut_ptr().cast(), tok_buf.len())
         };
-        let token = std::str::from_utf8(&tok_buf[..tok_len]).unwrap().to_string();
+        let token = std::str::from_utf8(&tok_buf[..tok_len])
+            .unwrap()
+            .to_string();
 
         let ep = CString::new(format!("127.0.0.1:{port}")).unwrap();
         let fp_c = CString::new(fp).unwrap();
@@ -8294,7 +8296,9 @@ mod tests {
             )
         };
         assert!(peer_len > 0);
-        let peer_id = std::str::from_utf8(&peer_buf[..peer_len]).unwrap().to_string();
+        let peer_id = std::str::from_utf8(&peer_buf[..peer_len])
+            .unwrap()
+            .to_string();
         assert_eq!(
             unsafe { vela_server_active_client_permission_tier(srv_handle) },
             ClientPermissionTier::FullControl.as_u8()
@@ -8302,7 +8306,10 @@ mod tests {
 
         // Live RTT getter on loopback QUIC must succeed and report a sane sub-second RTT.
         let rtt_ms = unsafe { vela_client_rtt_ms(cli_handle) };
-        assert!(rtt_ms < 1_000, "loopback QUIC RTT must be < 1000ms, got {rtt_ms}");
+        assert!(
+            rtt_ms < 1_000,
+            "loopback QUIC RTT must be < 1000ms, got {rtt_ms}"
+        );
 
         // Live FastInput flows under FullControl (exercising direct 0x15 send_or_enqueue!).
         assert!(unsafe {

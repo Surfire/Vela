@@ -625,9 +625,7 @@ mod tests {
             let len = u32::from_be_bytes(png[off..off + 4].try_into().unwrap()) as usize;
             let ctype: [u8; 4] = png[off + 4..off + 8].try_into().unwrap();
             let payload = &png[off + 8..off + 8 + len];
-            let crc = u32::from_be_bytes(
-                png[off + 8 + len..off + 12 + len].try_into().unwrap(),
-            );
+            let crc = u32::from_be_bytes(png[off + 8 + len..off + 12 + len].try_into().unwrap());
             assert_eq!(crc, crc32_png(&ctype, payload), "CRC mismatch on {ctype:?}");
             match &ctype {
                 b"IHDR" => ihdr_data = Some(payload),
@@ -650,7 +648,10 @@ mod tests {
         assert_eq!(u32::from_be_bytes(ihdr[0..4].try_into().unwrap()), 3);
         assert_eq!(u32::from_be_bytes(ihdr[4..8].try_into().unwrap()), 2);
         assert_eq!(ihdr[8], 8, "bit depth must be 8");
-        assert_eq!(ihdr[9], 2, "force_opaque_alpha must emit PNG color type 2 (RGB24)");
+        assert_eq!(
+            ihdr[9], 2,
+            "force_opaque_alpha must emit PNG color type 2 (RGB24)"
+        );
         assert_eq!(&ihdr[10..13], &[0, 0, 0]);
 
         // Inflate IDAT and undo PNG Sub filter (bpp = 3).
@@ -659,7 +660,11 @@ mod tests {
             .read_to_end(&mut raw)
             .unwrap();
         let row_len = 1 + 3 * 3;
-        assert_eq!(raw.len(), 2 * row_len, "RGB24 scanlines must be 3 B/px (+1 filter byte)");
+        assert_eq!(
+            raw.len(),
+            2 * row_len,
+            "RGB24 scanlines must be 3 B/px (+1 filter byte)"
+        );
 
         let mut decoded_rgb = Vec::with_capacity(3 * 2 * 3);
         for y in 0..2 {

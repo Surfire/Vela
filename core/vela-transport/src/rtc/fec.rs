@@ -181,7 +181,9 @@ fn xor_slice_neon(dst: &mut [u8], src: &[u8]) {
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn gf_mul_add_neon(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
-    use std::arch::aarch64::{vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8};
+    use std::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    };
 
     let len = dst.len().min(src.len());
     let mut i = 0usize;
@@ -246,7 +248,9 @@ fn gf_mul_add_neon(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn gf_mul_set_neon(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
-    use std::arch::aarch64::{vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8};
+    use std::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    };
 
     let len = dst.len().min(src.len());
     let mut i = 0usize;
@@ -335,7 +339,13 @@ unsafe fn xor_slice_avx2(dst: &mut [u8], src: &[u8]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn gf_mul_add_avx2(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16], set_only: bool) {
+unsafe fn gf_mul_add_avx2(
+    dst: &mut [u8],
+    src: &[u8],
+    lo: &[u8; 16],
+    hi: &[u8; 16],
+    set_only: bool,
+) {
     use std::arch::x86_64::{
         __m128i, __m256i, _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256,
         _mm256_loadu_si256, _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16,
@@ -399,7 +409,13 @@ unsafe fn gf_mul_add_avx2(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 1
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "ssse3")]
-unsafe fn gf_mul_add_ssse3(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16], set_only: bool) {
+unsafe fn gf_mul_add_ssse3(
+    dst: &mut [u8],
+    src: &[u8],
+    lo: &[u8; 16],
+    hi: &[u8; 16],
+    set_only: bool,
+) {
     use std::arch::x86_64::{
         __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
         _mm_storeu_si128, _mm_xor_si128,
@@ -1053,8 +1069,12 @@ mod tests {
             assert_eq!(&flat[i * shard_size..(i + 1) * shard_size], p.as_slice());
         }
 
-        let mut received: Vec<Option<Vec<u8>>> =
-            original.iter().cloned().chain(parities.clone()).map(Some).collect();
+        let mut received: Vec<Option<Vec<u8>>> = original
+            .iter()
+            .cloned()
+            .chain(parities.clone())
+            .map(Some)
+            .collect();
         let mut received_bytes: Vec<Option<Bytes>> = original
             .iter()
             .cloned()
@@ -1125,8 +1145,12 @@ mod tests {
         // Verify SIMD `gf_mul_add_slice`, `gf_mul_set_slice`, and `xor_slice` across odd/aligned
         // lengths (0..=145 B plus 1050 B MTU) and all 256 coefficients!
         for &len in &[0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 137, 1050] {
-            let src: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ (i >> 2)) as u8).collect();
-            let base: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(19).wrapping_add(7)) as u8).collect();
+            let src: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(37) ^ (i >> 2)) as u8)
+                .collect();
+            let base: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(19).wrapping_add(7)) as u8)
+                .collect();
 
             // XOR equivalence
             let mut dst_simd = base.clone();
@@ -1377,8 +1401,14 @@ mod tests {
         for k in [1u8, 4, 16, 48] {
             let r_p = compute_parity_shards(k, 0.01, false, false);
             let r_idr = compute_parity_shards(k, 0.01, true, false);
-            assert!(r_idr >= 2, "IDR at 1% loss needs R>=2 for K={k}, got {r_idr}");
-            assert!(r_p >= 2, "reference P at 1% loss needs R>=2 for K={k}, got {r_p}");
+            assert!(
+                r_idr >= 2,
+                "IDR at 1% loss needs R>=2 for K={k}, got {r_idr}"
+            );
+            assert!(
+                r_p >= 2,
+                "reference P at 1% loss needs R>=2 for K={k}, got {r_p}"
+            );
             assert!(
                 binomial_recovery_prob(usize::from(k), usize::from(r_p), 0.01) >= 0.98,
                 "P-frame survival < 98% at 1% loss for K={k}, R={r_p}"
@@ -1398,7 +1428,10 @@ mod tests {
             let r_p = compute_parity_shards(k, 0.03, false, false);
             let r_idr = compute_parity_shards(k, 0.03, true, false);
             assert!(r_p >= 2, "P at 3% loss needs R>=2 for K={k}, got {r_p}");
-            assert!(r_idr >= 3, "IDR at 3% loss needs R>=3 for K={k}, got {r_idr}");
+            assert!(
+                r_idr >= 3,
+                "IDR at 3% loss needs R>=3 for K={k}, got {r_idr}"
+            );
             assert!(u16::from(k) + u16::from(r_idr) <= u16::from(RTC_MAX_BLOCK_TOTAL_SHARDS));
             assert!(
                 binomial_recovery_prob(usize::from(k), usize::from(r_p), 0.03) >= 0.97,
@@ -1417,7 +1450,10 @@ mod tests {
         // Burst-aware parity scales cleanly with mean_burst_len and respects congestion ratio cap.
         let r_burst6 = compute_parity_shards_for_burst(12, 1, 0.03, 6.0, None, false, false);
         let r_iid = compute_parity_shards(12, 0.03, false, false);
-        assert!(r_burst6 >= 6 && r_burst6 > r_iid, "B=6 burst parity {r_burst6} must exceed i.i.d. {r_iid}");
+        assert!(
+            r_burst6 >= 6 && r_burst6 > r_iid,
+            "B=6 burst parity {r_burst6} must exceed i.i.d. {r_iid}"
+        );
         let r_capped = compute_parity_shards_for_burst(12, 1, 0.03, 6.0, Some(0.18), false, false);
         assert!(
             r_capped == r_iid && r_capped < r_burst6,
@@ -1429,7 +1465,10 @@ mod tests {
             let mut prev = 0u8;
             for loss in [0.0, 0.002, 0.005, 0.01, 0.03, 0.05, 0.10, 0.25] {
                 let r = compute_parity_shards(k, loss, false, false);
-                assert!(r >= prev, "non-monotonic at K={k}, loss={loss}: {r} < {prev}");
+                assert!(
+                    r >= prev,
+                    "non-monotonic at K={k}, loss={loss}: {r} < {prev}"
+                );
                 assert!(u16::from(k) + u16::from(r) <= u16::from(RTC_MAX_BLOCK_TOTAL_SHARDS));
                 prev = r;
             }

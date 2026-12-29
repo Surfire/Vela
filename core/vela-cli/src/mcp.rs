@@ -945,7 +945,9 @@ mod tests {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            Box::pin(async move { ApiResponse::ok(json!({ "handled_by": "mock_pro", "tool": name, "goal": goal })) })
+            Box::pin(async move {
+                ApiResponse::ok(json!({ "handled_by": "mock_pro", "tool": name, "goal": goal }))
+            })
         }
     }
 

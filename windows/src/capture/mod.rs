@@ -783,8 +783,11 @@ impl EncodeResolutionLadder {
     }
 
     pub fn set_base_fps(&mut self, base_fps: u32) {
-        self.bpp_drs
-            .set_base_geometry(u32::from(self.base_width), u32::from(self.base_height), base_fps);
+        self.bpp_drs.set_base_geometry(
+            u32::from(self.base_width),
+            u32::from(self.base_height),
+            base_fps,
+        );
     }
 
     pub fn reset_base(&mut self, base_width: u16, base_height: u16) {
@@ -2773,7 +2776,10 @@ mod windows_pipeline {
         let mut bgra = vec![0u8; dst_stride.saturating_mul(out_h)];
         if !mapped.pData.is_null() {
             let src_slice = unsafe {
-                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), row_pitch.saturating_mul(out_h))
+                std::slice::from_raw_parts(
+                    mapped.pData.cast::<u8>(),
+                    row_pitch.saturating_mul(out_h),
+                )
             };
             for y in 0..out_h {
                 let s0 = y * row_pitch;
@@ -3689,7 +3695,9 @@ pub fn scale_bgra_nearest_fixed16(
     force_opaque_alpha: bool,
 ) -> Result<Vec<u8>> {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        anyhow::bail!("scale_bgra_nearest_fixed16 requires non-zero source and destination dimensions");
+        anyhow::bail!(
+            "scale_bgra_nearest_fixed16 requires non-zero source and destination dimensions"
+        );
     }
     let src_row_bytes = (src_w as usize)
         .checked_mul(4)
@@ -5552,18 +5560,15 @@ mod tests {
 
         // Active motion at 2_000 kbps: 2.5s drops FPS 60 -> 30 (native res), +3s drops 2560 -> 1920!
         assert!(ladder.on_bpp_sample(tb, 2_000, false).is_none());
-        let fps_step = ladder.on_bpp_sample(
-            tb + std::time::Duration::from_millis(2_500),
-            2_000,
-            false,
+        let fps_step =
+            ladder.on_bpp_sample(tb + std::time::Duration::from_millis(2_500), 2_000, false);
+        assert!(
+            fps_step.is_none(),
+            "first BPP step drops FPS 60->30 before spatial"
         );
-        assert!(fps_step.is_none(), "first BPP step drops FPS 60->30 before spatial");
         assert_eq!(ladder.last_bpp_advice().unwrap().target_fps, 30);
-        let spatial_step = ladder.on_bpp_sample(
-            tb + std::time::Duration::from_millis(5_000),
-            2_000,
-            false,
-        );
+        let spatial_step =
+            ladder.on_bpp_sample(tb + std::time::Duration::from_millis(5_000), 2_000, false);
         assert!(spatial_step.is_some());
         let (nw, nh, adv, stepped_down) = spatial_step.unwrap();
         assert_eq!((nw, nh), (1920, 1200));

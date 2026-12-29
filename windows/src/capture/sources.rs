@@ -238,7 +238,8 @@ pub const fn is_dirty_area_below_full_copy_threshold(
     if frame_area == 0 || dirty_area == 0 {
         return false;
     }
-    dirty_area.saturating_mul(100) < frame_area.saturating_mul(DXGI_DIRTY_AREA_FULL_COPY_THRESHOLD_PCT)
+    dirty_area.saturating_mul(100)
+        < frame_area.saturating_mul(DXGI_DIRTY_AREA_FULL_COPY_THRESHOLD_PCT)
 }
 
 /// Concrete GPU texture update plan computed from accumulated DXGI dirty & move rects.
@@ -405,10 +406,10 @@ pub(crate) mod win32 {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
         DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_MORE_DATA,
-        DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND,
-        DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
-        DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter, IDXGIDevice, IDXGIFactory1,
-        IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource,
+        DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
+        DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+        IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource,
     };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
@@ -531,8 +532,8 @@ pub(crate) mod win32 {
         let move_elem = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
         let dirty_elem = std::mem::size_of::<RECT>();
 
-        let initial_moves = ((total_meta_bytes as usize) / move_elem)
-            .clamp(8, DXGI_MAX_QUERY_META_RECTS);
+        let initial_moves =
+            ((total_meta_bytes as usize) / move_elem).clamp(8, DXGI_MAX_QUERY_META_RECTS);
         if move_buf.len() < initial_moves {
             move_buf.resize(initial_moves, DXGI_OUTDUPL_MOVE_RECT::default());
         }
@@ -569,8 +570,8 @@ pub(crate) mod win32 {
             out_move_dest.push(DirtyRect::new(r.left, r.top, r.right, r.bottom));
         }
 
-        let initial_dirty = ((total_meta_bytes as usize) / dirty_elem)
-            .clamp(16, DXGI_MAX_QUERY_META_RECTS);
+        let initial_dirty =
+            ((total_meta_bytes as usize) / dirty_elem).clamp(16, DXGI_MAX_QUERY_META_RECTS);
         if dirty_buf.len() < initial_dirty {
             dirty_buf.resize(initial_dirty, RECT::default());
         }
@@ -952,8 +953,8 @@ pub(crate) mod win32 {
                                                         }
                                                     } else {
                                                         dirty_accum.mark_full_frame();
-                                                        let _ =
-                                                            dirty_accum.take_copy_plan(dst_w, dst_h);
+                                                        let _ = dirty_accum
+                                                            .take_copy_plan(dst_w, dst_h);
                                                         if last_frame_rtv.is_none() {
                                                             let mut rtv_opt = None;
                                                             unsafe {
@@ -971,14 +972,11 @@ pub(crate) mod win32 {
                                                                     device, context,
                                                                 )?);
                                                         }
-                                                        let rtv =
-                                                            last_frame_rtv.as_ref().ok_or_else(
-                                                                || {
-                                                                    anyhow!(
-                                                                        "DXGI rotation RTV missing"
-                                                                    )
-                                                                },
-                                                            )?;
+                                                        let rtv = last_frame_rtv
+                                                            .as_ref()
+                                                            .ok_or_else(|| {
+                                                                anyhow!("DXGI rotation RTV missing")
+                                                            })?;
                                                         let blitter =
                                                             rotator.as_mut().ok_or_else(|| {
                                                                 anyhow!(

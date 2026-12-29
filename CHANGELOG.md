@@ -5,6 +5,38 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0-rc.2] - 2026-12-29
+
+> **Vela v0.9.0-rc.2 候选版：全栈架构与性能跃迁大版本（13.6×–15.4× NEON/AVX2 SIMD GF(2^8) FEC、46× O(1) TWCC 环、Gilbert-Elliott 突发丢包 + ULP + Fast-PLI + 5G 切网重锚、0x19/0x1A 音频 RED 与 0x1B/0x1C 聚合输入数据报、零 JNI rusty-opus AAudio、BinaryAsset Stream-0 分流、TLS 1.3 0-RTT PSK 与 Android MBB <200ms 漫游、BPP DRS + 时间衰减播放节拍器 + V5 MediaCapabilitiesV2、Windows/macOS 零拷贝管线提速、vela-domain 统一更新引擎与 PR #134 局域网/音画/升级稳定性修复）**
+
+### 核心更新（简体中文）
+
+- **纯 Rust 传输与纠错内核大幅提速（Wave 0–1）**
+  - **SIMD GF(2^8) FEC 与 O(1) TWCC**：Reed-Solomon 前向纠错接入 ARM64 NEON / x86_64 AVX2 向量化查表（实测吞吐提升 `13.6×–15.4×`）；TWCC 丢包与延迟追踪重构为 `O(1)` 定长环形结构（提升 `46×`）；关键热路径 crate（`vela-transport`、`vela-rfb`、`vela-ffi`、`zlib-rs` 等）启用 `opt-level=3` 优化。
+  - **突发丢包防护与快速恢复**：引入 Gilbert-Elliott 突发丢包感知、ULP 分级保护与 5G 切网重锚，修复 PLI 锁定与 NACK 捎带竞争（Fast-PLI），在跨国弱网与蜂窝切站场景下显著减少冻结时间。
+  - **`0x19/0x1A` 音频 RED、`0x1B/0x1C` 聚合输入与 Stream-0 分流**：全面打通冗余音频 RED 数据报与多事件合并 `InputBundle` 数据报；大体积二进制文件与剪贴板资产分流至独立 `BinaryAsset` Stream-0 并拆分无锁热路径，彻底消除大载荷阻塞实时音视频与操控。
+  - **零 JNI 纯 Rust 音频直通**：Android 端升级零 JNI 拷贝 `rusty-opus` 直喂 AAudio 通路，进一步压低端到端音频延迟与 GC 抖动。
+- **跨网极速漫游、BPP 智能画质与 V5 协议升级（Wave 2）**
+  - **TLS 1.3 0-RTT PSK 与 Android MBB `<200ms` 漫游**：启用 TLS 1.3 0-RTT 会话票据重连；Android 客户端支持先建后断（Make-Before-Break）Wi-Fi / 蜂窝 / USB 无缝切换，网络切换中断收敛至 `<200ms`；同步上线 MediaCodec Adaptive Playback 无缝切分辨率、LTPO 动态刷新率协同与全链路 `requestUnbufferedDispatch` 非缓冲触控。
+  - **BPP 动态分辨率缩放（DRS）与共享时间衰减节拍器**：新增基于每像素比特率（BPP）的动态分辨率缩放与跨端共享时间衰减播放节拍器（Playout Pacer），在高抖动链路下兼顾清晰度与帧间距平稳；新增 `V5` 扩展能力 `MediaCapabilitiesV2`（discriminant `67`），同时严格保持 `0..=66` 与 `v0.8.7` GA 对端字节级向下兼容。
+- **Windows / macOS 原生管线提速与统一架构（Wave 2–3）**
+  - **Windows Host & Viewer**：DXGI 采集新增 `DirtyRects` 增量捕获、HDR SRV 与 VideoProcessorInputView 缓存，发布构建启用 Thin LTO 与 `zlib-rs` 高速 RGB24 PNG 压缩；Windows Viewer 接入 `WM_INPUT` 原始低延迟输入与纯 Rust `rusty-opus` 音频解码。
+  - **macOS Host & Viewer**：支持可丢弃非参考帧与预热 `IOSurface` 池，macOS Viewer 升级硬件 `420f` 零拷贝管线与独立快速输入队列。
+  - **统一更新核心与 CLI 守护池化**：三端更新 URL 规划、Ed25519 验签与下载看门狗统一沉淀至 `core/vela-domain`；抽离 `vela-client-core` 与 `HandleTable` 拆分原传输/FFI 单体，并新增 `vela` CLI 守护连接池与 PTS 端到端基准套件。
+- **局域网稳态、色彩收敛与 Windows 静默升级修复（#134）**
+  - 修复局域网 ABR 微丢包波动、私网路由滞后、NVENC 码率死区与 `VelaRtc` 切换 IDR 栅栏，避免 Wi-Fi 短暂抖动触发误切或掉帧。
+  - 对齐 SDR 视频与静帧 sRGB 色彩空间并加入 `StillOverlayStabilityGate` 抗频闪防抖门禁；修复 macOS Viewer 解码 `10ms` `ext_v4` Opus 音频。
+  - 完善 Windows Session-0 连续静默自升级、活跃会话期延迟托盘交接与可恢复更新循环。
+
+### Highlights (English)
+
+- **Core Rust Transport & FEC Acceleration (Wave 0–1)**: Vectorized NEON/AVX2 SIMD GF(2^8) Reed-Solomon FEC (`13.6x–15.4x` speedup), `46x` `O(1)` ring-buffer TWCC tracking, Gilbert-Elliott burst-loss modeling + ULP + Fast-PLI (fixing PLI lock / NACK piggyback) + 5G handover re-anchoring, `opt-level=3` hot crates, `0x19/0x1A` Audio RED & `0x1B/0x1C` `InputBundle` datagrams, `BinaryAsset` Stream-0 offload with lock-free hot-path split, and zero-JNI `rusty-opus` direct AAudio playback on Android.
+- **Sub-200ms Roaming, BPP DRS & V5 Protocol Synergy (Wave 2)**: TLS 1.3 0-RTT PSK resumption, Android Make-Before-Break (`<200ms`) network roaming, MediaCodec Adaptive Playback, LTPO refresh alignment, `requestUnbufferedDispatch`, BPP-driven Dynamic Resolution Scaling (DRS), shared time-decay playout pacer, and `V5` `MediaCapabilitiesV2` (discriminant `67`) while strictly preserving `0..=66` wire compatibility with `v0.8.7` GA peers.
+- **Native Windows / macOS Pipelines & Unified Architecture (Wave 2–3)**: Windows DXGI `DirtyRects`, HDR SRV / VPIV caching, Thin LTO, `zlib-rs` RGB24 PNG, `WM_INPUT` raw input, and `rusty-opus` Viewer audio; macOS disposable non-reference frames, warm `IOSurface` pool, `420f` hardware Viewer path, and fast input queue; unified `vela-domain` updater core across platforms, extracted `vela-client-core` & `HandleTable`, `vela` CLI daemon pooling, and PTS benchmark harness.
+- **LAN, Audio, sRGB & Windows Updater Hardening (#134)**: Stabilized LAN ABR micro-drops, private-LAN route hysteresis, NVENC deadband, and `VelaRtc` handoff IDR fencing; aligned SDR video/still sRGB color space with `StillOverlayStabilityGate` anti-strobe debouncing; fixed macOS Viewer `10ms` `ext_v4` Opus audio decode; hardened consecutive Windows silent service upgrades and active-session tray handoff deferral.
+
+---
+
 ## [0.8.7] - 2026-12-27
 
 > **Vela v0.8.7 正式版（build 58）：第一性原理全链路超低延迟音视频与游戏串流大版本（`ext_v3`/`ext_v4` 协议升级：双端 10ms `RestrictedLowDelay` Opus + `0x19` 冗余音频与 5G AAudio 自适应抗抖动/受控 Opus PLC、华为/荣耀与老版 Android AAudio 静默坑与直连卡静音根治、虚拟手柄 `0x15 + 0x05` 双通道零 HOL 边沿 + Android 零重组绘制与非缓冲触控 + Windows ViGEmBus 独立非阻塞工作线程、公网突发丢包保护 + Global IPv6 直连 + 蜂窝高帧率稳态 + 全屏游戏切出防错位、手机 `NATIVE` 原生 1:1 点对点显示与 12 项免 ADB 端侧媒体遥测）**

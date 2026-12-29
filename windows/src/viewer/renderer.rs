@@ -958,8 +958,11 @@ pub(crate) mod win32 {
                         let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
                             _bitfield: (1 << 2) | nominal_bits,
                         };
-                        self.video_ctx
-                            .VideoProcessorSetStreamColorSpace(&self.processor, 0, &in_cs);
+                        self.video_ctx.VideoProcessorSetStreamColorSpace(
+                            &self.processor,
+                            0,
+                            &in_cs,
+                        );
                     }
                 }
             }
@@ -1036,7 +1039,13 @@ pub(crate) mod win32 {
             };
 
             let (swap_chain, swap_chain_flags, frame_latency_waitable) = match unsafe {
-                factory.CreateSwapChainForHwnd(&device, hwnd, &make_desc(waitable_flags), None, None)
+                factory.CreateSwapChainForHwnd(
+                    &device,
+                    hwnd,
+                    &make_desc(waitable_flags),
+                    None,
+                    None,
+                )
             } {
                 Ok(sc) => {
                     let waitable = sc.cast::<IDXGISwapChain2>().ok().and_then(|sc2| {
@@ -1230,7 +1239,12 @@ pub(crate) mod win32 {
             let input_cs = select_video_input_color_space(is_p010, is_hdr_pq, color_range);
             vp.apply_dirty_state(
                 (0, 0, src_w as i32, src_h as i32),
-                (fit.left, fit.top, fit.left + fit.width, fit.top + fit.height),
+                (
+                    fit.left,
+                    fit.top,
+                    fit.left + fit.width,
+                    fit.top + fit.height,
+                ),
                 (0, 0, canvas_w, canvas_h),
                 VideoStreamColorKey::YCbCr(input_cs),
                 true,
@@ -1331,7 +1345,12 @@ pub(crate) mod win32 {
             let fit = VideoDestRect::aspect_fit(canvas_w, canvas_h, w, h);
             vp.apply_dirty_state(
                 (0, 0, w as i32, h as i32),
-                (fit.left, fit.top, fit.left + fit.width, fit.top + fit.height),
+                (
+                    fit.left,
+                    fit.top,
+                    fit.left + fit.width,
+                    fit.top + fit.height,
+                ),
                 (0, 0, canvas_w, canvas_h),
                 VideoStreamColorKey::RgbFullSrgb,
                 true,
@@ -1887,7 +1906,13 @@ mod tests {
             true,
         );
         assert!(d3.stream_color_space);
-        assert!(!d3.src_rect && !d3.dst_rect && !d3.target_rect && !d3.bg_color && !d3.output_color_space);
+        assert!(
+            !d3.src_rect
+                && !d3.dst_rect
+                && !d3.target_rect
+                && !d3.bg_color
+                && !d3.output_color_space
+        );
 
         // Reset (e.g. swapchain resize) re-arms all setters cleanly.
         st.reset();
@@ -1898,7 +1923,14 @@ mod tests {
             VideoStreamColorKey::YCbCr(VideoInputColorSpace::YCbCrFullBt709),
             true,
         );
-        assert!(d4.src_rect && d4.dst_rect && d4.target_rect && d4.bg_color && d4.stream_color_space && d4.output_color_space);
+        assert!(
+            d4.src_rect
+                && d4.dst_rect
+                && d4.target_rect
+                && d4.bg_color
+                && d4.stream_color_space
+                && d4.output_color_space
+        );
     }
 
     #[test]
@@ -1917,7 +1949,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(v1, 100);
-        assert_eq!(Arc::strong_count(&owner_a), 2, "cache must retain texture owner against ABA");
+        assert_eq!(
+            Arc::strong_count(&owner_a),
+            2,
+            "cache must retain texture owner against ABA"
+        );
 
         // Cache hit does not recreate.
         let v1_hit = cache
@@ -1943,7 +1979,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(created, 3);
-        assert_eq!(Arc::strong_count(&owner_a), 1, "evicted texture owner must be released");
+        assert_eq!(
+            Arc::strong_count(&owner_a),
+            1,
+            "evicted texture owner must be released"
+        );
 
         // Clear before ResizeBuffers drops every retained backbuffer owner.
         cache.clear();

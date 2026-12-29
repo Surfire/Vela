@@ -1051,7 +1051,8 @@ impl ClipboardWorkerQueue {
             if self.items.len() >= self.max_items {
                 let _ = self.items.pop_front();
             }
-            self.items.push_back(ClipboardWorkerCmd::WriteText(new_text));
+            self.items
+                .push_back(ClipboardWorkerCmd::WriteText(new_text));
             return true;
         }
         if self.items.len() >= self.max_items {
@@ -6730,16 +6731,28 @@ mod tests {
             TerminalPasteShortcut::CtrlShiftV,
             Some(1),
         );
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "swap:line1\nline2");
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "chord:CtrlShiftV");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "swap:line1\nline2"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "chord:CtrlShiftV"
+        );
 
         worker.send_transient_paste(
             "line3\nline4".to_string(),
             TerminalPasteShortcut::ShiftInsert,
             Some(1),
         );
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "swap:line3\nline4");
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "chord:ShiftInsert");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "swap:line3\nline4"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "chord:ShiftInsert"
+        );
 
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -6754,8 +6767,14 @@ mod tests {
             TerminalPasteShortcut::CtrlShiftV,
             Some(1),
         );
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "swap:temp\npaste");
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "chord:CtrlShiftV");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "swap:temp\npaste"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "chord:CtrlShiftV"
+        );
         worker.send_text("synced-from-phone".to_string());
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -6773,8 +6792,14 @@ mod tests {
             TerminalPasteShortcut::ShiftInsert,
             Some(1),
         );
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "swap:drop\npaste");
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "chord:ShiftInsert");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "swap:drop\npaste"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "chord:ShiftInsert"
+        );
         drop(worker);
         assert_eq!(state.lock().unwrap().current, "synced-from-phone");
     }

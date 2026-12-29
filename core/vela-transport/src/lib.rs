@@ -86,9 +86,9 @@ pub use rate_control::{
 pub use server::{IncomingClient, VelaServer};
 pub use tls::{
     AuthorizedClientRecord, AuthorizedClientsStore, ClientIdentity, ClientPermissionTier,
-    HostAuthManager, HostIdentity, clear_client_session_cache,
-    clear_client_session_cache_for_host, client_identity_dir, default_client_identity,
-    format_fingerprint_hex, parse_fingerprint_hex, set_client_identity_dir, sha256_fingerprint,
+    HostAuthManager, HostIdentity, clear_client_session_cache, clear_client_session_cache_for_host,
+    client_identity_dir, default_client_identity, format_fingerprint_hex, parse_fingerprint_hex,
+    set_client_identity_dir, sha256_fingerprint,
 };
 pub use usb_bridge::{
     DEFAULT_USB_BRIDGE_PORT, MAX_USB_BRIDGE_PACKET_BYTES, UsbBridgeClient, UsbBridgePeerTracker,
@@ -1558,7 +1558,10 @@ impl VelaSession {
         let quic_loss = self.sample_quic_loss_rate(now);
         let (rtc_tx_loss, rtc_tx_burst) = {
             let sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-            (sender.telemetry().observed_loss_rate, sender.burst_mean_len())
+            (
+                sender.telemetry().observed_loss_rate,
+                sender.burst_mean_len(),
+            )
         };
         if is_client_uplink {
             let (rx_loss, rx_burst) = {
@@ -2200,8 +2203,8 @@ impl VelaSession {
                     let buttons_same = prev.buttons == pkt.aux;
                     let returned_to_zero = prev.analog_returned_to_zero(lx, ly, rx, ry, lt, rt);
                     if !force_reliable && buttons_same && !returned_to_zero {
-                        pkt.flags = (pkt.flags & !GAMEPAD_FLAG_GEN_MASK)
-                            | encode_gamepad_gen(prev.gen_val);
+                        pkt.flags =
+                            (pkt.flags & !GAMEPAD_FLAG_GEN_MASK) | encode_gamepad_gen(prev.gen_val);
                         pending_gamepad_update = Some((
                             slot,
                             LastGamepadWireState {
@@ -2292,7 +2295,14 @@ impl VelaSession {
                     .input_bundle_tx
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                tx.try_push_edge_and_build(edge, pointer_state, gamepad_state, 0, Instant::now(), cap)
+                tx.try_push_edge_and_build(
+                    edge,
+                    pointer_state,
+                    gamepad_state,
+                    0,
+                    Instant::now(),
+                    cap,
+                )
             };
             if let Some(bundle) = bundle_opt {
                 let mut buf = BytesMut::with_capacity(bundle.wire_len());
@@ -2753,7 +2763,10 @@ impl VelaSession {
     /// Explicitly sends a reliable `0x06` position-only settle anchor tagged with
     /// [`CursorUpdateHeader::META_FLAG_SETTLE`] so Wave 1B receivers accept it immediately via
     /// causal `input_echo_seq` checking even at `< 45ms` after the last `0x16` motion datagram.
-    pub async fn send_cursor_settle(&self, mut hdr: CursorUpdateHeader) -> Result<(), TransportError> {
+    pub async fn send_cursor_settle(
+        &self,
+        mut hdr: CursorUpdateHeader,
+    ) -> Result<(), TransportError> {
         hdr.img_len = 0;
         let next_state = (
             hdr.visible,

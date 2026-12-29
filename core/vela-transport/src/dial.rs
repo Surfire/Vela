@@ -642,8 +642,7 @@ pub async fn connect_race_with_handoff(
 
     let local_tailscale_active = has_tailscale
         && candidates.iter().copied().any(|a| {
-            classify_direct_candidate_tier(normalize_mapped_v4(a))
-                == DirectCandidateTier::Tailscale
+            classify_direct_candidate_tier(normalize_mapped_v4(a)) == DirectCandidateTier::Tailscale
                 && has_local_active_tailscale_interface(a)
         });
     if let Some(p2p_id) = p2p_id_owned
@@ -889,13 +888,13 @@ async fn connect_single_p2p(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
-    use bytes::Bytes;
-    use sha2::{Digest, Sha256};
     use crate::congestion::compute_video_datagram_queue_cap_bytes;
     use crate::framing::{TEMP_FILE_SEQ, compute_rtc_video_reorder_timeout};
     use crate::tls::AuthorizedClientsStore;
     use crate::{ReceivedMedia, VelaServer, rtc};
+    use bytes::Bytes;
+    use sha2::{Digest, Sha256};
+    use std::time::Instant;
     use vela_protocol::{
         AudioFrameHeader, ControlMessage, Orientation, PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME,
         VideoCodec, VideoFrameHeader,

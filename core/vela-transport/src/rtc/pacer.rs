@@ -1190,7 +1190,10 @@ mod tests {
             "K<=6 reference P-frame with count>5 must space subsequent shards >= 2ms"
         );
         let dl = ulp_pacer.next_send_deadline().expect("shard 1 deadline");
-        assert_eq!(dl.saturating_duration_since(t0), PACER_FEC_MIN_SHARD_SPACING);
+        assert_eq!(
+            dl.saturating_duration_since(t0),
+            PACER_FEC_MIN_SHARD_SPACING
+        );
     }
 
     #[test]

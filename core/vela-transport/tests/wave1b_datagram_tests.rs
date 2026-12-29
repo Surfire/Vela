@@ -148,7 +148,12 @@ async fn start_fault_proxy(srv_addr: SocketAddr) -> LoopbackProxy {
 
 async fn establish_pair(
     use_proxy: bool,
-) -> (Arc<VelaServer>, VelaSession, VelaSession, Option<LoopbackProxy>) {
+) -> (
+    Arc<VelaServer>,
+    VelaSession,
+    VelaSession,
+    Option<LoopbackProxy>,
+) {
     let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
     server.set_auth_enforced(false);
     let srv_addr = server.local_addr().unwrap();
@@ -235,8 +240,18 @@ async fn audio_0x19_red_recovers_dropped_packet_with_zero_stalls_over_quic_loopb
         adaptive_enabled,
     } = caps
     {
-        srv_sess.set_peer_rtc_capabilities(version, max_datagram_bytes, fec_schemes, adaptive_enabled);
-        client.set_peer_rtc_capabilities(version, max_datagram_bytes, fec_schemes, adaptive_enabled);
+        srv_sess.set_peer_rtc_capabilities(
+            version,
+            max_datagram_bytes,
+            fec_schemes,
+            adaptive_enabled,
+        );
+        client.set_peer_rtc_capabilities(
+            version,
+            max_datagram_bytes,
+            fec_schemes,
+            adaptive_enabled,
+        );
     }
     srv_sess.set_rtc_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
     proxy.controls.s2c_drop_every_n.store(4, Ordering::Release);
@@ -271,7 +286,9 @@ async fn audio_0x19_red_recovers_dropped_packet_with_zero_stalls_over_quic_loopb
     );
 
     // Drain any queued video frames on client so audio assertions start clean.
-    while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(25), client.recv_media()).await {}
+    while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(25), client.recv_media()).await
+    {
+    }
 
     let opus_hdr = |seq: u32| AudioFrameHeader {
         seq,
@@ -284,7 +301,10 @@ async fn audio_0x19_red_recovers_dropped_packet_with_zero_stalls_over_quic_loopb
     // Send frames 1..=4 cleanly over 0x19 AudioDatagram.
     for seq in 1..=4u32 {
         let payload = Bytes::from(vec![seq as u8; 120]);
-        srv_sess.send_audio_frame(opus_hdr(seq), payload).await.unwrap();
+        srv_sess
+            .send_audio_frame(opus_hdr(seq), payload)
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -573,8 +593,18 @@ async fn rtc_cwnd_floor_drops_to_zero_during_gcc_overusing_over_live_quic() {
         adaptive_enabled,
     } = caps
     {
-        srv_sess.set_peer_rtc_capabilities(version, max_datagram_bytes, fec_schemes, adaptive_enabled);
-        client.set_peer_rtc_capabilities(version, max_datagram_bytes, fec_schemes, adaptive_enabled);
+        srv_sess.set_peer_rtc_capabilities(
+            version,
+            max_datagram_bytes,
+            fec_schemes,
+            adaptive_enabled,
+        );
+        client.set_peer_rtc_capabilities(
+            version,
+            max_datagram_bytes,
+            fec_schemes,
+            adaptive_enabled,
+        );
     }
     srv_sess.set_rtc_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
 
@@ -629,8 +659,7 @@ async fn rtc_cwnd_floor_drops_to_zero_during_gcc_overusing_over_live_quic() {
             .await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         let tel = srv_sess.rtc_sender_telemetry();
-        if tel.bandwidth_usage == BandwidthUsage::Overusing
-            && srv_sess.rtc_cwnd_floor_bytes() == 0
+        if tel.bandwidth_usage == BandwidthUsage::Overusing && srv_sess.rtc_cwnd_floor_bytes() == 0
         {
             saw_overusing_and_zero_floor = true;
             break;
@@ -751,8 +780,18 @@ async fn rebind_network_ex_same_interface_preserves_gcc_and_false_resets_roam_st
         adaptive_enabled,
     } = caps
     {
-        client.set_peer_rtc_capabilities(version, max_datagram_bytes, fec_schemes, adaptive_enabled);
-        srv_sess.set_peer_rtc_capabilities(version, max_datagram_bytes, fec_schemes, adaptive_enabled);
+        client.set_peer_rtc_capabilities(
+            version,
+            max_datagram_bytes,
+            fec_schemes,
+            adaptive_enabled,
+        );
+        srv_sess.set_peer_rtc_capabilities(
+            version,
+            max_datagram_bytes,
+            fec_schemes,
+            adaptive_enabled,
+        );
     }
     client.set_rtc_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
     client.set_abr_caps(30_000, 60);

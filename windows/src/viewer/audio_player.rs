@@ -589,12 +589,10 @@ impl AudioJitterRing {
             // Nominal 20ms packet cadence; deviations estimate arrival jitter.
             let dev_ms = (delta_ms - 20.0).abs().min(80.0);
             self.jitter_ewma_ms = self.jitter_ewma_ms * 0.85 + dev_ms * 0.15;
-            let grace_ms = (self.jitter_ewma_ms * 1.5)
-                .round()
-                .clamp(
-                    Self::MIN_REORDER_GRACE.as_millis() as f64,
-                    Self::MAX_REORDER_GRACE.as_millis() as f64,
-                ) as u64;
+            let grace_ms = (self.jitter_ewma_ms * 1.5).round().clamp(
+                Self::MIN_REORDER_GRACE.as_millis() as f64,
+                Self::MAX_REORDER_GRACE.as_millis() as f64,
+            ) as u64;
             self.reorder_grace = Duration::from_millis(grace_ms);
         }
         self.last_arrival = Some(now);
@@ -669,7 +667,11 @@ impl AudioJitterRing {
         let waited = now.saturating_duration_since(since);
         if waited >= self.reorder_grace || self.slots.len() >= 2 {
             let next_payload = (gap == 1)
-                .then(|| self.slots.get(&first_avail_seq).map(|(f, _)| f.payload.clone()))
+                .then(|| {
+                    self.slots
+                        .get(&first_avail_seq)
+                        .map(|(f, _)| f.payload.clone())
+                })
                 .flatten();
             self.next_seq = Some(expected.saturating_add(1));
             self.missing_since = None;
@@ -917,7 +919,8 @@ fn run_render_loop_with_backend<B: RenderBackend>(
         let max_lead_frames = compute_max_lead_frames(out_rate, buffer_frames);
         // Total staged + hardware ceiling (~35ms) ensures low latency even with small IAudioClient3
         // periods (2.67–10ms where buffer_frames < 960 frames of one 20ms Opus packet).
-        let max_total_lead_frames = ((u64::from(out_rate) * 35) / 1000).max(u64::from(buffer_frames)) as usize;
+        let max_total_lead_frames =
+            ((u64::from(out_rate) * 35) / 1000).max(u64::from(buffer_frames)) as usize;
         let mut fade = AudioFadeState::new();
         let mut last_endpoint_check = Instant::now();
         let mut needs_reopen = false;
@@ -1672,8 +1675,13 @@ mod win32 {
             next_payload: Option<&[u8]>,
             out: &mut Vec<f32>,
         ) -> bool {
-            self.decoder
-                .conceal_missing_to_stereo_f32(codec, sample_rate, channels, next_payload, out)
+            self.decoder.conceal_missing_to_stereo_f32(
+                codec,
+                sample_rate,
+                channels,
+                next_payload,
+                out,
+            )
         }
 
         fn reset_decoder(&mut self) {
@@ -2024,7 +2032,10 @@ mod tests {
             choose_wasapi_low_latency_period(48_000, 480, 480, 480, 480),
             Some(480)
         );
-        assert_eq!(choose_wasapi_low_latency_period(48_000, 0, 128, 128, 480), None);
+        assert_eq!(
+            choose_wasapi_low_latency_period(48_000, 0, 128, 128, 480),
+            None
+        );
     }
 
     #[test]

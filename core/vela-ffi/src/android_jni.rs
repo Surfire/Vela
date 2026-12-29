@@ -245,8 +245,7 @@ struct AndroidClientHandle {
     cb_ids: NativeCallbackIds,
 }
 
-static CLIENT_HANDLES: LazyLock<HandleTable<AndroidClientHandle>> =
-    LazyLock::new(HandleTable::new);
+static CLIENT_HANDLES: LazyLock<HandleTable<AndroidClientHandle>> = LazyLock::new(HandleTable::new);
 
 fn register_client_handle(h: Arc<AndroidClientHandle>) -> jlong {
     CLIENT_HANDLES.insert_jlong(h)

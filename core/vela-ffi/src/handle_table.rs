@@ -68,10 +68,7 @@ impl<T> HandleTable<T> {
 
     #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
-        self.entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     #[allow(dead_code)]
@@ -131,7 +128,11 @@ mod tests {
         assert_eq!(table.len(), 0);
         assert!(table.get(0).is_none());
         assert!(table.remove(0).is_none());
-        assert!(table.get_ptr::<OpaqueTestHandle>(std::ptr::null()).is_none());
+        assert!(
+            table
+                .get_ptr::<OpaqueTestHandle>(std::ptr::null())
+                .is_none()
+        );
         assert!(
             table
                 .remove_ptr::<OpaqueTestHandle>(std::ptr::null_mut())

@@ -1098,9 +1098,18 @@ mod tests {
     #[tokio::test]
     async fn read_bounded_line_enforces_cap_and_handles_crlf_and_eof() {
         let mut r = BufReader::new(&b"hello\r\nworld\nlast"[..]);
-        assert_eq!(read_bounded_line(&mut r, 64).await.unwrap().as_deref(), Some("hello"));
-        assert_eq!(read_bounded_line(&mut r, 64).await.unwrap().as_deref(), Some("world"));
-        assert_eq!(read_bounded_line(&mut r, 64).await.unwrap().as_deref(), Some("last"));
+        assert_eq!(
+            read_bounded_line(&mut r, 64).await.unwrap().as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            read_bounded_line(&mut r, 64).await.unwrap().as_deref(),
+            Some("world")
+        );
+        assert_eq!(
+            read_bounded_line(&mut r, 64).await.unwrap().as_deref(),
+            Some("last")
+        );
         assert_eq!(read_bounded_line(&mut r, 64).await.unwrap(), None);
 
         let oversized = vec![b'x'; 256];
@@ -1118,10 +1127,8 @@ mod tests {
         let _pool_test_guard = test_rpc_pool_lock().lock().await;
         *unix_rpc_pool().lock().await = None;
 
-        let dir = std::env::temp_dir().join(format!(
-            "vela-cli-rpc-pool-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vela-cli-rpc-pool-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let sock_path = dir.join("daemon.sock");
         let _ = fs::remove_file(&sock_path);
@@ -1207,10 +1214,8 @@ mod tests {
         let _pool_test_guard = test_rpc_pool_lock().lock().await;
         *unix_rpc_pool().lock().await = None;
 
-        let dir = std::env::temp_dir().join(format!(
-            "vela-cli-rpc-no-retry-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vela-cli-rpc-no-retry-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let sock_path = dir.join("daemon.sock");
         let _ = fs::remove_file(&sock_path);

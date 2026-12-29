@@ -7,13 +7,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::TransportError;
 use crate::congestion::create_client_udp_socket;
 use crate::p2p;
 use crate::rate_control::{DIRECT_MEASURED_LAN_MAX_RTT, PathIdentity, TransportPathKind};
 use crate::tls::{self, format_fingerprint_hex};
-use crate::TransportError;
 
-pub(crate) fn close_p2p_endpoint(p2p_ep: &iroh::Endpoint, runtime: Option<&tokio::runtime::Handle>) {
+pub(crate) fn close_p2p_endpoint(
+    p2p_ep: &iroh::Endpoint,
+    runtime: Option<&tokio::runtime::Handle>,
+) {
     if p2p_ep.is_closed() {
         return;
     }
@@ -98,7 +101,9 @@ impl QuicConn {
         }
     }
 
-    pub(crate) async fn accept_bi(&self) -> Result<(QuicSendStream, QuicRecvStream), TransportError> {
+    pub(crate) async fn accept_bi(
+        &self,
+    ) -> Result<(QuicSendStream, QuicRecvStream), TransportError> {
         match self {
             Self::Direct { conn, .. } => {
                 let (s, r) = conn.accept_bi().await?;
@@ -277,7 +282,11 @@ impl QuicConn {
         }
     }
 
-    pub(crate) fn path_identity(&self, is_usb_bridge: bool, observed_rtt: Option<Duration>) -> PathIdentity {
+    pub(crate) fn path_identity(
+        &self,
+        is_usb_bridge: bool,
+        observed_rtt: Option<Duration>,
+    ) -> PathIdentity {
         if is_usb_bridge {
             let addr = normalize_mapped_v4(self.remote_address());
             return PathIdentity {
@@ -513,7 +522,10 @@ impl QuicRecvStream {
         }
     }
 
-    pub(crate) async fn read_to_end(&mut self, size_limit: usize) -> Result<Vec<u8>, TransportError> {
+    pub(crate) async fn read_to_end(
+        &mut self,
+        size_limit: usize,
+    ) -> Result<Vec<u8>, TransportError> {
         match self {
             Self::Direct(r) => r
                 .read_to_end(size_limit)
@@ -598,7 +610,10 @@ pub(crate) fn path_identity_for_direct_socket(
 
 /// Builds a [`PathIdentity`] for an `iroh` P2P direct IP path, hashing ONLY the normalized IP
 /// address so high-speed rail CGNAT UDP port rebinds never trigger false full BWE/pacer resets.
-pub(crate) fn path_identity_for_p2p_ip(raw_addr: SocketAddr, lan_rtt_confirmed: bool) -> PathIdentity {
+pub(crate) fn path_identity_for_p2p_ip(
+    raw_addr: SocketAddr,
+    lan_rtt_confirmed: bool,
+) -> PathIdentity {
     let addr = normalize_mapped_v4(raw_addr);
     let ip = addr.ip();
     let kind = if is_private_lan_ip(ip) && lan_rtt_confirmed {

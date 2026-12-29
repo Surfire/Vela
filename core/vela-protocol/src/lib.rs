@@ -1044,8 +1044,8 @@ impl CursorUpdateHeader {
         with_echo_trailer: bool,
         dst: &mut BytesMut,
     ) -> Result<(), ProtocolError> {
-        let img_len = u32::try_from(png.len())
-            .map_err(|_| ProtocolError::MessageTooLarge(png.len()))?;
+        let img_len =
+            u32::try_from(png.len()).map_err(|_| ProtocolError::MessageTooLarge(png.len()))?;
         let emit_trailer = with_echo_trailer && !png.is_empty() && self.input_echo_seq != 0;
         let extra = if emit_trailer {
             Self::SPRITE_ECHO_TRAILER_LEN
@@ -1082,7 +1082,9 @@ impl CursorUpdateHeader {
     }
 
     /// Decodes a 30-byte `CursorUpdateHeader` body along with its parsed [`CursorHeaderMeta`].
-    pub fn decode_body_with_meta(mut src: &[u8]) -> Result<(Self, CursorHeaderMeta), ProtocolError> {
+    pub fn decode_body_with_meta(
+        mut src: &[u8],
+    ) -> Result<(Self, CursorHeaderMeta), ProtocolError> {
         if src.len() < Self::WIRE_LEN {
             return Err(ProtocolError::TruncatedHeader {
                 expected: Self::WIRE_LEN,
@@ -2275,7 +2277,8 @@ const INPUT_BUNDLE_FLAGS_MASK: u8 = INPUT_BUNDLE_FLAG_POINTER_STATE
 
 const INPUT_EDGE_BTN_FLAG_DOWN: u8 = 0x01;
 const INPUT_EDGE_BTN_FLAG_USE_CURRENT_POS: u8 = 0x02;
-const INPUT_EDGE_BTN_FLAGS_MASK: u8 = INPUT_EDGE_BTN_FLAG_DOWN | INPUT_EDGE_BTN_FLAG_USE_CURRENT_POS;
+const INPUT_EDGE_BTN_FLAGS_MASK: u8 =
+    INPUT_EDGE_BTN_FLAG_DOWN | INPUT_EDGE_BTN_FLAG_USE_CURRENT_POS;
 const INPUT_EDGE_GAMEPAD_FLAG_NEUTRAL_RESET: u8 = 0x01;
 
 /// Compact 18-byte latest pointer snapshot carried inside `0x1B` [`InputBundleDatagram`].
@@ -2365,7 +2368,9 @@ impl TryFrom<u8> for InputEdgeKind {
             2 => Ok(Self::Key),
             3 => Ok(Self::Scroll),
             4 => Ok(Self::GamepadEdge),
-            _ => Err(ProtocolError::InvalidDatagram("unknown input bundle edge kind")),
+            _ => Err(ProtocolError::InvalidDatagram(
+                "unknown input bundle edge kind",
+            )),
         }
     }
 }
@@ -5512,9 +5517,10 @@ mod tests {
         }
 
         // JSON bridge partial-field defaults work cleanly for both directions.
-        let parsed_client: ControlMessage =
-            serde_json::from_str(r#"{"MediaCapabilitiesV2":{"supports_unlocked_still_overlay":false}}"#)
-                .unwrap();
+        let parsed_client: ControlMessage = serde_json::from_str(
+            r#"{"MediaCapabilitiesV2":{"supports_unlocked_still_overlay":false}}"#,
+        )
+        .unwrap();
         assert_eq!(parsed_client, client_media);
 
         let parsed_host: ControlMessage =
@@ -5660,7 +5666,10 @@ mod tests {
         assert_eq!(dec_settle.input_echo_seq, 0x4321);
         assert!(dec_settle.in_bounds);
         // Legacy decode_body() ignores bit 0x04 and decodes cleanly.
-        assert_eq!(CursorUpdateHeader::decode_body(&settle_wire).unwrap(), dec_settle);
+        assert_eq!(
+            CursorUpdateHeader::decode_body(&settle_wire).unwrap(),
+            dec_settle
+        );
 
         // Non-settle position update does NOT set is_settle.
         let mut non_settle_wire = BytesMut::new();
@@ -5690,11 +5699,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             sprite_wire.len(),
-            CursorUpdateHeader::WIRE_LEN + fake_png.len() + CursorUpdateHeader::SPRITE_ECHO_TRAILER_LEN
+            CursorUpdateHeader::WIRE_LEN
+                + fake_png.len()
+                + CursorUpdateHeader::SPRITE_ECHO_TRAILER_LEN
         );
         assert_eq!(
             sprite_wire[1],
-            CursorUpdateHeader::HAS_IMAGE_FLAG_PNG | CursorUpdateHeader::HAS_IMAGE_FLAG_ECHO_TRAILER
+            CursorUpdateHeader::HAS_IMAGE_FLAG_PNG
+                | CursorUpdateHeader::HAS_IMAGE_FLAG_ECHO_TRAILER
         );
         let (dec_sprite, sprite_meta, dec_png) =
             CursorUpdateHeader::decode_sprite_packet(&sprite_wire).unwrap();
@@ -5704,7 +5716,10 @@ mod tests {
         assert_eq!(dec_png, fake_png);
 
         // Truncated trailer or trailing garbage on sprite packet fails closed.
-        assert!(CursorUpdateHeader::decode_sprite_packet(&sprite_wire[..sprite_wire.len() - 1]).is_err());
+        assert!(
+            CursorUpdateHeader::decode_sprite_packet(&sprite_wire[..sprite_wire.len() - 1])
+                .is_err()
+        );
         let mut sprite_extra = sprite_wire.to_vec();
         sprite_extra.push(0x00);
         assert!(CursorUpdateHeader::decode_sprite_packet(&sprite_extra).is_err());

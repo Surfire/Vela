@@ -221,7 +221,9 @@ impl LossTracker {
             && let Some(ts) = self.current_burst_at.take()
         {
             self.recent_bursts.push_back((ts, self.current_burst_len));
-            self.burst_sum = self.burst_sum.saturating_add(u64::from(self.current_burst_len));
+            self.burst_sum = self
+                .burst_sum
+                .saturating_add(u64::from(self.current_burst_len));
             while self.recent_bursts.len() > LOSS_BURST_WINDOW_MAX_ENTRIES {
                 if let Some((_, old)) = self.recent_bursts.pop_front() {
                     self.burst_sum = self.burst_sum.saturating_sub(u64::from(old));
@@ -881,8 +883,8 @@ impl FrameReassembler {
             (fresh_nack_entries.len() + self.recent_nack_piggyback.len())
                 .min(RTC_MAX_FEEDBACK_NACK_ENTRIES),
         );
-        let mut wire_len = VideoFeedbackDatagram::FIXED_HEADER_LEN
-            + twcc_count * TwccArrivalSample::WIRE_LEN;
+        let mut wire_len =
+            VideoFeedbackDatagram::FIXED_HEADER_LEN + twcc_count * TwccArrivalSample::WIRE_LEN;
         for entry in &fresh_nack_entries {
             if nack_entries.len() >= RTC_MAX_FEEDBACK_NACK_ENTRIES
                 || wire_len + ShardNackEntry::WIRE_LEN > RTC_MAX_DATAGRAM_BYTES
@@ -957,9 +959,7 @@ impl FrameReassembler {
         self.last_feedback_at = Some(token.now);
         self.feedback_seq = token.feedback_seq;
 
-        let new_twcc_arrivals = self
-            .twcc_push_seq
-            .wrapping_sub(token.twcc_push_seq_end) as usize;
+        let new_twcc_arrivals = self.twcc_push_seq.wrapping_sub(token.twcc_push_seq_end) as usize;
         let to_drain = self
             .twcc_buf
             .len()
@@ -2009,7 +2009,9 @@ mod tests {
         let mut shards6 = shard_frame_with_fec(&hdr6, &make_payload(2000, 0x44), 0.0).unwrap();
         stamp_seq(&mut shards6, &mut seq, 28_000);
         for s in shards6 {
-            let _ = reassembler.on_shard(s.header, s.payload, t_fb2, 28_000).unwrap();
+            let _ = reassembler
+                .on_shard(s.header, s.payload, t_fb2, 28_000)
+                .unwrap();
         }
         let fb2 = reassembler
             .poll_feedback(t_fb2, rtt)
@@ -2041,7 +2043,9 @@ mod tests {
         let mut shards7 = shard_frame_with_fec(&hdr7, &make_payload(2000, 0x55), 0.0).unwrap();
         stamp_seq(&mut shards7, &mut seq, 64_000);
         for s in shards7 {
-            let _ = reassembler.on_shard(s.header, s.payload, t_fb4, 64_000).unwrap();
+            let _ = reassembler
+                .on_shard(s.header, s.payload, t_fb4, 64_000)
+                .unwrap();
         }
         let fb4 = reassembler
             .poll_feedback(t_fb4, rtt)

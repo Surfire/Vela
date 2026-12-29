@@ -644,7 +644,8 @@ impl ScrollPhaseTracker {
         now: Instant,
     ) -> FastInputPacket {
         let idle_elapsed = self.last_event.is_none_or(|prev| {
-            now.saturating_duration_since(prev) >= Duration::from_millis(u64::from(SCROLL_IDLE_END_MS))
+            now.saturating_duration_since(prev)
+                >= Duration::from_millis(u64::from(SCROLL_IDLE_END_MS))
         });
         let flags = if !self.active || idle_elapsed {
             self.active = true;
@@ -2891,10 +2892,10 @@ mod win32 {
         PointerCoalescer, VideoDestRect, ViewerShortcut, build_vela_modifiers,
         normalize_wheel_delta, vk_to_mac_keycode,
     };
-    use crate::viewer::renderer::{VideoColorRange, is_hdr_pq_color_space};
     use crate::viewer::renderer::win32::{
         D3d11ViewerRenderer, RemoteCursorCache, decode_image_to_bgra,
     };
+    use crate::viewer::renderer::{VideoColorRange, is_hdr_pq_color_space};
     use crate::viewer::saved_hosts::{SavedHost, SavedHostsStore, now_unix_secs};
     use crate::viewer::session_pool::{
         MAX_CONCURRENT_HOSTS, ViewerSessionPool, ViewerSlotCommand, ViewerSlotCommandKind,
@@ -4954,9 +4955,7 @@ mod win32 {
                             h.send_control(ControlMessage::RefreshRateControl { target_hz });
                         }
                         self.maybe_auto_correct_dpi(slot_id, display_width, display_height, scale);
-                        if is_active
-                            && let Some(ref media) = *self.media.borrow()
-                        {
+                        if is_active && let Some(ref media) = *self.media.borrow() {
                             media.set_color_space(slot.color_is_hdr_pq, slot.color_range);
                         }
                     }
@@ -7930,10 +7929,11 @@ mod win32 {
                     .held_input
                     .borrow_mut()
                     .on_pointer_move(nx as f32, ny as f32);
-                let pushed = state
-                    .coalescer
-                    .borrow_mut()
-                    .push(nx as f32, ny as f32, Instant::now());
+                let pushed =
+                    state
+                        .coalescer
+                        .borrow_mut()
+                        .push(nx as f32, ny as f32, Instant::now());
                 let action = state
                     .pointer_timer
                     .borrow_mut()
@@ -8032,7 +8032,12 @@ mod win32 {
                     Instant::now(),
                 );
                 unsafe {
-                    let _ = SetTimer(Some(state.root_hwnd), TIMER_SCROLL_END, SCROLL_IDLE_END_MS, None);
+                    let _ = SetTimer(
+                        Some(state.root_hwnd),
+                        TIMER_SCROLL_END,
+                        SCROLL_IDLE_END_MS,
+                        None,
+                    );
                 }
                 if let Some(h) = state.active_handle() {
                     h.send_fast_input(pkt);
@@ -10503,14 +10508,8 @@ mod host_tests {
         // 2. 5G burst fade: 3 frames stall 40ms then arrive back-to-back within 1ms -> pacer
         // schedules bounded pacing wait rather than collapsing the burst onto one display refresh.
         let burst_base = origin + Duration::from_micros(8 * 16_667 + 40_000);
-        let a0 = evaluate_viewer_playout_step(
-            &mut pacer,
-            8 * 16_667,
-            burst_base,
-            burst_base,
-            origin,
-            2,
-        );
+        let a0 =
+            evaluate_viewer_playout_step(&mut pacer, 8 * 16_667, burst_base, burst_base, origin, 2);
         let a1 = evaluate_viewer_playout_step(
             &mut pacer,
             9 * 16_667,
@@ -10522,7 +10521,9 @@ mod host_tests {
         match (a0, a1) {
             (ViewerPlayoutAction::WaitAndPresent(d), _)
             | (_, ViewerPlayoutAction::WaitAndPresent(d)) => {
-                assert!(d > Duration::ZERO && d <= Duration::from_millis(VIEWER_PLAYOUT_MAX_WAIT_MS));
+                assert!(
+                    d > Duration::ZERO && d <= Duration::from_millis(VIEWER_PLAYOUT_MAX_WAIT_MS)
+                );
             }
             other => panic!("expected burst frame to be paced, got {other:?}"),
         }
@@ -10600,7 +10601,8 @@ mod host_tests {
     }
 
     #[test]
-    fn raw_mouse_capture_controller_requires_opt_in_releases_strictly_and_roundtrips_cumulative_deltas() {
+    fn raw_mouse_capture_controller_requires_opt_in_releases_strictly_and_roundtrips_cumulative_deltas()
+     {
         use vela_protocol::PointerDeltaCumTracker;
 
         assert!(is_raw_mouse_toggle_shortcut(
@@ -10663,7 +10665,9 @@ mod host_tests {
         // Returning focus to a cursor-hidden FPS window re-engages cleanly with monotonic seq.
         assert_eq!(ctl.on_focus_gained(true), RawMouseTransition::Enter);
         assert!(ctl.is_active());
-        let pkt3 = ctl.on_relative_delta(5, -2).expect("raw delta after refocus");
+        let pkt3 = ctl
+            .on_relative_delta(5, -2)
+            .expect("raw delta after refocus");
         assert_eq!(pkt3.aux, 4);
         assert_eq!(host_tracker.resolve(&pkt3), Some((5.0, -2.0)));
 

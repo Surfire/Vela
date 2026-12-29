@@ -590,12 +590,7 @@ mod tests {
             }
         );
         assert_eq!(
-            plan_display_topology(
-                DisplayTopologyMode::Extend,
-                &[primary, virt],
-                None,
-                desired
-            ),
+            plan_display_topology(DisplayTopologyMode::Extend, &[primary, virt], None, desired),
             DisplayPlanAction::SelectDisplay {
                 display_id: "virtual".into(),
                 target: desired,

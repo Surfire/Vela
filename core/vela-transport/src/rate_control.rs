@@ -128,7 +128,12 @@ impl BppDrsController {
     }
 
     /// Evaluates one bitrate/content tick and returns the current `(target_fps, max_long_edge, bpp_millibits)` advice.
-    pub fn update(&mut self, bitrate_kbps: u32, is_static_text: bool, now: Instant) -> BppDrsAdvice {
+    pub fn update(
+        &mut self,
+        bitrate_kbps: u32,
+        is_static_text: bool,
+        now: Instant,
+    ) -> BppDrsAdvice {
         let current_bpp = self.bpp_for_rung(self.rung_index, bitrate_kbps);
 
         if is_static_text {

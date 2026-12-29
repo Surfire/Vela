@@ -3023,7 +3023,9 @@ fn handover_30ms_to_250ms_reanchors_baseline_without_20s_collapse() {
                 flags: if is_idr { VIDEO_FLAG_KEYFRAME } else { 0 },
             };
             let payload = build_frame_payload(gop_id, frame_id, payload_len);
-            let _ = sender.enqueue_video_frame(&hdr, &payload, now).expect("ho enqueue");
+            let _ = sender
+                .enqueue_video_frame(&hdr, &payload, now)
+                .expect("ho enqueue");
             sent_payloads.insert((gop_id, frame_id), (hdr, payload));
             frame_id += 1;
             frames_in_gop += 1;
@@ -3135,7 +3137,8 @@ fn handover_30ms_to_250ms_reanchors_baseline_without_20s_collapse() {
         post_handover_min_kbps,
         post_handover_final_kbps
     );
-    let reanchor_dur = reanchored_at.expect("GCC must re-anchor baseline_rtt_ms after 30ms->250ms handover");
+    let reanchor_dur =
+        reanchored_at.expect("GCC must re-anchor baseline_rtt_ms after 30ms->250ms handover");
     assert!(
         reanchor_dur <= Duration::from_millis(1_500),
         "handover baseline re-anchor must finish within 1.5s (not 20s!), got {reanchor_dur:?}"

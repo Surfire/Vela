@@ -393,11 +393,7 @@ impl AaudioSharedState {
         Self::with_watermarks(ch, sr, preroll, soft, max_lat, trim_target)
     }
 
-    fn compute_watermarks(
-        ch: usize,
-        sr: usize,
-        target_ms: usize,
-    ) -> (usize, usize, usize, usize) {
+    fn compute_watermarks(ch: usize, sr: usize, target_ms: usize) -> (usize, usize, usize, usize) {
         let clamped_ms = target_ms.clamp(AAUDIO_MIN_TARGET_MS, AAUDIO_MAX_TARGET_MS);
         let preroll = ((sr * clamped_ms) / 1000 * ch).min(PCM16_RING_CAPACITY / 4);
         let trim_ms = clamped_ms + TRIM_TARGET_EXTRA_MS;
@@ -405,9 +401,7 @@ impl AaudioSharedState {
         let max_ms = (clamped_ms + HARD_TRIM_EXTRA_MS).clamp(80, 110);
         let max_lat = ((sr * max_ms) / 1000 * ch).min(PCM16_RING_CAPACITY * 3 / 4);
         let trim_target = ((sr * trim_ms) / 1000 * ch).max(preroll).min(max_lat);
-        let soft = ((sr * soft_ms) / 1000 * ch)
-            .max(trim_target)
-            .min(max_lat);
+        let soft = ((sr * soft_ms) / 1000 * ch).max(trim_target).min(max_lat);
         (
             (preroll / ch) * ch,
             (soft / ch) * ch,
@@ -1101,7 +1095,8 @@ impl NativeAudioPipeline {
         for i in 0..total_samples {
             self.pcm16_scratch[i] = f32_to_i16(self.f32_scratch[i]);
         }
-        self.shared.write_pcm16(&self.pcm16_scratch[..total_samples])
+        self.shared
+            .write_pcm16(&self.pcm16_scratch[..total_samples])
     }
 
     /// Ingests one incoming QUIC `AudioFrame` directly into the pure-Rust decoder and lock-free
@@ -1235,7 +1230,11 @@ impl NativeAudioPipeline {
                 self.last_frame_samples =
                     (total_samples / self.channels).clamp(1, MAX_OPUS_FRAME_SAMPLES);
                 self.frames_decoded = self.frames_decoded.saturating_add(1);
-                if self.shared.write_pcm16(&self.pcm16_scratch[..total_samples]) < 0 {
+                if self
+                    .shared
+                    .write_pcm16(&self.pcm16_scratch[..total_samples])
+                    < 0
+                {
                     return DirectAudioOutcome::Disconnected;
                 }
                 DirectAudioOutcome::Consumed
@@ -1253,7 +1252,9 @@ mod imp {
 
     use vela_protocol::AudioFrameHeader;
 
-    use super::{AaudioSharedState, AaudioTelemetrySnapshot, DirectAudioOutcome, NativeAudioPipeline};
+    use super::{
+        AaudioSharedState, AaudioTelemetrySnapshot, DirectAudioOutcome, NativeAudioPipeline,
+    };
 
     const RTLD_NOW: c_int = 2;
     const AAUDIO_OK: i32 = 0;

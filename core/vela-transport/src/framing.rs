@@ -283,7 +283,9 @@ impl ControlFrameReader {
         self.read_frame_bounded(MAX_CONTROL_MSG_BYTES, false).await
     }
 
-    pub(crate) async fn read_preauth_hello_frame(&mut self) -> Result<ControlMessage, TransportError> {
+    pub(crate) async fn read_preauth_hello_frame(
+        &mut self,
+    ) -> Result<ControlMessage, TransportError> {
         self.read_frame_bounded(MAX_PREAUTH_HELLO_BYTES, true).await
     }
 
@@ -364,7 +366,6 @@ impl ControlFrameReader {
         Ok(res?)
     }
 }
-
 
 #[cfg(test)]
 mod tests {

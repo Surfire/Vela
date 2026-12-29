@@ -109,774 +109,762 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
         path_epoch,
     } = inputs;
 
-        let rtc_feedback_notify = Arc::new(Notify::new());
-        let last_dgram_cursor_pos =
-            Arc::new(std::sync::Mutex::new(None::<(Instant, f32, f32, u16)>));
-        let dgram_video_tx = video_tx.clone();
-        let dgram_audio_tx = audio_tx.clone();
-        let dgram_client_audio_tx = client_audio_tx.clone();
+    let rtc_feedback_notify = Arc::new(Notify::new());
+    let last_dgram_cursor_pos = Arc::new(std::sync::Mutex::new(None::<(Instant, f32, f32, u16)>));
+    let dgram_video_tx = video_tx.clone();
+    let dgram_audio_tx = audio_tx.clone();
+    let dgram_client_audio_tx = client_audio_tx.clone();
 
-        // Single concurrent uni-stream accept/demux loop: immediately spawns lightweight readers
-        // per incoming uni-stream so a 200KB video IDR NEVER delays 20ms Opus audio (0x03/0x08),
-        // CursorUpdate (0x06), FastInput (0x05), or low-priority BinaryAsset (0x07).
-        let demux_conn = conn.clone();
-        let demux_latest_gop = latest_video_gop.clone();
-        let demux_rtc_sender = rtc_sender.clone();
-        let demux_rtc_peer_capable = rtc_peer_capable.clone();
-        let demux_pending_stream_roam_idr = pending_stream_roam_idr.clone();
-        let uni_fast_input_tx = fast_input_tx.clone();
-        let uni_cursor_tx = cursor_tx.clone();
-        let uni_dgram_cursor_pos = last_dgram_cursor_pos.clone();
-        let binary_asset_sem = Arc::new(tokio::sync::Semaphore::new(
-            MAX_CONCURRENT_BINARY_ASSET_READS,
-        ));
-        let heavy_asset_sem = Arc::new(tokio::sync::Semaphore::new(
-            MAX_CONCURRENT_HEAVY_ASSET_READS,
-        ));
-        let fast_input_sem = Arc::new(tokio::sync::Semaphore::new(
-            MAX_CONCURRENT_FAST_INPUT_STREAMS,
-        ));
-        let cursor_update_sem = Arc::new(tokio::sync::Semaphore::new(
-            MAX_CONCURRENT_CURSOR_UPDATE_STREAMS,
-        ));
-        let demux_handle = tokio::spawn(async move {
-            loop {
-                let mut uni = match demux_conn.accept_uni().await {
-                    Ok(u) => u,
-                    Err(_) => break,
+    // Single concurrent uni-stream accept/demux loop: immediately spawns lightweight readers
+    // per incoming uni-stream so a 200KB video IDR NEVER delays 20ms Opus audio (0x03/0x08),
+    // CursorUpdate (0x06), FastInput (0x05), or low-priority BinaryAsset (0x07).
+    let demux_conn = conn.clone();
+    let demux_latest_gop = latest_video_gop.clone();
+    let demux_rtc_sender = rtc_sender.clone();
+    let demux_rtc_peer_capable = rtc_peer_capable.clone();
+    let demux_pending_stream_roam_idr = pending_stream_roam_idr.clone();
+    let uni_fast_input_tx = fast_input_tx.clone();
+    let uni_cursor_tx = cursor_tx.clone();
+    let uni_dgram_cursor_pos = last_dgram_cursor_pos.clone();
+    let binary_asset_sem = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_BINARY_ASSET_READS,
+    ));
+    let heavy_asset_sem = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_HEAVY_ASSET_READS,
+    ));
+    let fast_input_sem = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_FAST_INPUT_STREAMS,
+    ));
+    let cursor_update_sem = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_CURSOR_UPDATE_STREAMS,
+    ));
+    let demux_handle = tokio::spawn(async move {
+        loop {
+            let mut uni = match demux_conn.accept_uni().await {
+                Ok(u) => u,
+                Err(_) => break,
+            };
+            let audio_tx = audio_tx.clone();
+            let video_tx = video_tx.clone();
+            let still_tx = still_tx.clone();
+            let disposable_skip_tx = disposable_skip_tx.clone();
+            let fast_input_tx = uni_fast_input_tx.clone();
+            let cursor_tx = uni_cursor_tx.clone();
+            let dgram_cursor_pos = uni_dgram_cursor_pos.clone();
+            let asset_tx = asset_tx.clone();
+            let client_audio_tx = client_audio_tx.clone();
+            let rtc_caps_tx = rtc_caps_tx.clone();
+            let demux_rtc_sender = demux_rtc_sender.clone();
+            let demux_rtc_peer_capable = demux_rtc_peer_capable.clone();
+            let demux_pending_stream_roam_idr = demux_pending_stream_roam_idr.clone();
+            let latest_gop = demux_latest_gop.clone();
+            let binary_asset_sem = binary_asset_sem.clone();
+            let heavy_asset_sem = heavy_asset_sem.clone();
+            let fast_input_sem = fast_input_sem.clone();
+            let cursor_update_sem = cursor_update_sem.clone();
+            tokio::spawn(async move {
+                let mut kind_byte = [0u8; 1];
+                if uni.read_exact(&mut kind_byte).await.is_err() {
+                    return;
+                }
+                let Ok(kind) = UniStreamKind::try_from(kind_byte[0]) else {
+                    uni.stop(0);
+                    return;
                 };
-                let audio_tx = audio_tx.clone();
-                let video_tx = video_tx.clone();
-                let still_tx = still_tx.clone();
-                let disposable_skip_tx = disposable_skip_tx.clone();
-                let fast_input_tx = uni_fast_input_tx.clone();
-                let cursor_tx = uni_cursor_tx.clone();
-                let dgram_cursor_pos = uni_dgram_cursor_pos.clone();
-                let asset_tx = asset_tx.clone();
-                let client_audio_tx = client_audio_tx.clone();
-                let rtc_caps_tx = rtc_caps_tx.clone();
-                let demux_rtc_sender = demux_rtc_sender.clone();
-                let demux_rtc_peer_capable = demux_rtc_peer_capable.clone();
-                let demux_pending_stream_roam_idr = demux_pending_stream_roam_idr.clone();
-                let latest_gop = demux_latest_gop.clone();
-                let binary_asset_sem = binary_asset_sem.clone();
-                let heavy_asset_sem = heavy_asset_sem.clone();
-                let fast_input_sem = fast_input_sem.clone();
-                let cursor_update_sem = cursor_update_sem.clone();
-                tokio::spawn(async move {
-                    let mut kind_byte = [0u8; 1];
-                    if uni.read_exact(&mut kind_byte).await.is_err() {
-                        return;
+                match kind {
+                    UniStreamKind::VideoFrame => {
+                        let mut hdr_buf = [0u8; VideoFrameHeader::WIRE_LEN];
+                        if uni.read_exact(&mut hdr_buf).await.is_err() {
+                            return;
+                        }
+                        let Ok(header) = VideoFrameHeader::decode_body(&hdr_buf) else {
+                            return;
+                        };
+                        let min_gop = latest_gop.load(Ordering::Acquire);
+                        if !header.is_keyframe() && header.gop_id < min_gop {
+                            uni.stop(0);
+                            return;
+                        }
+                        match uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await {
+                            Ok(body) => {
+                                let _ = video_tx.send((header, Bytes::from(body))).await;
+                            }
+                            Err(_) => {
+                                // If a disposable non-reference frame stream was reset mid-flight,
+                                // notify the reorder buffer immediately for 0ms zero-stall skip.
+                                if header.is_disposable() {
+                                    let _ = disposable_skip_tx
+                                        .try_send((header.gop_id, header.frame_id));
+                                }
+                            }
+                        }
                     }
-                    let Ok(kind) = UniStreamKind::try_from(kind_byte[0]) else {
-                        uni.stop(0);
-                        return;
-                    };
-                    match kind {
-                        UniStreamKind::VideoFrame => {
-                            let mut hdr_buf = [0u8; VideoFrameHeader::WIRE_LEN];
-                            if uni.read_exact(&mut hdr_buf).await.is_err() {
-                                return;
-                            }
-                            let Ok(header) = VideoFrameHeader::decode_body(&hdr_buf) else {
-                                return;
-                            };
-                            let min_gop = latest_gop.load(Ordering::Acquire);
-                            if !header.is_keyframe() && header.gop_id < min_gop {
-                                uni.stop(0);
-                                return;
-                            }
-                            match uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await {
-                                Ok(body) => {
-                                    let _ = video_tx.send((header, Bytes::from(body))).await;
-                                }
-                                Err(_) => {
-                                    // If a disposable non-reference frame stream was reset mid-flight,
-                                    // notify the reorder buffer immediately for 0ms zero-stall skip.
-                                    if header.is_disposable() {
-                                        let _ = disposable_skip_tx
-                                            .try_send((header.gop_id, header.frame_id));
-                                    }
-                                }
-                            }
+                    UniStreamKind::StillFrame => {
+                        if still_tx.is_closed() || still_tx.capacity() == 0 {
+                            uni.stop(0);
+                            return;
                         }
-                        UniStreamKind::StillFrame => {
-                            if still_tx.is_closed() || still_tx.capacity() == 0 {
-                                uni.stop(0);
-                                return;
-                            }
-                            let mut hdr_buf = [0u8; StillFrameHeader::WIRE_LEN];
-                            if uni.read_exact(&mut hdr_buf).await.is_err() {
-                                return;
-                            }
-                            let Ok(header) = StillFrameHeader::decode_body(&hdr_buf) else {
-                                uni.stop(0);
-                                return;
-                            };
-                            let Ok(body) = uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await else {
-                                uni.stop(0);
-                                return;
-                            };
-                            if still_tx.try_send((header, Bytes::from(body))).is_err() {
-                                uni.stop(0);
-                            }
+                        let mut hdr_buf = [0u8; StillFrameHeader::WIRE_LEN];
+                        if uni.read_exact(&mut hdr_buf).await.is_err() {
+                            return;
                         }
-                        UniStreamKind::AudioFrame => {
-                            let mut hdr_buf = [0u8; AudioFrameHeader::WIRE_LEN];
-                            if uni.read_exact(&mut hdr_buf).await.is_err() {
-                                return;
-                            }
-                            let Ok(header) = AudioFrameHeader::decode_body(&hdr_buf) else {
-                                return;
-                            };
-                            let Ok(body) = uni.read_to_end(MAX_AUDIO_FRAME_BYTES).await else {
-                                uni.stop(0);
-                                return;
-                            };
-                            let _ = audio_tx.send_fresh((header, Bytes::from(body)));
+                        let Ok(header) = StillFrameHeader::decode_body(&hdr_buf) else {
+                            uni.stop(0);
+                            return;
+                        };
+                        let Ok(body) = uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await else {
+                            uni.stop(0);
+                            return;
+                        };
+                        if still_tx.try_send((header, Bytes::from(body))).is_err() {
+                            uni.stop(0);
                         }
-                        UniStreamKind::FastInput => {
-                            let Ok(_fast_permit) = fast_input_sem.try_acquire_owned() else {
-                                uni.stop(0);
-                                return;
-                            };
-                            let mut buf = [0u8; FastInputPacket::WIRE_LEN];
-                            while uni.read_exact(&mut buf).await.is_ok() {
-                                if let Ok(pkt) = FastInputPacket::decode(&buf) {
-                                    // Reliable `0x05` carries cumulative `PointerDelta`, scroll,
-                                    // button/contact transitions, and stick/trigger zero releases;
-                                    // apply natural backpressure rather than silently dropping.
-                                    if fast_input_tx.send((pkt, true)).await.is_err() {
-                                        uni.stop(0);
-                                        break;
-                                    }
-                                }
-                            }
+                    }
+                    UniStreamKind::AudioFrame => {
+                        let mut hdr_buf = [0u8; AudioFrameHeader::WIRE_LEN];
+                        if uni.read_exact(&mut hdr_buf).await.is_err() {
+                            return;
                         }
-                        UniStreamKind::CursorUpdate => {
-                            let Ok(_cursor_permit) = cursor_update_sem.try_acquire_owned() else {
-                                uni.stop(0);
-                                return;
-                            };
-                            let mut hdr_buf = [0u8; CursorUpdateHeader::WIRE_LEN];
-                            while uni.read_exact(&mut hdr_buf).await.is_ok() {
-                                let Ok((mut hdr, meta)) =
-                                    CursorUpdateHeader::decode_body_with_meta(&hdr_buf)
-                                else {
-                                    uni.stop(0);
-                                    break;
-                                };
-                                let img_len = hdr.img_len as usize;
-                                if img_len > MAX_CURSOR_IMAGE_BYTES {
+                        let Ok(header) = AudioFrameHeader::decode_body(&hdr_buf) else {
+                            return;
+                        };
+                        let Ok(body) = uni.read_to_end(MAX_AUDIO_FRAME_BYTES).await else {
+                            uni.stop(0);
+                            return;
+                        };
+                        let _ = audio_tx.send_fresh((header, Bytes::from(body)));
+                    }
+                    UniStreamKind::FastInput => {
+                        let Ok(_fast_permit) = fast_input_sem.try_acquire_owned() else {
+                            uni.stop(0);
+                            return;
+                        };
+                        let mut buf = [0u8; FastInputPacket::WIRE_LEN];
+                        while uni.read_exact(&mut buf).await.is_ok() {
+                            if let Ok(pkt) = FastInputPacket::decode(&buf) {
+                                // Reliable `0x05` carries cumulative `PointerDelta`, scroll,
+                                // button/contact transitions, and stick/trigger zero releases;
+                                // apply natural backpressure rather than silently dropping.
+                                if fast_input_tx.send((pkt, true)).await.is_err() {
                                     uni.stop(0);
                                     break;
                                 }
-                                let png = if img_len > 0 {
-                                    let mut img = Vec::new();
-                                    if read_exact_into_incremental(&mut uni, &mut img, img_len)
-                                        .await
-                                        .is_err()
-                                    {
-                                        uni.stop(0);
-                                        break;
-                                    }
-                                    if meta.has_sprite_echo_trailer {
-                                        let mut echo_buf = [0u8; CursorUpdateHeader::SPRITE_ECHO_TRAILER_LEN];
-                                        if uni.read_exact(&mut echo_buf).await.is_err() {
-                                            uni.stop(0);
-                                            break;
-                                        }
-                                        hdr.input_echo_seq = u16::from_be_bytes(echo_buf);
-                                    }
-                                    Bytes::from(img)
-                                } else {
-                                    Bytes::new()
-                                };
-                                {
-                                    let mut pos_guard =
-                                        dgram_cursor_pos.lock().unwrap_or_else(|e| e.into_inner());
-                                    reconcile_reliable_cursor_with_datagram(
-                                        &mut hdr,
-                                        !png.is_empty(),
-                                        meta.is_settle,
-                                        &mut pos_guard,
-                                        Instant::now(),
-                                    );
-                                }
-                                match cursor_tx.try_send((hdr, png)) {
-                                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                                        uni.stop(0);
-                                        break;
-                                    }
-                                }
                             }
                         }
-                        UniStreamKind::BinaryAsset => {
-                            let mut hdr_buf = [0u8; AssetFrameHeader::WIRE_LEN];
-                            if uni.read_exact(&mut hdr_buf).await.is_err() {
-                                return;
-                            }
-                            let Ok(header) = AssetFrameHeader::decode_body(&hdr_buf) else {
+                    }
+                    UniStreamKind::CursorUpdate => {
+                        let Ok(_cursor_permit) = cursor_update_sem.try_acquire_owned() else {
+                            uni.stop(0);
+                            return;
+                        };
+                        let mut hdr_buf = [0u8; CursorUpdateHeader::WIRE_LEN];
+                        while uni.read_exact(&mut hdr_buf).await.is_ok() {
+                            let Ok((mut hdr, meta)) =
+                                CursorUpdateHeader::decode_body_with_meta(&hdr_buf)
+                            else {
                                 uni.stop(0);
-                                return;
+                                break;
                             };
-                            let payload_len = header.payload_len as usize;
-                            if payload_len > MAX_BINARY_ASSET_BYTES {
+                            let img_len = hdr.img_len as usize;
+                            if img_len > MAX_CURSOR_IMAGE_BYTES {
                                 uni.stop(0);
-                                return;
+                                break;
                             }
-                            if asset_tx.is_closed() || asset_tx.capacity() == 0 {
-                                uni.stop(0);
-                                return;
-                            }
-                            let Ok(_asset_permit) = binary_asset_sem.try_acquire_owned() else {
-                                uni.stop(0);
-                                return;
-                            };
-                            let _heavy_permit = if payload_len > BINARY_ASSET_HEAVY_THRESHOLD_BYTES
-                            {
-                                match heavy_asset_sem.try_acquire_owned() {
-                                    Ok(p) => Some(p),
-                                    Err(_) => {
-                                        uni.stop(0);
-                                        return;
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            let mut body = Vec::new();
-                            if payload_len > 0
-                                && read_exact_into_incremental(&mut uni, &mut body, payload_len)
+                            let png = if img_len > 0 {
+                                let mut img = Vec::new();
+                                if read_exact_into_incremental(&mut uni, &mut img, img_len)
                                     .await
                                     .is_err()
-                            {
-                                uni.stop(0);
-                                return;
-                            }
-                            if asset_tx.try_send((header, Bytes::from(body))).is_err() {
-                                uni.stop(0);
-                            }
-                        }
-                        UniStreamKind::ClientAudioFrame => {
-                            if client_audio_tx.is_closed() {
-                                uni.stop(0);
-                                return;
-                            }
-                            let mut hdr_buf = [0u8; AudioFrameHeader::WIRE_LEN];
-                            if uni.read_exact(&mut hdr_buf).await.is_err() {
-                                return;
-                            }
-                            let Ok(header) = AudioFrameHeader::decode_body(&hdr_buf) else {
-                                uni.stop(0);
-                                return;
+                                {
+                                    uni.stop(0);
+                                    break;
+                                }
+                                if meta.has_sprite_echo_trailer {
+                                    let mut echo_buf =
+                                        [0u8; CursorUpdateHeader::SPRITE_ECHO_TRAILER_LEN];
+                                    if uni.read_exact(&mut echo_buf).await.is_err() {
+                                        uni.stop(0);
+                                        break;
+                                    }
+                                    hdr.input_echo_seq = u16::from_be_bytes(echo_buf);
+                                }
+                                Bytes::from(img)
+                            } else {
+                                Bytes::new()
                             };
-                            let Ok(body) = uni.read_to_end(MAX_AUDIO_FRAME_BYTES).await else {
-                                uni.stop(0);
-                                return;
-                            };
-                            if client_audio_tx
-                                .send_fresh((header, Bytes::from(body)))
-                                .is_err()
-                            {
-                                uni.stop(0);
-                            }
-                        }
-                        UniStreamKind::RtcCapabilities => {
-                            let mut hdr_buf = [0u8; RtcCapabilitiesHeader::WIRE_LEN];
-                            if uni.read_exact(&mut hdr_buf).await.is_err() {
-                                uni.stop(0);
-                                return;
-                            }
-                            let Ok(caps) = RtcCapabilitiesHeader::decode_body(&hdr_buf) else {
-                                uni.stop(0);
-                                return;
-                            };
-                            let (capable, exited_needs_idr) = {
-                                let mut sender =
-                                    demux_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-                                sender.set_peer_capabilities(
-                                    caps.version,
-                                    caps.max_datagram_bytes,
-                                    caps.fec_schemes,
-                                    caps.adaptive_enabled,
-                                );
-                                (
-                                    sender.router().is_peer_rtc_capable(),
-                                    sender.take_pending_stream_exit_idr(),
-                                )
-                            };
-                            if exited_needs_idr {
-                                demux_pending_stream_roam_idr.store(true, Ordering::Release);
-                            }
-                            demux_rtc_peer_capable.store(capable, Ordering::Release);
-                            let _ = rtc_caps_tx.try_send(caps);
-                        }
-                    }
-                });
-            }
-        });
-
-        // Dedicated bounded channel + `rtc_rx_handle` task offloading `0x17 VideoShard` FEC decode
-        // and reassembly off `dgram_handle`, so urgent `0x15`/`0x16`/`0x18`/`0x19`/`0x1A`/`0x1B`/`0x1C`
-        // datagrams are ALWAYS drained with zero blocking behind `fec::decode_block`.
-        let (rtc_shard_tx, mut rtc_shard_rx) = mpsc::channel::<(Bytes, Instant)>(512);
-
-        // Concurrent QUIC unreliable datagram receive loop for urgent low-latency datagrams:
-        // `0x15` FastInput, `0x16` CursorPosition, `0x18` VideoFeedback, `0x19`/`0x1A` Audio RED,
-        // `0x1B` InputBundle, `0x1C` InputAck/Rumble, plus non-blocking handoff of `0x17` shards.
-        let dgram_conn = conn.clone();
-        let dgram_rtc_sender = rtc_sender.clone();
-        let dgram_rtc_active_mode = rtc_active_mode.clone();
-        let dgram_rtc_pacer_rate_bps = rtc_pacer_rate_bps.clone();
-        let dgram_pacer_notify = rtc_pacer_notify.clone();
-        let dgram_cwnd_floor = rtc_cwnd_floor.clone();
-        let dgram_srtt_tracker = rtc_cwnd_srtt_tracker.clone();
-        let dgram_cursor_pos = last_dgram_cursor_pos.clone();
-        let dgram_path_epoch = path_epoch.clone();
-        let dgram_peer_media_flags = peer_media_flags.clone();
-        let dgram_input_bundle_tx = input_bundle_tx.clone();
-        let dgram_input_bundle_rx = input_bundle_rx.clone();
-        let dgram_injected_control_tx = injected_control_tx.clone();
-        let dgram_handle = tokio::spawn(async move {
-            let mut last_fast_seq: Option<u32> = None;
-            let mut last_cursor_seq: Option<u32> = None;
-            let mut last_audio_seq: Option<u32> = None;
-            let mut audio_red_rx = AudioRedReceiverState::default();
-            let mut client_audio_red_rx = AudioRedReceiverState::default();
-            while let Ok(dgram) = dgram_conn.read_datagram().await {
-                let Some(&kind_byte) = dgram.first() else {
-                    continue;
-                };
-                match DatagramKind::try_from(kind_byte) {
-                    Ok(DatagramKind::FastInput) => {
-                        if let Ok(dg) = FastInputDatagram::decode(&dgram)
-                            && is_newer_dgram_seq(dg.seq, last_fast_seq)
-                        {
-                            last_fast_seq = Some(dg.seq);
-                            let _ = fast_input_tx.try_send((dg.packet, false));
-                        }
-                    }
-                    Ok(DatagramKind::CursorPosition) => {
-                        if let Ok(dg) = CursorPositionDatagram::decode(&dgram)
-                            && is_newer_dgram_seq(dg.seq, last_cursor_seq)
-                        {
-                            last_cursor_seq = Some(dg.seq);
                             {
                                 let mut pos_guard =
                                     dgram_cursor_pos.lock().unwrap_or_else(|e| e.into_inner());
-                                if dg.header.visible {
-                                    *pos_guard = Some((
-                                        Instant::now(),
-                                        dg.header.x_norm,
-                                        dg.header.y_norm,
-                                        dg.header.input_echo_seq,
-                                    ));
-                                } else {
-                                    *pos_guard = None;
+                                reconcile_reliable_cursor_with_datagram(
+                                    &mut hdr,
+                                    !png.is_empty(),
+                                    meta.is_settle,
+                                    &mut pos_guard,
+                                    Instant::now(),
+                                );
+                            }
+                            match cursor_tx.try_send((hdr, png)) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    uni.stop(0);
+                                    break;
                                 }
                             }
-                            let _ = cursor_tx.try_send((dg.header, Bytes::new()));
                         }
                     }
-                    Ok(DatagramKind::VideoShard) => {
-                        // Stamp arrival immediately before channel handoff so TWCC `recv_ts_us`
-                        // preserves exact network arrival timing without scheduling jitter.
-                        let _ = rtc_shard_tx.try_send((dgram, Instant::now()));
+                    UniStreamKind::BinaryAsset => {
+                        let mut hdr_buf = [0u8; AssetFrameHeader::WIRE_LEN];
+                        if uni.read_exact(&mut hdr_buf).await.is_err() {
+                            return;
+                        }
+                        let Ok(header) = AssetFrameHeader::decode_body(&hdr_buf) else {
+                            uni.stop(0);
+                            return;
+                        };
+                        let payload_len = header.payload_len as usize;
+                        if payload_len > MAX_BINARY_ASSET_BYTES {
+                            uni.stop(0);
+                            return;
+                        }
+                        if asset_tx.is_closed() || asset_tx.capacity() == 0 {
+                            uni.stop(0);
+                            return;
+                        }
+                        let Ok(_asset_permit) = binary_asset_sem.try_acquire_owned() else {
+                            uni.stop(0);
+                            return;
+                        };
+                        let _heavy_permit = if payload_len > BINARY_ASSET_HEAVY_THRESHOLD_BYTES {
+                            match heavy_asset_sem.try_acquire_owned() {
+                                Ok(p) => Some(p),
+                                Err(_) => {
+                                    uni.stop(0);
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let mut body = Vec::new();
+                        if payload_len > 0
+                            && read_exact_into_incremental(&mut uni, &mut body, payload_len)
+                                .await
+                                .is_err()
+                        {
+                            uni.stop(0);
+                            return;
+                        }
+                        if asset_tx.try_send((header, Bytes::from(body))).is_err() {
+                            uni.stop(0);
+                        }
                     }
-                    Ok(DatagramKind::VideoFeedback) => {
-                        if let Ok(fb) = VideoFeedbackDatagram::decode(&dgram) {
-                            let fb_epoch = dgram_path_epoch.load(Ordering::Acquire);
-                            let now = Instant::now();
-                            let srtt = dgram_conn.rtt();
-                            let srtt_jumped_2x = dgram_srtt_tracker
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .observe(now, srtt);
-                            let (has_pending, active_rtc, pacing_bps, cwnd_floor) = {
-                                let mut sender =
-                                    dgram_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-                                let _ = sender.on_feedback_for_epoch(fb_epoch, &fb, now, srtt);
-                                let tel = sender.telemetry();
-                                let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
-                                let bps = sender.pacer_rate_bps();
-                                let floor = compute_gated_rtc_cwnd_floor_bytes(
-                                    active,
-                                    bps,
-                                    srtt,
-                                    tel.bandwidth_usage,
-                                    tel.observed_loss_rate,
-                                    srtt_jumped_2x,
-                                );
-                                (sender.next_send_deadline().is_some(), active, bps, floor)
-                            };
-                            dgram_rtc_active_mode.store(active_rtc, Ordering::Relaxed);
-                            dgram_rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
-                            dgram_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
-                            if has_pending {
-                                dgram_pacer_notify.notify_one();
+                    UniStreamKind::ClientAudioFrame => {
+                        if client_audio_tx.is_closed() {
+                            uni.stop(0);
+                            return;
+                        }
+                        let mut hdr_buf = [0u8; AudioFrameHeader::WIRE_LEN];
+                        if uni.read_exact(&mut hdr_buf).await.is_err() {
+                            return;
+                        }
+                        let Ok(header) = AudioFrameHeader::decode_body(&hdr_buf) else {
+                            uni.stop(0);
+                            return;
+                        };
+                        let Ok(body) = uni.read_to_end(MAX_AUDIO_FRAME_BYTES).await else {
+                            uni.stop(0);
+                            return;
+                        };
+                        if client_audio_tx
+                            .send_fresh((header, Bytes::from(body)))
+                            .is_err()
+                        {
+                            uni.stop(0);
+                        }
+                    }
+                    UniStreamKind::RtcCapabilities => {
+                        let mut hdr_buf = [0u8; RtcCapabilitiesHeader::WIRE_LEN];
+                        if uni.read_exact(&mut hdr_buf).await.is_err() {
+                            uni.stop(0);
+                            return;
+                        }
+                        let Ok(caps) = RtcCapabilitiesHeader::decode_body(&hdr_buf) else {
+                            uni.stop(0);
+                            return;
+                        };
+                        let (capable, exited_needs_idr) = {
+                            let mut sender =
+                                demux_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+                            sender.set_peer_capabilities(
+                                caps.version,
+                                caps.max_datagram_bytes,
+                                caps.fec_schemes,
+                                caps.adaptive_enabled,
+                            );
+                            (
+                                sender.router().is_peer_rtc_capable(),
+                                sender.take_pending_stream_exit_idr(),
+                            )
+                        };
+                        if exited_needs_idr {
+                            demux_pending_stream_roam_idr.store(true, Ordering::Release);
+                        }
+                        demux_rtc_peer_capable.store(capable, Ordering::Release);
+                        let _ = rtc_caps_tx.try_send(caps);
+                    }
+                }
+            });
+        }
+    });
+
+    // Dedicated bounded channel + `rtc_rx_handle` task offloading `0x17 VideoShard` FEC decode
+    // and reassembly off `dgram_handle`, so urgent `0x15`/`0x16`/`0x18`/`0x19`/`0x1A`/`0x1B`/`0x1C`
+    // datagrams are ALWAYS drained with zero blocking behind `fec::decode_block`.
+    let (rtc_shard_tx, mut rtc_shard_rx) = mpsc::channel::<(Bytes, Instant)>(512);
+
+    // Concurrent QUIC unreliable datagram receive loop for urgent low-latency datagrams:
+    // `0x15` FastInput, `0x16` CursorPosition, `0x18` VideoFeedback, `0x19`/`0x1A` Audio RED,
+    // `0x1B` InputBundle, `0x1C` InputAck/Rumble, plus non-blocking handoff of `0x17` shards.
+    let dgram_conn = conn.clone();
+    let dgram_rtc_sender = rtc_sender.clone();
+    let dgram_rtc_active_mode = rtc_active_mode.clone();
+    let dgram_rtc_pacer_rate_bps = rtc_pacer_rate_bps.clone();
+    let dgram_pacer_notify = rtc_pacer_notify.clone();
+    let dgram_cwnd_floor = rtc_cwnd_floor.clone();
+    let dgram_srtt_tracker = rtc_cwnd_srtt_tracker.clone();
+    let dgram_cursor_pos = last_dgram_cursor_pos.clone();
+    let dgram_path_epoch = path_epoch.clone();
+    let dgram_peer_media_flags = peer_media_flags.clone();
+    let dgram_input_bundle_tx = input_bundle_tx.clone();
+    let dgram_input_bundle_rx = input_bundle_rx.clone();
+    let dgram_injected_control_tx = injected_control_tx.clone();
+    let dgram_handle = tokio::spawn(async move {
+        let mut last_fast_seq: Option<u32> = None;
+        let mut last_cursor_seq: Option<u32> = None;
+        let mut last_audio_seq: Option<u32> = None;
+        let mut audio_red_rx = AudioRedReceiverState::default();
+        let mut client_audio_red_rx = AudioRedReceiverState::default();
+        while let Ok(dgram) = dgram_conn.read_datagram().await {
+            let Some(&kind_byte) = dgram.first() else {
+                continue;
+            };
+            match DatagramKind::try_from(kind_byte) {
+                Ok(DatagramKind::FastInput) => {
+                    if let Ok(dg) = FastInputDatagram::decode(&dgram)
+                        && is_newer_dgram_seq(dg.seq, last_fast_seq)
+                    {
+                        last_fast_seq = Some(dg.seq);
+                        let _ = fast_input_tx.try_send((dg.packet, false));
+                    }
+                }
+                Ok(DatagramKind::CursorPosition) => {
+                    if let Ok(dg) = CursorPositionDatagram::decode(&dgram)
+                        && is_newer_dgram_seq(dg.seq, last_cursor_seq)
+                    {
+                        last_cursor_seq = Some(dg.seq);
+                        {
+                            let mut pos_guard =
+                                dgram_cursor_pos.lock().unwrap_or_else(|e| e.into_inner());
+                            if dg.header.visible {
+                                *pos_guard = Some((
+                                    Instant::now(),
+                                    dg.header.x_norm,
+                                    dg.header.y_norm,
+                                    dg.header.input_echo_seq,
+                                ));
+                            } else {
+                                *pos_guard = None;
                             }
                         }
+                        let _ = cursor_tx.try_send((dg.header, Bytes::new()));
                     }
-                    Ok(DatagramKind::AudioFrame) => {
-                        let prefer_v5_red = (dgram_peer_media_flags.load(Ordering::Acquire)
-                            & MEDIA_CAP_AUDIO_DATAGRAM_V1)
-                            != 0;
-                        let mut delivered = false;
-                        if prefer_v5_red
-                            && let Ok(dg) = AudioDatagram::decode_bytes(&dgram)
+                }
+                Ok(DatagramKind::VideoShard) => {
+                    // Stamp arrival immediately before channel handoff so TWCC `recv_ts_us`
+                    // preserves exact network arrival timing without scheduling jitter.
+                    let _ = rtc_shard_tx.try_send((dgram, Instant::now()));
+                }
+                Ok(DatagramKind::VideoFeedback) => {
+                    if let Ok(fb) = VideoFeedbackDatagram::decode(&dgram) {
+                        let fb_epoch = dgram_path_epoch.load(Ordering::Acquire);
+                        let now = Instant::now();
+                        let srtt = dgram_conn.rtt();
+                        let srtt_jumped_2x = dgram_srtt_tracker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .observe(now, srtt);
+                        let (has_pending, active_rtc, pacing_bps, cwnd_floor) = {
+                            let mut sender =
+                                dgram_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = sender.on_feedback_for_epoch(fb_epoch, &fb, now, srtt);
+                            let tel = sender.telemetry();
+                            let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
+                            let bps = sender.pacer_rate_bps();
+                            let floor = compute_gated_rtc_cwnd_floor_bytes(
+                                active,
+                                bps,
+                                srtt,
+                                tel.bandwidth_usage,
+                                tel.observed_loss_rate,
+                                srtt_jumped_2x,
+                            );
+                            (sender.next_send_deadline().is_some(), active, bps, floor)
+                        };
+                        dgram_rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+                        dgram_rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+                        dgram_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
+                        if has_pending {
+                            dgram_pacer_notify.notify_one();
+                        }
+                    }
+                }
+                Ok(DatagramKind::AudioFrame) => {
+                    let prefer_v5_red = (dgram_peer_media_flags.load(Ordering::Acquire)
+                        & MEDIA_CAP_AUDIO_DATAGRAM_V1)
+                        != 0;
+                    let mut delivered = false;
+                    if prefer_v5_red && let Ok(dg) = AudioDatagram::decode_bytes(&dgram) {
+                        let frames = audio_red_rx.on_datagram(dg, Instant::now());
+                        for item in frames {
+                            let _ = dgram_audio_tx.send_fresh(item);
+                        }
+                        delivered = true;
+                    }
+                    if !delivered {
+                        if let Ok(dg) = AudioFrameDatagram::decode_bytes(dgram.clone())
+                            && is_newer_dgram_seq(dg.seq, last_audio_seq)
+                        {
+                            // Zero-RTT redundancy recovery for v0.8.7 GA `0x19` audio:
+                            // whenever >=1 packet was dropped (`gap in 2..=64`) and `prev_opus`
+                            // is present, emit the recovered `seq - 1` frame ahead of
+                            // `curr_opus` in exact seq order.
+                            if let Some(prev_seq) = last_audio_seq {
+                                let gap = dg.seq.wrapping_sub(prev_seq);
+                                if (2..=64).contains(&gap) && dg.has_prev() {
+                                    let _ = dgram_audio_tx.send_fresh((
+                                        dg.prev_audio_frame_header(),
+                                        dg.prev_opus.clone(),
+                                    ));
+                                }
+                            }
+                            last_audio_seq = Some(dg.seq);
+                            let _ = dgram_audio_tx
+                                .send_fresh((dg.to_audio_frame_header(), dg.curr_opus));
+                        } else if !prefer_v5_red && let Ok(dg) = AudioDatagram::decode_bytes(&dgram)
                         {
                             let frames = audio_red_rx.on_datagram(dg, Instant::now());
                             for item in frames {
                                 let _ = dgram_audio_tx.send_fresh(item);
                             }
-                            delivered = true;
-                        }
-                        if !delivered {
-                            if let Ok(dg) = AudioFrameDatagram::decode_bytes(dgram.clone())
-                                && is_newer_dgram_seq(dg.seq, last_audio_seq)
-                            {
-                                // Zero-RTT redundancy recovery for v0.8.7 GA `0x19` audio:
-                                // whenever >=1 packet was dropped (`gap in 2..=64`) and `prev_opus`
-                                // is present, emit the recovered `seq - 1` frame ahead of
-                                // `curr_opus` in exact seq order.
-                                if let Some(prev_seq) = last_audio_seq {
-                                    let gap = dg.seq.wrapping_sub(prev_seq);
-                                    if (2..=64).contains(&gap) && dg.has_prev() {
-                                        let _ = dgram_audio_tx.send_fresh((
-                                            dg.prev_audio_frame_header(),
-                                            dg.prev_opus.clone(),
-                                        ));
-                                    }
-                                }
-                                last_audio_seq = Some(dg.seq);
-                                let _ = dgram_audio_tx
-                                    .send_fresh((dg.to_audio_frame_header(), dg.curr_opus));
-                            } else if !prefer_v5_red
-                                && let Ok(dg) = AudioDatagram::decode_bytes(&dgram)
-                            {
-                                let frames = audio_red_rx.on_datagram(dg, Instant::now());
-                                for item in frames {
-                                    let _ = dgram_audio_tx.send_fresh(item);
-                                }
-                            }
                         }
                     }
-                    Ok(DatagramKind::ClientAudioFrame) => {
-                        if let Ok(dg) = AudioDatagram::decode_bytes(&dgram) {
-                            let frames = client_audio_red_rx.on_datagram(dg, Instant::now());
-                            for item in frames {
-                                let _ = dgram_client_audio_tx.send_fresh(item);
-                            }
-                        }
-                    }
-                    Ok(DatagramKind::InputBundle) => {
-                        if let Ok(bundle) = InputBundleDatagram::decode(&dgram) {
-                            let (fast_pkts, controls, ack_opt) = dgram_input_bundle_rx
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .on_bundle(bundle);
-                            for pkt in fast_pkts {
-                                let _ = fast_input_tx.try_send(pkt);
-                            }
-                            for ctrl in controls {
-                                let _ = dgram_injected_control_tx.try_send(ctrl);
-                            }
-                            if let Some(ack) = ack_opt {
-                                let mut wire = [0u8; InputAckDatagram::WIRE_LEN];
-                                if ack.encode(&mut wire).is_ok() {
-                                    let _ = dgram_conn.send_datagram(Bytes::copy_from_slice(&wire));
-                                }
-                            }
-                        }
-                    }
-                    Ok(DatagramKind::InputAck) => {
-                        if let Ok(ack) = InputAckDatagram::decode(&dgram) {
-                            dgram_input_bundle_tx
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .on_ack(&ack);
-                            if let Some(r) = ack.rumble {
-                                let _ = dgram_injected_control_tx.try_send(
-                                    ControlMessage::GamepadRumble {
-                                        slot: r.slot,
-                                        large_motor: r.low_freq,
-                                        small_motor: r.high_freq,
-                                        duration_ms: r.duration_ms,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    Err(_) => {}
                 }
+                Ok(DatagramKind::ClientAudioFrame) => {
+                    if let Ok(dg) = AudioDatagram::decode_bytes(&dgram) {
+                        let frames = client_audio_red_rx.on_datagram(dg, Instant::now());
+                        for item in frames {
+                            let _ = dgram_client_audio_tx.send_fresh(item);
+                        }
+                    }
+                }
+                Ok(DatagramKind::InputBundle) => {
+                    if let Ok(bundle) = InputBundleDatagram::decode(&dgram) {
+                        let (fast_pkts, controls, ack_opt) = dgram_input_bundle_rx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .on_bundle(bundle);
+                        for pkt in fast_pkts {
+                            let _ = fast_input_tx.try_send(pkt);
+                        }
+                        for ctrl in controls {
+                            let _ = dgram_injected_control_tx.try_send(ctrl);
+                        }
+                        if let Some(ack) = ack_opt {
+                            let mut wire = [0u8; InputAckDatagram::WIRE_LEN];
+                            if ack.encode(&mut wire).is_ok() {
+                                let _ = dgram_conn.send_datagram(Bytes::copy_from_slice(&wire));
+                            }
+                        }
+                    }
+                }
+                Ok(DatagramKind::InputAck) => {
+                    if let Ok(ack) = InputAckDatagram::decode(&dgram) {
+                        dgram_input_bundle_tx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .on_ack(&ack);
+                        if let Some(r) = ack.rumble {
+                            let _ =
+                                dgram_injected_control_tx.try_send(ControlMessage::GamepadRumble {
+                                    slot: r.slot,
+                                    large_motor: r.low_freq,
+                                    small_motor: r.high_freq,
+                                    duration_ms: r.duration_ms,
+                                });
+                        }
+                    }
+                }
+                Err(_) => {}
             }
-        });
+        }
+    });
 
-        // Dedicated `0x17 VideoShard` FEC reassembly task decoupled from `dgram_handle`.
-        let rx_conn = conn.clone();
-        let rx_rtc_receiver = rtc_receiver.clone();
-        let rx_fb_notify = rtc_feedback_notify.clone();
-        let rx_last_shard = rtc_last_shard_at.clone();
-        let rtc_rx_handle = tokio::spawn(async move {
-            while let Some((dgram, recv_now)) = rtc_shard_rx.recv().await {
-                *rx_last_shard.lock().unwrap_or_else(|e| e.into_inner()) = Some(recv_now);
-                let (reassembled, prepared_fb) = {
-                    let mut rx = rx_rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
-                    let frame = rx.on_shard_bytes(dgram, recv_now).ok().flatten();
-                    let fb = rx
-                        .prepare_feedback_datagram(Instant::now(), rx_conn.rtt())
-                        .ok()
-                        .flatten();
-                    (frame, fb)
-                };
-                if let Some(prepared) = prepared_fb {
-                    match rx_conn.send_datagram(prepared.bytes) {
-                        Ok(()) => {
-                            let mut rx = rx_rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
-                            rx.commit_feedback(prepared.token);
-                        }
-                        Err(err) => {
-                            tracing::debug!(
-                                "vela-rtc 0x18 feedback send_datagram failed; preserving NACK/PLI state: {err}"
-                            );
-                        }
+    // Dedicated `0x17 VideoShard` FEC reassembly task decoupled from `dgram_handle`.
+    let rx_conn = conn.clone();
+    let rx_rtc_receiver = rtc_receiver.clone();
+    let rx_fb_notify = rtc_feedback_notify.clone();
+    let rx_last_shard = rtc_last_shard_at.clone();
+    let rtc_rx_handle = tokio::spawn(async move {
+        while let Some((dgram, recv_now)) = rtc_shard_rx.recv().await {
+            *rx_last_shard.lock().unwrap_or_else(|e| e.into_inner()) = Some(recv_now);
+            let (reassembled, prepared_fb) = {
+                let mut rx = rx_rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
+                let frame = rx.on_shard_bytes(dgram, recv_now).ok().flatten();
+                let fb = rx
+                    .prepare_feedback_datagram(Instant::now(), rx_conn.rtt())
+                    .ok()
+                    .flatten();
+                (frame, fb)
+            };
+            if let Some(prepared) = prepared_fb {
+                match rx_conn.send_datagram(prepared.bytes) {
+                    Ok(()) => {
+                        let mut rx = rx_rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
+                        rx.commit_feedback(prepared.token);
                     }
-                }
-                rx_fb_notify.notify_one();
-                if let Some(frame) = reassembled {
-                    match dgram_video_tx.try_send((frame.header, frame.payload)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(item)) => {
-                            let _ = dgram_video_tx.send(item).await;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    Err(err) => {
+                        tracing::debug!(
+                            "vela-rtc 0x18 feedback send_datagram failed; preserving NACK/PLI state: {err}"
+                        );
                     }
                 }
             }
-        });
+            rx_fb_notify.notify_one();
+            if let Some(frame) = reassembled {
+                match dgram_video_tx.try_send((frame.header, frame.payload)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(item)) => {
+                        let _ = dgram_video_tx.send(item).await;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                }
+            }
+        }
+    });
 
-        // Background `vela-rtc` Micro-Burst pacer loop: sleeps completely idle (0 wakeups) on LAN
-        // `StreamPerFrame` sessions, waking only when `VelaRtc` enqueues video shards or urgent NACKs.
-        let pacer_conn = conn.clone();
-        let pacer_sender = rtc_sender.clone();
-        let pacer_active_mode = rtc_active_mode;
-        let pacer_rate_bps_atomic = rtc_pacer_rate_bps;
-        let pacer_notify = rtc_pacer_notify.clone();
-        let pacer_delay_ms = rtc_pacer_queue_delay_ms.clone();
-        let pacer_cwnd_floor = rtc_cwnd_floor.clone();
-        let pacer_srtt_tracker = rtc_cwnd_srtt_tracker.clone();
-        let rtc_pacer_handle = tokio::spawn(async move {
-            let mut backpressure_backoff_us = 250u64;
-            loop {
-                if pacer_conn.is_closed() {
-                    pacer_delay_ms.store(0, Ordering::Relaxed);
-                    pacer_cwnd_floor.store(0, Ordering::Relaxed);
-                    break;
-                }
-                let now = Instant::now();
-                let srtt = pacer_conn.rtt();
-                let srtt_jumped_2x = pacer_srtt_tracker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .observe(now, srtt);
-                // Protect `FastInput (0x15)` / `CursorPosition (0x16)` / `VideoFeedback (0x18)`
-                // AND prevent `noq-proto` 12 KB bursts inside QUIC's raw FIFO datagram buffer.
-                let queue_cap = compute_video_datagram_queue_cap_bytes(pacer_conn.cwnd_bytes());
-                let min_free = QUIC_DATAGRAM_BUFFER_BYTES.saturating_sub(queue_cap);
-                let free_space = pacer_conn.datagram_send_buffer_space();
-                if free_space < min_free {
-                    let cwnd_floor = {
-                        let active_rtc = pacer_active_mode.load(Ordering::Relaxed);
-                        if active_rtc {
-                            let sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
-                            let tel = sender.telemetry();
-                            compute_gated_rtc_cwnd_floor_bytes(
-                                true,
-                                pacer_rate_bps_atomic.load(Ordering::Relaxed),
-                                srtt,
-                                tel.bandwidth_usage,
-                                tel.observed_loss_rate,
-                                srtt_jumped_2x,
-                            )
-                        } else {
-                            0
-                        }
-                    };
-                    pacer_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
-                    // Event-driven wakeup with bounded adaptive backoff (250us -> 2ms cap)
-                    // instead of blind 1ms sleep spinning.
-                    let wait = Duration::from_micros(backpressure_backoff_us);
-                    backpressure_backoff_us = (backpressure_backoff_us * 2).min(2_000);
-                    tokio::select! {
-                        _ = pacer_notify.notified() => {}
-                        _ = tokio::time::sleep(wait) => {}
+    // Background `vela-rtc` Micro-Burst pacer loop: sleeps completely idle (0 wakeups) on LAN
+    // `StreamPerFrame` sessions, waking only when `VelaRtc` enqueues video shards or urgent NACKs.
+    let pacer_conn = conn.clone();
+    let pacer_sender = rtc_sender.clone();
+    let pacer_active_mode = rtc_active_mode;
+    let pacer_rate_bps_atomic = rtc_pacer_rate_bps;
+    let pacer_notify = rtc_pacer_notify.clone();
+    let pacer_delay_ms = rtc_pacer_queue_delay_ms.clone();
+    let pacer_cwnd_floor = rtc_cwnd_floor.clone();
+    let pacer_srtt_tracker = rtc_cwnd_srtt_tracker.clone();
+    let rtc_pacer_handle = tokio::spawn(async move {
+        let mut backpressure_backoff_us = 250u64;
+        loop {
+            if pacer_conn.is_closed() {
+                pacer_delay_ms.store(0, Ordering::Relaxed);
+                pacer_cwnd_floor.store(0, Ordering::Relaxed);
+                break;
+            }
+            let now = Instant::now();
+            let srtt = pacer_conn.rtt();
+            let srtt_jumped_2x = pacer_srtt_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe(now, srtt);
+            // Protect `FastInput (0x15)` / `CursorPosition (0x16)` / `VideoFeedback (0x18)`
+            // AND prevent `noq-proto` 12 KB bursts inside QUIC's raw FIFO datagram buffer.
+            let queue_cap = compute_video_datagram_queue_cap_bytes(pacer_conn.cwnd_bytes());
+            let min_free = QUIC_DATAGRAM_BUFFER_BYTES.saturating_sub(queue_cap);
+            let free_space = pacer_conn.datagram_send_buffer_space();
+            if free_space < min_free {
+                let cwnd_floor = {
+                    let active_rtc = pacer_active_mode.load(Ordering::Relaxed);
+                    if active_rtc {
+                        let sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
+                        let tel = sender.telemetry();
+                        compute_gated_rtc_cwnd_floor_bytes(
+                            true,
+                            pacer_rate_bps_atomic.load(Ordering::Relaxed),
+                            srtt,
+                            tel.bandwidth_usage,
+                            tel.observed_loss_rate,
+                            srtt_jumped_2x,
+                        )
+                    } else {
+                        0
                     }
-                    continue;
-                }
-                backpressure_backoff_us = 250;
-                let max_batch =
-                    ((free_space - min_free) / vela_protocol::RTC_MAX_DATAGRAM_BYTES).clamp(1, 16);
-                let (
-                    active_rtc,
-                    pacing_bps,
-                    cwnd_floor,
-                    ready_dgrams,
-                    next_deadline,
-                    queued_delay_ms,
-                ) = {
-                    let mut sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
-                    let now = Instant::now();
-                    let mut batch = Vec::new();
-                    while batch.len() < max_batch {
-                        match sender.poll_next_datagram(now) {
-                            Ok(Some(dg)) => batch.push(dg),
-                            Ok(None) | Err(_) => break,
-                        }
-                    }
-                    let tel = sender.telemetry();
-                    let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
-                    let bps = sender.pacer_rate_bps();
-                    let floor = compute_gated_rtc_cwnd_floor_bytes(
-                        active,
-                        bps,
-                        srtt,
-                        tel.bandwidth_usage,
-                        tel.observed_loss_rate,
-                        srtt_jumped_2x,
-                    );
-                    let deadline = sender.next_send_deadline();
-                    let delay_ms = sender.pacer_queue_delay_ms();
-                    (active, bps, floor, batch, deadline, delay_ms)
                 };
-                pacer_active_mode.store(active_rtc, Ordering::Relaxed);
-                pacer_rate_bps_atomic.store(pacing_bps, Ordering::Relaxed);
                 pacer_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
-                pacer_delay_ms.store(queued_delay_ms, Ordering::Relaxed);
-
-                for dg in ready_dgrams {
-                    if pacer_conn.send_datagram(dg).is_err() && pacer_conn.is_closed() {
-                        return;
-                    }
-                }
-
-                match next_deadline {
-                    Some(deadline) => {
-                        let now = Instant::now();
-                        if deadline <= now {
-                            tokio::task::yield_now().await;
-                        } else {
-                            tokio::select! {
-                                _ = pacer_notify.notified() => {}
-                                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
-                            }
-                        }
-                    }
-                    None => {
-                        pacer_notify.notified().await;
-                    }
-                }
-            }
-        });
-
-        // Event-driven 5ms decorrelated retransmit task for unacked `0x1B InputBundle` edges:
-        // sleeps completely idle (0 wakeups) until an edge is pushed, and sends 0 extra packets
-        // on clean LAN when `0x1C InputAck` retires the edge before the 5ms deadline.
-        let bundle_rtx_conn = conn.clone();
-        let bundle_rtx_state = input_bundle_tx.clone();
-        let bundle_rtx_notify = input_bundle_rtx_notify.clone();
-        let input_bundle_rtx_handle = tokio::spawn(async move {
-            loop {
-                if bundle_rtx_conn.is_closed() {
-                    break;
-                }
-                let deadline = bundle_rtx_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .next_deadline();
-                let Some(due) = deadline else {
-                    bundle_rtx_notify.notified().await;
-                    continue;
-                };
-                let now = Instant::now();
-                if due > now {
-                    tokio::select! {
-                        _ = bundle_rtx_notify.notified() => continue,
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due)) => {}
-                    }
-                }
-                if bundle_rtx_conn.is_closed() {
-                    break;
-                }
-                let due_bundle = bundle_rtx_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .build_decorrelated_if_due(Instant::now(), 0);
-                if let Some(bundle) = due_bundle
-                    && bundle_rtx_conn
-                        .max_datagram_size()
-                        .is_some_and(|max| bundle.wire_len() <= max.min(RTC_MAX_DATAGRAM_BYTES))
-                {
-                    let mut buf = BytesMut::with_capacity(bundle.wire_len());
-                    if bundle.encode(&mut buf).is_ok() {
-                        let _ = bundle_rtx_conn.send_datagram(buf.freeze());
-                    }
-                }
-            }
-        });
-
-        // Background `vela-rtc` receiver feedback timer: sleeps completely idle until `0x17` shards
-        // arrive, then drives periodic NACK/PLI/TWCC timers even during sender pauses or tail loss.
-        let fb_conn = conn.clone();
-        let fb_receiver = rtc_receiver.clone();
-        let fb_notify = rtc_feedback_notify;
-        let fb_last_shard = rtc_last_shard_at.clone();
-        let rtc_feedback_handle = tokio::spawn(async move {
-            loop {
-                if fb_conn.is_closed() {
-                    break;
-                }
-                let is_active = fb_last_shard
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
-                    || fb_receiver
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .has_pending_pli_retry();
-                if !is_active {
-                    fb_notify.notified().await;
-                    continue;
-                }
+                // Event-driven wakeup with bounded adaptive backoff (250us -> 2ms cap)
+                // instead of blind 1ms sleep spinning.
+                let wait = Duration::from_micros(backpressure_backoff_us);
+                backpressure_backoff_us = (backpressure_backoff_us * 2).min(2_000);
                 tokio::select! {
-                    _ = fb_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    _ = pacer_notify.notified() => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
-                if fb_conn.is_closed() {
-                    break;
+                continue;
+            }
+            backpressure_backoff_us = 250;
+            let max_batch =
+                ((free_space - min_free) / vela_protocol::RTC_MAX_DATAGRAM_BYTES).clamp(1, 16);
+            let (active_rtc, pacing_bps, cwnd_floor, ready_dgrams, next_deadline, queued_delay_ms) = {
+                let mut sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let mut batch = Vec::new();
+                while batch.len() < max_batch {
+                    match sender.poll_next_datagram(now) {
+                        Ok(Some(dg)) => batch.push(dg),
+                        Ok(None) | Err(_) => break,
+                    }
                 }
-                let prepared_fb = {
-                    let mut rx = fb_receiver.lock().unwrap_or_else(|e| e.into_inner());
-                    rx.prepare_feedback_datagram(Instant::now(), fb_conn.rtt())
-                        .ok()
-                        .flatten()
-                };
-                if let Some(prepared) = prepared_fb {
-                    match fb_conn.send_datagram(prepared.bytes) {
-                        Ok(()) => {
-                            let mut rx = fb_receiver.lock().unwrap_or_else(|e| e.into_inner());
-                            rx.commit_feedback(prepared.token);
-                        }
-                        Err(err) => {
-                            tracing::debug!(
-                                "vela-rtc periodic 0x18 feedback send_datagram failed; preserving NACK/PLI state: {err}"
-                            );
+                let tel = sender.telemetry();
+                let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
+                let bps = sender.pacer_rate_bps();
+                let floor = compute_gated_rtc_cwnd_floor_bytes(
+                    active,
+                    bps,
+                    srtt,
+                    tel.bandwidth_usage,
+                    tel.observed_loss_rate,
+                    srtt_jumped_2x,
+                );
+                let deadline = sender.next_send_deadline();
+                let delay_ms = sender.pacer_queue_delay_ms();
+                (active, bps, floor, batch, deadline, delay_ms)
+            };
+            pacer_active_mode.store(active_rtc, Ordering::Relaxed);
+            pacer_rate_bps_atomic.store(pacing_bps, Ordering::Relaxed);
+            pacer_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
+            pacer_delay_ms.store(queued_delay_ms, Ordering::Relaxed);
+
+            for dg in ready_dgrams {
+                if pacer_conn.send_datagram(dg).is_err() && pacer_conn.is_closed() {
+                    return;
+                }
+            }
+
+            match next_deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if deadline <= now {
+                        tokio::task::yield_now().await;
+                    } else {
+                        tokio::select! {
+                            _ = pacer_notify.notified() => {}
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
                         }
                     }
                 }
+                None => {
+                    pacer_notify.notified().await;
+                }
             }
-        });
+        }
+    });
+
+    // Event-driven 5ms decorrelated retransmit task for unacked `0x1B InputBundle` edges:
+    // sleeps completely idle (0 wakeups) until an edge is pushed, and sends 0 extra packets
+    // on clean LAN when `0x1C InputAck` retires the edge before the 5ms deadline.
+    let bundle_rtx_conn = conn.clone();
+    let bundle_rtx_state = input_bundle_tx.clone();
+    let bundle_rtx_notify = input_bundle_rtx_notify.clone();
+    let input_bundle_rtx_handle = tokio::spawn(async move {
+        loop {
+            if bundle_rtx_conn.is_closed() {
+                break;
+            }
+            let deadline = bundle_rtx_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .next_deadline();
+            let Some(due) = deadline else {
+                bundle_rtx_notify.notified().await;
+                continue;
+            };
+            let now = Instant::now();
+            if due > now {
+                tokio::select! {
+                    _ = bundle_rtx_notify.notified() => continue,
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due)) => {}
+                }
+            }
+            if bundle_rtx_conn.is_closed() {
+                break;
+            }
+            let due_bundle = bundle_rtx_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .build_decorrelated_if_due(Instant::now(), 0);
+            if let Some(bundle) = due_bundle
+                && bundle_rtx_conn
+                    .max_datagram_size()
+                    .is_some_and(|max| bundle.wire_len() <= max.min(RTC_MAX_DATAGRAM_BYTES))
+            {
+                let mut buf = BytesMut::with_capacity(bundle.wire_len());
+                if bundle.encode(&mut buf).is_ok() {
+                    let _ = bundle_rtx_conn.send_datagram(buf.freeze());
+                }
+            }
+        }
+    });
+
+    // Background `vela-rtc` receiver feedback timer: sleeps completely idle until `0x17` shards
+    // arrive, then drives periodic NACK/PLI/TWCC timers even during sender pauses or tail loss.
+    let fb_conn = conn.clone();
+    let fb_receiver = rtc_receiver.clone();
+    let fb_notify = rtc_feedback_notify;
+    let fb_last_shard = rtc_last_shard_at.clone();
+    let rtc_feedback_handle = tokio::spawn(async move {
+        loop {
+            if fb_conn.is_closed() {
+                break;
+            }
+            let is_active = fb_last_shard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+                || fb_receiver
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .has_pending_pli_retry();
+            if !is_active {
+                fb_notify.notified().await;
+                continue;
+            }
+            tokio::select! {
+                _ = fb_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            if fb_conn.is_closed() {
+                break;
+            }
+            let prepared_fb = {
+                let mut rx = fb_receiver.lock().unwrap_or_else(|e| e.into_inner());
+                rx.prepare_feedback_datagram(Instant::now(), fb_conn.rtt())
+                    .ok()
+                    .flatten()
+            };
+            if let Some(prepared) = prepared_fb {
+                match fb_conn.send_datagram(prepared.bytes) {
+                    Ok(()) => {
+                        let mut rx = fb_receiver.lock().unwrap_or_else(|e| e.into_inner());
+                        rx.commit_feedback(prepared.token);
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            "vela-rtc periodic 0x18 feedback send_datagram failed; preserving NACK/PLI state: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    });
 
     SessionTaskHandles {
         demux_task: demux_handle.abort_handle(),
@@ -890,16 +878,16 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
 
 #[cfg(test)]
 mod tests {
-    use bytes::BytesMut;
-    use vela_protocol::FileStreamHeader;
-    use crate::framing::MAX_INCOMING_FILE_BYTES;
     use super::*;
-    use quinn::Endpoint;
     use crate::congestion::build_transport_config;
+    use crate::framing::MAX_INCOMING_FILE_BYTES;
     use crate::framing::{TEMP_FILE_SEQ, ensure_safe_dest_dir};
     use crate::quic_types::QuicRecvStream;
     use crate::tls::{self, HostIdentity};
     use crate::{ReceivedMedia, VelaServer, VelaSession, connect_race};
+    use bytes::BytesMut;
+    use quinn::Endpoint;
+    use vela_protocol::FileStreamHeader;
     use vela_protocol::{
         FastInputOp, VIDEO_FLAG_KEYFRAME, VideoCodec, decode_control, encode_control,
     };

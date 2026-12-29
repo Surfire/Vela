@@ -764,8 +764,8 @@ pub fn plan_feed_urls(
     urls.push(raw_feed_url.clone());
 
     for prefix in &mirrors {
-        let mirrored = apply_github_mirror_prefix(prefix, &raw_feed_url)
-            .map_err(|e| e.to_string())?;
+        let mirrored =
+            apply_github_mirror_prefix(prefix, &raw_feed_url).map_err(|e| e.to_string())?;
         let (mirror_host, _, _) =
             parse_strict_https_url(prefix, "mirror prefix").map_err(|e| e.to_string())?;
         validate_mirror_request_url(&mirrored, &mirror_host, true).map_err(|e| e.to_string())?;
@@ -781,10 +781,7 @@ pub fn plan_feed_urls(
 /// When `allowed_mirrors_json` is `None` or empty, ONLY direct pinned GitHub download origins
 /// (`github.com/Surfire/Vela/releases/...`, `objects.githubusercontent.com/...`,
 /// `release-assets.githubusercontent.com/...`) are permitted.
-pub fn validate_download_url(
-    url: &str,
-    allowed_mirrors_json: Option<&str>,
-) -> Result<(), String> {
+pub fn validate_download_url(url: &str, allowed_mirrors_json: Option<&str>) -> Result<(), String> {
     let mirrors: Vec<String> = match allowed_mirrors_json {
         Some(raw) if !raw.trim().is_empty() => parse_strict_mirror_prefixes_json(raw)?,
         _ => Vec::new(),
@@ -1502,8 +1499,8 @@ mod tests {
         ));
 
         // Healthy sustained throughput + sliding window catches mid-stream throttling
-        let mut fast = DownloadSpeedWatchdog::new_at(0, 100 * 1024, 4_000, 6_000)
-            .with_window_reset_ms(8_000);
+        let mut fast =
+            DownloadSpeedWatchdog::new_at(0, 100 * 1024, 4_000, 6_000).with_window_reset_ms(8_000);
         assert_eq!(fast.step(4_000, 1_000_000), WatchdogAction::Continue);
         assert!(fast.current_bytes_per_sec(4_000) >= 240_000);
         // 8s triggers sliding window reset (retains 2s @ 250 KB/s = 500 KB)
@@ -1593,8 +1590,7 @@ mod tests {
 
     #[test]
     fn validate_download_url_enforces_pinned_origins_and_explicit_mirror_allowlist() {
-        let official =
-            "https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.dmg";
+        let official = "https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.dmg";
         let mirrored = format!("https://ghfast.top/{official}");
 
         assert!(validate_download_url(official, None).is_ok());
@@ -1641,7 +1637,13 @@ mod tests {
         );
         // Bare prefix URLs with no filename/endpoint must be rejected fail-closed
         assert!(validate_download_url("https://github.com/Surfire/Vela/releases/", None).is_err());
-        assert!(validate_release_url("https://api.github.com/repos/Surfire/Vela/", ReleaseUrlKind::Api).is_err());
+        assert!(
+            validate_release_url(
+                "https://api.github.com/repos/Surfire/Vela/",
+                ReleaseUrlKind::Api
+            )
+            .is_err()
+        );
         // Rejected when allowed_mirrors_json contains SSRF host
         assert!(validate_download_url(official, Some(r#"["https://127.0.0.1/"]"#)).is_err());
     }
@@ -1657,14 +1659,9 @@ mod tests {
             r#"{{"version":"v0.8.2","build":43,"url":"https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.zip","sha256":"{valid_sha}","notes":"Fast release","min_macos":"14.0"}}"#
         );
         let mac_sig = signer.sign_base64(mac_json.as_bytes());
-        let normalized = parse_and_verify_manifest_with_key(
-            &mac_json,
-            &mac_sig,
-            "stable",
-            "macos",
-            &pub_hex,
-        )
-        .unwrap();
+        let normalized =
+            parse_and_verify_manifest_with_key(&mac_json, &mac_sig, "stable", "macos", &pub_hex)
+                .unwrap();
         let parsed: VerifiedManifest = serde_json::from_str(&normalized).unwrap();
         assert_eq!(parsed.version, "0.8.2");
         assert_eq!(parsed.build, "43");

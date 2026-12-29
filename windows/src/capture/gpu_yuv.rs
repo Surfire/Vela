@@ -1023,8 +1023,11 @@ float4 ps_rot270(VsOut i) : SV_Target {
             if (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0 {
                 let mut srv_opt = None;
                 unsafe {
-                    self.device
-                        .CreateShaderResourceView(src_tex, Some(&srv_desc), Some(&mut srv_opt))
+                    self.device.CreateShaderResourceView(
+                        src_tex,
+                        Some(&srv_desc),
+                        Some(&mut srv_opt),
+                    )
                 }?;
                 return srv_opt.ok_or_else(|| anyhow!("CreateShaderResourceView returned null"));
             }
@@ -1052,8 +1055,8 @@ float4 ps_rot270(VsOut i) : SV_Target {
                     self.device
                         .CreateShaderResourceView(&tmp, Some(&srv_desc), Some(&mut view_opt))
                 }?;
-                let view =
-                    view_opt.ok_or_else(|| anyhow!("Cached FP16 SRV view creation returned null"))?;
+                let view = view_opt
+                    .ok_or_else(|| anyhow!("Cached FP16 SRV view creation returned null"))?;
                 self.srv_staging = Some(tmp);
                 self.srv_view = Some(view);
                 self.srv_staging_key = Some(key);
@@ -1683,7 +1686,8 @@ float4 ps_rot270(VsOut i) : SV_Target {
 
             let in_view = self.get_or_create_input_view(src_tex)?;
             if self.src_w == self.dst_w && self.src_h == self.dst_h {
-                let desired = slot_dirty.unwrap_or_else(|| DirtyRect::full_frame(self.dst_w, self.dst_h));
+                let desired =
+                    slot_dirty.unwrap_or_else(|| DirtyRect::full_frame(self.dst_w, self.dst_h));
                 if self.applied_vp_rect != Some(desired) {
                     let rect = RECT {
                         left: desired.left,
@@ -1983,7 +1987,10 @@ mod tests {
         assert!(!sdr10.is_hdr_pq());
         assert!(!sdr10.is_chroma_444());
         assert!(!sdr10.wants_fp16_capture());
-        assert!(wants_p010_hevc(VideoCodec::Hevc, VideoColorMode::Hdr10Bit420));
+        assert!(wants_p010_hevc(
+            VideoCodec::Hevc,
+            VideoColorMode::Hdr10Bit420
+        ));
         assert!(!wants_fp16_surface_capture(
             VideoCodec::Hevc,
             VideoColorMode::Hdr10Bit420,
@@ -2157,15 +2164,36 @@ mod tests {
         let mut tracker = GpuYuvSlotDamageTracker::new(YUV_RING_SLOTS);
         // Initial 3 frames fill every slot full-frame before partial regions are allowed.
         assert_eq!(
-            tracker.resolve_slot_region(0, Some(DirtyRect::new(10, 10, 50, 50)), 1920, 1080, 1920, 1080),
+            tracker.resolve_slot_region(
+                0,
+                Some(DirtyRect::new(10, 10, 50, 50)),
+                1920,
+                1080,
+                1920,
+                1080
+            ),
             None
         );
         assert_eq!(
-            tracker.resolve_slot_region(1, Some(DirtyRect::new(100, 100, 150, 150)), 1920, 1080, 1920, 1080),
+            tracker.resolve_slot_region(
+                1,
+                Some(DirtyRect::new(100, 100, 150, 150)),
+                1920,
+                1080,
+                1920,
+                1080
+            ),
             None
         );
         assert_eq!(
-            tracker.resolve_slot_region(2, Some(DirtyRect::new(200, 200, 250, 250)), 1920, 1080, 1920, 1080),
+            tracker.resolve_slot_region(
+                2,
+                Some(DirtyRect::new(200, 200, 250, 250)),
+                1920,
+                1080,
+                1920,
+                1080
+            ),
             None
         );
 
@@ -2199,7 +2227,14 @@ mod tests {
             None
         );
         assert_eq!(
-            tracker.resolve_slot_region(0, Some(DirtyRect::new(0, 0, 20, 20)), 1920, 1080, 1920, 1080),
+            tracker.resolve_slot_region(
+                0,
+                Some(DirtyRect::new(0, 0, 20, 20)),
+                1920,
+                1080,
+                1920,
+                1080
+            ),
             None
         );
     }

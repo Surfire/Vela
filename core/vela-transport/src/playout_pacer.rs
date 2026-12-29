@@ -245,7 +245,11 @@ impl AdaptivePlayoutPacer {
     /// Returns `true` when an already-decoded display queue has accumulated more than 2 frames
     /// and the candidate frame's age exceeds the active playout budget, allowing smooth catch-up
     /// without ever dropping encoded reference frames ahead of the decoder.
-    pub fn should_drop_stale_decoded_frame(&self, backlog_frames: usize, frame_age_ms: u32) -> bool {
+    pub fn should_drop_stale_decoded_frame(
+        &self,
+        backlog_frames: usize,
+        frame_age_ms: u32,
+    ) -> bool {
         backlog_frames > PLAYOUT_STALE_DROP_MIN_BACKLOG
             && frame_age_ms > self.target_stale_budget_ms()
     }
@@ -256,8 +260,8 @@ impl AdaptivePlayoutPacer {
             return;
         }
         if dt_arrival_ns > 0 {
-            let exponent = -std::f64::consts::LN_2 * (dt_arrival_ns as f64)
-                / PLAYOUT_JITTER_HALF_LIFE_NS;
+            let exponent =
+                -std::f64::consts::LN_2 * (dt_arrival_ns as f64) / PLAYOUT_JITTER_HALF_LIFE_NS;
             self.peak_jitter_ns *= exponent.exp();
             if self.peak_jitter_ns < 1_000.0 {
                 self.peak_jitter_ns = 0.0;
@@ -354,7 +358,11 @@ mod tests {
             // Inject a 50ms cellular stall.
             now_ns += interval_ns + 50_000_000;
             pts_us += interval_us;
-            assert!(pacer.compute_render_timestamp_ns(now_ns, pts_us, fps).is_some());
+            assert!(
+                pacer
+                    .compute_render_timestamp_ns(now_ns, pts_us, fps)
+                    .is_some()
+            );
             assert!((pacer.peak_jitter_ms() - 50.0).abs() < 0.2);
 
             // Advance exactly ~250ms of clean steady frames at this FPS.
@@ -375,7 +383,10 @@ mod tests {
             final_peaks.push(pacer.peak_jitter_ms());
         }
         // 30fps, 60fps, and 120fps must decay nearly identically over the same ~250ms wall clock!
-        let max_p = final_peaks.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let max_p = final_peaks
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
         let min_p = final_peaks.iter().copied().fold(f64::INFINITY, f64::min);
         assert!(
             max_p - min_p < 2.5,

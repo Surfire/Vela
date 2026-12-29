@@ -281,7 +281,12 @@ mod tests {
     use super::*;
     use vela_protocol::VIDEO_FLAG_KEYFRAME;
 
-    fn make_header(gop_id: u32, frame_id: u32, codec: VideoCodec, keyframe: bool) -> VideoFrameHeader {
+    fn make_header(
+        gop_id: u32,
+        frame_id: u32,
+        codec: VideoCodec,
+        keyframe: bool,
+    ) -> VideoFrameHeader {
         VideoFrameHeader {
             gop_id,
             frame_id,
@@ -373,7 +378,8 @@ mod tests {
         // Keyframe header with missing IDR Annex-B payload fails closed
         let fake_kf_payload = &[0x00, 0x00, 0x01, 0x02, 0x01, 0x99];
         assert_eq!(
-            guard.evaluate_with_payload(&make_header(2, 0, VideoCodec::Hevc, true), fake_kf_payload),
+            guard
+                .evaluate_with_payload(&make_header(2, 0, VideoCodec::Hevc, true), fake_kf_payload),
             ContinuityDecision::NeedsKeyframe
         );
         assert!(!guard.is_synced());
@@ -389,7 +395,10 @@ mod tests {
 
         // Advance active GOP 2 to frame 1
         assert_eq!(
-            guard.evaluate_with_payload(&make_header(2, 1, VideoCodec::Hevc, false), fake_kf_payload),
+            guard.evaluate_with_payload(
+                &make_header(2, 1, VideoCodec::Hevc, false),
+                fake_kf_payload
+            ),
             ContinuityDecision::Decode
         );
         assert!(guard.is_synced());
@@ -411,7 +420,10 @@ mod tests {
 
         // Healthy next P-frame (gop=2, frame=2) still decodes seamlessly
         assert_eq!(
-            guard.evaluate_with_payload(&make_header(2, 2, VideoCodec::Hevc, false), fake_kf_payload),
+            guard.evaluate_with_payload(
+                &make_header(2, 2, VideoCodec::Hevc, false),
+                fake_kf_payload
+            ),
             ContinuityDecision::Decode
         );
     }

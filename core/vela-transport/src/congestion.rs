@@ -21,7 +21,9 @@ fn tune_udp_socket_buffers(sock: &Socket) {
     let _ = sock.set_recv_buffer_size(QUIC_UDP_SOCKET_BUFFER_BYTES);
 }
 
-pub(crate) fn create_server_udp_socket(bind_addr: SocketAddr) -> std::io::Result<(std::net::UdpSocket, bool)> {
+pub(crate) fn create_server_udp_socket(
+    bind_addr: SocketAddr,
+) -> std::io::Result<(std::net::UdpSocket, bool)> {
     if bind_addr.ip().is_unspecified() {
         let bind_v6 = SocketAddr::V6(SocketAddrV6::new(
             Ipv6Addr::UNSPECIFIED,
@@ -951,10 +953,7 @@ mod tests {
         let wan_dbg = format!("{:?}", build_wan_transport_config());
         assert!(wan_dbg.contains("initial_mtu: 1200"), "{wan_dbg}");
         assert!(wan_dbg.contains("min_mtu: 1200"), "{wan_dbg}");
-        assert!(
-            wan_dbg.contains("mtu_discovery_config: None"),
-            "{wan_dbg}"
-        );
+        assert!(wan_dbg.contains("mtu_discovery_config: None"), "{wan_dbg}");
         assert!(
             wan_dbg.contains("packet_threshold: 10"),
             "WAN config must set packet_threshold=10: {wan_dbg}"
@@ -1306,8 +1305,12 @@ mod tests {
             0
         );
         // 3. SRTT jumped > 2x within 1s (40ms -> 90ms) -> 0
-        let jumped = srtt_tracker.observe(t0 + Duration::from_millis(300), Duration::from_millis(90));
-        assert!(jumped, "40ms -> 90ms within 1s must trigger 2x SRTT jump gate");
+        let jumped =
+            srtt_tracker.observe(t0 + Duration::from_millis(300), Duration::from_millis(90));
+        assert!(
+            jumped,
+            "40ms -> 90ms within 1s must trigger 2x SRTT jump gate"
+        );
         assert_eq!(
             compute_gated_rtc_cwnd_floor_bytes(
                 true,

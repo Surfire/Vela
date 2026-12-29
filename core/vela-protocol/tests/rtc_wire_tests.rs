@@ -4,15 +4,14 @@ use vela_protocol::{
     ControlMessage, DatagramKind, GamepadState, INPUT_ACK_FLAG_HAS_ECHO_SEQ,
     INPUT_ACK_FLAG_HAS_RUMBLE, INPUT_BUNDLE_FLAG_GAMEPAD_STATE,
     INPUT_BUNDLE_FLAG_POINTER_RAW_RELATIVE, INPUT_BUNDLE_FLAG_POINTER_STATE,
-    INPUT_BUNDLE_MAX_EDGES, InputAckDatagram, InputAckRumble, InputBundleDatagram,
-    InputBundleEdge, InputBundleGamepadState, InputBundlePointerState, InputEdgePayload,
-    MouseButton, ProtocolError, RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_FEEDBACK_FLAG_PLI,
-    RTC_MAX_BLOCK_DATA_SHARDS, RTC_MAX_BLOCK_TOTAL_SHARDS, RTC_MAX_DATAGRAM_BYTES,
-    RTC_MAX_FEEDBACK_NACK_ENTRIES, RTC_MAX_FEEDBACK_TWCC_SAMPLES, RTC_MAX_FRAME_BYTES,
-    RTC_MAX_SHARD_PAYLOAD_BYTES, RTC_PROTOCOL_VERSION, RTC_SHARD_FLAG_DISPOSABLE,
-    RTC_SHARD_FLAG_KEYFRAME, RTC_SHARD_FLAG_RETRANSMIT, ScrollPhase, ShardNackEntry,
-    TwccArrivalSample, VideoFeedbackDatagram, VideoFrameHeader, VideoShardHeader, decode_control,
-    encode_control,
+    INPUT_BUNDLE_MAX_EDGES, InputAckDatagram, InputAckRumble, InputBundleDatagram, InputBundleEdge,
+    InputBundleGamepadState, InputBundlePointerState, InputEdgePayload, MouseButton, ProtocolError,
+    RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_FEEDBACK_FLAG_PLI, RTC_MAX_BLOCK_DATA_SHARDS,
+    RTC_MAX_BLOCK_TOTAL_SHARDS, RTC_MAX_DATAGRAM_BYTES, RTC_MAX_FEEDBACK_NACK_ENTRIES,
+    RTC_MAX_FEEDBACK_TWCC_SAMPLES, RTC_MAX_FRAME_BYTES, RTC_MAX_SHARD_PAYLOAD_BYTES,
+    RTC_PROTOCOL_VERSION, RTC_SHARD_FLAG_DISPOSABLE, RTC_SHARD_FLAG_KEYFRAME,
+    RTC_SHARD_FLAG_RETRANSMIT, ScrollPhase, ShardNackEntry, TwccArrivalSample,
+    VideoFeedbackDatagram, VideoFrameHeader, VideoShardHeader, decode_control, encode_control,
 };
 
 fn valid_shard_header(payload_len: u16) -> VideoShardHeader {
@@ -748,7 +747,8 @@ fn audio_datagram_0x19_and_0x1a_roundtrip_golden_vectors_and_1080b_boundary() {
         2,    // red_count = 2
         0x00, 0x03, // primary_len = 3
         0xAA, 0xBB, 0xCC, // primary payload
-        1, 0x00, 0x00, 0x27, 0x10, 0x00, 0x02, 0x11, 0x22, // red 0 (offset=1, delta=10000, len=2)
+        1, 0x00, 0x00, 0x27, 0x10, 0x00, 0x02, 0x11,
+        0x22, // red 0 (offset=1, delta=10000, len=2)
         2, 0x00, 0x00, 0x4E, 0x20, 0x00, 0x01, 0x33, // red 1 (offset=2, delta=20000, len=1)
     ];
     assert_eq!(wire.as_ref(), expected_golden);
@@ -772,7 +772,9 @@ fn audio_datagram_0x19_and_0x1a_roundtrip_golden_vectors_and_1080b_boundary() {
         257
     );
     assert_eq!(
-        dec_zero_copy.red_header(&dec_zero_copy.red_frames[1]).pts_us,
+        dec_zero_copy
+            .red_header(&dec_zero_copy.red_frames[1])
+            .pts_us,
         0x10_0000 - 20_000
     );
 
@@ -1085,13 +1087,19 @@ fn input_ack_0x1c_16b_golden_roundtrip_and_fail_closed() {
     let expected_golden: [u8; 16] = [
         0x1C, // kind = InputAck
         INPUT_ACK_FLAG_HAS_RUMBLE | INPUT_ACK_FLAG_HAS_ECHO_SEQ,
-        0x01, 0x02, 0x03, 0x04, // ack_edge_seq
-        0x12, 0x34, // echo_seq
-        0x00, 0xA5, // selective_ack_bitmap
+        0x01,
+        0x02,
+        0x03,
+        0x04, // ack_edge_seq
+        0x12,
+        0x34, // echo_seq
+        0x00,
+        0xA5, // selective_ack_bitmap
         2,    // slot
         200,  // low_freq
         90,   // high_freq
-        0x00, 0xB4, // duration_ms = 180
+        0x00,
+        0xB4, // duration_ms = 180
         0,    // reserved
     ];
     assert_eq!(wire, expected_golden);

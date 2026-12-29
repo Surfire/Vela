@@ -151,7 +151,10 @@ impl FastInputSender {
         dst.flags = incoming.flags;
     }
 
-    fn stamp_pointer_delta_locked(inner: &mut FastInputQueueInner, pkt: &mut FastInputPacket) -> bool {
+    fn stamp_pointer_delta_locked(
+        inner: &mut FastInputQueueInner,
+        pkt: &mut FastInputPacket,
+    ) -> bool {
         if pkt.op != FastInputOp::PointerDelta as u8 {
             return false;
         }
@@ -800,7 +803,9 @@ mod tests {
                 });
                 let res = tokio::time::timeout(Duration::from_secs(2), rx.recv())
                     .await
-                    .expect("AudioFreshReceiver::recv must not hang on concurrent last sender drop");
+                    .expect(
+                        "AudioFreshReceiver::recv must not hang on concurrent last sender drop",
+                    );
                 assert!(res.is_none());
                 dropper.await.unwrap();
 
@@ -939,22 +944,25 @@ mod tests {
 
         // 1. Empty queue + direct Ok(true): sent immediately with cumulative stamp and ZERO queue enqueue.
         let mut direct_seen = Vec::new();
-        assert!(tx.send_or_enqueue(mk_pd(3.0, -2.0, 10), |p| -> Result<bool, ()> {
-            direct_seen.push(p);
-            Ok(true)
-        }));
+        assert!(
+            tx.send_or_enqueue(mk_pd(3.0, -2.0, 10), |p| -> Result<bool, ()> {
+                direct_seen.push(p);
+                Ok(true)
+            })
+        );
         assert_eq!(direct_seen.len(), 1);
         assert_eq!(direct_seen[0].aux, 10);
         assert_ne!(direct_seen[0].flags & POINTER_DELTA_FLAG_CUMULATIVE, 0);
         assert!((direct_seen[0].f2 - 3.0).abs() < 1e-5);
         assert!((direct_seen[0].f3 - (-2.0)).abs() < 1e-5);
-        assert!(rx.try_recv().is_none(), "direct send must skip fallback queue");
+        assert!(
+            rx.try_recv().is_none(),
+            "direct send must skip fallback queue"
+        );
 
         // 2. Empty queue + direct Ok(false) (datagram full / reliable edge): falls back to queue
         //    WITHOUT double-stamping cumulative (f2, f3) or aux!
-        assert!(tx.send_or_enqueue(mk_pd(4.0, 5.0, 11), |_| -> Result<bool, ()> {
-            Ok(false)
-        }));
+        assert!(tx.send_or_enqueue(mk_pd(4.0, 5.0, 11), |_| -> Result<bool, ()> { Ok(false) }));
 
         // 3. Non-empty queue: MUST NOT call try_direct (strict FIFO!) and stamps cleanly in order.
         let mut direct_called_while_queued = false;
@@ -966,10 +974,12 @@ mod tests {
             !direct_called_while_queued,
             "non-empty fallback queue must bypass try_direct to preserve FIFO order"
         );
-        assert!(tx.send_or_enqueue(mk_pd(1.0, 1.0, 12), |_| -> Result<bool, ()> {
-            direct_called_while_queued = true;
-            Ok(true)
-        }));
+        assert!(
+            tx.send_or_enqueue(mk_pd(1.0, 1.0, 12), |_| -> Result<bool, ()> {
+                direct_called_while_queued = true;
+                Ok(true)
+            })
+        );
         assert!(!direct_called_while_queued);
 
         let q0 = rx.try_recv().unwrap();
@@ -989,9 +999,7 @@ mod tests {
         assert!(rx.try_recv().is_none());
 
         // 4. Transport error from direct send returns false cleanly without queueing.
-        assert!(!tx.send_or_enqueue(mk_pd(2.0, 0.0, 13), |_| -> Result<bool, ()> {
-            Err(())
-        }));
+        assert!(!tx.send_or_enqueue(mk_pd(2.0, 0.0, 13), |_| -> Result<bool, ()> { Err(()) }));
         assert!(rx.try_recv().is_none());
     }
 }

@@ -232,11 +232,7 @@ pub(crate) fn watchdog_new_jlong(
 }
 
 #[cfg(target_os = "android")]
-pub(crate) fn watchdog_step_jlong(
-    handle: jni::sys::jlong,
-    now_ms: u64,
-    total_bytes: u64,
-) -> i32 {
+pub(crate) fn watchdog_step_jlong(handle: jni::sys::jlong, now_ms: u64, total_bytes: u64) -> i32 {
     let Some(entry) = WATCHDOG_HANDLES.get_jlong(handle) else {
         return VELA_WATCHDOG_CONTINUE;
     };
@@ -277,8 +273,8 @@ mod tests {
                 .any(|u| u.starts_with("https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/"))
         );
         assert!(
-            urls.iter()
-                .any(|u| u == "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-stable.json")
+            urls.iter().any(|u| u
+                == "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-stable.json")
         );
 
         // Buffer too small must return 0 instead of truncated invalid JSON.
@@ -328,10 +324,9 @@ mod tests {
 
     #[test]
     fn validate_url_c_abi_enforces_pinned_origins_and_mirror_allowlist() {
-        let official = CString::new(
-            "https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.dmg",
-        )
-        .unwrap();
+        let official =
+            CString::new("https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.dmg")
+                .unwrap();
         let mirrored = CString::new(
             "https://gh-proxy.org/https://github.com/Surfire/Vela/releases/download/v0.8.2/Vela-0.8.2.dmg",
         )

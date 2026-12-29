@@ -387,8 +387,10 @@ impl StatefulStereoResampler {
             }
             let last_off = (src_frames - 1) * 4;
             self.prev_frame = [
-                f32::from(i16::from_le_bytes([pcm16_le[last_off], pcm16_le[last_off + 1]]))
-                    * INV_I16,
+                f32::from(i16::from_le_bytes([
+                    pcm16_le[last_off],
+                    pcm16_le[last_off + 1],
+                ])) * INV_I16,
                 f32::from(i16::from_le_bytes([
                     pcm16_le[last_off + 2],
                     pcm16_le[last_off + 3],
@@ -408,7 +410,11 @@ impl StatefulStereoResampler {
         };
 
         let first = read_src(0);
-        let prev = if self.has_prev { self.prev_frame } else { first };
+        let prev = if self.has_prev {
+            self.prev_frame
+        } else {
+            first
+        };
         let step = f64::from(src_rate) / f64::from(dst_rate);
         let src_len_f = src_frames as f64;
         let max_src = src_frames - 1;
@@ -1726,7 +1732,8 @@ mod tests {
             channels: TARGET_CHANNELS,
             codec: AudioCodec::Pcm16,
         };
-        let (lan_hdr, lan_bytes) = transcoder.process_packet(hdr_in, Bytes::from(pcm48.clone()), true);
+        let (lan_hdr, lan_bytes) =
+            transcoder.process_packet(hdr_in, Bytes::from(pcm48.clone()), true);
         assert_eq!(lan_hdr.codec, AudioCodec::Opus);
         assert_eq!(lan_hdr.sample_rate, TARGET_SAMPLE_RATE);
         assert!(!lan_bytes.is_empty() && lan_bytes.len() <= 480);

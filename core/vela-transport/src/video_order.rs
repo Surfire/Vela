@@ -506,17 +506,16 @@ impl VideoReorderBuffer {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use crate::abr::{self, AbrAction, AbrController, TransportStatsSample};
     use crate::framing::{
         REF_FRAME_STALL_MS, VIDEO_REORDER_TIMEOUT_MAX, compute_rtc_video_reorder_timeout,
         compute_video_reorder_timeout,
     };
     use crate::{VelaServer, connect_race};
+    use std::sync::Arc;
     use vela_protocol::{ControlMessage, VIDEO_FLAG_KEYFRAME, VideoCodec};
 
     #[test]

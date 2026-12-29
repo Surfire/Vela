@@ -80,8 +80,8 @@ use vela_protocol::{
     AppIconEntry, AssetFrameHeader, AssetKind, AudioCodec, ControlMessage, CursorUpdateHeader,
     DisplayThumbnailEntry, FastInputPacket, GamepadKind, GuideAnnotation, InputEvent,
     MEDIA_CAP_AUDIO_DATAGRAM_V1, MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1, MEDIA_CAP_INPUT_BUNDLE_V1,
-    Orientation, PROTOCOL_EXTENSION_VERSION_V5, PROTOCOL_VERSION,
-    StillFormat, VideoCodec, WindowInfo, WindowLocationEntry, WindowThumbnailEntry,
+    Orientation, PROTOCOL_EXTENSION_VERSION_V5, PROTOCOL_VERSION, StillFormat, VideoCodec,
+    WindowInfo, WindowLocationEntry, WindowThumbnailEntry,
 };
 use vela_transport::abr::{ABR_HARD_MAX_KBPS, AbrAction, TransportStatsSample};
 use vela_transport::rtc::VideoTransportMode;
@@ -92,9 +92,8 @@ use vela_transport::{
 /// Maximum decoded clipboard image size (16 MiB).
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Bidirectional media capability flags advertised by Windows Host in `MediaCapabilitiesV2`.
-pub const HOST_MEDIA_CAPABILITIES_V2_FLAGS: u32 = MEDIA_CAP_AUDIO_DATAGRAM_V1
-    | MEDIA_CAP_INPUT_BUNDLE_V1
-    | MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1;
+pub const HOST_MEDIA_CAPABILITIES_V2_FLAGS: u32 =
+    MEDIA_CAP_AUDIO_DATAGRAM_V1 | MEDIA_CAP_INPUT_BUNDLE_V1 | MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1;
 /// `AssetFrameHeader.flags` bit tagging a display thumbnail carried over `AssetKind::WindowThumbnail`.
 pub const BINARY_ASSET_FLAG_DISPLAY_THUMBNAIL: u16 = 0x0001;
 

@@ -45,7 +45,11 @@ fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-fn make_hello(client_name: &str, client_id: Option<&str>, pairing_token: Option<String>) -> ControlMessage {
+fn make_hello(
+    client_name: &str,
+    client_id: Option<&str>,
+    pairing_token: Option<String>,
+) -> ControlMessage {
     ControlMessage::Hello {
         protocol_version: 2,
         client_name: client_name.to_string(),
@@ -651,11 +655,8 @@ async fn tls13_zero_rtt_resumes_pinned_mtls_without_bypassing_auth_or_leaking_ac
     assert_ne!(server_mitm.fingerprint_hex(), fp_a);
     let srv_mitm_clone = server_mitm.clone();
     let mitm_accept = tokio::spawn(async move {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(3),
-            srv_mitm_clone.accept_incoming(),
-        )
-        .await;
+        let _ =
+            tokio::time::timeout(Duration::from_secs(3), srv_mitm_clone.accept_incoming()).await;
     });
     let mitm_dial =
         connect_direct_with_identity(addr_mitm, Some(&fp_a), &client_id_1, Duration::from_secs(5))

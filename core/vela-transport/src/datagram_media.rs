@@ -70,9 +70,8 @@ pub(crate) fn reconcile_reliable_cursor_with_datagram(
         return;
     }
     if has_png {
-        let sprite_is_newer = hdr.input_echo_seq != 0
-            && decho != 0
-            && is_newer_u16_seq(hdr.input_echo_seq, decho);
+        let sprite_is_newer =
+            hdr.input_echo_seq != 0 && decho != 0 && is_newer_u16_seq(hdr.input_echo_seq, decho);
         if sprite_is_newer {
             *pos_guard = None;
         } else {
@@ -285,7 +284,8 @@ impl AudioRedSenderState {
         if !loss_rate.is_finite() {
             return 0;
         }
-        if loss_rate > 0.03 || (mean_burst_len.is_finite() && mean_burst_len > 1.5 && loss_rate > 0.0)
+        if loss_rate > 0.03
+            || (mean_burst_len.is_finite() && mean_burst_len > 1.5 && loss_rate > 0.0)
         {
             2
         } else if loss_rate >= 0.005 {
@@ -667,7 +667,11 @@ impl InputBundleRxState {
     pub(crate) fn on_bundle(
         &mut self,
         bundle: InputBundleDatagram,
-    ) -> (Vec<(FastInputPacket, bool)>, Vec<ControlMessage>, Option<InputAckDatagram>) {
+    ) -> (
+        Vec<(FastInputPacket, bool)>,
+        Vec<ControlMessage>,
+        Option<InputAckDatagram>,
+    ) {
         let mut fast_pkts = Vec::new();
         let mut controls = Vec::new();
 
@@ -811,7 +815,6 @@ impl InputBundleRxState {
     }
 }
 
-
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct GamepadRxGenState {
     /// Unwrapped monotonic generation of the latest reliable `0x05` packet received (`0` before any).
@@ -871,7 +874,15 @@ pub(crate) struct LastGamepadWireState {
 }
 
 impl LastGamepadWireState {
-    pub(crate) fn analog_returned_to_zero(&self, lx: f32, ly: f32, rx: f32, ry: f32, lt: u8, rt: u8) -> bool {
+    pub(crate) fn analog_returned_to_zero(
+        &self,
+        lx: f32,
+        ly: f32,
+        rx: f32,
+        ry: f32,
+        lt: u8,
+        rt: u8,
+    ) -> bool {
         (self.lx != 0.0 && lx == 0.0)
             || (self.ly != 0.0 && ly == 0.0)
             || (self.rx != 0.0 && rx == 0.0)
@@ -967,7 +978,10 @@ mod tests {
         assert_eq!(out3[1].1.as_ref(), &[0x33; 160]);
 
         // Late arrival of dropped dg2 is deduplicated cleanly.
-        assert!(rx.on_datagram(dg2, t0 + Duration::from_millis(60)).is_empty());
+        assert!(
+            rx.on_datagram(dg2, t0 + Duration::from_millis(60))
+                .is_empty()
+        );
 
         // Oversized combined RED (> 1080 B) automatically drops oldest RED copy to obey <= 1080 B.
         let mut big_tx = AudioRedSenderState::default();
@@ -1066,7 +1080,10 @@ mod tests {
         let ack = ack_1.expect("ack generated");
         assert_eq!(ack.ack_edge_seq, 8);
         let (_, ctrl_2, _) = rx.on_bundle(due);
-        assert!(ctrl_2.is_empty(), "duplicate bundle edges must be deduplicated");
+        assert!(
+            ctrl_2.is_empty(),
+            "duplicate bundle edges must be deduplicated"
+        );
 
         // Applying 0x1C ack retires all 6 edges cleanly.
         tx.on_ack(&ack);
@@ -1090,20 +1107,9 @@ mod tests {
 
         // 1. Send edges 1, 2, 3 from TX.
         let b1 = tx.push_edge_and_build(key_edge(1), None, None, 0, t0);
-        let b2 = tx.push_edge_and_build(
-            key_edge(2),
-            None,
-            None,
-            0,
-            t0 + Duration::from_millis(1),
-        );
-        let b3_full = tx.push_edge_and_build(
-            key_edge(3),
-            None,
-            None,
-            0,
-            t0 + Duration::from_millis(2),
-        );
+        let b2 = tx.push_edge_and_build(key_edge(2), None, None, 0, t0 + Duration::from_millis(1));
+        let b3_full =
+            tx.push_edge_and_build(key_edge(3), None, None, 0, t0 + Duration::from_millis(2));
         assert_eq!(tx.unacked_edge_seqs(), vec![1, 2, 3]);
 
         // Deliver ONLY edge 1 (clean).
@@ -1214,8 +1220,15 @@ mod tests {
             },
         };
         assert!(
-            tx.try_push_edge_and_build(btn_edge, None, None, 0, t0 + Duration::from_millis(8), clamped_cap)
-                .is_none(),
+            tx.try_push_edge_and_build(
+                btn_edge,
+                None,
+                None,
+                0,
+                t0 + Duration::from_millis(8),
+                clamped_cap
+            )
+            .is_none(),
             "saturated datagram buffer cap must reject bundle before mutating tx state"
         );
         assert_eq!(tx.unacked_edge_seqs(), before);
@@ -2092,12 +2105,12 @@ mod tests {
 
     #[tokio::test]
     async fn audio_0x19_v3_gating_redundancy_1loss_recovery_and_v3_fast_input_loopback() {
+        use crate::ReceivedMedia;
         use bytes::BytesMut;
         use vela_protocol::{
             AUDIO_DGRAM_FLAG_FRAME_10MS, AudioFrameDatagram, PROTOCOL_EXTENSION_VERSION_V3,
             PROTOCOL_EXTENSION_VERSION_V4, PROTOCOL_EXTENSION_VERSION_V5,
         };
-        use crate::ReceivedMedia;
 
         let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).expect("bind server");
         let addr = server.local_addr().expect("local_addr");
@@ -2327,12 +2340,12 @@ mod tests {
 
     #[tokio::test]
     async fn audio_0x19_burst_loss_recovers_prev_opus_and_v4_gamepad_dual_path_dedups_loopback() {
+        use crate::ReceivedMedia;
         use bytes::BytesMut;
         use vela_protocol::{
             AUDIO_DGRAM_FLAG_FRAME_10MS, AudioFrameDatagram, GAMEPAD_BTN_EAST, GAMEPAD_BTN_SOUTH,
             GamepadState, PROTOCOL_EXTENSION_VERSION_V4,
         };
-        use crate::ReceivedMedia;
 
         let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).expect("bind server");
         let addr = server.local_addr().expect("local_addr");

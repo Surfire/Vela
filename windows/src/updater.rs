@@ -1197,7 +1197,9 @@ pub fn parse_and_verify_manifest(
 ) -> Result<WindowsReleaseManifest> {
     if let Some(sig_bytes) = detached_sig_bytes {
         let sig_text = std::str::from_utf8(sig_bytes)
-            .map_err(|e| security_policy_err(format!("detached .sig file is not valid UTF-8: {e}")))?
+            .map_err(|e| {
+                security_policy_err(format!("detached .sig file is not valid UTF-8: {e}"))
+            })?
             .trim();
         if sig_text.is_empty() {
             return Err(security_policy_err("detached .sig file is empty"));
@@ -1219,12 +1221,13 @@ pub fn parse_and_verify_manifest(
             };
             verified.map_err(security_policy_err)?;
         } else {
-            verify_manifest_ed25519_signature(public_key_hex, manifest_bytes, sig_text)
-                .map_err(|e| {
+            verify_manifest_ed25519_signature(public_key_hex, manifest_bytes, sig_text).map_err(
+                |e| {
                     security_policy_err(format!(
                         "manifest Ed25519 detached signature verification failed: {e}"
                     ))
-                })?;
+                },
+            )?;
         }
     } else if require_signature {
         return Err(security_policy_err(

@@ -323,10 +323,7 @@ impl CursorShapeEncodeWorker {
         F: Fn() + Send + Sync + 'static,
     {
         let cache = Arc::new(Mutex::new(CursorShapeCacheState::default()));
-        let work = Arc::new((
-            Mutex::new(CursorShapeWorkQueue::default()),
-            Condvar::new(),
-        ));
+        let work = Arc::new((Mutex::new(CursorShapeWorkQueue::default()), Condvar::new()));
         let cache_bg = Arc::clone(&cache);
         let work_bg = Arc::clone(&work);
 
@@ -1823,10 +1820,18 @@ mod tests {
         assert!(state.last_emitted_was_settle());
         assert_eq!(settle.input_echo_seq, 7);
         let mut settle_wire = bytes::BytesMut::new();
-        encode_cursor_wire_frame(&settle, &settle_png, state.last_emitted_was_settle(), &mut settle_wire);
+        encode_cursor_wire_frame(
+            &settle,
+            &settle_png,
+            state.last_emitted_was_settle(),
+            &mut settle_wire,
+        );
         let (decoded_settle, settle_meta) =
             CursorUpdateHeader::decode_body_with_meta(&settle_wire).unwrap();
-        assert!(settle_meta.is_settle, "25ms settle anchor must carry META_FLAG_SETTLE (0x04)");
+        assert!(
+            settle_meta.is_settle,
+            "25ms settle anchor must carry META_FLAG_SETTLE (0x04)"
+        );
         assert_eq!(decoded_settle.input_echo_seq, 7);
         assert!((settle.x_norm - (1000.5 / 1920.0)).abs() < 1e-6);
         assert!((settle.y_norm - (540.5 / 1080.0)).abs() < 1e-6);
@@ -2081,7 +2086,10 @@ mod tests {
                 hot_y: 6,
             })
         });
-        assert!(first.is_none(), "initial cache miss must not block on PNG encode");
+        assert!(
+            first.is_none(),
+            "initial cache miss must not block on PNG encode"
+        );
         assert_eq!(extract_calls, 1);
 
         // Wait for off-thread PNG encode to finish and notify.
@@ -2097,7 +2105,10 @@ mod tests {
             })
             .expect("cached shape expected");
         assert_eq!(extract_calls, 1);
-        assert_eq!((cached.width, cached.height, cached.hot_x, cached.hot_y), (32, 32, 4, 6));
+        assert_eq!(
+            (cached.width, cached.height, cached.hot_x, cached.hot_y),
+            (32, 32, 4, 6)
+        );
         assert_eq!(&cached.png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert_eq!(cached.shape_hash, fnv1a64(&cached.png));
 

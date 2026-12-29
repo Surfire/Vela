@@ -429,8 +429,6 @@ fn p2p_secret_key_persists_with_0600_and_validates_relay_url() {
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
-
-
 #[tokio::test]
 async fn usb_bridge_provenance_rejects_direct_loopback_udp_and_clears_on_close() {
     let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
@@ -1012,7 +1010,6 @@ async fn mutual_auth_rejects_unauthorized_peer_and_enrolls_via_pairing_token() {
     let _ = std::fs::remove_dir_all(&cert_dir);
 }
 
-
 #[test]
 fn unified_ed25519_client_key_matches_tls_cert_and_iroh_endpoint_id() {
     let id = ClientIdentity::generate_ephemeral().expect("ephemeral client identity");
@@ -1034,8 +1031,6 @@ fn unified_ed25519_client_key_matches_tls_cert_and_iroh_endpoint_id() {
         "iroh EndpointId string MUST equal lowercase 64-hex Ed25519 pubkey"
     );
 }
-
-
 
 #[tokio::test]
 async fn binary_asset_0x07_and_client_virtual_mic_0x08_roundtrip_over_quic() {
@@ -1171,8 +1166,7 @@ async fn binary_asset_0x07_and_client_virtual_mic_0x08_roundtrip_over_quic() {
 }
 
 #[tokio::test]
-async fn send_video_4mbps_high_rtt_quic_delivers_350kb_idr_without_stall_abort_or_abr_collapse()
-{
+async fn send_video_4mbps_high_rtt_quic_delivers_350kb_idr_without_stall_abort_or_abr_collapse() {
     use std::collections::VecDeque;
 
     let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
@@ -1463,7 +1457,6 @@ async fn send_file_stream_with_progress_emits_throttled_monotonic_updates() {
     let _ = std::fs::remove_dir_all(&temp_root);
 }
 
-
 #[tokio::test]
 async fn direct_quic_loopback_respects_rfc9000_1200b_floor_without_pmtud_expansion() {
     let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
@@ -1548,10 +1541,6 @@ async fn direct_quic_loopback_respects_rfc9000_1200b_floor_without_pmtud_expansi
     client.close();
     server.close();
 }
-
-
-
-
 
 #[tokio::test]
 async fn usb_priority_prefer_usb_picks_wired_over_live_lan_listener() {
@@ -2333,11 +2322,10 @@ async fn abr_stats_snapshot_reports_live_cwnd_and_monotonic_fast_input_and_curso
     let mut last_cx = 0.0f32;
     let mut received_cursors = 0u32;
     while received_cursors < 16 {
-        let (chdr, _) =
-            tokio::time::timeout(Duration::from_secs(2), client.recv_cursor_update())
-                .await
-                .expect("cursor timeout")
-                .expect("cursor update");
+        let (chdr, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_cursor_update())
+            .await
+            .expect("cursor timeout")
+            .expect("cursor update");
         assert!(
             chdr.x_norm >= last_cx,
             "CursorPosition datagrams must arrive strictly monotonically: prev={last_cx} cur={}",
@@ -2484,7 +2472,7 @@ async fn dual_stack_server_accepts_ipv4_ipv6_and_usb_bridge_clients() {
 
 #[tokio::test]
 async fn pairing_ttl_expiry_and_persist_failure_close_quic_401_without_hello_replay_or_token_leak()
- {
+{
     let cert_dir = std::env::temp_dir().join(format!(
         "vela_quic_ttl_fault_test_{}_{}",
         std::process::id(),
@@ -2706,4 +2694,3 @@ async fn pairing_ttl_expiry_and_persist_failure_close_quic_401_without_hello_rep
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
     let _ = std::fs::remove_dir_all(&cert_dir);
 }
-

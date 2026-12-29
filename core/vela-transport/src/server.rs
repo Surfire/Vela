@@ -903,8 +903,6 @@ impl Drop for VelaServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddrV6;
-    use std::time::Instant;
     use crate::congestion::{build_transport_config, create_client_udp_socket};
     use crate::framing::TEMP_FILE_SEQ;
     use crate::tls::ClientIdentity;
@@ -912,6 +910,8 @@ mod tests {
         connect_direct_with_identity, connect_race, connect_race_with_p2p_and_usb,
         parse_fingerprint_hex,
     };
+    use std::net::SocketAddrV6;
+    use std::time::Instant;
     use vela_protocol::{Orientation, PROTOCOL_VERSION, VideoCodec, encode_control};
 
     #[test]
