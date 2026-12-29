@@ -88,6 +88,23 @@ internal object NetworkRoamingPolicy {
             NetworkLostAction.OFFLINE_AFTER_GRACE
         }
     }
+
+    /**
+     * Returns `true` when a roaming callback fired on the SAME underlying OS network interface
+     * (e.g. minor CGNAT port churn without Wi-Fi <-> Cellular or VPN toggle) so transport
+     * `rebind_network_ex(same_interface = true)` preserves GCC/NACK/pacer state without a hard reset.
+     */
+    fun isSameInterfaceRebind(
+        previousNetworkHandle: Long,
+        newNetworkHandle: Long,
+        transportChanged: Boolean,
+        vpnToggled: Boolean
+    ): Boolean {
+        return previousNetworkHandle > 0L &&
+            previousNetworkHandle == newNetworkHandle &&
+            !transportChanged &&
+            !vpnToggled
+    }
 }
 
 /**

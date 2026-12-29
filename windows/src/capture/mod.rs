@@ -267,13 +267,35 @@ pub enum CaptureTargetEvent {
     },
 }
 
-/// Pacer queue delay threshold (`> 38ms`) above which raw capture frames are skipped BEFORE
-/// feeding Media Foundation encode (parity with macOS `CapturePipeline.swift:443-452`).
+/// Pacer queue delay threshold (`> 38ms` at 60+ fps) above which raw capture frames are skipped
+/// BEFORE feeding Media Foundation encode (parity with macOS `CapturePipeline.swift`).
 pub const PACER_BACKPRESSURE_SKIP_THRESHOLD_MS: u64 = 38;
-/// Maximum consecutive ingress skip window (`120ms`) so the remote stream never freezes even
-/// under sustained severe congestion.
+/// Legacy maximum consecutive ingress skip window (`120ms`).
 pub const PACER_BACKPRESSURE_MAX_SKIP_WINDOW: std::time::Duration =
     std::time::Duration::from_millis(120);
+/// Floor for adaptive ingress skip window (`67ms` => `~15 fps` minimum cadence under sustained
+/// pacer backlog instead of collapsing to `8.3 fps` at `120ms`).
+pub const PACER_BACKPRESSURE_ADAPTIVE_MIN_SKIP_WINDOW_MS: u64 = 67;
+
+/// Computes the FPS-adaptive pacer queue delay threshold:
+/// - `60/120 fps`: `38ms` (`~2.25` frame budgets, matching high-FPS LAN/WAN responsiveness)
+/// - `30 fps`: `75ms` (`2.25 * 33.3ms`, so a single normal 10–15 KB frame draining in `40–60ms`
+///   at `2 Mbps` never triggers self-inflicted frame skipping)
+pub fn pacer_backpressure_skip_threshold_ms(target_fps: u32) -> u64 {
+    let fps = u64::from(target_fps.clamp(15, 120));
+    (2_250 / fps).max(PACER_BACKPRESSURE_SKIP_THRESHOLD_MS)
+}
+
+/// Computes the FPS-adaptive maximum consecutive ingress skip window (`67ms` at `30..=120 fps`
+/// so sustained WAN congestion holds `>= 15 fps` instead of collapsing to `8.1 fps`).
+pub fn pacer_backpressure_max_skip_window(target_fps: u32) -> std::time::Duration {
+    let fps = u64::from(target_fps.clamp(15, 120));
+    let ms = (2_000 / fps).clamp(
+        PACER_BACKPRESSURE_ADAPTIVE_MIN_SKIP_WINDOW_MS,
+        PACER_BACKPRESSURE_MAX_SKIP_WINDOW.as_millis() as u64,
+    );
+    std::time::Duration::from_millis(ms)
+}
 
 /// Pure ingress backpressure predicate matching macOS `CapturePipeline.shouldSkipIngressForPacerBackpressure`:
 /// skips raw capture/encode BEFORE feeding MFT whenever `pacer_delay_ms > 38`, `!force_idr`,
@@ -287,6 +309,22 @@ pub fn should_skip_capture_ingress_for_pacer(
         return false;
     }
     since_last_encoded < PACER_BACKPRESSURE_MAX_SKIP_WINDOW
+}
+
+/// FPS-adaptive ingress backpressure predicate used by the live capture loop: scales the pacer
+/// delay threshold (`38ms` @ 60fps, `75ms` @ 30fps) so normal single-frame pacing at 2 Mbps never
+/// skips every other frame, and caps skip intervals at `67ms` (`>= 15 fps` floor).
+pub fn should_skip_capture_ingress_for_pacer_for_fps(
+    pacer_delay_ms: u64,
+    force_idr: bool,
+    since_last_encoded: std::time::Duration,
+    target_fps: u32,
+) -> bool {
+    let threshold_ms = pacer_backpressure_skip_threshold_ms(target_fps);
+    if force_idr || pacer_delay_ms <= threshold_ms {
+        return false;
+    }
+    since_last_encoded < pacer_backpressure_max_skip_window(target_fps)
 }
 
 static SESSION_WAN_HINT: AtomicBool = AtomicBool::new(false);
@@ -542,6 +580,26 @@ pub fn should_enable_still_overlay(
     is_desktop_form_factor(form_factor) && !is_hdr && !video_paused && is_interactive
 }
 
+/// Runtime per-tick gate for automatic 250ms idle `StillFrame` (`0x04`) overlays inside the
+/// interactive capture loop.
+///
+/// Suppresses automatic unpaced 4K idle stills whenever the active path is classified as WAN
+/// (`is_wan == true`) or ABR target bitrate has dropped below
+/// [`still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS`] (`15 Mbps`), preventing 300-400 KB unpaced
+/// still bursts from blowing out shallow Tailscale/DERP/WAN queues on every mouse pause while
+/// preserving crisp LAN (`>= 15 Mbps`) desktop stills and separate Winlogon/UAC `SecurePrompt` stills.
+pub fn should_allow_idle_still_overlay(
+    still_overlay_enabled: bool,
+    is_hdr_pq: bool,
+    is_wan: bool,
+    target_bitrate_kbps: u32,
+) -> bool {
+    still_overlay_enabled
+        && !is_hdr_pq
+        && !is_wan
+        && target_bitrate_kbps >= still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS
+}
+
 /// Maximum duration a Phase 2 `D3D11_MAP_FLAG_DO_NOT_WAIT` staging readback may stay `Pending`
 /// before being cancelled so a wedged/stalled D3D11 UMD driver can never spin indefinitely.
 pub const STILL_READBACK_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
@@ -609,38 +667,49 @@ pub fn compute_encode_dimensions(
     )
 }
 
-/// Sustained congestion duration (`15s`) required before stepping encode resolution down one rung
-/// so transient cellular/WAN spikes never trigger back-to-back multi-second MFT restarts.
-pub const RESOLUTION_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(15);
-/// Sustained healthy duration (`8s`) required before stepping encode resolution up one rung.
-pub const RESOLUTION_UPSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
-/// Minimum cooldown (`45s`) between consecutive MFT full-pipeline resolution restarts so 3D games
-/// never suffer back-to-back mid-game encoder re-initialization blackouts.
-pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(45);
+/// Fast BPP-driven downscale hold duration (`2.5s`) replacing the old `15s` congestion delay so
+/// starved WAN links adapt smoothly before visual artifacts linger.
+pub const RESOLUTION_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_millis(2_500);
+/// Conservative healthy hold duration (`12s`) required before stepping encode resolution up one rung.
+pub const RESOLUTION_UPSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(12);
+/// Compact cooldown (`3s`) between consecutive MFT resolution restarts (replacing the old `45s`
+/// cooldown that caused a `15s + 45s + 45s = 105s` multi-rung bottleneck).
+pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Minimum relative bitrate delta (`8%`) that triggers an in-place dynamic encoder bitrate update.
 pub const DYNAMIC_BITRATE_UPDATE_MIN_PCT: u32 = 8;
-/// Minimum absolute bitrate delta (`250 kbps`) that triggers an in-place dynamic encoder bitrate
-/// update even at lower bitrates so NVENC tracks GCC recovery promptly from 2 Mbps upward.
-pub const DYNAMIC_BITRATE_UPDATE_MIN_KBPS: u32 = 250;
+/// Minimum absolute bitrate delta (`200 kbps`) floor for in-place dynamic encoder bitrate updates.
+pub const DYNAMIC_BITRATE_UPDATE_MIN_KBPS: u32 = 200;
 
-/// Returns `true` when `desired_kbps` differs enough from `last_kbps` (`>= 8%` or `>= 250 kbps`)
-/// to justify an in-place encoder bitrate update.
+/// Returns `true` when `desired_kbps` differs enough from `last_kbps` to justify an in-place
+/// `ICodecAPI` bitrate/VBV update without spamming NVENC reconfiguration on tiny high-bitrate
+/// oscillations:
+/// - Requires `delta_kbps >= max(200 kbps, 8% of last_kbps)` (so 2 Mbps tracks 200 kbps changes
+///   promptly while 35–50 Mbps ignores sub-3 Mbps `+1250 kbps` / FEC wobble), OR
+/// - Reaching either ABR boundary (`<= 2_000` or `>= 50_000` kbps) with `delta_kbps >= 1_000` (or
+///   `>= 200` at the 2 Mbps floor) so recovery cleanly converges to full 50 Mbps.
 pub fn should_apply_dynamic_bitrate_update(last_kbps: u32, desired_kbps: u32) -> bool {
     let delta_kbps = desired_kbps.abs_diff(last_kbps);
     if delta_kbps == 0 {
         return false;
     }
-    if delta_kbps >= DYNAMIC_BITRATE_UPDATE_MIN_KBPS {
+    if desired_kbps >= 50_000 && last_kbps < 50_000 && delta_kbps >= 1_000 {
         return true;
     }
-    let delta_pct = (delta_kbps * 100) / last_kbps.max(1);
-    delta_pct >= DYNAMIC_BITRATE_UPDATE_MIN_PCT
+    if desired_kbps <= 2_000 && last_kbps > 2_000 && delta_kbps >= DYNAMIC_BITRATE_UPDATE_MIN_KBPS {
+        return true;
+    }
+    let rel_threshold = (last_kbps.saturating_mul(DYNAMIC_BITRATE_UPDATE_MIN_PCT)) / 100;
+    delta_kbps >= rel_threshold.max(DYNAMIC_BITRATE_UPDATE_MIN_KBPS)
 }
 
-/// Pure encoder-only resolution hysteresis ladder (`base -> 1920 -> 1600 -> 1280`).
+/// Pure encoder-only BPP-driven resolution hysteresis ladder (`base -> 1920 -> 1600 -> 1280`).
+///
+/// Integrates shared [`vela_transport::rate_control::BppDrsController`] (`>= 0.035 BPP` target,
+/// `2.5s` fast downscale / `12s` conservative upscale) while keeping `on_sample` compatible with
+/// session telemetry ticks and allowing low-BPP downscales without waiting for `loss >= 3%`.
 /// Never alters physical display settings or virtual display driver modes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct EncodeResolutionLadder {
     base_width: u16,
     base_height: u16,
@@ -649,10 +718,16 @@ pub struct EncodeResolutionLadder {
     congested_since: Option<std::time::Instant>,
     healthy_since: Option<std::time::Instant>,
     last_step_at: Option<std::time::Instant>,
+    bpp_drs: vela_transport::rate_control::BppDrsController,
+    last_bpp_advice: Option<vela_transport::rate_control::BppDrsAdvice>,
 }
 
 impl EncodeResolutionLadder {
     pub fn new(base_width: u16, base_height: u16) -> Self {
+        Self::with_base_fps(base_width, base_height, 60)
+    }
+
+    pub fn with_base_fps(base_width: u16, base_height: u16, base_fps: u32) -> Self {
         let bw = base_width.max(2) & !1;
         let bh = base_height.max(2) & !1;
         let base_long = bw.max(bh);
@@ -670,6 +745,12 @@ impl EncodeResolutionLadder {
             congested_since: None,
             healthy_since: None,
             last_step_at: None,
+            bpp_drs: vela_transport::rate_control::BppDrsController::new(
+                u32::from(bw),
+                u32::from(bh),
+                base_fps,
+            ),
+            last_bpp_advice: None,
         }
     }
 
@@ -697,17 +778,86 @@ impl EncodeResolutionLadder {
         self.rung_index > 0
     }
 
-    pub fn reset_base(&mut self, base_width: u16, base_height: u16) {
-        *self = Self::new(base_width, base_height);
+    pub fn last_bpp_advice(&self) -> Option<vela_transport::rate_control::BppDrsAdvice> {
+        self.last_bpp_advice
     }
 
-    /// Evaluates one telemetry tick.
+    pub fn set_base_fps(&mut self, base_fps: u32) {
+        self.bpp_drs.set_base_geometry(
+            u32::from(self.base_width),
+            u32::from(self.base_height),
+            base_fps,
+        );
+    }
+
+    pub fn reset_base(&mut self, base_width: u16, base_height: u16) {
+        let (_, _, fps) = self.bpp_drs.base_geometry();
+        *self = Self::with_base_fps(base_width, base_height, fps);
+    }
+
+    /// Returns the long-edge dimension that the next upscale step would move to, if downscaled.
+    pub fn next_upscale_long_edge(&self) -> Option<u16> {
+        self.rung_index
+            .checked_sub(1)
+            .map(|next_idx| self.rungs[next_idx])
+    }
+
+    /// Records an external MFT resolution transition (e.g. from [`FourKBitrateDownscaleGuard`])
+    /// so both guards share the [`RESOLUTION_RESTART_COOLDOWN`] window.
+    pub fn record_external_step(&mut self, now: std::time::Instant) {
+        self.last_step_at = Some(now);
+        self.congested_since = None;
+        self.healthy_since = None;
+    }
+
+    /// Evaluates one direct Bits-Per-Pixel (BPP) DRS tick using shared
+    /// [`vela_transport::rate_control::BppDrsController`], stepping temporal FPS (`120 -> 60 -> 30`)
+    /// before spatial rungs (`base -> 1920 -> 1600 -> 1280`) with `2.5s` downscale / `12s` upscale
+    /// hysteresis and zero downscaling when `is_static_text == true`.
     ///
-    /// - Enforces [`RESOLUTION_RESTART_COOLDOWN`] (`45s`) between consecutive MFT restarts.
-    /// - Returns `Some((new_w, new_h, true))` after sustained congestion (`>= 15s`) while bitrate
-    ///   has already been reduced, stepping down one rung at a time.
-    /// - Returns `Some((new_w, new_h, false))` after sustained healthy ticks (`>= 8s`), stepping
-    ///   back up one rung at a time toward the negotiated base dimensions.
+    /// Returns `Some((new_w, new_h, advice, stepped_down))` whenever spatial resolution changes.
+    pub fn on_bpp_sample(
+        &mut self,
+        now: std::time::Instant,
+        bitrate_kbps: u32,
+        is_static_text: bool,
+    ) -> Option<(u16, u16, vela_transport::rate_control::BppDrsAdvice, bool)> {
+        let advice = self.bpp_drs.update(bitrate_kbps, is_static_text, now);
+        self.last_bpp_advice = Some(advice);
+
+        let desired_long = u16::try_from(advice.max_long_edge).unwrap_or(u16::MAX);
+        let desired_idx = self
+            .rungs
+            .iter()
+            .position(|&r| r <= desired_long)
+            .unwrap_or(self.rungs.len().saturating_sub(1));
+
+        if desired_idx == self.rung_index {
+            return None;
+        }
+        let in_restart_cooldown = self
+            .last_step_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < RESOLUTION_RESTART_COOLDOWN);
+        if in_restart_cooldown {
+            return None;
+        }
+
+        let stepped_down = desired_idx > self.rung_index;
+        self.rung_index = desired_idx;
+        self.congested_since = None;
+        self.healthy_since = None;
+        self.last_step_at = Some(now);
+        let (w, h) = self.current_dimensions();
+        Some((w, h, advice, stepped_down))
+    }
+
+    /// Evaluates one telemetry tick with fast BPP-aligned hysteresis (`2.5s` downscale / `12s`
+    /// upscale / `3s` restart cooldown).
+    ///
+    /// - Downscales when `bitrate_reduced && (congested || !healthy)` persists for `>= 2.5s`,
+    ///   allowing low-BPP starved WAN links to downscale cleanly WITHOUT waiting for `loss >= 3%`
+    ///   while keeping healthy LAN/WAN streams (`healthy == true` or `!bitrate_reduced`) native.
+    /// - Upscales one rung at a time after `>= 12s` of sustained healthy ticks.
     pub fn on_sample(
         &mut self,
         now: std::time::Instant,
@@ -718,7 +868,8 @@ impl EncodeResolutionLadder {
         let in_restart_cooldown = self
             .last_step_at
             .is_some_and(|prev| now.saturating_duration_since(prev) < RESOLUTION_RESTART_COOLDOWN);
-        if congested && bitrate_reduced {
+        let should_downscale = bitrate_reduced && (congested || !healthy);
+        if should_downscale {
             self.healthy_since = None;
             let since = *self.congested_since.get_or_insert(now);
             if !in_restart_cooldown
@@ -751,6 +902,256 @@ impl EncodeResolutionLadder {
         self.healthy_since = None;
         None
     }
+}
+
+/// Minimum display long edge (`3000 px`) treated as a 4K physical display for bitrate-driven
+/// automatic GPU downscaling.
+pub const FOUR_K_DOWNSCALE_MIN_WIDTH: u16 = 3_000;
+/// Active bitrate threshold (`< 18_000 kbps`) below which a 4K physical display scales down to
+/// `1440p` or `1080p` to preserve bits-per-pixel clarity (`>= 0.10 bpp`).
+pub const FOUR_K_DOWNSCALE_BITRATE_KBPS: u32 = 18_000;
+/// Active bitrate recovery threshold (`>= 24_000 kbps`) required to restore native 4K encoding.
+pub const FOUR_K_RESTORE_BITRATE_KBPS: u32 = 24_000;
+/// Target minimum bits-per-pixel (`0.10 bpp`) used when choosing between `1440p` (`2560`) and
+/// `1080p` (`1920`) downscale targets for a 4K display.
+pub const FOUR_K_TARGET_MIN_BPP: f64 = 0.10;
+/// Sustained low-bitrate hold (`6s`) before downscaling a 4K display.
+pub const FOUR_K_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(6);
+/// Sustained high-bitrate hold (`8s`) before restoring a downscaled 4K display to native 4K.
+pub const FOUR_K_RESTORE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Computes encoded bits-per-pixel (`bpp`) for `(width, height)` at `bitrate_kbps` and `fps`.
+pub fn compute_encode_bpp(width: u16, height: u16, bitrate_kbps: u32, fps: u8) -> f64 {
+    let pixels_per_sec = f64::from(width.max(2)) * f64::from(height.max(2)) * f64::from(fps.max(1));
+    (f64::from(bitrate_kbps) * 1_000.0) / pixels_per_sec
+}
+
+/// Pure hysteresis state machine that automatically GPU-downscales 4K physical displays
+/// (`width >= 3000`) to `1440p` or `1080p` when sustained active bitrate drops `< 18_000 kbps`
+/// (preserving `>= 0.10 bpp`), and restores native 4K once bitrate recovers `>= 24_000 kbps`.
+/// Never alters the physical monitor's Windows resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FourKBitrateDownscaleGuard {
+    base_width: u16,
+    base_height: u16,
+    active_long_edge: Option<u16>,
+    low_bitrate_since: Option<std::time::Instant>,
+    high_bitrate_since: Option<std::time::Instant>,
+    last_transition_at: Option<std::time::Instant>,
+}
+
+impl FourKBitrateDownscaleGuard {
+    pub fn new(base_width: u16, base_height: u16) -> Self {
+        Self {
+            base_width: base_width.max(2) & !1,
+            base_height: base_height.max(2) & !1,
+            active_long_edge: None,
+            low_bitrate_since: None,
+            high_bitrate_since: None,
+            last_transition_at: None,
+        }
+    }
+
+    pub fn reset_base(&mut self, base_width: u16, base_height: u16) {
+        *self = Self::new(base_width, base_height);
+    }
+
+    pub fn base_dimensions(&self) -> (u16, u16) {
+        (self.base_width, self.base_height)
+    }
+
+    pub fn is_4k_display(&self) -> bool {
+        self.base_width.max(self.base_height) >= FOUR_K_DOWNSCALE_MIN_WIDTH
+    }
+
+    pub fn is_downscaled(&self) -> bool {
+        self.active_long_edge.is_some()
+    }
+
+    /// Syncs this guard's active ceiling & 45s restart cooldown after an external resolution step
+    /// (e.g. from [`EncodeResolutionLadder`]) so neither guard flaps back-to-back or gets stranded.
+    /// Clamps the tracked floor to `>= 1920` so `EncodeResolutionLadder` can always recover
+    /// `1280 -> 1600 -> 1920` once congestion clears.
+    pub fn sync_external_transition(
+        &mut self,
+        now: std::time::Instant,
+        active_w: u16,
+        active_h: u16,
+    ) {
+        let base_long = self.base_width.max(self.base_height);
+        let active_long = active_w.max(active_h);
+        self.active_long_edge = if active_long < base_long {
+            Some(active_long.max(1920))
+        } else {
+            None
+        };
+        self.low_bitrate_since = None;
+        self.high_bitrate_since = None;
+        self.last_transition_at = Some(now);
+    }
+
+    /// Returns `true` when `EncodeResolutionLadder` must not upscale to `candidate_long_edge`
+    /// because this 4K physical display's bitrate is still below [`FOUR_K_RESTORE_BITRATE_KBPS`]
+    /// (`24 Mbps`) and `candidate_long_edge` exceeds the bitrate-appropriate 4K downscale ceiling
+    /// (`1920` or `2560`). Never blocks `1280 -> 1600 -> 1920` recovery.
+    pub fn blocks_upscale(
+        &self,
+        is_physical_display: bool,
+        active_bitrate_kbps: u32,
+        fps: u8,
+        candidate_long_edge: Option<u16>,
+    ) -> bool {
+        if !is_physical_display || !self.is_4k_display() {
+            return false;
+        }
+        if active_bitrate_kbps >= FOUR_K_RESTORE_BITRATE_KBPS {
+            return false;
+        }
+        let Some(candidate) = candidate_long_edge else {
+            return false;
+        };
+        if self.active_long_edge.is_some() {
+            candidate > self.target_downscale_long_edge(active_bitrate_kbps, fps)
+        } else {
+            false
+        }
+    }
+
+    pub fn current_dimensions(&self) -> (u16, u16) {
+        match self.active_long_edge {
+            None => (self.base_width, self.base_height),
+            Some(long_edge) => {
+                compute_encode_dimensions(self.base_width, self.base_height, long_edge, long_edge)
+            }
+        }
+    }
+
+    /// Chooses the highest downscale target (`2560` / `1440p` or `1920` / `1080p`) that meets
+    /// `>= 0.10 bpp` at `(bitrate_kbps, fps)`, falling back to `1080p` (`1920`) when even `1440p`
+    /// would sit below `0.10 bpp`.
+    pub fn target_downscale_long_edge(&self, bitrate_kbps: u32, fps: u8) -> u16 {
+        let (w1440, h1440) =
+            compute_encode_dimensions(self.base_width, self.base_height, 2560, 2560);
+        if compute_encode_bpp(w1440, h1440, bitrate_kbps, fps) >= FOUR_K_TARGET_MIN_BPP {
+            2560
+        } else {
+            1920
+        }
+    }
+
+    /// Evaluates one ABR telemetry tick for a physical (non-virtual) display.
+    ///
+    /// Returns `Some((new_w, new_h, stepped_down))` when a GPU downscale or native-4K restore
+    /// transition triggers.
+    pub fn on_sample(
+        &mut self,
+        now: std::time::Instant,
+        is_physical_display: bool,
+        active_bitrate_kbps: u32,
+        fps: u8,
+    ) -> Option<(u16, u16, bool)> {
+        if !is_physical_display || !self.is_4k_display() {
+            self.low_bitrate_since = None;
+            self.high_bitrate_since = None;
+            return None;
+        }
+        let in_cooldown = self
+            .last_transition_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < RESOLUTION_RESTART_COOLDOWN);
+
+        if active_bitrate_kbps < FOUR_K_DOWNSCALE_BITRATE_KBPS {
+            self.high_bitrate_since = None;
+            let desired_long = self.target_downscale_long_edge(active_bitrate_kbps, fps);
+            let needs_step_down = match self.active_long_edge {
+                None => true,
+                Some(cur) => desired_long < cur,
+            };
+            if needs_step_down {
+                let since = *self.low_bitrate_since.get_or_insert(now);
+                if !in_cooldown && now.saturating_duration_since(since) >= FOUR_K_DOWNSCALE_HOLD {
+                    self.active_long_edge = Some(desired_long);
+                    self.low_bitrate_since = None;
+                    self.last_transition_at = Some(now);
+                    let (w, h) = self.current_dimensions();
+                    return Some((w, h, true));
+                }
+            } else {
+                self.low_bitrate_since = None;
+            }
+            return None;
+        }
+        self.low_bitrate_since = None;
+
+        if self.active_long_edge.is_some() && active_bitrate_kbps >= FOUR_K_RESTORE_BITRATE_KBPS {
+            let since = *self.high_bitrate_since.get_or_insert(now);
+            if !in_cooldown && now.saturating_duration_since(since) >= FOUR_K_RESTORE_HOLD {
+                self.active_long_edge = None;
+                self.high_bitrate_since = None;
+                self.last_transition_at = Some(now);
+                return Some((self.base_width, self.base_height, false));
+            }
+            return None;
+        }
+        self.high_bitrate_since = None;
+        None
+    }
+}
+
+/// Coordinates [`EncodeResolutionLadder`] and [`FourKBitrateDownscaleGuard`] on one ABR tick:
+/// - Keeps `four_k_guard` synced to `ladder.base_dimensions()`.
+/// - Shares the 45s MFT restart cooldown across both guards.
+/// - Prevents `EncodeResolutionLadder` from upscaling a 4K physical display above `four_k_guard`'s
+///   ceiling while bitrate is still `< 24 Mbps`, and syncs `four_k_guard` on every ladder step.
+#[allow(clippy::too_many_arguments)]
+pub fn coordinate_resolution_step(
+    ladder: &mut EncodeResolutionLadder,
+    four_k_guard: &mut FourKBitrateDownscaleGuard,
+    now: std::time::Instant,
+    is_physical_display: bool,
+    is_congested: bool,
+    bitrate_reduced: bool,
+    can_upscale: bool,
+    active_bitrate_kbps: u32,
+    fps: u8,
+) -> Option<(u16, u16, &'static str)> {
+    let base_dims = ladder.base_dimensions();
+    if four_k_guard.base_dimensions() != base_dims {
+        four_k_guard.reset_base(base_dims.0, base_dims.1);
+    }
+
+    let allow_ladder_upscale = can_upscale
+        && !four_k_guard.blocks_upscale(
+            is_physical_display,
+            active_bitrate_kbps,
+            fps,
+            ladder.next_upscale_long_edge(),
+        );
+    if let Some((new_w, new_h, stepped_down)) =
+        ladder.on_sample(now, is_congested, bitrate_reduced, allow_ladder_upscale)
+    {
+        four_k_guard.sync_external_transition(now, new_w, new_h);
+        let reason = if stepped_down {
+            "congestion_resolution"
+        } else {
+            "recovery"
+        };
+        return Some((new_w, new_h, reason));
+    }
+
+    if !ladder.is_downscaled()
+        && let Some((new_w, new_h, stepped_down)) =
+            four_k_guard.on_sample(now, is_physical_display, active_bitrate_kbps, fps)
+    {
+        ladder.record_external_step(now);
+        let reason = if stepped_down {
+            "4k_bitrate_downscale"
+        } else {
+            "4k_bitrate_restore"
+        };
+        return Some((new_w, new_h, reason));
+    }
+
+    None
 }
 
 /// Probes whether WGC + Media Foundation hardware encoding is available on this host.
@@ -1799,8 +2200,12 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             pipeline.is_hardware_encoder(),
             pipeline.is_gpu_zero_copy(),
             still_tx.is_some()
-                && control.is_still_overlay_enabled()
-                && !pipeline.active_color_profile().is_hdr_pq(),
+                && should_allow_idle_still_overlay(
+                    control.is_still_overlay_enabled(),
+                    pipeline.active_color_profile().is_hdr_pq(),
+                    control.is_wan(),
+                    control.target_bitrate_kbps(),
+                ),
             control.target_fps()
         );
 
@@ -1880,7 +2285,12 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             let since_last_encoded = last_encoded_at.map_or(std::time::Duration::MAX, |prev| {
                 tick_now.saturating_duration_since(prev)
             });
-            if should_skip_capture_ingress_for_pacer(pacer_delay_ms, force_kf, since_last_encoded) {
+            if should_skip_capture_ingress_for_pacer_for_fps(
+                pacer_delay_ms,
+                force_kf,
+                since_last_encoded,
+                target_fps,
+            ) {
                 control.record_dropped_disposable();
                 info_dropped_disp += 1;
                 let skip_slice = frame_budget.min(std::time::Duration::from_millis(8));
@@ -1967,8 +2377,12 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                     // Never clear `consecutive_errors` on an empty poll: otherwise an intermittent
                     // WGC ContentSize mismatch on a mostly-idle rotated display resets to 0 before
                     // hitting the recovery threshold and freezes permanently.
-                    let still_allowed = control.is_still_overlay_enabled()
-                        && !pipeline.active_color_profile().is_hdr_pq();
+                    let still_allowed = should_allow_idle_still_overlay(
+                        control.is_still_overlay_enabled(),
+                        pipeline.active_color_profile().is_hdr_pq(),
+                        control.is_wan(),
+                        control.target_bitrate_kbps(),
+                    );
                     if !still_allowed {
                         if pending_still_readback.take().is_some() {
                             pipeline.cancel_still_readback();
@@ -2248,6 +2662,7 @@ mod windows_pipeline {
     };
     use super::mf_encoder::win32::{MfEncoderSession, ensure_mf_platform_started};
     use super::mf_encoder::{apply_video_color_flags, make_video_header};
+    use super::sources::DirtyRect;
     use super::sources::win32::{
         AcquireTextureOutcome, CaptureSource, open_capture_source,
         resolve_target_hmonitor_with_rebind,
@@ -2255,7 +2670,7 @@ mod windows_pipeline {
     use super::still_worker;
     use super::{
         CaptureConfig, CaptureExtras, EncodedVideoFrame, StillReadbackPoll,
-        compute_encode_dimensions, fallback_mft_encode_dimensions,
+        compute_encode_dimensions, compute_snapshot_dimensions, fallback_mft_encode_dimensions,
     };
     use anyhow::{Context, Result, anyhow};
     use bytes::Bytes;
@@ -2271,6 +2686,7 @@ mod windows_pipeline {
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
     };
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
     use windows::core::Interface;
@@ -2279,6 +2695,104 @@ mod windows_pipeline {
     /// lock tax during steady-state frame capture) so a detached teardown can never overlap with
     /// a newly spawned NVENC/DXGI pipeline initialization.
     static PIPELINE_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Live D3D11 capture snapshot anchor allowing `capture_display_jpeg_in_memory` to scale on
+    /// GPU via [`GpuBgraScaler`] BEFORE PCIe readback while capture is active (falling back to GDI
+    /// cleanly when idle or targeting a different monitor).
+    struct ActiveGpuSnapshotAnchor {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        monitor_bounds: (i32, i32, i32, i32),
+        latest_tex: Option<ID3D11Texture2D>,
+    }
+    // SAFETY: `ID3D11Device`/`ID3D11DeviceContext` are created with `SetMultithreadProtected(true)`
+    // in `create_d3d11_device*`, and `ID3D11Texture2D` is a ref-counted COM interface protected by
+    // the same multithread device lock.
+    unsafe impl Send for ActiveGpuSnapshotAnchor {}
+
+    static ACTIVE_GPU_SNAPSHOT: Mutex<Option<ActiveGpuSnapshotAnchor>> = Mutex::new(None);
+
+    pub(crate) fn try_capture_display_gpu_scaled_bgra_win32(
+        monitor_bounds: (i32, i32, i32, i32),
+        max_width: u16,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let (device, context, src_tex) = {
+            let guard = ACTIVE_GPU_SNAPSHOT.try_lock().ok()?;
+            let anchor = guard.as_ref()?;
+            if anchor.monitor_bounds != monitor_bounds {
+                return None;
+            }
+            let tex = anchor.latest_tex.as_ref()?.clone();
+            (anchor.device.clone(), anchor.context.clone(), tex)
+        };
+
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_tex.GetDesc(&mut desc) };
+        if desc.Width < 16 || desc.Height < 16 {
+            return None;
+        }
+        let src_is_fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let (dst_w, dst_h) = compute_snapshot_dimensions(desc.Width, desc.Height, max_width);
+        let dst_w_u32 = u32::from(dst_w);
+        let dst_h_u32 = u32::from(dst_h);
+
+        let scaled_tex = if src_is_fp16
+            || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            || dst_w_u32 < desc.Width
+            || dst_h_u32 < desc.Height
+        {
+            let mut scaler = GpuBgraScaler::create(
+                &device,
+                &context,
+                desc.Width,
+                desc.Height,
+                dst_w_u32,
+                dst_h_u32,
+                src_is_fp16,
+            )
+            .ok()?;
+            scaler.scale(&src_tex).ok()?
+        } else {
+            src_tex
+        };
+
+        let mut sdesc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { scaled_tex.GetDesc(&mut sdesc) };
+        sdesc.Usage = D3D11_USAGE_STAGING;
+        sdesc.BindFlags = 0;
+        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        sdesc.MiscFlags = 0;
+        let mut staging_opt: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&sdesc, None, Some(&mut staging_opt)) }.ok()?;
+        let staging = staging_opt?;
+
+        unsafe { context.CopyResource(&staging, &scaled_tex) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.ok()?;
+        let row_pitch = mapped.RowPitch as usize;
+        let out_w = sdesc.Width as usize;
+        let out_h = sdesc.Height as usize;
+        let dst_stride = out_w * 4;
+        let mut bgra = vec![0u8; dst_stride.saturating_mul(out_h)];
+        if !mapped.pData.is_null() {
+            let src_slice = unsafe {
+                std::slice::from_raw_parts(
+                    mapped.pData.cast::<u8>(),
+                    row_pitch.saturating_mul(out_h),
+                )
+            };
+            for y in 0..out_h {
+                let s0 = y * row_pitch;
+                let d0 = y * dst_stride;
+                bgra[d0..d0 + dst_stride].copy_from_slice(&src_slice[s0..s0 + dst_stride]);
+            }
+        }
+        unsafe { context.Unmap(&staging, 0) };
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Some((sdesc.Width, sdesc.Height, bgra))
+    }
 
     #[derive(Clone, Copy, Debug)]
     struct PendingStillStaging {
@@ -2360,6 +2874,23 @@ mod windows_pipeline {
                 .context(
                     "WGC/DXGI capture start failed (if this Windows host is in a disconnected RDP session 'WinDisc', re-attach the desktop/console or install an IddCx Virtual Display Driver)",
                 )?;
+            let monitor_bounds = {
+                let mut mi = MONITORINFOEXW::default();
+                mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                if unsafe {
+                    GetMonitorInfoW(hmonitor, &mut mi.monitorInfo as *mut _ as *mut _).as_bool()
+                } {
+                    let r = mi.monitorInfo.rcMonitor;
+                    (
+                        r.left,
+                        r.top,
+                        (r.right - r.left).max(2),
+                        (r.bottom - r.top).max(2),
+                    )
+                } else {
+                    (0, 0, i32::from(opened.mon_w), i32::from(opened.mon_h))
+                }
+            };
 
             let (mut enc_width, mut enc_height) =
                 compute_encode_dimensions(opened.mon_w, opened.mon_h, config.width, config.height);
@@ -2424,6 +2955,15 @@ mod windows_pipeline {
             let color_profile = encoder.color_profile;
             let active_codec = encoder.codec;
 
+            if let Ok(mut slot) = ACTIVE_GPU_SNAPSHOT.lock() {
+                *slot = Some(ActiveGpuSnapshotAnchor {
+                    device: opened.device.clone(),
+                    context: opened.context.clone(),
+                    monitor_bounds,
+                    latest_tex: None,
+                });
+            }
+
             let resources = WgcMfResources {
                 encoder,
                 still_scaler: None,
@@ -2476,7 +3016,16 @@ mod windows_pipeline {
             }
         }
 
-        fn convert_src_texture(&mut self, src_tex: &ID3D11Texture2D) -> Result<()> {
+        fn convert_src_texture(
+            &mut self,
+            src_tex: &ID3D11Texture2D,
+            dirty_union: Option<DirtyRect>,
+        ) -> Result<()> {
+            if let Ok(mut slot) = ACTIVE_GPU_SNAPSHOT.try_lock()
+                && let Some(anchor) = slot.as_mut()
+            {
+                anchor.latest_tex = Some(src_tex.clone());
+            }
             let dxgi_zero_copy = self.dxgi_zero_copy;
             let (readback_info, need_cpu_fallback) = {
                 let res = self.res_mut()?;
@@ -2500,7 +3049,7 @@ mod windows_pipeline {
                         *conv = rebuilt;
                         rebuilt_conv = true;
                     }
-                    let yuv_tex = conv.convert(src_tex)?.clone();
+                    let yuv_tex = conv.convert_with_dirty(src_tex, dirty_union)?.clone();
                     let is_p010 = conv.is_p010();
                     ((!dxgi_zero_copy).then_some((yuv_tex, is_p010)), false)
                 } else {
@@ -2580,8 +3129,11 @@ mod windows_pipeline {
             let work_start = Instant::now();
 
             let (got_new_frame, waited_in_kernel) = match acquire_outcome {
-                AcquireTextureOutcome::Frame(tex) => {
-                    self.convert_src_texture(&tex)?;
+                AcquireTextureOutcome::Frame {
+                    texture,
+                    dirty_union,
+                } => {
+                    self.convert_src_texture(&texture, dirty_union)?;
                     (true, false)
                 }
                 AcquireTextureOutcome::TimedOutAfterWait => (false, true),
@@ -2712,7 +3264,7 @@ mod windows_pipeline {
                 }
                 match res
                     .still_scaler
-                    .as_ref()
+                    .as_mut()
                     .and_then(|s| s.scale(&src_tex).ok())
                 {
                     Some(scaled_tex) => scaled_tex,
@@ -2934,7 +3486,7 @@ mod windows_pipeline {
                 }
                 match res
                     .still_scaler
-                    .as_ref()
+                    .as_mut()
                     .and_then(|s| s.scale(&src_tex).ok())
                 {
                     Some(scaled_tex) => scaled_tex,
@@ -3111,6 +3663,9 @@ mod windows_pipeline {
             let _lifecycle_guard = PIPELINE_LIFECYCLE_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut slot) = ACTIVE_GPU_SNAPSHOT.lock() {
+                *slot = None;
+            }
             if let Some(mut res) = self.resources.take() {
                 res.encoder.shutdown();
                 res.source.close_wgc();
@@ -3128,7 +3683,98 @@ mod windows_pipeline {
     }
 }
 
-/// Nearest-neighbor BGRA scaler for snapshot/live thumbnail frames.
+/// Shared 16.16 fixed-point nearest-neighbor BGRA8 scaler (zero per-pixel `u64` division!)
+/// used by both `capture::resize_bgra_nearest` and `still_worker::downscale_bgra_if_needed`.
+pub fn scale_bgra_nearest_fixed16(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+    force_opaque_alpha: bool,
+) -> Result<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        anyhow::bail!(
+            "scale_bgra_nearest_fixed16 requires non-zero source and destination dimensions"
+        );
+    }
+    let src_row_bytes = (src_w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("source BGRA row byte overflow"))?;
+    if src_stride < src_row_bytes {
+        anyhow::bail!("source BGRA stride {src_stride} smaller than width*4 ({src_row_bytes})");
+    }
+    let required_src = (src_h as usize - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(src_row_bytes))
+        .ok_or_else(|| anyhow::anyhow!("source BGRA dimensions overflow"))?;
+    if bgra.len() < required_src {
+        anyhow::bail!(
+            "source BGRA buffer too small: got {} bytes, expected at least {}",
+            bgra.len(),
+            required_src
+        );
+    }
+    let dst_stride = (dst_w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("destination BGRA row byte overflow"))?;
+    let out_len = dst_stride
+        .checked_mul(dst_h as usize)
+        .ok_or_else(|| anyhow::anyhow!("destination BGRA dimensions overflow"))?;
+
+    if src_w == dst_w && src_h == dst_h && src_stride == src_row_bytes && !force_opaque_alpha {
+        return Ok(bgra[..out_len].to_vec());
+    }
+
+    let mut out = vec![0u8; out_len];
+    if src_w == dst_w && src_h == dst_h {
+        for y in 0..(dst_h as usize) {
+            let src_row = &bgra[y * src_stride..y * src_stride + src_row_bytes];
+            let dst_row = &mut out[y * dst_stride..(y + 1) * dst_stride];
+            dst_row.copy_from_slice(src_row);
+            if force_opaque_alpha {
+                for px in dst_row.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    // 16.16 fixed-point steps computed ONCE outside the pixel loops (zero per-pixel division).
+    let step_x: u64 = (u64::from(src_w) << 16) / u64::from(dst_w);
+    let step_y: u64 = (u64::from(src_h) << 16) / u64::from(dst_h);
+    let max_sx = (src_w - 1) as usize;
+    let max_sy = (src_h - 1) as usize;
+
+    let mut y_fp: u64 = 0;
+    for dy in 0..(dst_h as usize) {
+        let sy = ((y_fp >> 16) as usize).min(max_sy);
+        y_fp = y_fp.wrapping_add(step_y);
+        let src_row = &bgra[sy * src_stride..sy * src_stride + src_row_bytes];
+        let dst_row = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
+        let mut x_fp: u64 = 0;
+        for dx in 0..(dst_w as usize) {
+            let sx = ((x_fp >> 16) as usize).min(max_sx);
+            x_fp = x_fp.wrapping_add(step_x);
+            let s = sx * 4;
+            let d = dx * 4;
+            dst_row[d] = src_row[s];
+            dst_row[d + 1] = src_row[s + 1];
+            dst_row[d + 2] = src_row[s + 2];
+            dst_row[d + 3] = if force_opaque_alpha {
+                255
+            } else {
+                src_row[s + 3]
+            };
+        }
+    }
+    Ok(out)
+}
+
+/// Nearest-neighbor BGRA scaler for snapshot/live thumbnail frames (backed by shared 16.16
+/// fixed-point helper [`scale_bgra_nearest_fixed16`]).
 pub fn resize_bgra_nearest(
     bgra: &[u8],
     src_w: u32,
@@ -3139,43 +3785,55 @@ pub fn resize_bgra_nearest(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         anyhow::bail!("resize_bgra_nearest requires non-zero source and destination dimensions");
     }
-    let expected_src = (src_w as usize)
-        .checked_mul(src_h as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| anyhow::anyhow!("source BGRA dimensions overflow"))?;
-    if bgra.len() < expected_src {
-        anyhow::bail!(
-            "source BGRA buffer too small: got {} bytes, expected at least {}",
-            bgra.len(),
-            expected_src
-        );
-    }
-    let out_len = (dst_w as usize)
-        .checked_mul(dst_h as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| anyhow::anyhow!("destination BGRA dimensions overflow"))?;
-    if src_w == dst_w && src_h == dst_h {
-        return Ok(bgra[..out_len].to_vec());
-    }
-    let src_stride = (src_w as usize) * 4;
-    let dst_stride = (dst_w as usize) * 4;
-    let mut out = vec![0u8; out_len];
-    for dy in 0..(dst_h as usize) {
-        let sy = ((dy as u64) * (src_h as u64) / (dst_h as u64)).min((src_h - 1) as u64) as usize;
-        let src_row = sy * src_stride;
-        let dst_row = dy * dst_stride;
-        for dx in 0..(dst_w as usize) {
-            let sx =
-                ((dx as u64) * (src_w as u64) / (dst_w as u64)).min((src_w - 1) as u64) as usize;
-            let s = src_row + sx * 4;
-            let d = dst_row + dx * 4;
-            out[d] = bgra[s];
-            out[d + 1] = bgra[s + 1];
-            out[d + 2] = bgra[s + 2];
-            out[d + 3] = 255;
+    scale_bgra_nearest_fixed16(bgra, src_w, src_h, (src_w as usize) * 4, dst_w, dst_h, true)
+}
+
+/// Testable display JPEG capture pipeline preferring an already GPU-scaled BGRA frame (e.g. from
+/// an active D3D11 `GpuBgraScaler`) before falling back to CPU GDI capture + 16.16 fixed-point resize.
+pub fn capture_display_jpeg_with_gpu_preferred<G, C, E>(
+    monitor_bounds: (i32, i32, i32, i32),
+    max_width: u16,
+    quality: f32,
+    gpu_scaled_fn: G,
+    gdi_capture_fn: C,
+    mut encode_fn: E,
+) -> Result<(u16, u16, Vec<u8>)>
+where
+    G: FnOnce((i32, i32, i32, i32), u16) -> Option<(u32, u32, Vec<u8>)>,
+    C: FnOnce((i32, i32, i32, i32)) -> Result<(u32, u32, Vec<u8>)>,
+    E: FnMut(&[u8], u32, u32, usize, f32) -> Result<Vec<u8>>,
+{
+    let effective_max_w = if max_width == 0 {
+        1280
+    } else {
+        max_width.clamp(64, 3840)
+    };
+    let clamped_quality = crate::png_util::clamp_jpeg_quality(quality);
+    if let Some((gw, gh, gbgra)) = gpu_scaled_fn(monitor_bounds, effective_max_w) {
+        let (dst_w, dst_h) = compute_snapshot_dimensions(gw, gh, effective_max_w);
+        let encoded = if u32::from(dst_w) != gw || u32::from(dst_h) != gh {
+            let scaled = resize_bgra_nearest(&gbgra, gw, gh, u32::from(dst_w), u32::from(dst_h))?;
+            encode_fn(
+                &scaled,
+                u32::from(dst_w),
+                u32::from(dst_h),
+                usize::from(dst_w) * 4,
+                clamped_quality,
+            )?
+        } else {
+            encode_fn(&gbgra, gw, gh, (gw as usize) * 4, clamped_quality)?
+        };
+        if !encoded.is_empty() {
+            return Ok((dst_w, dst_h, encoded));
         }
     }
-    Ok(out)
+    capture_display_jpeg_with(
+        monitor_bounds,
+        effective_max_w,
+        clamped_quality,
+        gdi_capture_fn,
+        encode_fn,
+    )
 }
 
 /// Testable display JPEG capture pipeline accepting pluggable BGRA capture and JPEG encoder closures.
@@ -3216,7 +3874,9 @@ where
     Ok((dst_w, dst_h, encoded))
 }
 
-/// Captures a bounded JPEG screenshot of `monitor_bounds` directly in memory.
+/// Captures a bounded JPEG screenshot of `monitor_bounds` directly in memory, preferring GPU
+/// `GpuBgraScaler` downscale before PCIe readback whenever a live D3D11 capture pipeline owns
+/// `monitor_bounds` and falling back cleanly to GDI when idle.
 pub fn capture_display_jpeg_in_memory(
     monitor_bounds: (i32, i32, i32, i32),
     max_width: u16,
@@ -3224,10 +3884,11 @@ pub fn capture_display_jpeg_in_memory(
 ) -> Result<(u16, u16, Vec<u8>)> {
     #[cfg(windows)]
     {
-        capture_display_jpeg_with(
+        capture_display_jpeg_with_gpu_preferred(
             monitor_bounds,
             max_width,
             quality,
+            windows_pipeline::try_capture_display_gpu_scaled_bgra_win32,
             |bounds| capture_region_or_window_bgra_win32(bounds, None, max_width),
             crate::png_util::encode_bgra_to_jpeg,
         )
@@ -4788,72 +5449,90 @@ mod tests {
     }
 
     #[test]
-    fn encode_resolution_ladder_steps_down_15s_with_45s_cooldown_and_recovers_8s() {
+    fn encode_resolution_ladder_fast_bpp_hysteresis_downscales_without_loss_and_recovers_12s() {
         let mut ladder = EncodeResolutionLadder::new(2560, 1600);
         assert_eq!(ladder.rungs(), &[2560, 1920, 1600, 1280]);
         assert_eq!(ladder.current_dimensions(), (2560, 1600));
 
         let t0 = std::time::Instant::now();
+        // Healthy link with bitrate_reduced == true must NOT downscale.
+        assert!(ladder.on_sample(t0, false, true, true).is_none());
+        assert!(
+            ladder
+                .on_sample(t0 + std::time::Duration::from_secs(10), false, true, true)
+                .is_none()
+        );
         // Congestion without reduced bitrate must NOT downscale.
         assert!(ladder.on_sample(t0, true, false, false).is_none());
         assert!(
             ladder
-                .on_sample(t0 + std::time::Duration::from_secs(20), true, false, false)
+                .on_sample(t0 + std::time::Duration::from_secs(10), true, false, false)
                 .is_none()
         );
         assert_eq!(ladder.current_dimensions(), (2560, 1600));
 
-        // Transient < 15s congestion (e.g. 2s..14.9s cellular burst) must NOT downscale.
-        assert!(ladder.on_sample(t0, true, true, false).is_none());
+        // Low-BPP starved link (bitrate_reduced=true, healthy=false) downscales in 2.5s WITHOUT
+        // waiting for loss >= 3% (`congested == false`)!
+        assert!(ladder.on_sample(t0, false, true, false).is_none());
         assert!(
             ladder
                 .on_sample(
-                    t0 + std::time::Duration::from_millis(14_900),
-                    true,
+                    t0 + std::time::Duration::from_millis(2_400),
+                    false,
                     true,
                     false
                 )
                 .is_none()
         );
-        let step1 = ladder.on_sample(t0 + std::time::Duration::from_secs(15), true, true, false);
+        let step1 = ladder.on_sample(
+            t0 + std::time::Duration::from_millis(2_500),
+            false,
+            true,
+            false,
+        );
         assert_eq!(step1, Some((1920, 1200, true)));
         assert_eq!(ladder.current_long_edge(), 1920);
 
-        // Cooldown (45s) blocks back-to-back MFT restarts even if congestion persists >= 15s.
-        let t1 = t0 + std::time::Duration::from_secs(15);
+        // Compact 3s cooldown replaces old 45s bottleneck (full 3-rung drop takes ~8.5s, not 105s!).
+        let t1 = t0 + std::time::Duration::from_millis(2_500);
         assert!(ladder.on_sample(t1, true, true, false).is_none());
         assert!(
             ladder
-                .on_sample(t1 + std::time::Duration::from_secs(44), true, true, false)
+                .on_sample(
+                    t1 + std::time::Duration::from_millis(2_900),
+                    true,
+                    true,
+                    false
+                )
                 .is_none(),
-            "45s MFT restart cooldown must suppress back-to-back downscales"
+            "3s restart cooldown prevents immediate back-to-back restarts"
         );
         assert_eq!(
-            ladder.on_sample(t1 + std::time::Duration::from_secs(45), true, true, false),
+            ladder.on_sample(t1 + std::time::Duration::from_secs(3), true, true, false),
             Some((1600, 1000, true))
         );
 
-        let t2 = t1 + std::time::Duration::from_secs(45);
+        let t2 = t1 + std::time::Duration::from_secs(3);
         assert!(ladder.on_sample(t2, true, true, false).is_none());
         assert_eq!(
-            ladder.on_sample(t2 + std::time::Duration::from_secs(45), true, true, false),
+            ladder.on_sample(t2 + std::time::Duration::from_secs(3), true, true, false),
             Some((1280, 800, true))
         );
         // Floor holds at 1280.
-        let t3 = t2 + std::time::Duration::from_secs(45);
+        let t3 = t2 + std::time::Duration::from_secs(3);
         assert!(
             ladder
-                .on_sample(t3 + std::time::Duration::from_secs(50), true, true, false)
+                .on_sample(t3 + std::time::Duration::from_secs(10), true, true, false)
                 .is_none()
         );
 
-        // Healthy recovery respects both >= 8s hold AND 45s restart cooldown.
-        let th = t3 + std::time::Duration::from_secs(37);
+        // Conservative 12s upscale hysteresis prevents oscillation on flaky links.
+        let th = t3 + std::time::Duration::from_secs(4);
         assert!(ladder.on_sample(th, false, false, true).is_none());
         assert!(
             ladder
                 .on_sample(
-                    th + std::time::Duration::from_millis(7_900),
+                    th + std::time::Duration::from_millis(11_900),
                     false,
                     false,
                     true
@@ -4861,26 +5540,100 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            ladder.on_sample(th + std::time::Duration::from_secs(8), false, false, true),
+            ladder.on_sample(th + std::time::Duration::from_secs(12), false, false, true),
             Some((1600, 1000, false))
         );
-        let th2 = th + std::time::Duration::from_secs(8);
-        assert!(ladder.on_sample(th2, false, false, true).is_none());
+
+        // Direct BppDrsController integration: steps FPS 60 -> 30 BEFORE spatial 2560 -> 1920,
+        // and never downscales static text!
+        ladder.reset_base(2560, 1600);
+        ladder.set_base_fps(60);
+        let tb = std::time::Instant::now();
+        // Static text at 1500 kbps stays native 2560x1600.
+        assert!(ladder.on_bpp_sample(tb, 1_500, true).is_none());
         assert!(
             ladder
-                .on_sample(th2 + std::time::Duration::from_secs(44), false, false, true)
+                .on_bpp_sample(tb + std::time::Duration::from_secs(10), 1_500, true)
                 .is_none()
         );
-        assert_eq!(
-            ladder.on_sample(th2 + std::time::Duration::from_secs(45), false, false, true),
-            Some((1920, 1200, false))
-        );
+        assert_eq!(ladder.current_dimensions(), (2560, 1600));
 
-        // reset_base cleanly replaces orientation/base dims (e.g. Portrait -> Landscape SetOrientation).
+        // Active motion at 2_000 kbps: 2.5s drops FPS 60 -> 30 (native res), +3s drops 2560 -> 1920!
+        assert!(ladder.on_bpp_sample(tb, 2_000, false).is_none());
+        let fps_step =
+            ladder.on_bpp_sample(tb + std::time::Duration::from_millis(2_500), 2_000, false);
+        assert!(
+            fps_step.is_none(),
+            "first BPP step drops FPS 60->30 before spatial"
+        );
+        assert_eq!(ladder.last_bpp_advice().unwrap().target_fps, 30);
+        let spatial_step =
+            ladder.on_bpp_sample(tb + std::time::Duration::from_millis(5_000), 2_000, false);
+        assert!(spatial_step.is_some());
+        let (nw, nh, adv, stepped_down) = spatial_step.unwrap();
+        assert_eq!((nw, nh), (1920, 1200));
+        assert_eq!(adv.target_fps, 30);
+        assert!(stepped_down);
+
+        // reset_base cleanly replaces orientation/base dims.
         ladder.reset_base(2240, 1034);
         assert_eq!(ladder.base_dimensions(), (2240, 1034));
         assert_eq!(ladder.current_dimensions(), (2240, 1034));
         assert!(!ladder.is_downscaled());
+    }
+
+    #[test]
+    fn scale_bgra_nearest_fixed16_and_gpu_preferred_jpeg_fallback_behave_cleanly() {
+        // 4x2 BGRA with padded stride (20 bytes/row) downscaled to 2x1 via 16.16 fixed-point.
+        let mut src = vec![0u8; 20 * 2];
+        // Pixel (0,0) = [10, 20, 30, 128], Pixel (2,0) = [40, 50, 60, 200]
+        src[0..4].copy_from_slice(&[10, 20, 30, 128]);
+        src[8..12].copy_from_slice(&[40, 50, 60, 200]);
+
+        let preserve_a = scale_bgra_nearest_fixed16(&src, 4, 2, 20, 2, 1, false).unwrap();
+        assert_eq!(preserve_a, vec![10, 20, 30, 128, 40, 50, 60, 200]);
+
+        let opaque_a = scale_bgra_nearest_fixed16(&src, 4, 2, 20, 2, 1, true).unwrap();
+        assert_eq!(opaque_a, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        // GPU-preferred JPEG capture skips GDI completely when GPU scaler succeeds.
+        let (gw, gh, gbytes) = capture_display_jpeg_with_gpu_preferred(
+            (0, 0, 3840, 2160),
+            1280,
+            0.8,
+            |_bounds, max_w| {
+                assert_eq!(max_w, 1280);
+                Some((1280, 720, vec![0x55; 1280 * 720 * 4]))
+            },
+            |_bounds| panic!("GDI fallback must not run when GPU scaler succeeded"),
+            |_buf, w, h, _, _| {
+                assert_eq!((w, h), (1280, 720));
+                Ok(vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9])
+            },
+        )
+        .unwrap();
+        assert_eq!((gw, gh), (1280, 720));
+        assert_eq!(gbytes, vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9]);
+
+        // Falls back cleanly to GDI when idle (GPU returns None).
+        let mut gdi_called = false;
+        let (fw, fh, _) = capture_display_jpeg_with_gpu_preferred(
+            (0, 0, 1920, 1080),
+            1280,
+            0.8,
+            |_, _| None,
+            |_bounds| {
+                gdi_called = true;
+                Ok((1920, 1080, vec![0x22; 1920 * 1080 * 4]))
+            },
+            |_buf, w, h, _, _| {
+                assert_eq!((w, h), (1280, 720));
+                Ok(vec![0xFF, 0xD8, 0x02, 0xFF, 0xD9])
+            },
+        )
+        .unwrap();
+        assert!(gdi_called);
+        assert_eq!((fw, fh), (1280, 720));
     }
 
     #[test]
@@ -4912,6 +5665,42 @@ mod tests {
             500,
             true,
             std::time::Duration::from_millis(5)
+        ));
+
+        // FPS-adaptive gate: at 30fps (2 Mbps WAN), a single-frame 60ms pacer drain must NOT
+        // skip capture ingress (threshold=75ms), while genuine backlog (>75ms) still skips and
+        // releases after 67ms (>= 15 fps floor instead of 8.1 fps).
+        assert_eq!(pacer_backpressure_skip_threshold_ms(60), 38);
+        assert_eq!(pacer_backpressure_skip_threshold_ms(30), 75);
+        assert!(!should_skip_capture_ingress_for_pacer_for_fps(
+            60,
+            false,
+            std::time::Duration::from_millis(33),
+            30
+        ));
+        assert!(should_skip_capture_ingress_for_pacer_for_fps(
+            80,
+            false,
+            std::time::Duration::from_millis(33),
+            30
+        ));
+        assert!(!should_skip_capture_ingress_for_pacer_for_fps(
+            80,
+            false,
+            std::time::Duration::from_millis(67),
+            30
+        ));
+        assert!(should_skip_capture_ingress_for_pacer_for_fps(
+            45,
+            false,
+            std::time::Duration::from_millis(16),
+            60
+        ));
+        assert!(!should_skip_capture_ingress_for_pacer_for_fps(
+            45,
+            false,
+            std::time::Duration::from_millis(67),
+            60
         ));
 
         // Live capture loop test: verify CaptureControl provider skips raw poll_encoded_frame calls
@@ -5061,15 +5850,22 @@ mod tests {
     #[test]
     fn dynamic_bitrate_update_triggers_at_8pct_or_250kbps() {
         assert!(!should_apply_dynamic_bitrate_update(2_000, 2_000));
-        // Small noise (<8% and <250 kbps) is ignored.
+        // Small noise (<200 kbps and <8%) is ignored.
         assert!(!should_apply_dynamic_bitrate_update(2_000, 2_100));
-        // 2000 -> 2200 (+10% >= 8%): previously ignored by 15% deadband, now applied immediately.
+        // 2000 -> 2200 (+200 kbps, +10% >= 8%): applied immediately for low-bitrate WAN recovery.
         assert!(should_apply_dynamic_bitrate_update(2_000, 2_200));
-        // 2100 -> 2400 (+300 kbps >= 250 kbps, +14.3%): previously ignored, now applied.
+        // 2100 -> 2400 (+300 kbps, +14.3%): applied immediately.
         assert!(should_apply_dynamic_bitrate_update(2_100, 2_400));
-        // Higher bitrates: 10_000 -> 10_250 (+250 kbps) triggers immediately.
-        assert!(should_apply_dynamic_bitrate_update(10_000, 10_250));
-        assert!(!should_apply_dynamic_bitrate_update(10_000, 10_200));
+        // Higher bitrates: tiny 0.5%–3.5% jitter/step noise MUST NOT spam NVENC VBV reconfig.
+        assert!(!should_apply_dynamic_bitrate_update(10_000, 10_250));
+        assert!(should_apply_dynamic_bitrate_update(10_000, 10_800));
+        assert!(!should_apply_dynamic_bitrate_update(35_000, 36_250));
+        assert!(!should_apply_dynamic_bitrate_update(50_000, 49_044));
+        assert!(should_apply_dynamic_bitrate_update(35_000, 38_000));
+        assert!(should_apply_dynamic_bitrate_update(50_000, 42_500));
+        // Reaching the 50 Mbps ceiling from 47.5 Mbps still converges cleanly.
+        assert!(should_apply_dynamic_bitrate_update(47_500, 50_000));
+        assert!(!should_apply_dynamic_bitrate_update(49_872, 50_000));
     }
 
     #[test]
@@ -5101,6 +5897,171 @@ mod tests {
         assert!(!should_enable_still_overlay("desktop", true, false, true)); // HDR PQ -> OFF
         assert!(!should_enable_still_overlay("desktop", false, true, true)); // paused -> OFF
         assert!(!should_enable_still_overlay("desktop", false, false, false)); // lock/secure -> OFF
+    }
+
+    #[test]
+    fn still_overlay_suppressed_on_wan_or_low_bitrate_and_kept_on_lan_desktop() {
+        let threshold = still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS;
+        // LAN >= 15 Mbps desktop SDR -> ON
+        assert!(should_allow_idle_still_overlay(
+            true, false, false, threshold
+        ));
+        assert!(should_allow_idle_still_overlay(true, false, false, 35_000));
+        // WAN (even at high bitrate) -> strictly OFF
+        assert!(!should_allow_idle_still_overlay(true, false, true, 45_000));
+        assert!(!should_allow_idle_still_overlay(
+            true, false, true, threshold
+        ));
+        // LAN degraded below 15 Mbps -> strictly OFF
+        assert!(!should_allow_idle_still_overlay(
+            true,
+            false,
+            false,
+            threshold - 1
+        ));
+        assert!(!should_allow_idle_still_overlay(true, false, false, 8_000));
+        // Disabled or HDR PQ -> strictly OFF
+        assert!(!should_allow_idle_still_overlay(
+            false, false, false, 35_000
+        ));
+        assert!(!should_allow_idle_still_overlay(true, true, false, 35_000));
+    }
+
+    #[test]
+    fn capture_loop_suppresses_idle_still_overlay_on_wan_and_low_bitrate() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct IdleStillProbePipeline {
+            poll_count: usize,
+            begin_calls: Arc<AtomicUsize>,
+        }
+
+        impl CapturePipelineOps for IdleStillProbePipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (16, 8)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::Hevc
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_encoded_frame(
+                &mut self,
+                _force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                self.poll_count += 1;
+                if self.poll_count == 1 {
+                    return Ok(Some(EncodedVideoFrame {
+                        header: vela_protocol::VideoFrameHeader {
+                            gop_id: 1,
+                            frame_id: 1,
+                            width: 16,
+                            height: 8,
+                            codec: VideoCodec::Hevc,
+                            flags: 0x01,
+                            pts_us: 16_000,
+                        },
+                        payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
+                        encode_us: 100,
+                    }));
+                }
+                Ok(None)
+            }
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+            fn begin_still_readback(&mut self) -> Result<bool> {
+                self.begin_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+            fn poll_still_readback_into(
+                &mut self,
+                out_buf: &mut Vec<u8>,
+            ) -> Result<StillReadbackPoll> {
+                out_buf.resize(16 * 8 * 4, 0xCC);
+                Ok(StillReadbackPoll::Ready(
+                    16,
+                    8,
+                    16 * 4,
+                    still_worker::STILL_MAX_LONG_EDGE,
+                ))
+            }
+            fn cancel_still_readback(&mut self) {}
+        }
+
+        for (is_wan, bitrate_kbps, label) in [
+            (true, 45_000, "wan_high_bitrate"),
+            (
+                false,
+                still_worker::STILL_WAN_BITRATE_THRESHOLD_KBPS - 1,
+                "lan_sub_15mbps",
+            ),
+        ] {
+            let control = CaptureControl::new(60, bitrate_kbps, false);
+            control.set_is_wan(is_wan);
+            control.set_still_overlay_enabled(true);
+            let (v_tx, _v_rx) = tokio::sync::mpsc::channel(8);
+            let (s_tx, mut s_rx) = tokio::sync::mpsc::channel(4);
+            let begins = Arc::new(AtomicUsize::new(0));
+            let b_c = Arc::clone(&begins);
+            let ctrl = Arc::clone(&control);
+            let h = std::thread::spawn(move || {
+                run_capture_loop_with_factory(
+                    CaptureConfig {
+                        width: 16,
+                        height: 8,
+                        fps: 60,
+                        bitrate_kbps,
+                        codec: VideoCodec::Hevc,
+                        prefer_virtual_display: false,
+                        hide_cursor: false,
+                    },
+                    CaptureExtras::default(),
+                    ctrl,
+                    v_tx,
+                    Some(s_tx),
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_millis(10),
+                    move |_, _| {
+                        Ok(IdleStillProbePipeline {
+                            poll_count: 0,
+                            begin_calls: Arc::clone(&b_c),
+                        })
+                    },
+                );
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            control.stop();
+            let _ = h.join();
+
+            assert_eq!(
+                begins.load(Ordering::Relaxed),
+                0,
+                "{label}: capture loop must never trigger still readback"
+            );
+            assert!(
+                s_rx.try_recv().is_err(),
+                "{label}: capture loop must never emit idle still frame"
+            );
+        }
     }
 
     #[test]
@@ -5469,5 +6430,343 @@ mod tests {
             assert!(polls.load(Ordering::Relaxed) <= (STILL_READBACK_MAX_PENDING_POLLS as usize));
             assert!(s_rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn four_k_bitrate_downscale_guard_scales_with_hysteresis_and_restores_native_4k() {
+        let t0 = std::time::Instant::now();
+
+        // Non-4K display (< 3000px) never triggers 4K downscaling.
+        let mut fhd = FourKBitrateDownscaleGuard::new(2560, 1440);
+        assert!(!fhd.is_4k_display());
+        assert_eq!(fhd.on_sample(t0, true, 10_000, 60), None);
+        assert_eq!(
+            fhd.on_sample(t0 + std::time::Duration::from_secs(10), true, 10_000, 60),
+            None
+        );
+
+        // 4K physical display at 30fps and 15 Mbps: 1440p has ~0.135 bpp (>= 0.10) -> scales to 2560x1440.
+        let mut guard_30 = FourKBitrateDownscaleGuard::new(3840, 2160);
+        assert!(guard_30.is_4k_display());
+        // Virtual display never triggers physical 4K guard.
+        assert_eq!(guard_30.on_sample(t0, false, 15_000, 30), None);
+        // Transient dip (< 6s hold) does not trigger.
+        assert_eq!(guard_30.on_sample(t0, true, 15_000, 30), None);
+        assert_eq!(
+            guard_30.on_sample(t0 + std::time::Duration::from_secs(5), true, 15_000, 30),
+            None
+        );
+        // Sustained 6s < 18 Mbps triggers proportional 1440p downscale.
+        assert_eq!(
+            guard_30.on_sample(t0 + std::time::Duration::from_secs(6), true, 15_000, 30),
+            Some((2560, 1440, true))
+        );
+        assert!(guard_30.is_downscaled());
+
+        // Hysteresis band (18..24 Mbps): stays at 1440p without flapping.
+        let t_after_cd = t0 + std::time::Duration::from_secs(60);
+        assert_eq!(guard_30.on_sample(t_after_cd, true, 21_000, 30), None);
+        assert_eq!(
+            guard_30.on_sample(
+                t_after_cd + std::time::Duration::from_secs(10),
+                true,
+                23_999,
+                30
+            ),
+            None
+        );
+        assert!(guard_30.is_downscaled());
+
+        // Sustained >= 24 Mbps for 8s restores native 4K.
+        let t_rec = t_after_cd + std::time::Duration::from_secs(20);
+        assert_eq!(guard_30.on_sample(t_rec, true, 24_000, 30), None);
+        assert_eq!(
+            guard_30.on_sample(t_rec + std::time::Duration::from_secs(7), true, 25_000, 30),
+            None
+        );
+        assert_eq!(
+            guard_30.on_sample(t_rec + std::time::Duration::from_secs(8), true, 25_000, 30),
+            Some((3840, 2160, false))
+        );
+        assert!(!guard_30.is_downscaled());
+
+        // 4K physical display at 60fps and 15 Mbps: 1440p is 0.068 bpp (< 0.10), so selects 1080p (~0.121 bpp).
+        let mut guard_60 = FourKBitrateDownscaleGuard::new(3840, 2160);
+        assert_eq!(guard_60.on_sample(t0, true, 15_000, 60), None);
+        assert_eq!(
+            guard_60.on_sample(t0 + std::time::Duration::from_secs(6), true, 15_000, 60),
+            Some((1920, 1080, true))
+        );
+    }
+
+    #[test]
+    fn coordinated_resolution_step_shares_cooldown_and_blocks_sub_24mbps_4k_upscale() {
+        let t0 = std::time::Instant::now();
+        let mut ladder = EncodeResolutionLadder::new(3840, 2160);
+        let mut four_k = FourKBitrateDownscaleGuard::new(1920, 1080);
+
+        // 1. Ladder steps down 4K -> 1920x1080 after 15s congestion.
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t0,
+                true,
+                true,
+                true,
+                false,
+                10_000,
+                60,
+            ),
+            None
+        );
+        let t1 = t0 + RESOLUTION_DOWNSCALE_HOLD;
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t1,
+                true,
+                true,
+                true,
+                false,
+                10_000,
+                60,
+            ),
+            Some((1920, 1080, "congestion_resolution"))
+        );
+        // four_k must now be synced to 1920 ceiling & 45s cooldown.
+        assert!(four_k.is_downscaled());
+
+        // 2. Congestion clears at 10 Mbps (>= 6 Mbps ladder threshold, but < 24 Mbps 4K restore threshold):
+        //    even after cooldown + upscale hold, ladder MUST NOT upscale back to 4K!
+        let t2 = t1 + RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t2,
+                true,
+                false,
+                false,
+                true,
+                10_000,
+                60,
+            ),
+            None
+        );
+        let t3 = t2 + RESOLUTION_UPSCALE_HOLD + std::time::Duration::from_secs(5);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t3,
+                true,
+                false,
+                false,
+                true,
+                10_000,
+                60,
+            ),
+            None
+        );
+        assert_eq!(ladder.current_dimensions(), (1920, 1080));
+
+        // 3. Once bitrate recovers >= 24 Mbps for 8s, ladder restores native 4K and clears four_k.
+        let t4 = t3 + std::time::Duration::from_secs(1);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t4,
+                true,
+                false,
+                false,
+                true,
+                25_000,
+                60,
+            ),
+            None
+        );
+        let t5 = t4 + RESOLUTION_UPSCALE_HOLD;
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t5,
+                true,
+                false,
+                false,
+                true,
+                25_000,
+                60,
+            ),
+            Some((3840, 2160, "recovery"))
+        );
+        assert!(!four_k.is_downscaled());
+
+        // 4. Immediately after ladder restores 4K, shared cooldown & hold prevent four_k from
+        //    triggering an immediate back-to-back MFT restart even if bitrate dips < 18 Mbps.
+        let t6 = t5 + std::time::Duration::from_secs(1);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t6,
+                true,
+                false,
+                false,
+                false,
+                12_000,
+                60,
+            ),
+            None
+        );
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t5 + RESOLUTION_RESTART_COOLDOWN - std::time::Duration::from_millis(100),
+                true,
+                false,
+                false,
+                false,
+                12_000,
+                60,
+            ),
+            None
+        );
+
+        // 5. After both shared cooldown and FOUR_K_DOWNSCALE_HOLD elapse, four_k downscales to
+        //    1080p and sets ladder's shared cooldown so ladder cannot restart immediately after.
+        let t7 = (t5 + RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1))
+            .max(t6 + FOUR_K_DOWNSCALE_HOLD);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t7,
+                true,
+                false,
+                false,
+                false,
+                12_000,
+                60,
+            ),
+            Some((1920, 1080, "4k_bitrate_downscale"))
+        );
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                t7 + RESOLUTION_DOWNSCALE_HOLD,
+                true,
+                true,
+                true,
+                false,
+                4_000,
+                60,
+            ),
+            None,
+            "shared cooldown must prevent ladder from restarting immediately after four_k step"
+        );
+    }
+
+    #[test]
+    fn four_k_guard_allows_1280_to_1600_to_1920_recovery_at_20mbps_while_blocking_4k() {
+        let t0 = std::time::Instant::now();
+        let mut ladder = EncodeResolutionLadder::new(3840, 2160);
+        let mut four_k = FourKBitrateDownscaleGuard::new(3840, 2160);
+
+        // Step ladder all the way down: 3840 -> 1920 -> 1600 -> 1280.
+        let mut now = t0;
+        for expected_long in [1920u16, 1600u16, 1280u16] {
+            let _ = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                true,
+                true,
+                false,
+                4_000,
+                60,
+            );
+            now += RESOLUTION_DOWNSCALE_HOLD;
+            let step = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                true,
+                true,
+                false,
+                4_000,
+                60,
+            );
+            assert_eq!(step.map(|(w, h, _)| w.max(h)), Some(expected_long));
+            now += RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
+        }
+        assert_eq!(ladder.current_long_edge(), 1280);
+
+        // Congestion clears at 20 Mbps (< 24 Mbps 4K restore threshold):
+        // Ladder MUST recover 1280 -> 1600 -> 1920 cleanly!
+        for expected_long in [1600u16, 1920u16] {
+            let _ = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                false,
+                false,
+                true,
+                20_000,
+                60,
+            );
+            now += RESOLUTION_UPSCALE_HOLD;
+            let step = coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                false,
+                false,
+                true,
+                20_000,
+                60,
+            );
+            assert_eq!(step.map(|(w, h, _)| w.max(h)), Some(expected_long));
+            now += RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
+        }
+        assert_eq!(ladder.current_long_edge(), 1920);
+
+        // Next upscale rung is 3840 (4K): MUST remain blocked at 20 Mbps (< 24 Mbps)!
+        let _ = coordinate_resolution_step(
+            &mut ladder,
+            &mut four_k,
+            now,
+            true,
+            false,
+            false,
+            true,
+            20_000,
+            60,
+        );
+        now += RESOLUTION_UPSCALE_HOLD + std::time::Duration::from_secs(5);
+        assert_eq!(
+            coordinate_resolution_step(
+                &mut ladder,
+                &mut four_k,
+                now,
+                true,
+                false,
+                false,
+                true,
+                20_000,
+                60,
+            ),
+            None
+        );
+        assert_eq!(ladder.current_long_edge(), 1920);
     }
 }

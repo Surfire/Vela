@@ -112,6 +112,82 @@ class AdaptivePlayoutPacerTest {
     }
 
     @Test
+    fun dynamicDeltaPtsCadenceFixes30FpsSpacingEvenOn120HzDisplayAndDecaysByWallClock() {
+        val pacer = AdaptivePlayoutPacer(initialFps = 120)
+        val display120IntervalNs = 8_333_333L
+        var nowNs = 1_000_000_000L
+        var ptsUs = 0L
+
+        // Establish a steady 30fps stream (33.333ms PTS spacing) on a 120Hz display.
+        for (i in 0 until 8) {
+            assertNull(pacer.computeRenderTimestampNs(nowNs, ptsUs, display120IntervalNs))
+            nowNs += 33_333_000L
+            ptsUs += 33_333L
+        }
+        assertTrue(
+            "estimated cadence should converge near 30fps (got ${pacer.estimatedCadenceFps()})",
+            pacer.estimatedCadenceFps() in 28..32
+        )
+
+        // 50ms 5G stall followed by 3 bunched 30fps frames arriving 0.5ms apart:
+        // must space near 30fps (~28ms), NOT frozen 120Hz (7.08ms)!
+        val stallBaseNs = nowNs + 50_000_000L
+        val scheduled = mutableListOf<Long>()
+        for (idx in 0 until 3) {
+            val arrivalNs = stallBaseNs + idx * 500_000L
+            val ts = pacer.computeRenderTimestampNs(arrivalNs, ptsUs + idx * 33_333L, display120IntervalNs)
+            assertNotNull(ts)
+            scheduled.add(ts!!)
+        }
+        val firstGapNs = scheduled[1] - scheduled[0]
+        assertTrue(
+            "30fps burst must space near 28ms instead of 120Hz 7ms (got ${firstGapNs / 1_000_000.0}ms)",
+            firstGapNs >= 26_000_000L
+        )
+
+        // Wall-clock 250ms half-life decay: after ~1.1s of clean 30fps frames (~33 frames),
+        // 50ms jitter must decay below 4ms and return null (old 0.96^n took >60 frames / >2s!).
+        var cleanNowNs = stallBaseNs + 33_333_000L
+        var cleanPtsUs = ptsUs + 3 * 33_333L
+        var lastTs: Long? = null
+        for (i in 0 until 34) {
+            lastTs = pacer.computeRenderTimestampNs(cleanNowNs, cleanPtsUs, display120IntervalNs)
+            cleanNowNs += 33_333_000L
+            cleanPtsUs += 33_333L
+        }
+        assertNull("wall-clock 250ms half-life must decay 50ms jitter below 4ms within ~1.1s at 30fps", lastTs)
+    }
+
+    @Test
+    fun shouldDropStaleDecodedFrameOnlyWhenBacklogExceedsTwoAndAgeExceedsBudget() {
+        val pacer = AdaptivePlayoutPacer(initialFps = 60)
+        assertTrue(!pacer.shouldDropStaleDecodedFrame(backlogFrames = 1, frameAgeMs = 120))
+        assertTrue(!pacer.shouldDropStaleDecodedFrame(backlogFrames = 2, frameAgeMs = 120))
+        assertTrue(!pacer.shouldDropStaleDecodedFrame(backlogFrames = 3, frameAgeMs = 15))
+        assertTrue(pacer.shouldDropStaleDecodedFrame(backlogFrames = 3, frameAgeMs = 80))
+    }
+
+    @Test
+    fun surfaceFrameRateQuantizesLtpoCadenceAndAdaptivePlaybackReusesCodec() {
+        assertEquals(0f, quantizeSurfaceFrameRateHz(0f), 0.001f)
+        assertEquals(30f, quantizeSurfaceFrameRateHz(30f), 0.001f)
+        assertEquals(60f, quantizeSurfaceFrameRateHz(60f), 0.001f)
+        assertEquals(90f, quantizeSurfaceFrameRateHz(90f), 0.001f)
+        assertEquals(120f, quantizeSurfaceFrameRateHz(120f), 0.001f)
+
+        val (maxW, maxH) = computeAdaptiveMaxDimensions(2560, 1600)
+        assertEquals(2560, maxW)
+        assertEquals(1600, maxH)
+        val active = VideoCodecConfigKey.fromFrame(2560, 1600, codecId = 2, flags = VideoCodecConfigKey.VIDEO_FLAG_KEYFRAME)
+        val drsDown = VideoCodecConfigKey.fromFrame(1600, 1000, codecId = 2, flags = VideoCodecConfigKey.VIDEO_FLAG_KEYFRAME)
+        val drsTooBig = VideoCodecConfigKey.fromFrame(3840, 2160, codecId = 2, flags = VideoCodecConfigKey.VIDEO_FLAG_KEYFRAME)
+        assertTrue(active.matchesActiveCodec(drsDown, maxW, maxH))
+        assertTrue(!active.matchesActiveCodec(drsTooBig, maxW, maxH))
+        // Without adaptive max dimensions (bare fallback), any resolution change forces reconfigure.
+        assertTrue(!active.matchesActiveCodec(drsDown, 0, 0))
+    }
+
+    @Test
     fun ultraLowLatencyModeBypassesAllPlayoutDelayEvenUnderHeavyJitter() {
         val pacer = AdaptivePlayoutPacer()
         val interval60Ns = 16_666_667L

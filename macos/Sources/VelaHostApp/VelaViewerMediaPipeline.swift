@@ -100,6 +100,7 @@ final class VelaViewerCanvasNSView: NSView {
     }
     var isRemoteConnected: Bool = false {
         didSet {
+            rawMouseController.setConnected(isRemoteConnected)
             if !isRemoteConnected {
                 clearPendingPointerMove()
                 cancelSyntheticScrollIdleEnd(resetNormalizer: true)
@@ -117,15 +118,50 @@ final class VelaViewerCanvasNSView: NSView {
             }
         }
     }
-    var isFullScreenMode: Bool = false
+    var isFullScreenMode: Bool = false {
+        didSet {
+            rawMouseController.setFullScreen(isFullScreenMode)
+        }
+    }
+
+    /// Opt-in Raw FPS mouse mode (`CGAssociateMouseAndMouseCursorPosition(false)`).
+    /// Strictly releases automatically on `resignFirstResponder`, window resign key, fullscreen exit,
+    /// disconnect, or `deinit`.
+    var isRawMouseModeEnabled: Bool {
+        get { rawMouseController.isOptInEnabled }
+        set {
+            rawMouseController.setOptInEnabled(newValue)
+            onRawMouseStateChanged?(rawMouseController.isOptInEnabled)
+        }
+    }
+
+    private lazy var rawMouseController = VelaRawMouseCaptureController(
+        setMouseAssociated: { associated in
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(associated ? 1 : 0))
+        },
+        setCursorHidden: { [weak self] hidden in
+            guard let self else { return }
+            if hidden {
+                if !self.isCursorHiddenByRawMouse {
+                    NSCursor.hide()
+                    self.isCursorHiddenByRawMouse = true
+                }
+            } else if self.isCursorHiddenByRawMouse {
+                NSCursor.unhide()
+                self.isCursorHiddenByRawMouse = false
+            }
+        }
+    )
 
     private var remoteCursor: NSCursor?
     private var remoteCursorVisible: Bool = true
     private var isPointerInside: Bool = false
     private var isCursorHiddenByRemote: Bool = false
+    private var isCursorHiddenByRawMouse: Bool = false
+    private var pointerInputSeq: UInt16 = 0
 
-    // 8ms (~125Hz) pointer move coalescing so high-rate mice/trackpads match ProMotion cleanly
-    // without saturating WAN/Tailscale UDP paths; flushed immediately before clicks & scroll.
+    // 0ms leading-edge pointer flush + 8ms (~125Hz) trailing coalescing with monotonic `inputSeq` in `aux`
+    // so the very first motion event has 0ms latency while sustained high-rate mice match ProMotion cleanly.
     private static let pointerCoalesceIntervalSec: TimeInterval = 0.008
     private var lastPointerSendTime: CFAbsoluteTime = 0
     private var pendingPointerNorm: (Float, Float)?
@@ -136,7 +172,9 @@ final class VelaViewerCanvasNSView: NSView {
     /// Tracks held regular keys, modifier keys, Command-chord keys, and mouse buttons for the active slot.
     let heldInputs = VelaViewerHeldInputTracker()
 
-    var onPointerMove: ((Float, Float) -> Void)?
+    var onPointerMove: ((Float, Float, UInt16) -> Void)?
+    var onPointerDelta: ((Float, Float, UInt16) -> Void)?
+    var onRawMouseStateChanged: ((Bool) -> Void)?
     var onMouseButton: ((Double, Double, VelaMouseButton, Bool) -> Void)?
     var onScroll: ((Float, Float, Float, Float, UInt8) -> Void)?
     var onPinchZoom: ((Double, Double, Double) -> Void)?
@@ -184,7 +222,17 @@ final class VelaViewerCanvasNSView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            rawMouseController.setFirstResponder(true)
+            rawMouseController.setWindowKey(window?.isKeyWindow ?? false)
+        }
+        return accepted
+    }
+
     override func resignFirstResponder() -> Bool {
+        rawMouseController.setFirstResponder(false)
         flushSyntheticScrollGestureIfActive()
         if let onResignFirstResponderFlush {
             onResignFirstResponderFlush()
@@ -192,6 +240,26 @@ final class VelaViewerCanvasNSView: NSView {
             flushHeldInputsToActiveCallbacks()
         }
         return super.resignFirstResponder()
+    }
+
+    func setWindowKeyState(_ isKey: Bool) {
+        rawMouseController.setWindowKey(isKey)
+    }
+
+    func releaseRawMouseModeIfActive() {
+        let wasEnabled = rawMouseController.isOptInEnabled
+        rawMouseController.forceRelease()
+        if wasEnabled {
+            onRawMouseStateChanged?(false)
+        }
+    }
+
+    private func nextPointerInputSeq() -> UInt16 {
+        pointerInputSeq &+= 1
+        if pointerInputSeq == 0 {
+            pointerInputSeq = 1
+        }
+        return pointerInputSeq
     }
 
     func flushSyntheticScrollGestureIfActive() {
@@ -410,12 +478,13 @@ final class VelaViewerCanvasNSView: NSView {
 
     private func enqueueCoalescedPointerMove(x: Float, y: Float) {
         let now = CFAbsoluteTimeGetCurrent()
-        if now - lastPointerSendTime >= Self.pointerCoalesceIntervalSec {
+        // 0ms leading-edge flush whenever idle >= pointerCoalesceIntervalSec (or first move).
+        if lastPointerSendTime == 0 || (now - lastPointerSendTime) >= Self.pointerCoalesceIntervalSec {
             pointerFlushWorkItem?.cancel()
             pointerFlushWorkItem = nil
             pendingPointerNorm = nil
             lastPointerSendTime = now
-            onPointerMove?(x, y)
+            onPointerMove?(x, y, nextPointerInputSeq())
             return
         }
         pendingPointerNorm = (x, y)
@@ -427,7 +496,7 @@ final class VelaViewerCanvasNSView: NSView {
                 if let pt = self.pendingPointerNorm {
                     self.pendingPointerNorm = nil
                     self.lastPointerSendTime = CFAbsoluteTimeGetCurrent()
-                    self.onPointerMove?(pt.0, pt.1)
+                    self.onPointerMove?(pt.0, pt.1, self.nextPointerInputSeq())
                 }
             }
             pointerFlushWorkItem = item
@@ -441,7 +510,7 @@ final class VelaViewerCanvasNSView: NSView {
         if let pt = pendingPointerNorm {
             pendingPointerNorm = nil
             lastPointerSendTime = CFAbsoluteTimeGetCurrent()
-            onPointerMove?(pt.0, pt.1)
+            onPointerMove?(pt.0, pt.1, nextPointerInputSeq())
         }
     }
 
@@ -449,6 +518,7 @@ final class VelaViewerCanvasNSView: NSView {
         pointerFlushWorkItem?.cancel()
         pointerFlushWorkItem = nil
         pendingPointerNorm = nil
+        lastPointerSendTime = 0
     }
 
     private func updateFullScreenTopEdgeHover(for event: NSEvent) {
@@ -462,9 +532,20 @@ final class VelaViewerCanvasNSView: NSView {
         }
     }
 
+    private func emitRawDeltaIfCaptured(for event: NSEvent) -> Bool {
+        guard rawMouseController.isCaptured else { return false }
+        let dx = Float(event.deltaX)
+        let dy = Float(event.deltaY)
+        if dx != 0 || dy != 0 {
+            onPointerDelta?(dx, dy, nextPointerInputSeq())
+        }
+        return true
+    }
+
     override func mouseMoved(with event: NSEvent) {
         updateFullScreenTopEdgeHover(for: event)
         guard isRemoteConnected else { return }
+        if emitRawDeltaIfCaptured(for: event) { return }
         let (x, y) = normalizedPoint(for: event)
         heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
@@ -472,6 +553,7 @@ final class VelaViewerCanvasNSView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard isRemoteConnected else { return }
+        if emitRawDeltaIfCaptured(for: event) { return }
         let (x, y) = normalizedPoint(for: event)
         heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
@@ -479,6 +561,7 @@ final class VelaViewerCanvasNSView: NSView {
 
     override func rightMouseDragged(with event: NSEvent) {
         guard isRemoteConnected else { return }
+        if emitRawDeltaIfCaptured(for: event) { return }
         let (x, y) = normalizedPoint(for: event)
         heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
@@ -486,6 +569,7 @@ final class VelaViewerCanvasNSView: NSView {
 
     override func otherMouseDragged(with event: NSEvent) {
         guard isRemoteConnected else { return }
+        if emitRawDeltaIfCaptured(for: event) { return }
         let (x, y) = normalizedPoint(for: event)
         heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
@@ -638,6 +722,13 @@ final class VelaViewerCanvasNSView: NSView {
 
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // Safety escape chord: Control+Option+G or Option+Escape always releases Raw FPS mouse capture immediately.
+        if rawMouseController.isCaptured &&
+            ((mods.contains(.option) && event.keyCode == 53) ||
+                (mods.contains(.control) && mods.contains(.option) && event.keyCode == 5)) {
+            releaseRawMouseModeIfActive()
+            return
+        }
         if Self.classifyShortcut(for: event) == .toggleFullScreen {
             releaseHeldRemoteModifiers()
             onToggleFullScreenRequested?()

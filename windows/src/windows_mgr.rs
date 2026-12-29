@@ -577,6 +577,145 @@ pub fn resolve_window_id_in_locations(
         .map(|e| e.window_id)
 }
 
+/// Bounded LRU cache mapping Windows `pid -> (app_name, exe_name, full_path, creation_time)`
+/// validated against OS `GetProcessTimes` (`FILETIME`) to remain 100% immune to Windows PID reuse,
+/// while strictly rejecting `pid == 0` and `pid == self_pid`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedProcessIdentity {
+    pub app_name: String,
+    pub exe_name: String,
+    pub full_path: String,
+    pub creation_time: u64,
+}
+
+#[derive(Debug)]
+pub struct ProcessIdentityCache {
+    entries: HashMap<u32, CachedProcessIdentity>,
+    lru_order: Vec<u32>,
+    max_entries: usize,
+}
+
+impl Default for ProcessIdentityCache {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_MAX_ENTRIES)
+    }
+}
+
+impl ProcessIdentityCache {
+    pub const DEFAULT_MAX_ENTRIES: usize = 256;
+
+    pub fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            entries: HashMap::with_capacity(cap.min(256)),
+            lru_order: Vec::with_capacity(cap.min(256)),
+            max_entries: cap,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn touch(&mut self, pid: u32) {
+        if let Some(pos) = self.lru_order.iter().position(|&p| p == pid) {
+            self.lru_order.remove(pos);
+            self.lru_order.push(pid);
+        }
+    }
+
+    /// Returns a cached entry iff `pid` is valid (`!= 0 && != self_pid`), `creation_time > 0`,
+    /// and the stored `creation_time` matches the live OS `GetProcessTimes` timestamp.
+    pub fn get_validated(
+        &mut self,
+        pid: u32,
+        self_pid: u32,
+        live_creation_time: u64,
+    ) -> Option<CachedProcessIdentity> {
+        if pid == 0 || pid == self_pid || live_creation_time == 0 {
+            return None;
+        }
+        let matches = self
+            .entries
+            .get(&pid)
+            .is_some_and(|e| e.creation_time == live_creation_time);
+        if matches {
+            self.touch(pid);
+            return self.entries.get(&pid).cloned();
+        }
+        // PID was reused by a new process -> evict stale entry immediately.
+        if self.entries.remove(&pid).is_some()
+            && let Some(pos) = self.lru_order.iter().position(|&p| p == pid)
+        {
+            self.lru_order.remove(pos);
+        }
+        None
+    }
+
+    pub fn insert(&mut self, pid: u32, self_pid: u32, identity: CachedProcessIdentity) {
+        if pid == 0 || pid == self_pid || identity.creation_time == 0 {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.entries.entry(pid) {
+            e.insert(identity);
+            self.touch(pid);
+            return;
+        }
+        if self.entries.len() >= self.max_entries
+            && let Some(evict_pid) = self.lru_order.first().copied()
+        {
+            self.lru_order.remove(0);
+            self.entries.remove(&evict_pid);
+        }
+        self.entries.insert(pid, identity);
+        self.lru_order.push(pid);
+    }
+
+    /// Resolves `(app_name, exe_name, full_path)` using `live_creation_time` validation, invoking
+    /// `query_full_path` strictly on cache miss or PID reuse (never for `pid == 0` or `self_pid`).
+    pub fn resolve_with<FPath>(
+        &mut self,
+        pid: u32,
+        self_pid: u32,
+        live_creation_time: u64,
+        query_full_path: FPath,
+    ) -> Option<CachedProcessIdentity>
+    where
+        FPath: FnOnce() -> Option<String>,
+    {
+        if pid == 0 || pid == self_pid {
+            return None;
+        }
+        if let Some(hit) = self.get_validated(pid, self_pid, live_creation_time) {
+            return Some(hit);
+        }
+        let full_path = query_full_path()?;
+        let raw_file = full_path.rsplit(['\\', '/']).find(|s| !s.is_empty());
+        let exe_name = raw_file.unwrap_or("app.exe").to_ascii_lowercase();
+        let app_name = raw_file
+            .map(|f| match f.rsplit_once('.') {
+                Some((stem, _)) if !stem.is_empty() => stem,
+                _ => f,
+            })
+            .unwrap_or("Application")
+            .to_string();
+        let entry = CachedProcessIdentity {
+            app_name,
+            exe_name,
+            full_path,
+            creation_time: live_creation_time,
+        };
+        if live_creation_time > 0 {
+            self.insert(pid, self_pid, entry.clone());
+        }
+        Some(entry)
+    }
+}
+
 /// Planned action for [`WindowManager::pull_window`] so physical displays handle both
 /// single-monitor bring-to-front/unminimize and multi-monitor cross-display pulls cleanly.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1554,17 +1693,18 @@ pub fn capture_display_thumbnails(
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        APP_ICON_SIZE, DisplayPlacementBounds, MAX_WINDOW_THUMBNAILS, MonitorDescriptor,
-        SavedWindowRect, bgra_to_rgba, capture_display_thumbnails_with, compute_evacuated_rect,
-        compute_thumbnail_dimensions, encode_bgra_thumbnail_base64, encode_rgba_png_base64,
-        is_auto_follow_window_size, is_center_in_monitor, scale_rgba_bilinear,
+        APP_ICON_SIZE, CachedProcessIdentity, DisplayPlacementBounds, MAX_WINDOW_THUMBNAILS,
+        MonitorDescriptor, ProcessIdentityCache, SavedWindowRect, bgra_to_rgba,
+        capture_display_thumbnails_with, compute_evacuated_rect, compute_thumbnail_dimensions,
+        encode_bgra_thumbnail_base64, encode_rgba_png_base64, is_auto_follow_window_size,
+        is_center_in_monitor, scale_rgba_bilinear,
     };
     use crate::png_util;
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
     use vela_protocol::{DisplayThumbnailEntry, WindowInfo, WindowThumbnailEntry};
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -1574,7 +1714,7 @@ mod windows_impl {
     };
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
     use windows::Win32::System::Threading::{
-        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+        AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
@@ -1725,52 +1865,81 @@ mod windows_impl {
         true
     }
 
-    fn process_exe_full_path(pid: u32) -> Option<String> {
-        if pid == 0 {
+    struct ProcessHandleGuard(HANDLE);
+    impl Drop for ProcessHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn process_identity_cache() -> &'static Mutex<ProcessIdentityCache> {
+        static CACHE: OnceLock<Mutex<ProcessIdentityCache>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(ProcessIdentityCache::default()))
+    }
+
+    fn query_process_identity_cached(pid: u32) -> Option<CachedProcessIdentity> {
+        let self_pid = std::process::id();
+        if pid == 0 || pid == self_pid {
             return None;
         }
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                PWSTR::from_raw(buf.as_mut_ptr()),
-                &mut len,
-            )
-            .is_ok()
-        };
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        if !ok || len == 0 {
-            return None;
-        }
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
+        let _handle_guard = ProcessHandleGuard(handle);
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let creation_time =
+            if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+                .is_ok()
+            {
+                (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+            } else {
+                0
+            };
+
+        let mut cache = process_identity_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.resolve_with(pid, self_pid, creation_time, || {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR::from_raw(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok()
+            };
+            if !ok || len == 0 {
+                None
+            } else {
+                Some(String::from_utf16_lossy(&buf[..len as usize]))
+            }
+        })
+    }
+
+    fn process_exe_full_path(pid: u32) -> Option<String> {
+        query_process_identity_cached(pid).map(|id| id.full_path)
     }
 
     fn process_exe_info(pid: u32) -> (String, String) {
-        let Some(full) = process_exe_full_path(pid) else {
+        let Some(id) = query_process_identity_cached(pid) else {
             return ("Application".to_string(), format!("pid:{pid}"));
         };
-        let path = Path::new(&full);
-        let exe_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("app.exe")
-            .to_ascii_lowercase();
-        let app_name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Application")
-            .to_string();
-        (app_name, exe_name)
+        (id.app_name, id.exe_name)
     }
 
     pub fn enumerate_user_windows(target_monitor: (i32, i32, i32, i32)) -> Vec<WindowInfo> {
         struct Ctx {
             shell: HWND,
+            self_pid: u32,
             target_monitor: (i32, i32, i32, i32),
             windows: Vec<WindowInfo>,
         }
@@ -1800,6 +1969,9 @@ mod windows_impl {
             unsafe {
                 let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
+            if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
             let (app_name, bundle_id) = process_exe_info(pid);
 
             ctx.windows.push(WindowInfo {
@@ -1816,6 +1988,7 @@ mod windows_impl {
 
         let mut ctx = Ctx {
             shell: unsafe { GetShellWindow() },
+            self_pid: std::process::id(),
             target_monitor,
             windows: Vec::new(),
         };
@@ -3131,8 +3304,11 @@ mod tests {
         assert_eq!(png[24], 8);
         assert_eq!(png[25], 6);
 
-        // Extract IDAT chunk and verify zlib stream decompresses cleanly to 32 * (1 + 32*4) bytes.
-        let idat_offset = 8 + 4 + 4 + 13 + 4;
+        // Verify standard 13-byte sRGB chunk precedes IDAT, then verify zlib stream decompresses
+        // cleanly to 32 * (1 + 32*4) bytes.
+        let srgb_offset = 8 + 4 + 4 + 13 + 4;
+        assert_eq!(&png[srgb_offset + 4..srgb_offset + 8], b"sRGB");
+        let idat_offset = srgb_offset + 4 + 4 + 1 + 4;
         let idat_len =
             u32::from_be_bytes(png[idat_offset..idat_offset + 4].try_into().unwrap()) as usize;
         assert_eq!(&png[idat_offset + 4..idat_offset + 8], b"IDAT");
@@ -3397,7 +3573,12 @@ mod tests {
         #[cfg(not(windows))]
         {
             assert_eq!(&decoded[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-            let idat_offset = 8 + 4 + 4 + 13 + 4;
+            // Opaque PNG fallback emits PNG color type 2 (RGB24, 3 B/px) with sRGB chunk.
+            assert_eq!(decoded[25], 2, "expected RGB24 color type 2 for opaque PNG");
+            let srgb_offset = 8 + 4 + 4 + 13 + 4;
+            assert_eq!(&decoded[srgb_offset + 4..srgb_offset + 8], b"sRGB");
+            let idat_offset = srgb_offset + 4 + 4 + 1 + 4;
+            assert_eq!(&decoded[idat_offset + 4..idat_offset + 8], b"IDAT");
             let idat_len =
                 u32::from_be_bytes(decoded[idat_offset..idat_offset + 4].try_into().unwrap())
                     as usize;
@@ -3405,9 +3586,9 @@ mod tests {
             ZlibDecoder::new(&decoded[idat_offset + 8..idat_offset + 8 + idat_len])
                 .read_to_end(&mut raw)
                 .unwrap();
-            assert_eq!(raw.len(), 600 * (1 + 960 * 4));
-            // Filter byte 1 (Sub) followed by first pixel RGBA [0x30, 0x20, 0x10, 0xFF].
-            assert_eq!(&raw[1..5], &[0x30, 0x20, 0x10, 0xFF]);
+            assert_eq!(raw.len(), 600 * (1 + 960 * 3));
+            // Filter byte 1 (Sub) followed by first pixel RGB [0x30, 0x20, 0x10].
+            assert_eq!(&raw[1..4], &[0x30, 0x20, 0x10]);
         }
 
         // Also verify secondary physical ID mapping when all monitors succeed at 384x240.
@@ -3629,6 +3810,79 @@ mod tests {
             vdd,
             primary_work
         ));
+    }
+
+    #[test]
+    fn process_identity_cache_validates_creation_time_guards_self_pid_and_evicts_lru() {
+        let mut cache = ProcessIdentityCache::new(2);
+        let self_pid = 4242u32;
+        let mut os_queries = 0usize;
+
+        // Strictly guards pid == 0 and pid == self_pid without touching OS query closure.
+        assert!(
+            cache
+                .resolve_with(0, self_pid, 100, || {
+                    os_queries += 1;
+                    Some(r"C:\bad.exe".into())
+                })
+                .is_none()
+        );
+        assert!(
+            cache
+                .resolve_with(self_pid, self_pid, 100, || {
+                    os_queries += 1;
+                    Some(r"C:\vela.exe".into())
+                })
+                .is_none()
+        );
+        assert_eq!(os_queries, 0);
+
+        // First lookup misses and populates cache.
+        let id1 = cache
+            .resolve_with(1001, self_pid, 999_001, || {
+                os_queries += 1;
+                Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into())
+            })
+            .expect("chrome identity");
+        assert_eq!(id1.app_name, "chrome");
+        assert_eq!(id1.exe_name, "chrome.exe");
+        assert_eq!(os_queries, 1);
+
+        // Repeat lookup with matching creation_time hits cache with ZERO OS path query.
+        let id1_hit = cache
+            .resolve_with(1001, self_pid, 999_001, || {
+                panic!("expected cache hit for matching (pid, creation_time)")
+            })
+            .expect("cached chrome");
+        assert_eq!(id1_hit, id1);
+
+        // Windows PID reuse: same PID 1001, NEW creation_time -> invalidates stale entry & refreshes!
+        let id1_reused = cache
+            .resolve_with(1001, self_pid, 999_999, || {
+                os_queries += 1;
+                Some(r"C:\Windows\System32\notepad.exe".into())
+            })
+            .expect("reused pid notepad");
+        assert_eq!(id1_reused.app_name, "notepad");
+        assert_eq!(id1_reused.exe_name, "notepad.exe");
+        assert_eq!(os_queries, 2);
+
+        // Bounded LRU eviction: inserting 2 more PIDs evicts oldest without exceeding max_entries=2.
+        let _ = cache.resolve_with(2002, self_pid, 100_002, || {
+            os_queries += 1;
+            Some(r"C:\Apps\Code.exe".into())
+        });
+        assert_eq!(cache.len(), 2);
+        // Touch 1001 so 2002 becomes LRU.
+        let _ = cache.get_validated(1001, self_pid, 999_999).unwrap();
+        let _ = cache.resolve_with(3003, self_pid, 100_003, || {
+            os_queries += 1;
+            Some(r"C:\Apps\wt.exe".into())
+        });
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get_validated(1001, self_pid, 999_999).is_some());
+        assert!(cache.get_validated(2002, self_pid, 100_002).is_none());
+        assert!(cache.get_validated(3003, self_pid, 100_003).is_some());
     }
 
     #[test]

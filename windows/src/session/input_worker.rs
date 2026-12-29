@@ -14,10 +14,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use vela_protocol::{
-    ControlMessage, FastInputOp, FastInputPacket, InputEvent, MouseButton,
-    POINTER_DELTA_FLAG_CUMULATIVE,
-};
+use vela_protocol::{ControlMessage, FastInputOp, FastInputPacket, InputEvent, MouseButton};
 use vela_transport::{ClientPermissionTier, HostAuthManager, VelaSession};
 use zeroize::Zeroizing;
 
@@ -619,13 +616,18 @@ impl Drop for SessionInputState {
     }
 }
 
-/// Tracks active stylus contact/range across `FastInputPacket` (`0x05`) delivery so pen lift
-/// (`!CONTACT`) and range exit (`!HOVER && !CONTACT`) transitions are ALWAYS forwarded even if
-/// local physical HID triggers `FocusDecision::RequireBorrow` mid-stroke.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Tracks active stylus contact/range plus active `FastInputOp::PointerButton` / `FastInputOp::Key`
+/// holds across `FastInputPacket` (`0x05`) delivery so pen lifts, button releases, and key releases
+/// for already-pressed inputs are ALWAYS forwarded even if local physical HID triggers
+/// `FocusDecision::RequireBorrow` mid-hold (1:1 parity with `SessionInputState::handle_input_event`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FastInputStylusGate {
     pen_in_contact: bool,
     pen_in_range: bool,
+    active_button_mask: u8,
+    suppressed_button_mask: u8,
+    active_keycodes: HashSet<u16>,
+    suppressed_keycodes: HashSet<u16>,
 }
 
 impl FastInputStylusGate {
@@ -642,6 +644,10 @@ impl FastInputStylusGate {
         if is_locked {
             self.pen_in_contact = false;
             self.pen_in_range = false;
+            self.active_button_mask = 0;
+            self.suppressed_button_mask = 0;
+            self.active_keycodes.clear();
+            self.suppressed_keycodes.clear();
             return false;
         }
         if matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState)) {
@@ -666,153 +672,71 @@ impl FastInputStylusGate {
             self.pen_in_range = pkt_range;
             return true;
         }
+        if let Some(InputEvent::PointerButton { button, down, .. }) = pkt.decode_pointer_button() {
+            let bit = mouse_button_bit(button);
+            if down {
+                if focus_decision == FocusDecision::RequireBorrow {
+                    self.suppressed_button_mask |= bit;
+                    return false;
+                }
+                self.suppressed_button_mask &= !bit;
+                self.active_button_mask |= bit;
+                return true;
+            }
+            if (self.suppressed_button_mask & bit) != 0 {
+                self.suppressed_button_mask &= !bit;
+                return false;
+            }
+            let was_active = (self.active_button_mask & bit) != 0;
+            self.active_button_mask &= !bit;
+            return was_active || focus_decision != FocusDecision::RequireBorrow;
+        }
+        if let Some(InputEvent::Key {
+            mac_keycode, down, ..
+        }) = pkt.decode_key()
+        {
+            if down {
+                if focus_decision == FocusDecision::RequireBorrow {
+                    self.suppressed_keycodes.insert(mac_keycode);
+                    return false;
+                }
+                self.suppressed_keycodes.remove(&mac_keycode);
+                self.active_keycodes.insert(mac_keycode);
+                return true;
+            }
+            if self.suppressed_keycodes.remove(&mac_keycode) {
+                return false;
+            }
+            let was_active = self.active_keycodes.remove(&mac_keycode);
+            return was_active || focus_decision != FocusDecision::RequireBorrow;
+        }
         focus_decision != FocusDecision::RequireBorrow
     }
 }
 
-/// Lossless cumulative `PointerDelta` gap-recovery state for unreliable `0x15` datagrams.
-///
-/// When `FastInputPacket::flags` carries [`POINTER_DELTA_FLAG_CUMULATIVE`] (`0x02`), `aux` holds a
-/// monotonic wrapping `u16` sequence number, `(f0, f1)` carry the incremental `(dx, dy)` for that
-/// packet, and `(f2, f3)` carry monotonic cumulative `(cum_dx, cum_dy)` totals.
-///
-/// - Consecutive packets (`diff == 1`) pass `(f0, f1)` directly at full `f32` precision.
-/// - Dropped datagrams (`diff > 1`) recover exact net displacement `(cum - last_cum)` automatically
-///   on the very next arriving packet.
-/// - Duplicate or out-of-order datagrams (`diff == 0 || diff >= 32_768`) are rejected with zero
-///   double-counting.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PointerDeltaCumState {
-    last: Option<(u16, f32, f32)>,
-    gaps_recovered: u64,
-    packets_recovered: u64,
-    out_of_order_dropped: u64,
-}
-
-impl PointerDeltaCumState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn reset(&mut self) {
-        self.last = None;
-    }
-
-    pub fn gaps_recovered(&self) -> u64 {
-        self.gaps_recovered
-    }
-
-    pub fn packets_recovered(&self) -> u64 {
-        self.packets_recovered
-    }
-
-    pub fn out_of_order_dropped(&self) -> u64 {
-        self.out_of_order_dropped
-    }
-
-    /// Advances cumulative baseline for a suppressed/dropped `PointerDelta` packet (e.g. during
-    /// `FocusDecision::RequireBorrow` or desktop freeze) without emitting displacement, so resuming
-    /// never replays suppressed motion in one jump.
-    pub fn discard_packet(&mut self, pkt: &FastInputPacket) {
-        if (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) == 0 {
-            self.last = None;
-            return;
-        }
-        if pkt.aux == 0 || !pkt.f2.is_finite() || !pkt.f3.is_finite() {
-            return;
-        }
-        let seq = pkt.aux;
-        match self.last {
-            None => {
-                self.last = Some((seq, pkt.f2, pkt.f3));
-            }
-            Some((prev_seq, _, _)) => {
-                let diff = seq.wrapping_sub(prev_seq);
-                if diff != 0 && diff < 32_768 {
-                    self.last = Some((seq, pkt.f2, pkt.f3));
-                }
-            }
-        }
-    }
-
-    /// Resolves one incoming `PointerDelta` packet into `(effective_pkt, recovered_missing_packets)`,
-    /// returning `None` for duplicate or stale out-of-order packets.
-    pub fn resolve(&mut self, pkt: &FastInputPacket) -> Option<(FastInputPacket, u64)> {
-        if (pkt.flags & POINTER_DELTA_FLAG_CUMULATIVE) == 0 {
-            self.last = None;
-            return Some((*pkt, 0));
-        }
-        let inc_x = if pkt.f0.is_finite() { pkt.f0 } else { 0.0 };
-        let inc_y = if pkt.f1.is_finite() { pkt.f1 } else { 0.0 };
-        let cum_x = pkt.f2;
-        let cum_y = pkt.f3;
-        if pkt.aux == 0 || !cum_x.is_finite() || !cum_y.is_finite() {
-            let mut out = *pkt;
-            out.f0 = inc_x;
-            out.f1 = inc_y;
-            return Some((out, 0));
-        }
-
-        let seq = pkt.aux;
-        match self.last {
-            None => {
-                self.last = Some((seq, cum_x, cum_y));
-                let mut out = *pkt;
-                out.f0 = inc_x;
-                out.f1 = inc_y;
-                Some((out, 0))
-            }
-            Some((prev_seq, prev_cum_x, prev_cum_y)) => {
-                let diff = seq.wrapping_sub(prev_seq);
-                if diff == 0 || diff >= 32_768 {
-                    self.out_of_order_dropped = self.out_of_order_dropped.saturating_add(1);
-                    return None;
-                }
-                let (out_dx, out_dy, recovered) = if diff == 1 {
-                    (inc_x, inc_y, 0)
-                } else {
-                    let rec_dx = cum_x - prev_cum_x;
-                    let rec_dy = cum_y - prev_cum_y;
-                    let valid = rec_dx.is_finite()
-                        && rec_dy.is_finite()
-                        && rec_dx.abs() <= 100_000.0
-                        && rec_dy.abs() <= 100_000.0;
-                    if valid {
-                        // Treat 65535 -> 1 zero-skip sequence wrap with matching delta as normal.
-                        let is_zero_skip_wrap = prev_seq == u16::MAX
-                            && seq == 1
-                            && (rec_dx - inc_x).abs() < 1e-2
-                            && (rec_dy - inc_y).abs() < 1e-2;
-                        if is_zero_skip_wrap {
-                            (inc_x, inc_y, 0)
-                        } else {
-                            let missing = u64::from(diff - 1);
-                            self.gaps_recovered = self.gaps_recovered.saturating_add(1);
-                            self.packets_recovered = self.packets_recovered.saturating_add(missing);
-                            (rec_dx, rec_dy, missing)
-                        }
-                    } else {
-                        (inc_x, inc_y, 0)
-                    }
-                };
-                self.last = Some((seq, cum_x, cum_y));
-                let mut out = *pkt;
-                out.f0 = out_dx;
-                out.f1 = out_dy;
-                Some((out, recovered))
-            }
-        }
-    }
+/// Session-level hooks shared between the Stream-0 control loop and `spawn_fast_input_task` so
+/// `FastInputOp::PointerButton (6)` and `FastInputOp::Key (7)` achieve 1:1 behavioral parity with
+/// `ControlMessage::Input`:
+/// - `input_state`: shared `SessionInputState` (click-up `probe_editable_focus_after_click`,
+///   `FocusRequiredNotice`, `unlock_typing_active` Return suppression, SAS chord, button/key masks)
+/// - `auto_follow_tx`: nudges `AutoFollowTrigger::AfterInputDelay` on non-drag clicks & keys
+/// - `gdi_input_tx`: notifies `LockGdiPump::notify_input()` on non-interactive desktops
+/// - `active_display_is_virtual`: enforces `ClientPermissionTier::VirtualOnly` on live display ID
+pub(crate) struct FastInputTaskHooks {
+    pub(crate) input_state: Arc<tokio::sync::Mutex<SessionInputState>>,
+    pub(crate) auto_follow_tx: Option<tokio::sync::mpsc::Sender<super::AutoFollowTrigger>>,
+    pub(crate) gdi_input_tx: Option<tokio::sync::mpsc::Sender<()>>,
+    pub(crate) active_display_is_virtual: Arc<AtomicBool>,
 }
 
 /// Spawns the dedicated binary `FastInputPacket` (`0x05`) receiver task for one `VelaSession`.
 ///
 /// Cumulative `0x15` `PointerDelta` gap recovery is already performed authoritatively inside
-/// `VelaSession::recv_fast_input()`, so zero duplicate `PointerDeltaCumState` runs here.
-/// Routes fast pointer/scroll/stylus input through [`DesktopCoordinator::required_input_policy`]
-/// (`DefaultOnly` on `Interactive`, `WinlogonOnly` on `PreLogon | Locked | SecurePrompt` once
-/// unfrozen, and blocked on `Transitioning | AccessDenied`), bypasses `FocusArbitrator` on
-/// `PreLogon | Locked`, and restricts virtual gamepads strictly to `Interactive`.
+/// `VelaSession::recv_fast_input()`.
+/// Routes `FastInputOp::PointerButton (6)` and `FastInputOp::Key (7)` through the shared
+/// [`SessionInputState::handle_input_event`] path for 1:1 parity with `ControlMessage::Input`,
+/// and enforces both `ObserveOnly` and `VirtualOnly` permission tiers on all `FastInputOp`s.
+#[cfg(test)]
 pub(crate) fn spawn_fast_input_task(
     session: Arc<VelaSession>,
     platform: Arc<dyn HostPlatform>,
@@ -821,13 +745,71 @@ pub(crate) fn spawn_fast_input_task(
     last_remote_input_ms: Arc<AtomicU64>,
     host_auth: Option<Arc<HostAuthManager>>,
 ) -> tokio::task::JoinHandle<()> {
+    let hooks = FastInputTaskHooks {
+        input_state: Arc::new(tokio::sync::Mutex::new(SessionInputState::new(
+            session_start,
+        ))),
+        auto_follow_tx: None,
+        gdi_input_tx: None,
+        active_display_is_virtual: Arc::new(AtomicBool::new(true)),
+    };
+    spawn_fast_input_task_with_hooks(
+        session,
+        platform,
+        session_start,
+        desktop_coordinator,
+        last_remote_input_ms,
+        host_auth,
+        hooks,
+    )
+}
+
+pub(crate) fn spawn_fast_input_task_with_hooks(
+    session: Arc<VelaSession>,
+    platform: Arc<dyn HostPlatform>,
+    session_start: Instant,
+    desktop_coordinator: Arc<DesktopCoordinator>,
+    last_remote_input_ms: Arc<AtomicU64>,
+    host_auth: Option<Arc<HostAuthManager>>,
+    hooks: FastInputTaskHooks,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stylus_gate = FastInputStylusGate::new();
         while let Ok(pkt) = session.recv_fast_input().await {
             if let Some(ref auth) = host_auth
                 && let Some(peer_id) = session.peer_auth_id()
-                && auth.permission_tier(peer_id) == ClientPermissionTier::ObserveOnly
             {
+                match auth.permission_tier(peer_id) {
+                    ClientPermissionTier::ObserveOnly => continue,
+                    ClientPermissionTier::VirtualOnly
+                        if !hooks.active_display_is_virtual.load(Ordering::Acquire) =>
+                    {
+                        continue;
+                    }
+                    ClientPermissionTier::VirtualOnly | ClientPermissionTier::FullControl => {}
+                }
+            }
+            if let Some(ev) = pkt.decode_pointer_button().or_else(|| pkt.decode_key()) {
+                let should_auto_follow = {
+                    let mut st = hooks.input_state.lock().await;
+                    st.handle_input_event(
+                        ev,
+                        &session,
+                        &platform,
+                        &desktop_coordinator,
+                        &last_remote_input_ms,
+                    )
+                    .await
+                    .unwrap_or(false)
+                };
+                if should_auto_follow && let Some(ref af_tx) = hooks.auto_follow_tx {
+                    let _ = af_tx.try_send(super::AutoFollowTrigger::AfterInputDelay);
+                }
+                if !desktop_coordinator.state().is_interactive()
+                    && let Some(ref gdi_tx) = hooks.gdi_input_tx
+                {
+                    let _ = gdi_tx.try_send(());
+                }
                 continue;
             }
             let target_missing = platform.is_display_target_missing();
@@ -1371,88 +1353,37 @@ mod tests {
     }
 
     #[test]
-    fn cumulative_pointer_delta_recovers_dropped_datagrams_and_rejects_out_of_order() {
-        let mut state = PointerDeltaCumState::new();
-        let make_pkt = |seq: u16, dx: f32, dy: f32, cum_x: f32, cum_y: f32| FastInputPacket {
-            op: FastInputOp::PointerDelta as u8,
-            flags: POINTER_DELTA_FLAG_CUMULATIVE | vela_protocol::POINTER_DELTA_FLAG_RAW_RELATIVE,
-            aux: seq,
-            f0: dx,
-            f1: dy,
-            f2: cum_x,
-            f3: cum_y,
-            f4: 0.0,
-        };
+    fn fast_input_gate_preserves_button_and_key_release_parity_under_focus_borrow() {
+        let mut gate = FastInputStylusGate::new();
 
-        // 1. Initial packet initializes baseline without jumping by prior cum totals.
-        let (p1, rec1) = state
-            .resolve(&make_pkt(10, 4.0, -2.0, 1004.0, 498.0))
-            .expect("first packet must pass");
-        assert_eq!(rec1, 0);
-        assert!((p1.f0 - 4.0).abs() < 1e-6);
-        assert!((p1.f1 - -2.0).abs() < 1e-6);
+        // Active PointerButton press allowed -> release MUST still pass even under RequireBorrow.
+        let btn_down = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Left, true, false);
+        let btn_up = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Left, false, false);
+        assert!(gate.should_forward(&btn_down, false, FocusDecision::Allow));
+        assert!(gate.should_forward(&btn_up, false, FocusDecision::RequireBorrow));
 
-        // 2. Packets 11 (+5, +3) and 12 (+7, -1) are dropped in flight; packet 13 (+2, +4) arrives!
-        //    Exact net displacement: dx = 5 + 7 + 2 = 14, dy = 3 - 1 + 4 = 6.
-        let (p13, rec13) = state
-            .resolve(&make_pkt(13, 2.0, 4.0, 1018.0, 504.0))
-            .expect("gap packet must recover missing delta");
-        assert_eq!(rec13, 2);
-        assert!((p13.f0 - 14.0).abs() < 1e-6);
-        assert!((p13.f1 - 6.0).abs() < 1e-6);
-        assert_eq!(state.gaps_recovered(), 1);
-        assert_eq!(state.packets_recovered(), 2);
+        // Suppressed PointerButton press under RequireBorrow -> matching release is also suppressed.
+        let rbtn_down = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Right, true, true);
+        let rbtn_up = FastInputPacket::pointer_button(0.5, 0.5, MouseButton::Right, false, true);
+        assert!(!gate.should_forward(&rbtn_down, false, FocusDecision::RequireBorrow));
+        assert!(!gate.should_forward(&rbtn_up, false, FocusDecision::Allow));
 
-        // 3. Delayed out-of-order packet 12 and duplicate packet 13 MUST be dropped (0 double-count).
-        assert!(
-            state
-                .resolve(&make_pkt(12, 7.0, -1.0, 1016.0, 500.0))
-                .is_none()
-        );
-        assert!(
-            state
-                .resolve(&make_pkt(13, 2.0, 4.0, 1018.0, 504.0))
-                .is_none()
-        );
-        assert_eq!(state.out_of_order_dropped(), 2);
+        // Active Key press allowed -> key release MUST still pass even under RequireBorrow.
+        let key_down = FastInputPacket::key(0, 0x0001_0002, true);
+        let key_up = FastInputPacket::key(0, 0x0001_0002, false);
+        assert!(gate.should_forward(&key_down, false, FocusDecision::Allow));
+        assert!(gate.should_forward(&key_up, false, FocusDecision::RequireBorrow));
 
-        // 4. 16-bit wraparound across 65535 -> 0 -> 2 with packet 0 & 1 dropped recovers cleanly.
-        state.reset();
-        let _ = state
-            .resolve(&make_pkt(65_535, 1.0, 1.0, 50.0, 20.0))
-            .unwrap();
-        let (p_wrap, rec_wrap) = state
-            .resolve(&make_pkt(2, 3.0, -1.0, 62.0, 15.0))
-            .expect("wraparound gap must recover");
-        assert_eq!(rec_wrap, 2);
-        assert!((p_wrap.f0 - 12.0).abs() < 1e-6);
-        assert!((p_wrap.f1 - -5.0).abs() < 1e-6);
-
-        // 5. Suppressed packets discarded during RequireBorrow advance baseline without jump on resume.
-        state.discard_packet(&make_pkt(3, 50.0, 50.0, 112.0, 65.0));
-        let (p4, rec4) = state
-            .resolve(&make_pkt(4, 3.0, 2.0, 115.0, 67.0))
-            .expect("post-suppression packet must emit only its own delta");
-        assert_eq!(rec4, 0);
-        assert!((p4.f0 - 3.0).abs() < 1e-6);
-        assert!((p4.f1 - 2.0).abs() < 1e-6);
-
-        // 6. aux == 0 with CUMULATIVE flag passes through as incremental without poisoning baseline.
-        let mut aux_zero_state = PointerDeltaCumState::new();
-        let (z1, zr1) = aux_zero_state
-            .resolve(&make_pkt(0, 2.5, -1.5, 2.5, -1.5))
-            .expect("first aux==0 packet must pass");
-        let (z2, zr2) = aux_zero_state
-            .resolve(&make_pkt(0, 3.0, 4.0, 5.5, 2.5))
-            .expect("second aux==0 packet must not be dropped as duplicate");
-        assert_eq!((zr1, zr2), (0, 0));
-        assert!((z1.f0 - 2.5).abs() < 1e-6 && (z1.f1 - -1.5).abs() < 1e-6);
-        assert!((z2.f0 - 3.0).abs() < 1e-6 && (z2.f1 - 4.0).abs() < 1e-6);
+        // Suppressed Key press under RequireBorrow -> matching release is also suppressed.
+        let sup_down = FastInputPacket::key(13, 0, true);
+        let sup_up = FastInputPacket::key(13, 0, false);
+        assert!(!gate.should_forward(&sup_down, false, FocusDecision::RequireBorrow));
+        assert!(!gate.should_forward(&sup_up, false, FocusDecision::Allow));
     }
 
     #[tokio::test]
-    async fn recv_fast_input_and_pointer_delta_cum_state_are_idempotent_across_drops_borrow_and_reconnect()
-     {
+    async fn recv_fast_input_is_idempotent_across_drops_borrow_and_reconnect() {
+        use vela_protocol::POINTER_DELTA_FLAG_CUMULATIVE;
         let make_pkt = |seq: u16, dx: f32, dy: f32, cum_x: f32, cum_y: f32| FastInputPacket {
             op: FastInputOp::PointerDelta as u8,
             flags: POINTER_DELTA_FLAG_CUMULATIVE | vela_protocol::POINTER_DELTA_FLAG_RAW_RELATIVE,
@@ -1791,5 +1722,231 @@ mod tests {
         assert_eq!(injected.len(), 2);
         assert_eq!(injected[0].1, DesktopSwitchPolicy::WinlogonOnly);
         assert_eq!(injected[1].1, DesktopSwitchPolicy::WinlogonOnly);
+    }
+
+    #[tokio::test]
+    async fn fast_input_button_and_key_share_focus_probe_auto_follow_notice_and_gdi_parity() {
+        struct ParityMockPlatform {
+            require_borrow: AtomicBool,
+            probed_clicks: Mutex<Vec<(i32, i32)>>,
+            injected: Mutex<Vec<InputEvent>>,
+        }
+
+        impl HostPlatform for ParityMockPlatform {
+            fn host_name(&self) -> String {
+                "ParityHost".into()
+            }
+            fn p2p_endpoint_id(&self) -> String {
+                String::new()
+            }
+            fn downloads_dir(&self) -> PathBuf {
+                PathBuf::new()
+            }
+            fn display_status(&self) -> DisplayModeStatus {
+                DisplayModeStatus::default()
+            }
+            fn clipboard_sync_enabled(&self) -> bool {
+                false
+            }
+            fn inject_input(&self, event: &InputEvent) {
+                self.injected.lock().unwrap().push(event.clone());
+            }
+            fn inject_fast_input(&self, _pkt: &FastInputPacket) {}
+            fn switch_space(&self, _direction: i8) {}
+            fn pinch_zoom(&self, _scale_delta: f32, _x_norm: f32, _y_norm: f32) {}
+            fn list_windows(&self) -> Vec<WindowInfo> {
+                Vec::new()
+            }
+            fn pull_window(&self, _window_id: u32) {}
+            fn return_window(&self, _window_id: u32) {}
+            fn return_all_windows(&self) {}
+            fn focus_window(&self, _window_id: u32) {}
+            fn set_clipboard_text(&self, _text: &str) {}
+            fn set_clipboard_image(&self, _mime: &str, _bytes: &[u8]) {}
+            fn check_focus_click(&self, _force_borrow: bool) -> FocusDecision {
+                if self.require_borrow.load(Ordering::SeqCst) {
+                    FocusDecision::RequireBorrow
+                } else {
+                    FocusDecision::Allow
+                }
+            }
+            fn probe_editable_focus_after_click(
+                &self,
+                screen_x: i32,
+                screen_y: i32,
+                _monitor_bounds: (i32, i32, i32, i32),
+            ) {
+                self.probed_clicks
+                    .lock()
+                    .unwrap()
+                    .push((screen_x, screen_y));
+            }
+        }
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let accept_task = tokio::spawn({
+            let srv = Arc::clone(&server);
+            async move { Arc::new(srv.accept().await.unwrap()) }
+        });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .expect("negotiate ext_v3");
+        let server_session = accept_task.await.unwrap();
+        // Drain client's ProtocolExtensionCapabilities on server side so peer_ext_version=3 is set.
+        let _ = server_session.recv_control().await.unwrap();
+        client.set_peer_ext_version(vela_protocol::PROTOCOL_EXTENSION_VERSION_V3);
+
+        let platform = Arc::new(ParityMockPlatform {
+            require_borrow: AtomicBool::new(false),
+            probed_clicks: Mutex::new(Vec::new()),
+            injected: Mutex::new(Vec::new()),
+        });
+        let desktop_coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &crate::lock_screen::LockStateSnapshot::default(),
+            crate::lock_screen::DesktopCapabilities::default(),
+        ));
+        let last_remote = Arc::new(AtomicU64::new(0));
+        let input_state = Arc::new(tokio::sync::Mutex::new(SessionInputState::new(
+            Instant::now(),
+        )));
+        let (af_tx, mut af_rx) = tokio::sync::mpsc::channel(8);
+        let (gdi_tx, mut gdi_rx) = tokio::sync::mpsc::channel(8);
+        let active_is_virtual = Arc::new(AtomicBool::new(true));
+
+        let task = spawn_fast_input_task_with_hooks(
+            Arc::clone(&server_session),
+            Arc::clone(&platform) as Arc<dyn HostPlatform>,
+            Instant::now(),
+            Arc::clone(&desktop_coord),
+            Arc::clone(&last_remote),
+            None,
+            FastInputTaskHooks {
+                input_state: Arc::clone(&input_state),
+                auto_follow_tx: Some(af_tx),
+                gdi_input_tx: Some(gdi_tx),
+                active_display_is_virtual: Arc::clone(&active_is_virtual),
+            },
+        );
+
+        // 1. Non-drag FastInputOp::PointerButton down+up probes editable focus AND triggers auto-follow.
+        client
+            .send_fast_input(FastInputPacket::pointer_button(
+                0.5,
+                0.5,
+                MouseButton::Left,
+                true,
+                false,
+            ))
+            .await
+            .unwrap();
+        client
+            .send_fast_input(FastInputPacket::pointer_button(
+                0.5,
+                0.5,
+                MouseButton::Left,
+                false,
+                false,
+            ))
+            .await
+            .unwrap();
+        let trigger = tokio::time::timeout(Duration::from_secs(2), af_rx.recv())
+            .await
+            .expect("auto-follow must trigger on fast PointerButton click-up");
+        assert!(matches!(
+            trigger,
+            Some(crate::session::AutoFollowTrigger::AfterInputDelay)
+        ));
+        assert_eq!(
+            platform.probed_clicks.lock().unwrap().len(),
+            1,
+            "click-up must probe editable focus for Android soft keyboard"
+        );
+
+        // 2. Under RequireBorrow, FastInputOp::Key down emits FocusRequiredNotice (not silent drop).
+        platform.require_borrow.store(true, Ordering::SeqCst);
+        client
+            .send_fast_input(FastInputPacket::key(0, 0, true))
+            .await
+            .unwrap();
+        let notice = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("FocusRequiredNotice timeout")
+            .expect("recv FocusRequiredNotice");
+        assert!(matches!(notice, ControlMessage::FocusRequiredNotice { .. }));
+
+        // 3. On non-interactive Locked desktop, FastInputOp::Key notifies gdi_input_tx.
+        platform.require_borrow.store(false, Ordering::SeqCst);
+        let lock_snap = crate::lock_screen::resolve_lock_state_v3(
+            Some("Winlogon"),
+            true,
+            false,
+            None,
+            None,
+            None,
+            true,
+            "alice".into(),
+        );
+        let _ = desktop_coord.on_state_change(&lock_snap);
+        let _ = desktop_coord.mark_lock_still_delivered(desktop_coord.epoch());
+        client
+            .send_fast_input(FastInputPacket::key(0, 0, true))
+            .await
+            .unwrap();
+        let gdi_hit = tokio::time::timeout(Duration::from_secs(2), gdi_rx.recv())
+            .await
+            .expect("gdi_input_tx must fire on Locked desktop fast key");
+        assert_eq!(gdi_hit, Some(()));
+
+        // 4. VirtualOnly permission tier blocks FastInput immediately when active_display_is_virtual flips false.
+        task.abort();
+        let auth = Arc::new(HostAuthManager::new(None, false).expect("in-memory auth"));
+        let peer_id = server_session
+            .peer_auth_id()
+            .unwrap_or("test-peer")
+            .to_string();
+        auth.enroll_peer(peer_id.clone(), None, Some("vonly-client".into()))
+            .expect("enroll peer");
+        auth.set_permission_tier(&peer_id, ClientPermissionTier::VirtualOnly)
+            .expect("set VirtualOnly tier");
+        let auth_task = spawn_fast_input_task_with_hooks(
+            Arc::clone(&server_session),
+            Arc::clone(&platform) as Arc<dyn HostPlatform>,
+            Instant::now(),
+            Arc::clone(&desktop_coord),
+            Arc::clone(&last_remote),
+            Some(Arc::clone(&auth)),
+            FastInputTaskHooks {
+                input_state: Arc::clone(&input_state),
+                auto_follow_tx: None,
+                gdi_input_tx: None,
+                active_display_is_virtual: Arc::clone(&active_is_virtual),
+            },
+        );
+        active_is_virtual.store(false, Ordering::Release);
+        let before_count = platform.injected.lock().unwrap().len();
+        client
+            .send_fast_input(FastInputPacket::key(13, 0, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            platform.injected.lock().unwrap().len(),
+            before_count,
+            "VirtualOnly must drop FastInput immediately when active_display_is_virtual=false"
+        );
+
+        auth_task.abort();
+        drop(client);
     }
 }

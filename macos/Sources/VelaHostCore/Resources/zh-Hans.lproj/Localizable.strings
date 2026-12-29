@@ -15,6 +15,7 @@
 "updater.error.local_signing_ed25519_required" = "本地签名模式的原位更新必须通过官方 Ed25519 签名校验，已拒绝未验签清单。";
 "updater.error.invalid_manifest" = "更新清单格式无效、下载地址不受信任或缺少有效 SHA-256 校验。";
 "updater.error.ed25519_verify_failed" = "更新清单 Ed25519 签名校验失败。";
+"updater.error.ed25519_verify_or_format_failed" = "更新清单 Ed25519 签名或格式校验失败。";
 "updater.error.ed25519_signature_missing" = "更新清单缺少必需的 Ed25519 签名。";
 "updater.error.ed25519_pubkey_missing" = "更新清单缺少必需的 Ed25519 签名公钥。";
 "updater.error.fetch_signed_manifest_failed" = "无法获取已签名的更新清单。";

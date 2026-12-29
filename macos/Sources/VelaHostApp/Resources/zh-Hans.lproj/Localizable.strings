@@ -240,6 +240,8 @@
 "viewer.toolbar.unmute_audio" = "开启远程声音";
 "viewer.toolbar.clipboard_on" = "双向剪贴板已开启";
 "viewer.toolbar.clipboard_off" = "双向剪贴板已暂停";
+"viewer.toolbar.raw_mouse_off" = "关闭原始 FPS 鼠标锁定 (⌃⌥G)";
+"viewer.toolbar.raw_mouse_on" = "开启原始 FPS 鼠标锁定 (⌃⌥G 释放)";
 "viewer.toolbar.enter_fullscreen" = "进入全屏 (⌃⌘F)";
 "viewer.toolbar.exit_fullscreen" = "退出全屏 ⌃⌘F";
 "viewer.toolbar.exit_fullscreen_help" = "按 ⌃⌘F 退出全屏（Esc 键仍透传至远程主机）";

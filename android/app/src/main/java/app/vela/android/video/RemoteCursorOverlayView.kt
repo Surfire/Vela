@@ -6,9 +6,12 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.View
+import kotlin.math.ceil
+import kotlin.math.floor
 
 /**
  * Lightweight 120Hz local hardware cursor overlay layered cleanly above SurfaceView.
@@ -32,6 +35,23 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         val visible: Boolean,
         val nextDelayMs: Long
     )
+
+    internal data class CursorBoundsPx(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int
+    ) {
+        val isEmpty: Boolean
+            get() = right <= left || bottom <= top
+    }
+
+    internal enum class DeferredTimerTransition {
+        KEEP_EXISTING,
+        ARM_NEW,
+        RESCHEDULE_EARLIER,
+        CANCEL
+    }
 
     companion object {
         private const val MAX_CACHED_SHAPES = 32
@@ -267,6 +287,101 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             if (hasAuthoritativeHostState && !latestHostVisible) return false
             return true
         }
+
+        /**
+         * Computes the conservative dirty-rect pixel bounds of the active cursor shape (bitmap or
+         * fallback vector arrow) including anti-aliasing & stroke padding so partial `invalidate`
+         * never leaves ghost trails.
+         */
+        internal fun computeCursorBoundsPx(
+            visible: Boolean,
+            xNorm: Float,
+            yNorm: Float,
+            viewWidth: Int,
+            viewHeight: Int,
+            density: Float,
+            bitmapWidth: Int = 0,
+            bitmapHeight: Int = 0,
+            hotX: Int = 0,
+            hotY: Int = 0
+        ): CursorBoundsPx? {
+            if (!visible || viewWidth <= 0 || viewHeight <= 0 || !xNorm.isFinite() || !yNorm.isFinite()) {
+                return null
+            }
+            val safeDensity = if (density.isFinite()) density.coerceIn(1f, 4f) else 1f
+            val px = xNorm.coerceIn(0f, 1f) * viewWidth.toFloat()
+            val py = yNorm.coerceIn(0f, 1f) * viewHeight.toFloat()
+            val pad = ceil(2f * safeDensity).toInt().coerceAtLeast(2)
+
+            val rawLeft: Float
+            val rawTop: Float
+            val rawRight: Float
+            val rawBottom: Float
+            if (bitmapWidth > 0 && bitmapHeight > 0) {
+                val scale = computeCursorDrawScale(bitmapWidth, bitmapHeight, safeDensity)
+                rawLeft = px - hotX.coerceAtLeast(0) * scale
+                rawTop = py - hotY.coerceAtLeast(0) * scale
+                rawRight = rawLeft + bitmapWidth * scale
+                rawBottom = rawTop + bitmapHeight * scale
+            } else {
+                rawLeft = px
+                rawTop = py
+                rawRight = px + 10.3f * safeDensity
+                rawBottom = py + 16.0f * safeDensity
+            }
+
+            val l = (floor(rawLeft).toInt() - pad).coerceIn(0, viewWidth)
+            val t = (floor(rawTop).toInt() - pad).coerceIn(0, viewHeight)
+            val r = (ceil(rawRight).toInt() + pad).coerceIn(0, viewWidth)
+            val b = (ceil(rawBottom).toInt() + pad).coerceIn(0, viewHeight)
+            if (r <= l || b <= t) return null
+            return CursorBoundsPx(l, t, r, b)
+        }
+
+        /**
+         * Returns the union of previous and current cursor dirty rects (`null` if neither exists).
+         */
+        internal fun computeDirtyUnionPx(prev: CursorBoundsPx?, curr: CursorBoundsPx?): CursorBoundsPx? {
+            if (prev == null) return curr
+            if (curr == null) return prev
+            return CursorBoundsPx(
+                left = minOf(prev.left, curr.left),
+                top = minOf(prev.top, curr.top),
+                right = maxOf(prev.right, curr.right),
+                bottom = maxOf(prev.bottom, curr.bottom)
+            )
+        }
+
+        /**
+         * Transition-only deferred reconcile timer policy:
+         * - Avoids canceling & reposting a Handler `Message` on every 120Hz `applyLocalDelta` when
+         *   a timer is already armed to fire at or before `nowMs + desiredDelayMs`.
+         * - Only arms on `unscheduled -> scheduled`, reschedules when a materially earlier wakeup
+         *   (`> 8ms` sooner) is needed, or cancels when `desiredDelayMs <= 0L`.
+         */
+        internal fun decideDeferredTimerTransition(
+            currentlyScheduled: Boolean,
+            currentDueAtMs: Long,
+            nowMs: Long,
+            desiredDelayMs: Long
+        ): DeferredTimerTransition {
+            if (desiredDelayMs <= 0L) {
+                return if (currentlyScheduled) {
+                    DeferredTimerTransition.CANCEL
+                } else {
+                    DeferredTimerTransition.KEEP_EXISTING
+                }
+            }
+            if (!currentlyScheduled) {
+                return DeferredTimerTransition.ARM_NEW
+            }
+            val targetDueAtMs = nowMs + desiredDelayMs.coerceAtLeast(1L)
+            return if (targetDueAtMs + 8L < currentDueAtMs) {
+                DeferredTimerTransition.RESCHEDULE_EARLIER
+            } else {
+                DeferredTimerTransition.KEEP_EXISTING
+            }
+        }
     }
 
     private data class CachedCursorShape(
@@ -301,6 +416,9 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
     }
     private val arrowPath = Path()
     private val dstRect = RectF()
+    private val prevCursorRect = Rect()
+    private val currCursorRect = Rect()
+    private val dirtyRect = Rect()
     private val density = context.resources.displayMetrics.density
 
     private var overlayEnabled = true
@@ -309,6 +427,13 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
     private var cursorXNorm = 0.5f
     private var cursorYNorm = 0.5f
     private var activeShapeHash = 0L
+    private var hasPrevCursorRect = false
+    private var lastInvalidatedVisible = false
+    private var lastInvalidatedXNorm = Float.NaN
+    private var lastInvalidatedYNorm = Float.NaN
+    private var lastInvalidatedShapeHash = 0L
+    private var lastInvalidatedWidth = 0
+    private var lastInvalidatedHeight = 0
     private var lastLocalPredictionMs = 0L
     private var liveTransportRttMs = 0L
     private var hasAuthoritativeHostState = false
@@ -322,6 +447,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
     private var lastLocalInputSeq = 0
     private var lastEchoedInputSeq = 0
     private var deferredReconcileScheduled = false
+    private var deferredReconcileDueAtMs = 0L
     private val deferredReconcileRunnable = Runnable { runDeferredReconcileTick() }
 
     /**
@@ -376,7 +502,12 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         overlayEnabled = enabled
         visibility = if (enabled) VISIBLE else GONE
         if (enabled) {
-            postInvalidateOnAnimation()
+            hasPrevCursorRect = false
+            lastInvalidatedVisible = false
+            invalidateCursorDirty(forceShapeDirty = true)
+        } else {
+            hasPrevCursorRect = false
+            lastInvalidatedVisible = false
         }
     }
 
@@ -395,7 +526,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             cursorVisible = latestHostVisible
         }
         if (overlayEnabled) {
-            postInvalidateOnAnimation()
+            invalidateCursorDirty()
         }
     }
 
@@ -422,7 +553,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         }
         cursorXNorm = (cursorXNorm + dxNorm).coerceIn(0f, 1f)
         cursorYNorm = (cursorYNorm + dyNorm).coerceIn(0f, 1f)
-        cursorVisible = if (showCursor) true else false
+        cursorVisible = showCursor
         hasKnownInBoundsPosition = true
         hasEverHadInBoundsPosition = true
         val maskedSeq = inputSeq and 0xFFFF
@@ -434,25 +565,27 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             // never wipe `lastLocalInputSeq` and hold off zero-wait causal snap until flushed.
             hasUnflushedLocalInput = true
         }
-        lastLocalPredictionMs = SystemClock.uptimeMillis()
+        val nowMs = SystemClock.uptimeMillis()
+        lastLocalPredictionMs = nowMs
         if (cursorVisible) {
             onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
         }
         if (hasAuthoritativeHostState && !relativeMouseForced) {
             val effectiveEchoSeq = if (hasUnflushedLocalInput) 0 else lastEchoedInputSeq
             scheduleDeferredReconcile(
-                computeEffectiveHoldMs(
+                delayMs = computeEffectiveHoldMs(
                     liveRttMs = liveTransportRttMs,
                     lastLocalPredictionMs = lastLocalPredictionMs,
                     hostUpdateAtMs = latestHostUpdateAtMs,
                     localInputSeq = lastLocalInputSeq,
                     hostEchoSeq = effectiveEchoSeq
-                )
+                ),
+                nowMs = nowMs
             )
         } else {
             cancelDeferredReconcile()
         }
-        postInvalidateOnAnimation()
+        invalidateCursorDirty()
     }
 
     /**
@@ -473,25 +606,27 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         } else {
             hasUnflushedLocalInput = true
         }
-        lastLocalPredictionMs = SystemClock.uptimeMillis()
+        val nowMs = SystemClock.uptimeMillis()
+        lastLocalPredictionMs = nowMs
         if (cursorVisible) {
             onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
         }
         if (hasAuthoritativeHostState && !relativeMouseForced) {
             val effectiveEchoSeq = if (hasUnflushedLocalInput) 0 else lastEchoedInputSeq
             scheduleDeferredReconcile(
-                computeEffectiveHoldMs(
+                delayMs = computeEffectiveHoldMs(
                     liveRttMs = liveTransportRttMs,
                     lastLocalPredictionMs = lastLocalPredictionMs,
                     hostUpdateAtMs = latestHostUpdateAtMs,
                     localInputSeq = lastLocalInputSeq,
                     hostEchoSeq = effectiveEchoSeq
-                )
+                ),
+                nowMs = nowMs
             )
         } else {
             cancelDeferredReconcile()
         }
-        postInvalidateOnAnimation()
+        invalidateCursorDirty()
     }
 
     /**
@@ -504,14 +639,16 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         lastLocalInputSeq = masked
         hasUnflushedLocalInput = false
         if (hasAuthoritativeHostState && !relativeMouseForced && lastLocalPredictionMs > 0L) {
+            val nowMs = SystemClock.uptimeMillis()
             scheduleDeferredReconcile(
-                computeEffectiveHoldMs(
+                delayMs = computeEffectiveHoldMs(
                     liveRttMs = liveTransportRttMs,
                     lastLocalPredictionMs = lastLocalPredictionMs,
                     hostUpdateAtMs = latestHostUpdateAtMs,
                     localInputSeq = lastLocalInputSeq,
                     hostEchoSeq = lastEchoedInputSeq
-                )
+                ),
+                nowMs = nowMs
             )
         }
     }
@@ -570,7 +707,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             // Delayed out-of-order host cursor packet: keep updated shape bitmap & hash,
             // NEVER overwrite latest host coordinates or snap cursor position backward!
             if (overlayEnabled) {
-                postInvalidateOnAnimation()
+                invalidateCursorDirty(forceShapeDirty = decodedBitmap != null)
             }
             return
         }
@@ -584,7 +721,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             )
         if (maskedEchoSeq == 0 && decodedBitmap != null && hasInFlightCausalMotion) {
             if (overlayEnabled) {
-                postInvalidateOnAnimation()
+                invalidateCursorDirty(forceShapeDirty = true)
             }
             return
         }
@@ -641,13 +778,13 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
         }
         if (!relativeMouseForced && step.nextDelayMs > 0L) {
-            scheduleDeferredReconcile(step.nextDelayMs)
+            scheduleDeferredReconcile(step.nextDelayMs, nowMs)
         } else {
             cancelDeferredReconcile()
         }
 
         if (overlayEnabled) {
-            postInvalidateOnAnimation()
+            invalidateCursorDirty(forceShapeDirty = decodedBitmap != null)
         }
     }
 
@@ -666,7 +803,14 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         hasUnflushedLocalInput = false
         lastLocalInputSeq = 0
         lastEchoedInputSeq = 0
-        postInvalidateOnAnimation()
+        invalidateCursorDirty(forceShapeDirty = true)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        hasPrevCursorRect = false
+        lastInvalidatedWidth = 0
+        lastInvalidatedHeight = 0
     }
 
     override fun onDetachedFromWindow() {
@@ -678,13 +822,133 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         if (deferredReconcileScheduled) {
             removeCallbacks(deferredReconcileRunnable)
             deferredReconcileScheduled = false
+            deferredReconcileDueAtMs = 0L
         }
     }
 
-    private fun scheduleDeferredReconcile(delayMs: Long) {
-        removeCallbacks(deferredReconcileRunnable)
-        deferredReconcileScheduled = true
-        postDelayed(deferredReconcileRunnable, delayMs.coerceAtLeast(1L))
+    private fun scheduleDeferredReconcile(delayMs: Long, nowMs: Long = SystemClock.uptimeMillis()) {
+        val safeDelay = delayMs.coerceAtLeast(1L)
+        when (decideDeferredTimerTransition(deferredReconcileScheduled, deferredReconcileDueAtMs, nowMs, delayMs)) {
+            DeferredTimerTransition.KEEP_EXISTING -> Unit
+            DeferredTimerTransition.CANCEL -> cancelDeferredReconcile()
+            DeferredTimerTransition.ARM_NEW -> {
+                deferredReconcileScheduled = true
+                deferredReconcileDueAtMs = nowMs + safeDelay
+                postDelayed(deferredReconcileRunnable, safeDelay)
+            }
+            DeferredTimerTransition.RESCHEDULE_EARLIER -> {
+                removeCallbacks(deferredReconcileRunnable)
+                deferredReconcileScheduled = true
+                deferredReconcileDueAtMs = nowMs + safeDelay
+                postDelayed(deferredReconcileRunnable, safeDelay)
+            }
+        }
+    }
+
+    private fun computeCurrentCursorRectInto(out: Rect, w: Int, h: Int): Boolean {
+        if (!overlayEnabled || !cursorVisible || w <= 0 || h <= 0) return false
+        val cached = if (activeShapeHash != 0L) shapeCache[activeShapeHash] else null
+        val usableShape = cached?.takeUnless { it.bitmap.isRecycled }
+        val safeDensity = if (density.isFinite()) density.coerceIn(1f, 4f) else 1f
+        val px = cursorXNorm.coerceIn(0f, 1f) * w.toFloat()
+        val py = cursorYNorm.coerceIn(0f, 1f) * h.toFloat()
+        val pad = ceil(2f * safeDensity).toInt().coerceAtLeast(2)
+
+        val rawLeft: Float
+        val rawTop: Float
+        val rawRight: Float
+        val rawBottom: Float
+        if (usableShape != null) {
+            val scale = computeCursorDrawScale(usableShape.width, usableShape.height, safeDensity)
+            rawLeft = px - usableShape.hotX * scale
+            rawTop = py - usableShape.hotY * scale
+            rawRight = rawLeft + usableShape.width * scale
+            rawBottom = rawTop + usableShape.height * scale
+        } else {
+            rawLeft = px
+            rawTop = py
+            rawRight = px + 10.3f * safeDensity
+            rawBottom = py + 16.0f * safeDensity
+        }
+
+        val l = (floor(rawLeft).toInt() - pad).coerceIn(0, w)
+        val t = (floor(rawTop).toInt() - pad).coerceIn(0, h)
+        val r = (ceil(rawRight).toInt() + pad).coerceIn(0, w)
+        val b = (ceil(rawBottom).toInt() + pad).coerceIn(0, h)
+        if (r <= l || b <= t) return false
+        out.set(l, t, r, b)
+        return true
+    }
+
+    /**
+     * Dirty-rect invalidation replacing full-screen 5MP `postInvalidateOnAnimation()`:
+     * - Skips invalidation completely when visibility, pose, shape, and dimensions are unchanged.
+     * - Computes `prevCursorRect U currCursorRect` in reusable `Rect` fields (zero heap allocs)
+     *   and invalidates strictly that compact union rect.
+     */
+    private fun invalidateCursorDirty(forceShapeDirty: Boolean = false) {
+        if (!overlayEnabled) return
+        val effectiveVisible = cursorVisible
+        val w = width
+        val h = height
+        if (!forceShapeDirty &&
+            effectiveVisible == lastInvalidatedVisible &&
+            (!effectiveVisible ||
+                (cursorXNorm == lastInvalidatedXNorm &&
+                    cursorYNorm == lastInvalidatedYNorm &&
+                    activeShapeHash == lastInvalidatedShapeHash &&
+                    w == lastInvalidatedWidth &&
+                    h == lastInvalidatedHeight))
+        ) {
+            return
+        }
+
+        lastInvalidatedVisible = effectiveVisible
+        lastInvalidatedXNorm = cursorXNorm
+        lastInvalidatedYNorm = cursorYNorm
+        lastInvalidatedShapeHash = activeShapeHash
+        lastInvalidatedWidth = w
+        lastInvalidatedHeight = h
+
+        if (w <= 0 || h <= 0) {
+            hasPrevCursorRect = false
+            postInvalidateOnAnimation()
+            return
+        }
+
+        val hasCurr = computeCurrentCursorRectInto(currCursorRect, w, h)
+        val hasUnion = when {
+            hasPrevCursorRect && hasCurr -> {
+                dirtyRect.set(
+                    minOf(prevCursorRect.left, currCursorRect.left),
+                    minOf(prevCursorRect.top, currCursorRect.top),
+                    maxOf(prevCursorRect.right, currCursorRect.right),
+                    maxOf(prevCursorRect.bottom, currCursorRect.bottom)
+                )
+                true
+            }
+            hasCurr -> {
+                dirtyRect.set(currCursorRect)
+                true
+            }
+            hasPrevCursorRect -> {
+                dirtyRect.set(prevCursorRect)
+                true
+            }
+            else -> false
+        }
+
+        if (hasCurr) {
+            prevCursorRect.set(currCursorRect)
+            hasPrevCursorRect = true
+        } else {
+            hasPrevCursorRect = false
+        }
+
+        if (hasUnion) {
+            @Suppress("DEPRECATION")
+            invalidate(dirtyRect)
+        }
     }
 
     private fun currentDeadzoneXNorm(): Float {
@@ -701,6 +965,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
 
     private fun runDeferredReconcileTick() {
         deferredReconcileScheduled = false
+        deferredReconcileDueAtMs = 0L
         if (!hasAuthoritativeHostState) return
         val nowMs = SystemClock.uptimeMillis()
         val step = stepDeferredReconcile(
@@ -726,10 +991,10 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
         }
         if (!relativeMouseForced && step.nextDelayMs > 0L) {
-            scheduleDeferredReconcile(step.nextDelayMs)
+            scheduleDeferredReconcile(step.nextDelayMs, nowMs)
         }
         if (overlayEnabled) {
-            postInvalidateOnAnimation()
+            invalidateCursorDirty()
         }
     }
 

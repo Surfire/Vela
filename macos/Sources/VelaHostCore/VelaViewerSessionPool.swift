@@ -1004,10 +1004,14 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
 
     /// Schmitt-trigger RTT thresholds for classifying `isLikelyWanRoute` from live measured `Pong`
     /// RTT instead of static IP prefix alone (`< 10ms` sustained -> LAN, `>= 15ms` sustained -> WAN,
-    /// `10..<15ms` deadband preserves current classification).
+    /// `10..<15ms` deadband preserves current classification). For verified private RFC 1918 / ULA
+    /// LAN sockets, require stronger sustained high-RTT (`>= 30ms` for 6 consecutive pongs) before
+    /// demoting to WAN so home Wi-Fi 15–28ms jitter never triggers windowed resolution resets.
     public static let wanRouteLanRttThresholdMs: Int = 10
     public static let wanRouteWanRttThresholdMs: Int = 15
     public static let wanRouteRequiredConsecutivePongs: Int = 3
+    public static let privateLanWanDemoteRttThresholdMs: Int = 30
+    public static let privateLanWanDemoteConsecutivePongs: Int = 6
 
     /// Atomically records heartbeat `Pong` telemetry and computes any auto refresh-rate adjustment
     /// under a single lock acquisition (eliminating `updateSlot` -> `activeSlot` lock re-entrancy),
@@ -1028,23 +1032,31 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             var didChangeWanRoute = false
             if let measuredRttMs {
                 entry.liveRttMs = measuredRttMs
+                let isPrivateLanSocket = !entry.remoteAddress.isEmpty
+                    && !VelaSavedHost.isWanRemoteAddress(entry.remoteAddress)
+                let wanThresholdMs = isPrivateLanSocket
+                    ? Self.privateLanWanDemoteRttThresholdMs
+                    : Self.wanRouteWanRttThresholdMs
                 let candidateIsWan: Bool?
                 if measuredRttMs < Self.wanRouteLanRttThresholdMs {
                     candidateIsWan = false
-                } else if measuredRttMs >= Self.wanRouteWanRttThresholdMs {
+                } else if measuredRttMs >= wanThresholdMs {
                     candidateIsWan = true
                 } else {
                     candidateIsWan = nil
                 }
 
                 if let candidateIsWan, candidateIsWan != entry.isLikelyWanRoute {
+                    let requiredStreak = (candidateIsWan && isPrivateLanSocket)
+                        ? Self.privateLanWanDemoteConsecutivePongs
+                        : Self.wanRouteRequiredConsecutivePongs
                     if entry.wanRouteCandidate == candidateIsWan {
                         entry.wanRouteCandidateStreak += 1
                     } else {
                         entry.wanRouteCandidate = candidateIsWan
                         entry.wanRouteCandidateStreak = 1
                     }
-                    if entry.wanRouteCandidateStreak >= Self.wanRouteRequiredConsecutivePongs {
+                    if entry.wanRouteCandidateStreak >= requiredStreak {
                         entry.isLikelyWanRoute = candidateIsWan
                         entry.wanRouteCandidate = nil
                         entry.wanRouteCandidateStreak = 0
@@ -2223,51 +2235,439 @@ public struct VelaViewerVideoStats: Sendable, Equatable {
     }
 }
 
-/// Holds the latest decoded zero-copy `CVPixelBuffer` tagged with its `pipelineGeneration`
-/// so micro-bursts on WAN links always display the freshest frame and stale pre-reset buffers
-/// can never paint over a switched or disconnected session.
-private final class LatestDecodedFrameSlot: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pendingBuffer: CVPixelBuffer?
-    private var pendingGeneration: UInt64 = 0
-    private var pendingClearStill: Bool = false
-    private var scheduled = false
+/// Wall-clock time-decay adaptive playout jitter pacer for macOS Viewer, mirroring
+/// `vela_transport::playout_pacer::AdaptivePlayoutPacer`:
+/// - Zero-tax LAN/USB (`peakJitter < 4ms` -> `nil`, immediate 0.0ms present).
+/// - Wall-clock 250ms exponential half-life decay (FPS-independent across 30/60/120fps).
+/// - Dynamic `delta_pts` stream cadence estimation (`[15, 120]` fps).
+public struct VelaAdaptivePlayoutPacer: Sendable {
+    public static let jitterActivationNs: Int64 = 4_000_000
+    public static let maxPlayoutDelayNs: Int64 = 65_000_000
+    public static let maxScheduleAheadNs: Int64 = 80_000_000
+    public static let idleResetGapNs: Int64 = 250_000_000
+    public static let halfLifeNs: Double = 250_000_000.0
+    private static let minCadenceFps: Int = 15
+    private static let maxCadenceFps: Int = 120
+    private static let minCadenceIntervalNs: Double = 1_000_000_000.0 / Double(maxCadenceFps)
+    private static let maxCadenceIntervalNs: Double = 1_000_000_000.0 / Double(minCadenceFps)
+    private static let ln2: Double = log(2.0)
 
-    func storeAndShouldSchedule(_ buffer: CVPixelBuffer, generation: UInt64, clearStill: Bool) -> Bool {
-        lock.withLock {
-            pendingBuffer = buffer
-            pendingGeneration = generation
-            if clearStill {
-                pendingClearStill = true
+    private let initialFps: Int
+    private var hasLast: Bool = false
+    private var lastArrivalNs: Int64 = 0
+    private var lastPtsUs: UInt64 = 0
+    private var peakJitterNs: Double = 0.0
+    private var anchorArrivalNs: Int64 = 0
+    private var anchorPtsUs: UInt64 = 0
+    private var lastScheduledRenderNs: Int64 = 0
+    private var cadenceSamples: UInt64 = 0
+    private var cadenceIntervalNs: Double
+
+    public init(initialFps: Int = 60) {
+        let clamped = max(Self.minCadenceFps, min(Self.maxCadenceFps, initialFps))
+        self.initialFps = clamped
+        self.cadenceIntervalNs = 1_000_000_000.0 / Double(clamped)
+    }
+
+    public mutating func reset() {
+        self = Self(initialFps: initialFps)
+    }
+
+    public var peakJitterMs: Double {
+        peakJitterNs / 1_000_000.0
+    }
+
+    public var estimatedCadenceFps: Int {
+        let fps = Int((1_000_000_000.0 / max(1.0, cadenceIntervalNs)).rounded())
+        return max(Self.minCadenceFps, min(Self.maxCadenceFps, fps))
+    }
+
+    public func shouldDropStaleDecodedFrame(backlogFrames: Int, frameAgeMs: Int) -> Bool {
+        guard backlogFrames > 2 else { return false }
+        let playoutDelayMs = (peakJitterNs < Double(Self.jitterActivationNs))
+            ? 0
+            : min(65, max(0, Int((peakJitterNs * 1.15) / 1_000_000.0)))
+        let frameIntervalMs = Int((cadenceIntervalNs / 1_000_000.0).rounded())
+        let budgetMs = max(40, min(140, playoutDelayMs + frameIntervalMs * 2))
+        return frameAgeMs > budgetMs
+    }
+
+    public mutating func computeRenderTimestampNs(
+        nowNs: Int64,
+        framePtsUs: UInt64,
+        fallbackFps: Int = 60
+    ) -> Int64? {
+        let dtPtsNs: Int64 = if hasLast && framePtsUs >= lastPtsUs {
+            Int64(min(UInt64(Int64.max / 1000), framePtsUs - lastPtsUs)) * 1_000
+        } else {
+            0
+        }
+        let dtArrivalNs: Int64 = hasLast ? (nowNs &- lastArrivalNs) : 0
+        if !hasLast || dtArrivalNs < 0 || dtArrivalNs > Self.idleResetGapNs || dtPtsNs <= 0 || dtPtsNs > Self.idleResetGapNs {
+            if hasLast {
+                decayPeakJitter(dtArrivalNs: dtArrivalNs)
             }
-            if scheduled {
-                return false
+            hasLast = true
+            anchorArrivalNs = nowNs
+            anchorPtsUs = framePtsUs
+            lastScheduledRenderNs = 0
+            lastArrivalNs = nowNs
+            lastPtsUs = framePtsUs
+            return nil
+        }
+
+        if dtPtsNs >= 6_000_000 && dtPtsNs <= 100_000_000 {
+            let clamped = max(Self.minCadenceIntervalNs, min(Self.maxCadenceIntervalNs, Double(dtPtsNs)))
+            cadenceSamples &+= 1
+            cadenceIntervalNs = (cadenceSamples <= 3)
+                ? clamped
+                : (cadenceIntervalNs * 0.65 + clamped * 0.35)
+        }
+
+        decayPeakJitter(dtArrivalNs: dtArrivalNs)
+        let excessNs = max(Int64(0), dtArrivalNs - dtPtsNs)
+        peakJitterNs = min(Double(Self.maxPlayoutDelayNs), max(Double(excessNs), peakJitterNs))
+        lastArrivalNs = nowNs
+        lastPtsUs = framePtsUs
+
+        if peakJitterNs < Double(Self.jitterActivationNs) {
+            lastScheduledRenderNs = nowNs
+            return nil
+        }
+
+        let playoutDelayNs = min(Self.maxPlayoutDelayNs, max(0, Int64(peakJitterNs * 1.15)))
+        let ptsOffsetNs: Int64 = framePtsUs >= anchorPtsUs
+            ? Int64(min(UInt64(Int64.max / 1000), framePtsUs - anchorPtsUs)) * 1_000
+            : 0
+        var ptsTargetNs = anchorArrivalNs &+ ptsOffsetNs &+ playoutDelayNs
+        if ptsTargetNs < nowNs {
+            anchorArrivalNs = nowNs &- ptsOffsetNs
+            ptsTargetNs = nowNs
+        }
+        let effectiveIntervalNs: Int64 = if cadenceSamples > 0 {
+            Int64(cadenceIntervalNs.rounded())
+        } else {
+            1_000_000_000 / Int64(max(Self.minCadenceFps, min(Self.maxCadenceFps, fallbackFps)))
+        }
+        let minIntervalNs = (effectiveIntervalNs * 85) / 100
+        let minSpacedNs = (lastScheduledRenderNs > 0) ? (lastScheduledRenderNs &+ minIntervalNs) : nowNs
+        let scheduledNs = min(nowNs &+ Self.maxScheduleAheadNs, max(nowNs, max(ptsTargetNs, minSpacedNs)))
+        lastScheduledRenderNs = scheduledNs
+        return scheduledNs
+    }
+
+    private mutating func decayPeakJitter(dtArrivalNs: Int64) {
+        guard peakJitterNs > 0 else {
+            peakJitterNs = 0
+            return
+        }
+        if dtArrivalNs > 0 {
+            peakJitterNs *= exp(-Self.ln2 * Double(dtArrivalNs) / Self.halfLifeNs)
+            if peakJitterNs < 1_000.0 {
+                peakJitterNs = 0
             }
-            scheduled = true
-            return true
+        } else if dtArrivalNs < 0 {
+            peakJitterNs *= 0.5
+        }
+    }
+}
+
+/// Pure, unit-testable safety controller for opt-in macOS Raw FPS Mouse Mode
+/// (`CGAssociateMouseAndMouseCursorPosition(false)`). Guarantees cursor dissociation is ALWAYS
+/// released on `resignFirstResponder`, window resign key, fullscreen exit, disconnect, toggle off,
+/// or `deinit`.
+public final class VelaRawMouseCaptureController: @unchecked Sendable {
+    public private(set) var isOptInEnabled: Bool = false
+    public private(set) var isCaptured: Bool = false
+
+    private var isConnected: Bool = false
+    private var isFirstResponder: Bool = false
+    private var isWindowKey: Bool = false
+    private var isFullScreen: Bool = false
+    private let setMouseAssociated: (Bool) -> Void
+    private let setCursorHidden: (Bool) -> Void
+
+    public init(
+        setMouseAssociated: @escaping (Bool) -> Void,
+        setCursorHidden: @escaping (Bool) -> Void
+    ) {
+        self.setMouseAssociated = setMouseAssociated
+        self.setCursorHidden = setCursorHidden
+    }
+
+    deinit {
+        releaseIfCaptured()
+    }
+
+    public func setOptInEnabled(_ enabled: Bool) {
+        isOptInEnabled = enabled
+        reconcile()
+    }
+
+    public func setConnected(_ connected: Bool) {
+        isConnected = connected
+        if !connected {
+            releaseIfCaptured()
+        } else {
+            reconcile()
         }
     }
 
-    func take(expectedGeneration: UInt64) -> (pixelBuffer: CVPixelBuffer, clearStill: Bool)? {
+    public func setFirstResponder(_ firstResponder: Bool) {
+        isFirstResponder = firstResponder
+        if !firstResponder {
+            releaseIfCaptured()
+        } else {
+            reconcile()
+        }
+    }
+
+    public func setWindowKey(_ key: Bool) {
+        isWindowKey = key
+        if !key {
+            releaseIfCaptured()
+        } else {
+            reconcile()
+        }
+    }
+
+    public func setFullScreen(_ fullScreen: Bool) {
+        let exited = isFullScreen && !fullScreen
+        isFullScreen = fullScreen
+        if exited {
+            // Strictly release raw mouse capture whenever exiting fullscreen so the user never gets trapped.
+            isOptInEnabled = false
+            releaseIfCaptured()
+        } else {
+            reconcile()
+        }
+    }
+
+    public func forceRelease() {
+        isOptInEnabled = false
+        releaseIfCaptured()
+    }
+
+    private func reconcile() {
+        let shouldCapture = isOptInEnabled && isConnected && isFirstResponder && isWindowKey
+        if shouldCapture && !isCaptured {
+            isCaptured = true
+            setMouseAssociated(false)
+            setCursorHidden(true)
+        } else if !shouldCapture && isCaptured {
+            releaseIfCaptured()
+        }
+    }
+
+    private func releaseIfCaptured() {
+        guard isCaptured else { return }
+        isCaptured = false
+        setMouseAssociated(true)
+        setCursorHidden(false)
+    }
+}
+
+/// Bounded 3-slot display-paced decoded SDR frame queue replacing destructive 1-slot overwrite:
+/// - Clean LAN/USB (`renderTargetNs == nil`): presents immediately with 0.0ms added latency.
+/// - Jittery 5G bursts (`renderTargetNs != nil`): buffers up to 3 decoded `CVPixelBuffer`s and
+///   paces them smoothly across display refresh deadlines instead of overwriting 3/4 burst frames.
+/// - Tracks `clearStill` per entry (preserving it across evictions) so live SDR presentation and
+///   idle still-overlay dismissal commit atomically inside ONE MainActor `CATransaction`.
+private final class PacedDecodedFrameQueue: @unchecked Sendable {
+    static let maxCapacity: Int = 3
+
+    struct Entry {
+        let buffer: CVPixelBuffer
+        let renderTargetNs: Int64?
+        let enqueuedAtNs: Int64
+        let generation: UInt64
+        var clearStill: Bool
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+    private var drainScheduled: Bool = false
+
+    init() {
+        entries.reserveCapacity(Self.maxCapacity + 1)
+    }
+
+    /// Enqueues a decoded frame and returns the next MainActor delay in nanoseconds if a new
+    /// presentation wakeup needs to be scheduled (`nil` means already scheduled).
+    func enqueue(
+        _ buffer: CVPixelBuffer,
+        renderTargetNs: Int64?,
+        nowNs: Int64,
+        generation: UInt64,
+        clearStill: Bool,
+        pacer: VelaAdaptivePlayoutPacer
+    ) -> Int64? {
         lock.withLock {
-            scheduled = false
-            let buf = pendingBuffer
-            let gen = pendingGeneration
-            let clearStill = pendingClearStill
-            pendingBuffer = nil
-            pendingClearStill = false
-            guard gen == expectedGeneration, let buf else { return nil }
-            return (buf, clearStill)
+            // Drop any stale pre-generation frames immediately.
+            entries.removeAll { $0.generation != generation }
+
+            if renderTargetNs == nil {
+                // Clean LAN zero-tax path: keep newest immediate frame and present with 0ms delay,
+                // carrying forward any pending `clearStill` flag so the still overlay never sticks.
+                let effectiveClearStill = clearStill || entries.contains(where: { $0.clearStill })
+                entries.removeAll(keepingCapacity: true)
+                entries.append(Entry(
+                    buffer: buffer,
+                    renderTargetNs: nil,
+                    enqueuedAtNs: nowNs,
+                    generation: generation,
+                    clearStill: effectiveClearStill
+                ))
+            } else {
+                // Paced 5G burst path: preserve up to 3 decoded frames, evicting oldest only when full
+                // or when `shouldDropStaleDecodedFrame` confirms backlog catch-up is required.
+                var carriedClearStill = false
+                while entries.count >= Self.maxCapacity {
+                    if entries.removeFirst().clearStill {
+                        carriedClearStill = true
+                    }
+                }
+                entries.append(Entry(
+                    buffer: buffer,
+                    renderTargetNs: renderTargetNs,
+                    enqueuedAtNs: nowNs,
+                    generation: generation,
+                    clearStill: clearStill
+                ))
+                while entries.count > 2, let oldest = entries.first {
+                    let ageMs = Int(max(0, nowNs &- oldest.enqueuedAtNs) / 1_000_000)
+                    if pacer.shouldDropStaleDecodedFrame(backlogFrames: entries.count, frameAgeMs: ageMs) {
+                        if entries.removeFirst().clearStill {
+                            carriedClearStill = true
+                        }
+                    } else {
+                        break
+                    }
+                }
+                if carriedClearStill, !entries.isEmpty {
+                    entries[0].clearStill = true
+                }
+            }
+
+            if drainScheduled {
+                return nil
+            }
+            drainScheduled = true
+            guard let head = entries.first else {
+                drainScheduled = false
+                return nil
+            }
+            if let targetNs = head.renderTargetNs, targetNs > nowNs {
+                return targetNs &- nowNs
+            }
+            return 0
+        }
+    }
+
+    /// Pops the next due frame for presentation and returns the delay (ns) for the subsequent frame
+    /// if more paced frames remain queued.
+    func popDueAndNextDelay(
+        expectedGeneration: UInt64,
+        nowNs: Int64
+    ) -> (buffer: CVPixelBuffer?, clearStill: Bool, nextDelayNs: Int64?) {
+        lock.withLock {
+            entries.removeAll { $0.generation != expectedGeneration }
+            guard !entries.isEmpty else {
+                drainScheduled = false
+                return (nil, false, nil)
+            }
+            let first = entries.first!
+            if let targetNs = first.renderTargetNs, targetNs > nowNs + 1_000_000 {
+                // Reschedule for exact target deadline if woken early.
+                return (nil, false, targetNs &- nowNs)
+            }
+            let popped = entries.removeFirst()
+            if let next = entries.first {
+                let delay = if let nextTarget = next.renderTargetNs, nextTarget > nowNs {
+                    nextTarget &- nowNs
+                } else {
+                    Int64(0)
+                }
+                return (popped.buffer, popped.clearStill, delay)
+            } else {
+                drainScheduled = false
+                return (popped.buffer, popped.clearStill, nil)
+            }
         }
     }
 
     func clear() {
         lock.withLock {
-            pendingBuffer = nil
-            pendingGeneration = 0
-            pendingClearStill = false
-            scheduled = false
+            entries.removeAll(keepingCapacity: true)
+            drainScheduled = false
         }
+    }
+}
+
+/// Anti-strobe stability gate for idle `StillFrame` overlays inside `VelaViewerVideoPipeline`.
+///
+/// Protects macOS viewers immediately (including against already-deployed `v0.8.7` Windows hosts)
+/// when blinking carets or 1–3 Hz UI animations repeatedly interrupt idle stills: once `>= 2`
+/// idle stills are dismissed by live motion within `< 1.0s`, suppresses further idle stills for a
+/// rolling `3.0s` cooldown refreshed by incoming motion frames while NEVER gating lock-screen /
+/// Winlogon / RFB preview stills (`gopId == 0` or `lockScreenStillGopId`).
+internal struct StillOverlayStabilityGate: Sendable {
+    static let rapidDismissWindowSec: CFAbsoluteTime = 1.0
+    static let survivalResetWindowSec: CFAbsoluteTime = 2.0
+    static let suppressionCooldownSec: CFAbsoluteTime = 3.0
+    static let rapidDismissTriggerCount: Int = 2
+
+    private(set) var lastIdleStillPresentedAt: CFAbsoluteTime?
+    private(set) var rapidDismissCount: Int = 0
+    private(set) var suppressIdleStillsUntil: CFAbsoluteTime = 0
+
+    static func isLockScreenOrPreviewStill(gopId: UInt32) -> Bool {
+        gopId == 0 || gopId == HostSessionController.lockScreenStillGopId
+    }
+
+    func shouldAllowStill(gopId: UInt32, now: CFAbsoluteTime) -> Bool {
+        if Self.isLockScreenOrPreviewStill(gopId: gopId) {
+            return true
+        }
+        return now >= suppressIdleStillsUntil
+    }
+
+    mutating func recordStillPresented(gopId: UInt32, now: CFAbsoluteTime) {
+        guard !Self.isLockScreenOrPreviewStill(gopId: gopId) else {
+            lastIdleStillPresentedAt = nil
+            return
+        }
+        if suppressIdleStillsUntil > 0 && now >= suppressIdleStillsUntil {
+            suppressIdleStillsUntil = 0
+            rapidDismissCount = 0
+        }
+        lastIdleStillPresentedAt = now
+    }
+
+    mutating func recordLiveVideoFrame(dismissedActiveIdleStill: Bool, now: CFAbsoluteTime) {
+        if dismissedActiveIdleStill, let presentedAt = lastIdleStillPresentedAt {
+            lastIdleStillPresentedAt = nil
+            let lifetime = now - presentedAt
+            if lifetime < Self.rapidDismissWindowSec {
+                rapidDismissCount += 1
+                if rapidDismissCount >= Self.rapidDismissTriggerCount {
+                    suppressIdleStillsUntil = max(
+                        suppressIdleStillsUntil,
+                        now + Self.suppressionCooldownSec
+                    )
+                }
+            } else if lifetime >= Self.survivalResetWindowSec {
+                rapidDismissCount = 0
+            }
+        } else if now < suppressIdleStillsUntil {
+            suppressIdleStillsUntil = now + Self.suppressionCooldownSec
+        }
+    }
+
+    mutating func reset() {
+        lastIdleStillPresentedAt = nil
+        rapidDismissCount = 0
+        suppressIdleStillsUntil = 0
     }
 }
 
@@ -2278,6 +2678,7 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
     private static let maxInFlightBeforeDisposableDrop: Int = 4
     private static let keyframeRequestCooldownSec: CFAbsoluteTime = 0.28
     private static let statsEmitIntervalSec: CFAbsoluteTime = 0.50
+    private static let srgbColorSpace: CGColorSpace? = CGColorSpace(name: CGColorSpace.sRGB)
 
     private let videoQueue = DispatchQueue(label: "app.vela.viewer.video", qos: .userInteractive)
     private let stillQueue = DispatchQueue(label: "app.vela.viewer.still", qos: .utility)
@@ -2286,11 +2687,16 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         var latestGopId: UInt32 = 0
         var latestFrameId: UInt32 = 0
         var stillOverlayActive: Bool = false
+        var activeStillIsLockOrPreview: Bool = false
+        var stabilityGate = StillOverlayStabilityGate()
     }
 
     private let decoder = VelaHardwareVideoDecoder()
     private let hdrRenderer: AVSampleBufferVideoRenderer
-    private let latestSdrFrame = LatestDecodedFrameSlot()
+    private let pacedSdrFrames = PacedDecodedFrameQueue()
+    private var playoutPacer = VelaAdaptivePlayoutPacer(initialFps: 60)
+    private var cachedHdrFormatDescription: CMVideoFormatDescription?
+    private var cachedHdrFormatKey: (width: Int, height: Int, pixelFormat: OSType) = (0, 0, 0)
     private let inFlightCount = OSAllocatedUnfairLock(initialState: 0)
     private let stillSyncLock = OSAllocatedUnfairLock(initialState: StillSyncState())
     private let pipelineGenerationLock = OSAllocatedUnfairLock(initialState: UInt64(0))
@@ -2337,6 +2743,9 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
             videoQueue.async { [weak self] in
                 guard let self else { return }
                 self.decoder.reset()
+                self.playoutPacer.reset()
+                self.cachedHdrFormatDescription = nil
+                self.cachedHdrFormatKey = (0, 0, 0)
                 self.lastKeyframeRequestTime = 0
                 self.windowFrameCount = 0
                 self.lastStatsTime = CFAbsoluteTimeGetCurrent()
@@ -2360,9 +2769,10 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
                 // incoming session's stills & keyframes paint cleanly.
                 state.latestGopId = 0
                 state.latestFrameId = 0
+                state.stabilityGate.reset()
             }
         }
-        latestSdrFrame.clear()
+        pacedSdrFrames.clear()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isGenerationCurrent(resetGen) else { return }
             MainActor.assumeIsolated {
@@ -2379,6 +2789,37 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
                     CATransaction.commit()
                 }
             }
+        }
+    }
+
+    /// 1-copy direct borrowed video frame entry point wired to `vela_client_set_video_split_callback`.
+    /// Decodes synchronously on `videoQueue` straight from the borrowed Rust slice into `CMBlockBuffer`
+    /// (zero extra full-frame `Data` copy) while preserving strict FIFO order and generation fencing.
+    public func enqueueBorrowedVideoFrame(
+        header: VelaBorrowedVideoFrameHeader,
+        annexB: UnsafeBufferPointer<UInt8>
+    ) {
+        let queued = inFlightCount.withLock { count -> Int in
+            count += 1
+            return count
+        }
+
+        if queued > Self.maxInFlightBeforeDisposableDrop && header.isDisposable && !header.isKeyframe {
+            inFlightCount.withLock { $0 = max(0, $0 - 1) }
+            return
+        }
+
+        let capturedGen = currentPipelineGeneration
+        videoQueue.sync {
+            defer {
+                self.inFlightCount.withLock { $0 = max(0, $0 - 1) }
+            }
+            guard self.isGenerationCurrent(capturedGen) else { return }
+            self.processDecodedOutcomeLocked(
+                header: header,
+                outcome: self.decoder.decode(header: header, annexB: annexB),
+                generation: capturedGen
+            )
         }
     }
 
@@ -2408,45 +2849,89 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         }
     }
 
+    private static func isWideOrHdrColorSpace(_ colorSpace: CGColorSpace) -> Bool {
+        if CGColorSpaceUsesITUR_2100TF(colorSpace) || colorSpace.isWideGamutRGB {
+            return true
+        }
+        guard let name = colorSpace.name else { return false }
+        return name == CGColorSpace.displayP3
+            || name == CGColorSpace.extendedSRGB
+            || name == CGColorSpace.extendedLinearSRGB
+            || name == CGColorSpace.extendedDisplayP3
+            || name == CGColorSpace.displayP3_PQ
+            || name == CGColorSpace.displayP3_HLG
+            || name == CGColorSpace.itur_2100_PQ
+            || name == CGColorSpace.itur_2100_HLG
+            || name == CGColorSpace.itur_2020
+    }
+
+    /// Normalizes untagged / `DeviceRGB` / non-sRGB SDR still images (including PNGs from
+    /// pre-sRGB `v0.8.7` Windows hosts) onto explicit `CGColorSpace.sRGB` while preserving
+    /// wide-gamut (`Display P3`) and HDR (`PQ`/`HLG`/`Rec.2020`) stills untouched.
+    internal static func normalizeSdrStillImageColorSpace(_ image: CGImage) -> CGImage {
+        guard let srgb = srgbColorSpace else { return image }
+        guard let cs = image.colorSpace else {
+            return image.copy(colorSpace: srgb) ?? image
+        }
+        guard cs.model == .rgb else {
+            return image
+        }
+        if cs.name == CGColorSpace.sRGB || isWideOrHdrColorSpace(cs) {
+            return image
+        }
+        return image.copy(colorSpace: srgb) ?? image
+    }
+
     private static func isStillSuperseded(gopId: UInt32, frameId: UInt32, by state: StillSyncState) -> Bool {
         // Lock-screen / pre-logon RFB & Winlogon preview stills (`gopId == 0` or `lockScreenStillGopId`)
         // are emitted while live video is stopped and must NEVER be suppressed by a prior video GOP.
-        if gopId == 0 || gopId == HostSessionController.lockScreenStillGopId {
+        if StillOverlayStabilityGate.isLockScreenOrPreviewStill(gopId: gopId) {
             return false
         }
         return state.latestGopId > gopId || (state.latestGopId == gopId && state.latestFrameId > frameId)
     }
 
     /// Decodes a crisp 4:4:4 idle `StillFrame` off-MainActor and delivers it only if the
-    /// `pipelineGeneration` is still current and no newer live motion frame superseded `(gopId, frameId)`
+    /// `pipelineGeneration` is still current, no newer live motion frame superseded `(gopId, frameId)`,
+    /// and the anti-strobe `StillOverlayStabilityGate` allows idle presentation
     /// (re-verified atomically inside MainActor so `stillQueue` vs `videoQueue` can never race).
     public func enqueueStillFrame(_ still: VelaDecodedStillFrame) {
         guard !still.payload.isEmpty else { return }
         let capturedGen = currentPipelineGeneration
         stillQueue.async { [weak self] in
             guard let self, self.isGenerationCurrent(capturedGen) else { return }
-            let preState = self.stillSyncLock.withLock { $0 }
-            if Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: preState) {
-                return
+            let preNow = CFAbsoluteTimeGetCurrent()
+            let preAllowed = self.stillSyncLock.withLock { state -> Bool in
+                !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state)
+                    && state.stabilityGate.shouldAllowStill(gopId: still.gopId, now: preNow)
             }
+            guard preAllowed else { return }
             guard let source = CGImageSourceCreateWithData(still.payload as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+                  let rawImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
             else { return }
+            let image = Self.normalizeSdrStillImageColorSpace(rawImage)
             guard self.isGenerationCurrent(capturedGen) else { return }
-            let postState = self.stillSyncLock.withLock { $0 }
-            if Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: postState) {
-                return
+            let postNow = CFAbsoluteTimeGetCurrent()
+            let postAllowed = self.stillSyncLock.withLock { state -> Bool in
+                !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state)
+                    && state.stabilityGate.shouldAllowStill(gopId: still.gopId, now: postNow)
             }
+            guard postAllowed else { return }
             if let hook = self.testHookLock.withLock({ $0 }) {
                 hook()
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isGenerationCurrent(capturedGen) else { return }
+                let presentNow = CFAbsoluteTimeGetCurrent()
                 let shouldPresent: Bool = self.stillSyncLock.withLock { state in
-                    guard !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state) else {
+                    guard !Self.isStillSuperseded(gopId: still.gopId, frameId: still.frameId, by: state),
+                          state.stabilityGate.shouldAllowStill(gopId: still.gopId, now: presentNow) else {
                         return false
                     }
                     state.stillOverlayActive = true
+                    state.activeStillIsLockOrPreview =
+                        StillOverlayStabilityGate.isLockScreenOrPreviewStill(gopId: still.gopId)
+                    state.stabilityGate.recordStillPresented(gopId: still.gopId, now: presentNow)
                     return true
                 }
                 guard shouldPresent else { return }
@@ -2475,9 +2960,67 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
 
     // MARK: - Private Serialized Hardware Decode & Zero-Copy Present
 
+    private func schedulePacedSdrDrain(afterDelayNs delayNs: Int64, generation: UInt64) {
+        let runDrain: @Sendable () -> Void = { [weak self] in
+            guard let self, self.isGenerationCurrent(generation) else { return }
+            let nowNs = Int64(DispatchTime.now().uptimeNanoseconds)
+            let (buffer, clearStillFlag, nextDelay) = self.pacedSdrFrames.popDueAndNextDelay(
+                expectedGeneration: generation,
+                nowNs: nowNs
+            )
+            if let buffer {
+                MainActor.assumeIsolated {
+                    let clearStill = clearStillFlag
+                        && self.stillSyncLock.withLock { !$0.stillOverlayActive }
+                    if clearStill, let combined = self.onPresentSdrPixelBufferAndClearStill {
+                        combined(buffer)
+                    } else if clearStill {
+                        // Commit SDR buffer presentation and still-overlay dismissal inside
+                        // ONE MainActor CATransaction (zero 1-frame stale flash).
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        self.onPresentSdrPixelBuffer?(buffer)
+                        self.onStillImageReady?(nil)
+                        CATransaction.commit()
+                    } else {
+                        self.onPresentSdrPixelBuffer?(buffer)
+                    }
+                }
+            }
+            if let nextDelay, self.isGenerationCurrent(generation) {
+                self.schedulePacedSdrDrain(afterDelayNs: nextDelay, generation: generation)
+            }
+        }
+        if delayNs <= 0 {
+            DispatchQueue.main.async(execute: runDrain)
+        } else {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + .nanoseconds(Int(min(Int64(Int.max), delayNs))),
+                execute: runDrain
+            )
+        }
+    }
+
     private func processVideoFrameLocked(_ frame: VelaDecodedVideoFrame, generation: UInt64) {
         guard isGenerationCurrent(generation) else { return }
+        let header = VelaBorrowedVideoFrameHeader(
+            gopId: frame.gopId,
+            frameId: frame.frameId,
+            ptsUs: frame.ptsUs,
+            width: frame.width,
+            height: frame.height,
+            codec: frame.codec,
+            flags: frame.flags
+        )
         let outcome = decoder.decode(frame)
+        processDecodedOutcomeLocked(header: header, outcome: outcome, generation: generation)
+    }
+
+    private func processDecodedOutcomeLocked(
+        header: VelaBorrowedVideoFrameHeader,
+        outcome: VelaVideoDecodeOutcome,
+        generation: UInt64
+    ) {
         guard isGenerationCurrent(generation) else { return }
 
         switch outcome {
@@ -2492,12 +3035,21 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
             // Update GOP/frame anchor and determine whether an active still overlay must be
             // cleared atomically with this live frame (zero 120Hz churn when no still is active).
             guard isGenerationCurrent(generation) else { return }
+            let dismissNow = CFAbsoluteTimeGetCurrent()
             let shouldClearStill: Bool = stillSyncLock.withLock { state in
-                state.latestGopId = frame.gopId
-                state.latestFrameId = frame.frameId
-                guard state.stillOverlayActive else { return false }
-                state.stillOverlayActive = false
-                return true
+                state.latestGopId = header.gopId
+                state.latestFrameId = header.frameId
+                let wasActive = state.stillOverlayActive
+                let dismissedIdleStill = wasActive && !state.activeStillIsLockOrPreview
+                if wasActive {
+                    state.stillOverlayActive = false
+                    state.activeStillIsLockOrPreview = false
+                }
+                state.stabilityGate.recordLiveVideoFrame(
+                    dismissedActiveIdleStill: dismissedIdleStill,
+                    now: dismissNow
+                )
+                return wasActive
             }
 
             if isTenBit {
@@ -2520,47 +3072,34 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
                         }
                     }
                 }
-                if latestSdrFrame.storeAndShouldSchedule(
+                let nowNs = Int64(DispatchTime.now().uptimeNanoseconds)
+                let renderTargetNs = playoutPacer.computeRenderTimestampNs(
+                    nowNs: nowNs,
+                    framePtsUs: header.ptsUs,
+                    fallbackFps: playoutPacer.estimatedCadenceFps
+                )
+                if let delayNs = pacedSdrFrames.enqueue(
                     pixelBuffer,
+                    renderTargetNs: renderTargetNs,
+                    nowNs: nowNs,
                     generation: generation,
-                    clearStill: shouldClearStill
+                    clearStill: shouldClearStill,
+                    pacer: playoutPacer
                 ) {
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self,
-                              self.isGenerationCurrent(generation),
-                              let taken = self.latestSdrFrame.take(expectedGeneration: generation) else { return }
-                        MainActor.assumeIsolated {
-                            let clearStill = taken.clearStill
-                                && self.stillSyncLock.withLock { !$0.stillOverlayActive }
-                            if clearStill, let combined = self.onPresentSdrPixelBufferAndClearStill {
-                                combined(taken.pixelBuffer)
-                            } else if clearStill {
-                                // Commit SDR buffer presentation and still-overlay dismissal inside
-                                // ONE MainActor CATransaction (zero 1-frame stale flash).
-                                CATransaction.begin()
-                                CATransaction.setDisableActions(true)
-                                self.onPresentSdrPixelBuffer?(taken.pixelBuffer)
-                                self.onStillImageReady?(nil)
-                                CATransaction.commit()
-                            } else {
-                                self.onPresentSdrPixelBuffer?(taken.pixelBuffer)
-                            }
-                        }
-                    }
+                    schedulePacedSdrDrain(afterDelayNs: delayNs, generation: generation)
                 }
             }
-
             // Publish real decoded FPS + geometry at <= 2 Hz.
             windowFrameCount += 1
             let now = CFAbsoluteTimeGetCurrent()
             let elapsed = now - lastStatsTime
             let w = UInt16(min(Int(UInt16.max), CVPixelBufferGetWidth(pixelBuffer)))
             let h = UInt16(min(Int(UInt16.max), CVPixelBufferGetHeight(pixelBuffer)))
-            let effW = w > 0 ? w : frame.width
-            let effH = h > 0 ? h : frame.height
+            let effW = w > 0 ? w : header.width
+            let effH = h > 0 ? h : header.height
             let geometryChanged = (effW != lastEmittedWidth)
                 || (effH != lastEmittedHeight)
-                || (frame.codec != lastEmittedCodec)
+                || (header.codec != lastEmittedCodec)
                 || (isTenBit != lastEmittedTenBit)
 
             if geometryChanged || elapsed >= Self.statsEmitIntervalSec {
@@ -2569,15 +3108,15 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
                 lastStatsTime = now
                 lastEmittedWidth = effW
                 lastEmittedHeight = effH
-                lastEmittedCodec = frame.codec
+                lastEmittedCodec = header.codec
                 lastEmittedTenBit = isTenBit
                 let stats = VelaViewerVideoStats(
                     width: effW,
                     height: effH,
-                    codec: frame.codec,
+                    codec: header.codec,
                     fps: fps,
                     isTenBit: isTenBit,
-                    isChroma444: frame.isChroma444
+                    isChroma444: header.isChroma444
                 )
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.isGenerationCurrent(generation) else { return }
@@ -2599,13 +3138,27 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
                 }
             }
         }
-        var formatDesc: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pixelBuffer,
-            formatDescriptionOut: &formatDesc
-        ) == noErr, let formatDesc else {
-            return
+        let pbWidth = CVPixelBufferGetWidth(pixelBuffer)
+        let pbHeight = CVPixelBufferGetHeight(pixelBuffer)
+        let pbFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let formatDesc: CMVideoFormatDescription
+        if let cached = cachedHdrFormatDescription,
+           cachedHdrFormatKey.width == pbWidth,
+           cachedHdrFormatKey.height == pbHeight,
+           cachedHdrFormatKey.pixelFormat == pbFormat {
+            formatDesc = cached
+        } else {
+            var created: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescriptionOut: &created
+            ) == noErr, let created else {
+                return
+            }
+            cachedHdrFormatDescription = created
+            cachedHdrFormatKey = (pbWidth, pbHeight, pbFormat)
+            formatDesc = created
         }
         var timing = CMSampleTimingInfo(
             duration: .invalid,

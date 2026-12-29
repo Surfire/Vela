@@ -1041,6 +1041,66 @@ class VelaAudioPlayerTest {
     }
 
     @Test
+    fun directNativeAudioAttachDetachPropagatesMuteAndDetachesOnVariableSpeedOrRelease() {
+        val attachEvents = CopyOnWriteArrayList<Pair<Long, Long>>()
+        val muteEvents = CopyOnWriteArrayList<Boolean>()
+        val closedHandles = CopyOnWriteArrayList<Long>()
+        val bridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long = 707L
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = count
+            override fun setMuted(handle: Long, muted: Boolean) {
+                muteEvents += muted
+            }
+            override fun close(handle: Long) {
+                closedHandles += handle
+            }
+            override fun attachDirectClient(clientHandle: Long, aaudioHandle: Long): Boolean {
+                attachEvents += (clientHandle to aaudioHandle)
+                return true
+            }
+        }
+        val fakeFallback = object : AudioPcmSink {
+            override fun configure(sampleRate: Int, channels: Int): Boolean = true
+            override fun ensurePlaying(): Boolean = true
+            override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean = true
+            override fun pauseAndFlush() {}
+            override fun release() {}
+        }
+
+        val sink = AaudioPcmSink(bridge = bridge, fallbackSink = fakeFallback)
+        val player = VelaAudioPlayer(initialMuted = true, pcmSink = sink)
+        try {
+            // Attach desktop 48kHz stereo direct Rust pipeline -> propagates initial muted=true immediately
+            assertTrue(player.attachDirectNativeClient(clientHandle = 42L))
+            assertTrue(player.isDirectNativeAudioActive)
+            assertEquals(listOf(42L to 707L), attachEvents)
+            assertEquals(listOf(true), muteEvents)
+
+            // Unmute & mute propagate straight to native AAudio without waking Kotlin worker
+            player.setMuted(false)
+            player.setMuted(true)
+            assertEquals(listOf(true, false, true), muteEvents)
+
+            // Switching to variable speed (1.25x) immediately detaches direct Rust pipeline for AudioTrack
+            player.setPlaybackSpeed(1.25f)
+            assertFalse(player.isDirectNativeAudioActive)
+            assertEquals(42L to 0L, attachEvents.last())
+            assertFalse(player.attachDirectNativeClient(clientHandle = 42L))
+
+            // Restoring 1.0x re-enables direct Rust attachment cleanly
+            player.setPlaybackSpeed(1.0f)
+            assertTrue(player.attachDirectNativeClient(clientHandle = 43L))
+            assertTrue(player.isDirectNativeAudioActive)
+            assertEquals(43L to 707L, attachEvents.last())
+        } finally {
+            player.release()
+        }
+        assertFalse(player.isDirectNativeAudioActive)
+        assertEquals(43L to 0L, attachEvents.last())
+        assertTrue(closedHandles.contains(707L))
+    }
+
+    @Test
     fun aaudioPcmSinkNativeOpusFastPathHandlesPacketsPlcAndFallbackCleanly() {
         val opusCalls = CopyOnWriteArrayList<ByteArray?>()
         var opusReturn = 1_920
@@ -1183,8 +1243,111 @@ class VelaAudioPlayerTest {
             assertArrayEquals(pkt1, receivedOpus[0])
             assertTrue("PLC null payload must be sent to native Opus sink", receivedOpus.any { it == null })
             assertTrue("Post-PLC Opus packet must be delivered", receivedOpus.any { it != null && it.contentEquals(pkt3) })
+            assertTrue("Native Opus fast-path must run jitter buffer in 0ms pass-through mode", player.isJitterBufferPassThrough())
         } finally {
             player.release()
         }
+    }
+
+    @Test
+    fun aaudioSinkPauseAndFlushCallsNativeFlushAndNotifiesDirectHandleLifecycle() {
+        val flushedHandles = CopyOnWriteArrayList<Long>()
+        val handleEvents = CopyOnWriteArrayList<Long>()
+        val bridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long = 901L
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = count
+            override fun setMuted(handle: Long, muted: Boolean) {}
+            override fun flush(handle: Long) {
+                flushedHandles.add(handle)
+            }
+            override fun getTelemetry(handle: Long): LongArray = longArrayOf(12L, 0L, 192L, 85L, 0L, 1L)
+            override fun close(handle: Long) {}
+        }
+        val sink = AaudioPcmSink(bridge = bridge, sleepMs = {})
+        sink.setNativeHandleChangedListener { h -> handleEvents.add(h) }
+        assertTrue(sink.configure(48_000, 2))
+        assertEquals(901L, sink.currentNativeHandle())
+        assertEquals(listOf(901L), handleEvents.toList())
+        assertEquals(85L, sink.getNativeTelemetry()?.get(3))
+
+        sink.pauseAndFlush()
+        assertEquals(listOf(901L), flushedHandles.toList())
+
+        sink.release()
+        assertEquals(0L, sink.currentNativeHandle())
+        assertEquals(listOf(901L, 0L), handleEvents.toList())
+    }
+
+    @Test
+    fun audioJitterBufferPassThroughModeDeliversZeroMsDelay() {
+        val jb = AudioJitterBuffer()
+        jb.setPassThroughMode(true)
+        assertEquals(0, jb.targetDelayMs)
+        val p1 = AudioPacket(seq = 1, ptsUs = 0L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_OPUS, payload = byteArrayOf(1))
+        jb.offer(p1, nowMs = 100L)
+        // Immediate Play on first packet with zero priming wait
+        val step = jb.pollNext(nowMs = 100L)
+        assertTrue("Pass-through mode must play first packet immediately", step is AudioPlayoutStep.Play)
+        assertEquals(1, (step as AudioPlayoutStep.Play).packet.seq)
+    }
+
+    @Test
+    fun shouldAllowExclusiveAaudioDisablesExclusiveOnHuaweiHonorAndPreAndroid12() {
+        assertFalse(shouldAllowExclusiveAaudio(manufacturer = "HUAWEI", brand = "HUAWEI", sdkInt = 31))
+        assertFalse(shouldAllowExclusiveAaudio(manufacturer = "HUAWEI", brand = "HUAWEI", sdkInt = 33))
+        assertFalse(shouldAllowExclusiveAaudio(manufacturer = "HONOR", brand = "HONOR", sdkInt = 34))
+        assertFalse(shouldAllowExclusiveAaudio(manufacturer = "vivo", brand = "vivo", sdkInt = 30))
+        assertTrue(shouldAllowExclusiveAaudio(manufacturer = "vivo", brand = "vivo", sdkInt = 35))
+        assertTrue(shouldAllowExclusiveAaudio(manufacturer = "Google", brand = "google", sdkInt = 31))
+    }
+
+    @Test
+    fun prepareDirectAaudioHandleUnmutesAfterPauseAndFlushAndForwardsAllowExclusiveFlag() {
+        val openCalls = mutableListOf<Boolean>()
+        val muteCalls = mutableListOf<Boolean>()
+        val flushCalls = mutableListOf<Long>()
+        val bridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long = 700L
+            override fun open(sampleRate: Int, channels: Int, allowExclusive: Boolean): Long {
+                openCalls.add(allowExclusive)
+                return 701L
+            }
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = count
+            override fun setMuted(handle: Long, muted: Boolean) {
+                muteCalls.add(muted)
+            }
+            override fun flush(handle: Long) {
+                flushCalls.add(handle)
+            }
+            override fun close(handle: Long) {}
+        }
+        val sink = AaudioPcmSink(bridge = bridge, sleepMs = {}, allowExclusive = false)
+        assertTrue(sink.configure(48_000, 2))
+        assertEquals(listOf(false), openCalls)
+
+        // Simulate disconnect/reconnect or mute/unmute lifecycle on VelaAudioPlayer:
+        // pauseAndFlush() mutes Rust AAudio, then prepareDirectAaudioHandle() MUST flush any
+        // pending request AND explicitly unmute (`setMuted(false)`) before direct Rust binding.
+        val player = VelaAudioPlayer(pcmSink = sink, initialMuted = false)
+        sink.pauseAndFlush()
+        assertEquals(listOf(true), muteCalls)
+
+        player.resetStream()
+        val handle = player.prepareDirectAaudioHandle()
+        assertEquals(701L, handle)
+        assertEquals(
+            "prepareDirectAaudioHandle must end with setMuted(false) so direct Rust audio is audible",
+            false,
+            muteCalls.last()
+        )
+        assertTrue(flushCalls.isNotEmpty())
+
+        // Mute -> unmute toggle must also synchronously unmute native AAudio.
+        muteCalls.clear()
+        player.setMuted(true)
+        assertEquals(0L, player.prepareDirectAaudioHandle())
+        player.setMuted(false)
+        assertEquals(false, muteCalls.last())
+        player.release()
     }
 }

@@ -240,6 +240,8 @@
 "viewer.toolbar.unmute_audio" = "Enable remote audio";
 "viewer.toolbar.clipboard_on" = "Two-way clipboard enabled";
 "viewer.toolbar.clipboard_off" = "Two-way clipboard paused";
+"viewer.toolbar.raw_mouse_off" = "Disable Raw FPS Mouse Lock (⌃⌥G)";
+"viewer.toolbar.raw_mouse_on" = "Enable Raw FPS Mouse Lock (⌃⌥G to release)";
 "viewer.toolbar.enter_fullscreen" = "Enter Full Screen (⌃⌘F)";
 "viewer.toolbar.exit_fullscreen" = "Exit Full Screen ⌃⌘F";
 "viewer.toolbar.exit_fullscreen_help" = "Press ⌃⌘F to exit full screen (Esc still passes through to the remote host)";

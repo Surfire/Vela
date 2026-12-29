@@ -66,6 +66,8 @@ interface VelaNativeCallback {
     fun onNdkVideoStats(fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) {}
     /** Additive Wave 1 NDK Zero-GC per-frame/periodic metadata update. */
     fun onNdkVideoFrameMeta(gopId: Int, frameId: Int, width: Int, height: Int) {}
+    /** Additive Wave 1B offloaded low-priority `BinaryAsset (0x07)` frame (icons, thumbnails, clipboard image). */
+    fun onBinaryAsset(assetKind: Int, assetId: Long, flags: Int, payload: ByteArray) {}
 }
 
 /**
@@ -118,7 +120,17 @@ internal interface VelaNativeBridge {
     ): Boolean
 
     fun rebindNetwork(handle: Long): Boolean
+    fun rebindNetwork(handle: Long, sameInterface: Boolean): Boolean = rebindNetwork(handle)
     fun pollNdkTelemetry(handle: Long): LongArray?
+    fun pollNdkTelemetryInto(handle: Long, out: LongArray): Boolean {
+        if (out.size < 7) return false
+        val arr = pollNdkTelemetry(handle) ?: return false
+        if (arr.size < 7) return false
+        System.arraycopy(arr, 0, out, 0, minOf(arr.size, out.size))
+        return true
+    }
+    fun getTransportRttMs(handle: Long): Int = 0
+    fun setPeerMediaFlags(handle: Long, flags: Int): Boolean = false
     fun setNdkVideoConfig(
         handle: Long,
         targetFps: Int,
@@ -126,6 +138,10 @@ internal interface VelaNativeBridge {
         colorStandard: Int,
         colorTransfer: Int
     ): Boolean = false
+    fun setVideoUltraLowLatency(handle: Long, enabled: Boolean): Boolean = false
+    fun bindDirectAaudioSink(clientHandle: Long, aaudioHandle: Long): Boolean = false
+    fun takeInboundAudioBytes(handle: Long): Long = 0L
+    fun getMediaTelemetrySnapshot(handle: Long): LongArray? = null
     fun authorizeFileTransfer(handle: Long, transferId: Long, maxSizeBytes: Long): Boolean = false
     fun getCurrentPathLabel(handle: Long): String? = null
     fun sendClientAudio(
@@ -163,6 +179,10 @@ class VelaNativeClient internal constructor(
     private var handle: Long = 0L
 
     private var disconnectEpoch: Long = 0L
+
+    /** Negotiated peer `ProtocolExtensionCapabilities.version` (updated on handshake, reset on disconnect). */
+    @Volatile
+    var peerExtVersion: Int = 0
 
     private val pendingPointerLock = Any()
     @Volatile
@@ -369,6 +389,8 @@ class VelaNativeClient internal constructor(
                 dispatchOrBuffer { callback.onNdkVideoStats(fps, gopId, frameId, width, height) }
             override fun onNdkVideoFrameMeta(gopId: Int, frameId: Int, width: Int, height: Int) =
                 dispatchOrBuffer { callback.onNdkVideoFrameMeta(gopId, frameId, width, height) }
+            override fun onBinaryAsset(assetKind: Int, assetId: Long, flags: Int, payload: ByteArray) =
+                dispatchOrBuffer { callback.onBinaryAsset(assetKind, assetId, flags, payload) }
         }
         val endpointArray = endpoints.toTypedArray()
         val h = bridge.connect(
@@ -486,8 +508,8 @@ class VelaNativeClient internal constructor(
         withHandleReadLock(Unit) { h -> bridge.detachVideoSurface(h) }
     }
 
-    fun rebindNetwork(): Boolean =
-        withHandleReadLock(false) { h -> bridge.rebindNetwork(h) }
+    fun rebindNetwork(sameInterface: Boolean = false): Boolean =
+        withHandleReadLock(false) { h -> bridge.rebindNetwork(h, sameInterface) }
 
     /**
      * NDK output poll returning `[decodedFrames, gopId, frameId, firstFrameRendered, width, height, fallbackTriggered, gopStartNs]`
@@ -495,6 +517,41 @@ class VelaNativeClient internal constructor(
      */
     fun pollNdkTelemetry(): LongArray? =
         withHandleReadLock(null) { h -> bridge.pollNdkTelemetry(h) }
+
+    /**
+     * Zero-allocation NDK telemetry poll writing the 7-element snapshot into caller-owned [out].
+     */
+    fun pollNdkTelemetryInto(out: LongArray): Boolean {
+        if (out.size < 7) return false
+        return withHandleReadLock(false) { h -> bridge.pollNdkTelemetryInto(h, out) }
+    }
+
+    /**
+     * Returns the live QUIC transport smoothed RTT in milliseconds (`VelaSession::live_rtt_ms()`),
+     * or `0` if disconnected or unavailable on an older `libvela_ffi.so`.
+     */
+    fun getTransportRttMs(): Int =
+        withHandleReadLock(0) { h -> bridge.getTransportRttMs(h) }
+
+    /**
+     * Propagates negotiated peer `MediaCapabilitiesV2.media_flags` bitmask down into Rust
+     * `VelaSession::set_peer_media_flags` to unlock `0x19/0x1A` Audio RED and `0x1B/0x1C` InputBundle.
+     */
+    fun setPeerMediaFlags(flags: Int): Boolean =
+        withHandleReadLock(false) { h -> bridge.setPeerMediaFlags(h, flags) }
+
+    /**
+     * Attaches [player]'s native AAudio pipeline directly onto this live Rust QUIC client handle
+     * under `handleLock.readLock()` so 1.0x desktop audio runs 100% inside Rust (`QUIC -> rusty-opus
+     * -> single adaptive SPSC ring -> AAudio`, zero JNI hops / zero MediaCodec IPC).
+     */
+    fun attachDirectAudioTo(
+        player: app.vela.android.audio.VelaAudioPlayer,
+        sampleRate: Int = app.vela.android.audio.VelaAudioPlayer.DEFAULT_SAMPLE_RATE,
+        channels: Int = app.vela.android.audio.VelaAudioPlayer.DEFAULT_CHANNELS
+    ): Boolean = withHandleReadLock(false) { h ->
+        player.attachDirectNativeClient(h, sampleRate, channels)
+    }
 
     /**
      * Configures the NDK Zero-GC `AMediaCodec` target FPS and color space hints when supported
@@ -507,6 +564,46 @@ class VelaNativeClient internal constructor(
         colorTransfer: Int = 0
     ): Boolean = withHandleReadLock(false) { h ->
         bridge.setNdkVideoConfig(h, targetFps, colorRange, colorStandard, colorTransfer)
+    }
+
+    /**
+     * Enables or disables NDK ultra-low-latency video playout (0ms immediate `releaseOutputBuffer`
+     * and tighter feeder queue) in `libvela_ffi.so`.
+     */
+    fun setVideoUltraLowLatency(enabled: Boolean): Boolean = withHandleReadLock(false) { h ->
+        bridge.setVideoUltraLowLatency(h, enabled)
+    }
+
+    /**
+     * Binds (or unbinds when `aaudioHandle <= 0L`) a native AAudio sink handle directly to the
+     * Rust media receive loop for zero-JNI Opus -> SPSC audio playout.
+     */
+    fun bindDirectAaudioSink(aaudioHandle: Long): Boolean = withHandleReadLock(false) { h ->
+        bridge.bindDirectAaudioSink(h, aaudioHandle)
+    }
+
+    /**
+     * Atomically takes and resets inbound audio bytes handled directly by the bound Rust AAudio sink.
+     */
+    fun takeInboundAudioBytes(): Long = withHandleReadLock(0L) { h ->
+        bridge.takeInboundAudioBytes(h)
+    }
+
+    /**
+     * Returns the 12-element client media telemetry snapshot matching `ControlMessage::ClientMediaTelemetry`.
+     */
+    fun getMediaTelemetrySnapshot(): LongArray? = withHandleReadLock(null) { h ->
+        bridge.getMediaTelemetrySnapshot(h)
+    }
+
+    /**
+     * Sends `ControlMessage::ClientMediaTelemetry` (discriminant 66, gated on `peerExtVersion >= 3`)
+     * built from the 12-element native snapshot.
+     */
+    fun sendClientMediaTelemetry(snapshot: LongArray): Boolean {
+        if (peerExtVersion < PROTOCOL_EXTENSION_VERSION_V3) return false
+        val json = buildClientMediaTelemetryJson(snapshot) ?: return false
+        return sendControlJson(json)
     }
 
     /**
@@ -607,6 +704,9 @@ class VelaNativeClient internal constructor(
         if (!dx.isFinite() || !dy.isFinite() || (dx == 0f && dy == 0f)) return
         val flags = if (rawRelative) POINTER_DELTA_FLAG_RAW_RELATIVE else 0
         val seq = inputSeq and 0xFFFF
+        // Rust `FastInputSender::enqueue` is the single source of truth for cumulative `(f2, f3)`
+        // stamping and `> 32768f` reliable `0x05` resets; Kotlin passes caller `inputSeq` untouched
+        // so `CursorUpdateHeader.input_echo_seq` stays synchronized with local cursor prediction.
         if (!hasPendingPointerMotion) {
             if (sendFastInput(FAST_INPUT_OP_POINTER_DELTA, flags, seq, dx, dy, 0f, 0f, 0f)) {
                 return
@@ -810,6 +910,7 @@ class VelaNativeClient internal constructor(
     }
 
     fun disconnect() {
+        peerExtVersion = 0
         clearPendingPointerMotion()
         closingCount.incrementAndGet()
         try {
@@ -897,6 +998,23 @@ class VelaNativeClient internal constructor(
         if (hasPendingPointerMotion) {
             flushPendingPointerMotion()
         }
+        if (peerExtVersion >= PROTOCOL_EXTENSION_VERSION_V3) {
+            val buttonCode = when (button) {
+                "Left" -> 0
+                "Right" -> 1
+                "Middle" -> 2
+                else -> -1
+            }
+            if (buttonCode >= 0) {
+                val flags = (if (down) FAST_INPUT_FLAG_DOWN else 0) or
+                    (if (useCurrentPos) FAST_INPUT_FLAG_USE_CURRENT_POS else 0)
+                val safeX = if (xNorm.isFinite()) xNorm else 0f
+                val safeY = if (yNorm.isFinite()) yNorm else 0f
+                if (sendFastInput(FAST_INPUT_OP_POINTER_BUTTON, flags, buttonCode, safeX, safeY, 0f, 0f, 0f)) {
+                    return
+                }
+            }
+        }
         val ev = JSONObject().put(
             "PointerButton",
             JSONObject()
@@ -923,6 +1041,18 @@ class VelaNativeClient internal constructor(
     }
 
     fun sendKey(macKeycode: Int, modifiers: Int, down: Boolean) {
+        if (hasPendingPointerMotion) {
+            flushPendingPointerMotion()
+        }
+        if (peerExtVersion >= PROTOCOL_EXTENSION_VERSION_V3) {
+            val flags = if (down) FAST_INPUT_FLAG_DOWN else 0
+            val aux = macKeycode and 0xFFFF
+            val modLo = (modifiers and 0xFFFF).toFloat()
+            val modHi = ((modifiers ushr 16) and 0xFFFF).toFloat()
+            if (sendFastInput(FAST_INPUT_OP_KEY, flags, aux, modLo, modHi, 0f, 0f, 0f)) {
+                return
+            }
+        }
         val ev = JSONObject().put(
             "Key",
             JSONObject()
@@ -1227,7 +1357,7 @@ class VelaNativeClient internal constructor(
     }
 
     fun sendProtocolExtensionCapabilities(
-        version: Int = 2,
+        version: Int = PROTOCOL_EXTENSION_VERSION_V5,
         supportsDesktopStateV2: Boolean = true,
         supportsDisplayGeometryV2: Boolean = true
     ): Boolean {
@@ -1237,6 +1367,29 @@ class VelaNativeClient internal constructor(
             put("supports_display_geometry_v2", supportsDisplayGeometryV2)
         }
         return sendControlJson(JSONObject().put("ProtocolExtensionCapabilities", body).toString())
+    }
+
+    /**
+     * Negotiates v5 (`PROTOCOL_EXTENSION_VERSION_V5 = 5`) media capabilities
+     * (`ControlMessage::MediaCapabilitiesV2`, discriminant 67).
+     */
+    fun sendMediaCapabilitiesV2(
+        supportsUnlockedStillOverlay: Boolean? = null,
+        colorRange: String? = null,
+        mediaFlags: Int? = DEFAULT_MEDIA_FLAGS
+    ): Boolean {
+        val body = JSONObject().apply {
+            if (supportsUnlockedStillOverlay != null) {
+                put("supports_unlocked_still_overlay", supportsUnlockedStillOverlay)
+            }
+            if (!colorRange.isNullOrBlank()) {
+                put("color_range", colorRange.trim())
+            }
+            if (mediaFlags != null && mediaFlags > 0) {
+                put("media_flags", mediaFlags)
+            }
+        }
+        return sendControlJson(JSONObject().put("MediaCapabilitiesV2", body).toString())
     }
 
     /**
@@ -1376,10 +1529,40 @@ class VelaNativeClient internal constructor(
             false
         }
 
+        override fun rebindNetwork(handle: Long, sameInterface: Boolean): Boolean = try {
+            nativeRebindNetworkEx(handle, sameInterface)
+        } catch (_: UnsatisfiedLinkError) {
+            rebindNetwork(handle)
+        }
+
         override fun pollNdkTelemetry(handle: Long): LongArray? = try {
             nativeGetNdkTelemetry(handle)
         } catch (_: UnsatisfiedLinkError) {
             null
+        }
+
+        override fun pollNdkTelemetryInto(handle: Long, out: LongArray): Boolean {
+            if (out.size < 7) return false
+            return try {
+                nativePollNdkTelemetryInto(handle, out)
+            } catch (_: UnsatisfiedLinkError) {
+                val arr = pollNdkTelemetry(handle) ?: return false
+                if (arr.size < 7) return false
+                System.arraycopy(arr, 0, out, 0, minOf(arr.size, out.size))
+                true
+            }
+        }
+
+        override fun getTransportRttMs(handle: Long): Int = try {
+            nativeGetTransportRttMs(handle)
+        } catch (_: UnsatisfiedLinkError) {
+            0
+        }
+
+        override fun setPeerMediaFlags(handle: Long, flags: Int): Boolean = try {
+            nativeSetPeerMediaFlags(handle, flags)
+        } catch (_: UnsatisfiedLinkError) {
+            false
         }
 
         override fun setNdkVideoConfig(
@@ -1392,6 +1575,30 @@ class VelaNativeClient internal constructor(
             nativeSetNdkVideoConfig(handle, targetFps, colorRange, colorStandard, colorTransfer)
         } catch (_: UnsatisfiedLinkError) {
             false
+        }
+
+        override fun setVideoUltraLowLatency(handle: Long, enabled: Boolean): Boolean = try {
+            nativeSetVideoUltraLowLatency(handle, enabled)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
+        override fun bindDirectAaudioSink(clientHandle: Long, aaudioHandle: Long): Boolean = try {
+            nativeBindDirectAaudioSink(clientHandle, aaudioHandle)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
+        override fun takeInboundAudioBytes(handle: Long): Long = try {
+            nativeTakeInboundAudioBytes(handle)
+        } catch (_: UnsatisfiedLinkError) {
+            0L
+        }
+
+        override fun getMediaTelemetrySnapshot(handle: Long): LongArray? = try {
+            nativeGetMediaTelemetrySnapshot(handle)
+        } catch (_: UnsatisfiedLinkError) {
+            null
         }
 
         override fun authorizeFileTransfer(
@@ -1434,8 +1641,50 @@ class VelaNativeClient internal constructor(
         const val FAST_INPUT_OP_SCROLL = 3
         const val FAST_INPUT_OP_STYLUS = 4
         const val FAST_INPUT_OP_GAMEPAD_STATE = 5
+        const val FAST_INPUT_OP_POINTER_BUTTON = 6
+        const val FAST_INPUT_OP_KEY = 7
+
+        const val FAST_INPUT_FLAG_DOWN = 0x01
+        const val FAST_INPUT_FLAG_USE_CURRENT_POS = 0x02
 
         const val POINTER_DELTA_FLAG_RAW_RELATIVE = 0x01
+        const val POINTER_DELTA_FLAG_CUMULATIVE = 0x02
+
+        const val PROTOCOL_EXTENSION_VERSION_V2 = 2
+        const val PROTOCOL_EXTENSION_VERSION_V3 = 3
+        const val PROTOCOL_EXTENSION_VERSION_V4 = 4
+        const val PROTOCOL_EXTENSION_VERSION_V5 = 5
+        const val MEDIA_CAP_AUDIO_DATAGRAM_V1 = 1 shl 0
+        const val MEDIA_CAP_INPUT_BUNDLE_V1 = 1 shl 1
+        const val MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1 = 1 shl 2
+        const val DEFAULT_MEDIA_FLAGS =
+            MEDIA_CAP_AUDIO_DATAGRAM_V1 or
+                MEDIA_CAP_INPUT_BUNDLE_V1 or
+                MEDIA_CAP_BINARY_ASSET_OFFLOAD_V1
+        const val ASSET_KIND_APP_ICON = 1
+        const val ASSET_KIND_WINDOW_THUMBNAIL = 2
+        const val ASSET_KIND_CLIPBOARD_IMAGE = 3
+        const val BINARY_ASSET_FLAG_DISPLAY_THUMBNAIL = 0x0001
+        const val MEDIA_TELEMETRY_SNAPSHOT_LEN = 12
+
+        fun buildClientMediaTelemetryJson(snapshot: LongArray): String? {
+            if (snapshot.size < MEDIA_TELEMETRY_SNAPSHOT_LEN) return null
+            val body = JSONObject().apply {
+                put("ndk_decoder_active", snapshot[0] != 0L)
+                put("ultra_low_latency_active", snapshot[1] != 0L)
+                put("feeder_queue_depth", snapshot[2].coerceIn(0L, 255L).toInt())
+                put("playout_delay_ms_x10", snapshot[3].coerceIn(0L, 65535L).toInt())
+                put("decode_time_us_p95", snapshot[4].coerceIn(0L, 65535L).toInt())
+                put("rendered_fps", snapshot[5].coerceIn(0L, 255L).toInt())
+                put("aaudio_direct_bound", snapshot[6] != 0L)
+                put("aaudio_exclusive", snapshot[7] != 0L)
+                put("aaudio_ring_ms_x10", snapshot[8].coerceIn(0L, 65535L).toInt())
+                put("aaudio_underruns", snapshot[9].coerceIn(0L, 0xFFFF_FFFFL))
+                put("pointer_delta_dgram_sent", snapshot[10].coerceIn(0L, 0xFFFF_FFFFL))
+                put("pointer_delta_stream_sent", snapshot[11].coerceIn(0L, 0xFFFF_FFFFL))
+            }
+            return JSONObject().put("ClientMediaTelemetry", body).toString()
+        }
 
         private val nativeLoaded: Boolean by lazy {
             System.loadLibrary("vela_ffi")
@@ -1578,10 +1827,22 @@ class VelaNativeClient internal constructor(
         private external fun nativeRebindNetwork(handle: Long): Boolean
 
         @JvmStatic
+        private external fun nativeRebindNetworkEx(handle: Long, sameInterface: Boolean): Boolean
+
+        @JvmStatic
         private external fun nativeGetCurrentPathLabel(handle: Long): String?
 
         @JvmStatic
         private external fun nativeGetNdkTelemetry(handle: Long): LongArray?
+
+        @JvmStatic
+        private external fun nativePollNdkTelemetryInto(handle: Long, out: LongArray): Boolean
+
+        @JvmStatic
+        private external fun nativeGetTransportRttMs(handle: Long): Int
+
+        @JvmStatic
+        private external fun nativeSetPeerMediaFlags(handle: Long, flags: Int): Boolean
 
         @JvmStatic
         private external fun nativeSetNdkVideoConfig(
@@ -1591,6 +1852,18 @@ class VelaNativeClient internal constructor(
             colorStandard: Int,
             colorTransfer: Int
         ): Boolean
+
+        @JvmStatic
+        private external fun nativeSetVideoUltraLowLatency(handle: Long, enabled: Boolean): Boolean
+
+        @JvmStatic
+        private external fun nativeBindDirectAaudioSink(clientHandle: Long, aaudioHandle: Long): Boolean
+
+        @JvmStatic
+        private external fun nativeTakeInboundAudioBytes(handle: Long): Long
+
+        @JvmStatic
+        private external fun nativeGetMediaTelemetrySnapshot(handle: Long): LongArray?
 
         @JvmStatic
         private external fun nativeAuthorizeFileTransfer(

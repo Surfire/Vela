@@ -923,6 +923,372 @@ pub fn record_send_input_uipi_drop(expected_inputs: usize, win32_err: u32) {
 
 /// Maximum queued non-coalescible items before bounded backpressure activates on `Win32InputWorker`.
 pub const INPUT_WORKER_MAX_QUEUE_ITEMS: usize = 512;
+/// Delay after a transient terminal clipboard paste before restoring the previous clipboard
+/// snapshot (if no external copy occurred in the meantime).
+pub const TRANSIENT_CLIPBOARD_RESTORE_DELAY: Duration = Duration::from_millis(180);
+/// Maximum queued clipboard commands on the dedicated reusable `"vela-win-clipboard"` thread.
+pub const CLIPBOARD_WORKER_MAX_QUEUE_ITEMS: usize = 64;
+
+/// Backend operations for [`ClipboardWorker`] (Win32 clipboard in production, mockable in tests).
+trait ClipboardBackend: Send + 'static {
+    type Snapshot: Send + 'static;
+
+    fn set_desktop_epoch(&self, _epoch: u64) {}
+    fn write_text(&self, text: &str);
+    fn write_image(&self, mime: &str, bytes: &[u8]);
+    fn current_seq(&self) -> u32;
+    fn swap_transient_text(&self, text: &str) -> Option<(Self::Snapshot, u32)>;
+    fn send_paste_chord(&self, shortcut: TerminalPasteShortcut);
+    fn restore_snapshot(&self, snapshot: &Self::Snapshot);
+}
+
+struct DefaultClipboardBackend;
+
+#[cfg(windows)]
+impl ClipboardBackend for DefaultClipboardBackend {
+    type Snapshot = windows_impl::SavedClipboardSnapshot;
+
+    fn set_desktop_epoch(&self, epoch: u64) {
+        windows_impl::set_thread_desktop_context(
+            epoch,
+            crate::lock_screen::DesktopSwitchPolicy::DefaultOnly,
+        );
+    }
+
+    fn write_text(&self, text: &str) {
+        if let Err(err) = crate::clipboard::write_clipboard_text_transient(text) {
+            tracing::warn!("write_clipboard_text_transient failed: {err:#}");
+        }
+    }
+
+    fn write_image(&self, mime: &str, bytes: &[u8]) {
+        if let Err(err) = crate::clipboard::write_clipboard_image_transient(mime, bytes) {
+            tracing::warn!("write_clipboard_image_transient failed: {err:#}");
+        }
+    }
+
+    fn current_seq(&self) -> u32 {
+        windows_impl::clipboard_sequence_number()
+    }
+
+    fn swap_transient_text(&self, text: &str) -> Option<(Self::Snapshot, u32)> {
+        windows_impl::swap_clipboard_with_transient_text(text)
+    }
+
+    fn send_paste_chord(&self, shortcut: TerminalPasteShortcut) {
+        windows_impl::send_paste_chord_win32(shortcut);
+    }
+
+    fn restore_snapshot(&self, snapshot: &Self::Snapshot) {
+        windows_impl::restore_clipboard_snapshot(snapshot);
+    }
+}
+
+#[cfg(not(windows))]
+impl ClipboardBackend for DefaultClipboardBackend {
+    type Snapshot = ();
+
+    fn write_text(&self, text: &str) {
+        if let Err(err) = crate::clipboard::write_clipboard_text_transient(text) {
+            tracing::warn!("write_clipboard_text_transient failed: {err:#}");
+        }
+    }
+
+    fn write_image(&self, mime: &str, bytes: &[u8]) {
+        if let Err(err) = crate::clipboard::write_clipboard_image_transient(mime, bytes) {
+            tracing::warn!("write_clipboard_image_transient failed: {err:#}");
+        }
+    }
+
+    fn current_seq(&self) -> u32 {
+        0
+    }
+
+    fn swap_transient_text(&self, _text: &str) -> Option<(Self::Snapshot, u32)> {
+        None
+    }
+
+    fn send_paste_chord(&self, _shortcut: TerminalPasteShortcut) {}
+
+    fn restore_snapshot(&self, _snapshot: &Self::Snapshot) {}
+}
+
+enum ClipboardWorkerCmd {
+    WriteText(String),
+    WriteImage {
+        mime: String,
+        bytes: Vec<u8>,
+    },
+    #[cfg_attr(not(windows), allow(dead_code))]
+    TransientPaste {
+        text: String,
+        shortcut: TerminalPasteShortcut,
+        desktop_epoch: Option<u64>,
+    },
+}
+
+struct ClipboardWorkerQueue {
+    items: std::collections::VecDeque<ClipboardWorkerCmd>,
+    max_items: usize,
+    closed: bool,
+}
+
+impl ClipboardWorkerQueue {
+    fn new(max_items: usize) -> Self {
+        Self {
+            items: std::collections::VecDeque::with_capacity(max_items.min(16)),
+            max_items: max_items.max(4),
+            closed: false,
+        }
+    }
+
+    fn push(&mut self, cmd: ClipboardWorkerCmd) -> bool {
+        if self.closed {
+            return false;
+        }
+        if let ClipboardWorkerCmd::WriteText(new_text) = cmd {
+            if let Some(ClipboardWorkerCmd::WriteText(prev)) = self.items.back_mut() {
+                *prev = new_text;
+                return true;
+            }
+            if self.items.len() >= self.max_items {
+                let _ = self.items.pop_front();
+            }
+            self.items
+                .push_back(ClipboardWorkerCmd::WriteText(new_text));
+            return true;
+        }
+        if self.items.len() >= self.max_items {
+            let _ = self.items.pop_front();
+        }
+        self.items.push_back(cmd);
+        true
+    }
+}
+
+struct PendingClipboardRestore<S> {
+    snapshot: S,
+    expected_seq: u32,
+    restore_at: Instant,
+}
+
+/// Dedicated reusable `"vela-win-clipboard"` OS worker thread isolating blocking clipboard open
+/// retries (`<=24ms`), transient paste chord sleeps (`16ms`), and delayed 180ms clipboard
+/// restoration off `vela-win-input` (zero per-paste thread spawns).
+struct ClipboardWorker {
+    queue: Arc<(Mutex<ClipboardWorkerQueue>, std::sync::Condvar)>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ClipboardWorker {
+    fn spawn_with_epoch(active_desktop_epoch: Arc<AtomicU64>) -> Self {
+        Self::spawn_with_backend(
+            DefaultClipboardBackend,
+            active_desktop_epoch,
+            TRANSIENT_CLIPBOARD_RESTORE_DELAY,
+        )
+    }
+
+    fn spawn_with_backend<B: ClipboardBackend>(
+        backend: B,
+        active_desktop_epoch: Arc<AtomicU64>,
+        restore_delay: Duration,
+    ) -> Self {
+        let queue = Arc::new((
+            Mutex::new(ClipboardWorkerQueue::new(CLIPBOARD_WORKER_MAX_QUEUE_ITEMS)),
+            std::sync::Condvar::new(),
+        ));
+        let queue_bg = Arc::clone(&queue);
+        let epoch_bg = Arc::clone(&active_desktop_epoch);
+
+        let handle = std::thread::Builder::new()
+            .name("vela-win-clipboard".to_string())
+            .spawn(move || {
+                let mut pending_restore: Option<PendingClipboardRestore<B::Snapshot>> = None;
+                let epoch_matches = |cmd_epoch: Option<u64>| -> bool {
+                    match cmd_epoch {
+                        None => true,
+                        Some(expected) => {
+                            let cur = epoch_bg.load(Ordering::Acquire);
+                            cur == 0 || cur == expected
+                        }
+                    }
+                };
+                loop {
+                    let next_cmd = {
+                        let (lock, cv) = &*queue_bg;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(cmd) = guard.items.pop_front() {
+                                break Some(cmd);
+                            }
+                            if guard.closed {
+                                break None;
+                            }
+                            if let Some(ref restore) = pending_restore {
+                                let wait_for =
+                                    restore.restore_at.saturating_duration_since(Instant::now());
+                                if wait_for.is_zero() {
+                                    break None;
+                                }
+                                let (g, _) = cv
+                                    .wait_timeout_while(guard, wait_for, |q| {
+                                        q.items.is_empty() && !q.closed
+                                    })
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard = g;
+                            } else {
+                                guard = cv
+                                    .wait_while(guard, |q| q.items.is_empty() && !q.closed)
+                                    .unwrap_or_else(|e| e.into_inner());
+                            }
+                        }
+                    };
+
+                    backend.set_desktop_epoch(epoch_bg.load(Ordering::Acquire));
+
+                    match next_cmd {
+                        Some(ClipboardWorkerCmd::WriteText(text)) => {
+                            // Explicit remote clipboard sync supersedes any pending pre-paste snapshot.
+                            pending_restore = None;
+                            backend.write_text(&text);
+                        }
+                        Some(ClipboardWorkerCmd::WriteImage { mime, bytes }) => {
+                            pending_restore = None;
+                            backend.write_image(&mime, &bytes);
+                        }
+                        Some(ClipboardWorkerCmd::TransientPaste {
+                            text,
+                            shortcut,
+                            desktop_epoch,
+                        }) => {
+                            if !epoch_matches(desktop_epoch) {
+                                continue;
+                            }
+                            let preserved = pending_restore.take().filter(|prev| {
+                                should_restore_clipboard_seq(
+                                    backend.current_seq(),
+                                    prev.expected_seq,
+                                )
+                            });
+                            let Some((fresh_snapshot, new_seq)) =
+                                backend.swap_transient_text(&text)
+                            else {
+                                tracing::warn!(
+                                    "transient terminal paste skipped: atomic clipboard swap failed (refusing raw newline execution)"
+                                );
+                                pending_restore = preserved;
+                                continue;
+                            };
+                            backend.send_paste_chord(shortcut);
+                            let snapshot = preserved
+                                .map(|prev| prev.snapshot)
+                                .unwrap_or(fresh_snapshot);
+                            pending_restore = Some(PendingClipboardRestore {
+                                snapshot,
+                                expected_seq: new_seq,
+                                restore_at: Instant::now() + restore_delay,
+                            });
+                        }
+                        None => {
+                            let is_closed = {
+                                let (lock, _) = &*queue_bg;
+                                lock.lock().unwrap_or_else(|e| e.into_inner()).closed
+                            };
+                            if is_closed {
+                                // Restore any armed transient clipboard immediately before exiting.
+                                if let Some(restore) = pending_restore.take()
+                                    && should_restore_clipboard_seq(
+                                        backend.current_seq(),
+                                        restore.expected_seq,
+                                    )
+                                {
+                                    backend.restore_snapshot(&restore.snapshot);
+                                }
+                                break;
+                            }
+                            if let Some(restore) = pending_restore.take() {
+                                if Instant::now() >= restore.restore_at {
+                                    if should_restore_clipboard_seq(
+                                        backend.current_seq(),
+                                        restore.expected_seq,
+                                    ) {
+                                        backend.restore_snapshot(&restore.snapshot);
+                                    }
+                                } else {
+                                    pending_restore = Some(restore);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            queue,
+            join_handle: Mutex::new(handle),
+        }
+    }
+
+    fn enqueue(&self, cmd: ClipboardWorkerCmd) {
+        let (lock, cv) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pushed = guard.push(cmd);
+        drop(guard);
+        if pushed {
+            cv.notify_one();
+        }
+    }
+
+    fn send_text(&self, text: String) {
+        self.enqueue(ClipboardWorkerCmd::WriteText(text));
+    }
+
+    fn send_image(&self, mime: String, bytes: Vec<u8>) {
+        self.enqueue(ClipboardWorkerCmd::WriteImage { mime, bytes });
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn send_transient_paste(
+        &self,
+        text: String,
+        shortcut: TerminalPasteShortcut,
+        desktop_epoch: Option<u64>,
+    ) {
+        self.enqueue(ClipboardWorkerCmd::TransientPaste {
+            text,
+            shortcut,
+            desktop_epoch,
+        });
+    }
+
+    fn shutdown(&self) {
+        {
+            let (lock, cv) = &*self.queue;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            cv.notify_all();
+        }
+        if let Ok(mut guard) = self.join_handle.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ClipboardWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(windows)]
+fn global_clipboard_worker() -> &'static ClipboardWorker {
+    static WORKER: OnceLock<ClipboardWorker> = OnceLock::new();
+    WORKER.get_or_init(|| ClipboardWorker::spawn_with_epoch(Arc::new(AtomicU64::new(0))))
+}
 
 /// Observable queue health & coalescing counters for [`Win32InputWorker`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -989,7 +1355,9 @@ enum InputWorkerCmd {
     SetFocusArbitrator(Option<Arc<FocusArbitrator>>),
     SetPostSendCallback(Option<PostSendInputCallback>),
     ResetVirtualCursor,
+    #[allow(dead_code)]
     ClipboardText(String),
+    #[allow(dead_code)]
     ClipboardImage {
         mime: String,
         bytes: Vec<u8>,
@@ -1343,6 +1711,7 @@ impl BoundedInputQueue {
 ///   never coalesce or reorder across each other.
 pub struct Win32InputWorker {
     queue: Arc<(Mutex<BoundedInputQueue>, std::sync::Condvar)>,
+    clipboard_worker: Arc<ClipboardWorker>,
     active_desktop_epoch: Arc<std::sync::atomic::AtomicU64>,
     logical_delta_mode: Arc<AtomicBool>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
@@ -1360,8 +1729,12 @@ impl Win32InputWorker {
             Mutex::new(BoundedInputQueue::new(INPUT_WORKER_MAX_QUEUE_ITEMS)),
             std::sync::Condvar::new(),
         ));
+        let clipboard_worker = Arc::new(ClipboardWorker::spawn_with_epoch(Arc::clone(
+            &active_desktop_epoch,
+        )));
         let logical_delta_mode = Arc::new(AtomicBool::new(false));
         let queue_bg = Arc::clone(&queue);
+        let clipboard_bg = Arc::clone(&clipboard_worker);
         let epoch_bg = Arc::clone(&active_desktop_epoch);
         let logical_bg = Arc::clone(&logical_delta_mode);
 
@@ -1438,15 +1811,54 @@ impl Win32InputWorker {
                             if let Some(ref arb) = focus_arbitrator {
                                 arb.record_remote_send_complete_now();
                             }
+                            #[cfg(windows)]
+                            let offloaded_paste = if let InputEvent::TextCommit {
+                                ref text,
+                                bracketed_paste_if_multiline,
+                            } = event
+                                && bracketed_paste_if_multiline
+                                && (text.contains('\n') || text.contains('\r'))
+                            {
+                                let fg_proc = windows_impl::foreground_process_name();
+                                match plan_text_commit(
+                                    text,
+                                    bracketed_paste_if_multiline,
+                                    fg_proc.as_deref(),
+                                ) {
+                                    TextCommitPlan::TransientClipboardPaste {
+                                        text: payload,
+                                        shortcut,
+                                    } => {
+                                        clipboard_bg.send_transient_paste(
+                                            payload,
+                                            shortcut,
+                                            desktop_epoch,
+                                        );
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            };
+                            #[cfg(not(windows))]
+                            let offloaded_paste = {
+                                let _ = &clipboard_bg;
+                                false
+                            };
                             let logical_mode = logical_bg.load(Ordering::Acquire);
-                            let target_px = dispatch_input_event_with_state_and_geometry(
-                                &event,
-                                monitor_bounds,
-                                &mut virtual_cursor,
-                                &mut relative_acc,
-                                geometry.as_deref(),
-                                logical_mode,
-                            );
+                            let target_px = if offloaded_paste {
+                                None
+                            } else {
+                                dispatch_input_event_with_state_and_geometry(
+                                    &event,
+                                    monitor_bounds,
+                                    &mut virtual_cursor,
+                                    &mut relative_acc,
+                                    geometry.as_deref(),
+                                    logical_mode,
+                                )
+                            };
                             if let Some(ref arb) = focus_arbitrator {
                                 arb.record_remote_send_complete_now();
                             }
@@ -1703,18 +2115,10 @@ impl Win32InputWorker {
                             }
                         }
                         InputWorkerCmd::ClipboardText(text) => {
-                            if let Err(err) =
-                                crate::clipboard::write_clipboard_text_transient(&text)
-                            {
-                                tracing::warn!("write_clipboard_text_transient failed: {err:#}");
-                            }
+                            clipboard_bg.send_text(text);
                         }
                         InputWorkerCmd::ClipboardImage { mime, bytes } => {
-                            if let Err(err) =
-                                crate::clipboard::write_clipboard_image_transient(&mime, &bytes)
-                            {
-                                tracing::warn!("write_clipboard_image_transient failed: {err:#}");
-                            }
+                            clipboard_bg.send_image(mime, bytes);
                         }
                         InputWorkerCmd::SetKeyTranslationMode(mode) => {
                             set_key_translation_mode(mode);
@@ -1737,6 +2141,7 @@ impl Win32InputWorker {
 
         Self {
             queue,
+            clipboard_worker,
             active_desktop_epoch,
             logical_delta_mode,
             join_handle: Mutex::new(handle),
@@ -1938,11 +2343,11 @@ impl Win32InputWorker {
     }
 
     pub fn send_clipboard_text(&self, text: String) {
-        self.enqueue(InputWorkerCmd::ClipboardText(text));
+        self.clipboard_worker.send_text(text);
     }
 
     pub fn send_clipboard_image(&self, mime: String, bytes: Vec<u8>) {
-        self.enqueue(InputWorkerCmd::ClipboardImage { mime, bytes });
+        self.clipboard_worker.send_image(mime, bytes);
     }
 
     pub fn set_key_translation_mode(&self, mode: KeyTranslationMode) {
@@ -1969,6 +2374,7 @@ impl Drop for Win32InputWorker {
         {
             let _ = handle.join();
         }
+        self.clipboard_worker.shutdown();
     }
 }
 
@@ -3397,6 +3803,26 @@ fn dispatch_fast_input_with_state_and_geometry(
             let _ = vela_protocol::GamepadState::from_fast_packet(pkt);
             None
         }
+        FastInputOp::PointerButton => pkt.decode_pointer_button().and_then(|ev| {
+            dispatch_input_event_with_state_and_geometry(
+                &ev,
+                monitor_bounds,
+                virtual_cursor,
+                relative_acc,
+                geometry,
+                logical_delta_mode,
+            )
+        }),
+        FastInputOp::Key => pkt.decode_key().and_then(|ev| {
+            dispatch_input_event_with_state_and_geometry(
+                &ev,
+                monitor_bounds,
+                virtual_cursor,
+                relative_acc,
+                geometry,
+                logical_delta_mode,
+            )
+        }),
     }
 }
 
@@ -3459,7 +3885,7 @@ mod windows_impl {
         map_stylus_to_pen_params_with_geometry, norm_to_abs_f64,
         plan_pointer_delta_dispatch_with_mode, plan_text_commit,
         plan_use_current_pos_button_anchor, record_send_input_uipi_drop,
-        run_winlogon_unlock_sequence_with_readiness, should_restore_clipboard_seq,
+        run_winlogon_unlock_sequence_with_readiness,
     };
     use crate::keymap::{TranslatedKeyChord, is_extended_vk, vk};
     use crate::lock_screen::DesktopSwitchPolicy;
@@ -4320,7 +4746,7 @@ mod windows_impl {
         }
     }
 
-    struct SavedClipboardSnapshot {
+    pub(super) struct SavedClipboardSnapshot {
         entries: Vec<(u32, Vec<u8>)>,
     }
 
@@ -4419,7 +4845,7 @@ mod windows_impl {
         );
     }
 
-    fn foreground_process_name() -> Option<String> {
+    pub(super) fn foreground_process_name() -> Option<String> {
         if !ensure_input_desktop_if_system() {
             return None;
         }
@@ -4453,7 +4879,18 @@ mod windows_impl {
         Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 
-    fn swap_clipboard_with_transient_text(text: &str) -> Option<(SavedClipboardSnapshot, u32)> {
+    pub(super) fn clipboard_sequence_number() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    pub(super) fn send_paste_chord_win32(shortcut: TerminalPasteShortcut) {
+        let chord = shortcut.paste_chord();
+        send_spaced_chord_tap(&chord, Duration::from_millis(8));
+    }
+
+    pub(super) fn swap_clipboard_with_transient_text(
+        text: &str,
+    ) -> Option<(SavedClipboardSnapshot, u32)> {
         if !ensure_input_desktop_if_system() {
             return None;
         }
@@ -4495,7 +4932,7 @@ mod windows_impl {
         Some((snapshot, expected_seq))
     }
 
-    fn restore_clipboard_snapshot(snapshot: &SavedClipboardSnapshot) {
+    pub(super) fn restore_clipboard_snapshot(snapshot: &SavedClipboardSnapshot) {
         if !ensure_input_desktop_if_system() {
             return;
         }
@@ -4528,26 +4965,7 @@ mod windows_impl {
     }
 
     fn paste_with_transient_clipboard_win32(text: &str, shortcut: TerminalPasteShortcut) {
-        let Some((snapshot, expected_seq)) = swap_clipboard_with_transient_text(text) else {
-            tracing::warn!(
-                "transient terminal paste skipped: atomic clipboard swap failed (refusing raw newline execution)"
-            );
-            return;
-        };
-        let chord = shortcut.paste_chord();
-        send_spaced_chord_tap(&chord, Duration::from_millis(8));
-
-        // Restore previous clipboard asynchronously (never blocking vela-win-input) ONLY if
-        // no external copy modified the clipboard during the 180ms paste window.
-        let _ = std::thread::Builder::new()
-            .name("vela-win-clip-restore".to_string())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(180));
-                let current_seq = unsafe { GetClipboardSequenceNumber() };
-                if should_restore_clipboard_seq(current_seq, expected_seq) {
-                    restore_clipboard_snapshot(&snapshot);
-                }
-            });
+        super::global_clipboard_worker().send_transient_paste(text.to_string(), shortcut, None);
     }
 
     pub fn dispatch_win32(
@@ -6235,6 +6653,161 @@ mod tests {
     }
 
     #[test]
+    fn reusable_clipboard_worker_handles_chained_pastes_preserves_original_snapshot_and_joins() {
+        struct MockClipboardState {
+            current: String,
+            seq: u32,
+            events: Vec<String>,
+        }
+        struct MockClipboardBackend {
+            state: Arc<Mutex<MockClipboardState>>,
+            notify_tx: mpsc::Sender<String>,
+        }
+        impl ClipboardBackend for MockClipboardBackend {
+            type Snapshot = String;
+
+            fn write_text(&self, text: &str) {
+                let mut st = self.state.lock().unwrap();
+                st.current = text.to_string();
+                st.seq = st.seq.wrapping_add(1);
+                st.events.push(format!("write_text:{text}"));
+                let _ = self.notify_tx.send(format!("write_text:{text}"));
+            }
+
+            fn write_image(&self, mime: &str, bytes: &[u8]) {
+                let mut st = self.state.lock().unwrap();
+                st.current = format!("image:{mime}:{}", bytes.len());
+                st.seq = st.seq.wrapping_add(1);
+                st.events.push(format!("write_image:{mime}"));
+                let _ = self.notify_tx.send(format!("write_image:{mime}"));
+            }
+
+            fn current_seq(&self) -> u32 {
+                self.state.lock().unwrap().seq
+            }
+
+            fn swap_transient_text(&self, text: &str) -> Option<(Self::Snapshot, u32)> {
+                let mut st = self.state.lock().unwrap();
+                let prev = st.current.clone();
+                st.current = text.to_string();
+                st.seq = st.seq.wrapping_add(1);
+                let seq = st.seq;
+                st.events.push(format!("swap:{text}"));
+                let _ = self.notify_tx.send(format!("swap:{text}"));
+                Some((prev, seq))
+            }
+
+            fn send_paste_chord(&self, shortcut: TerminalPasteShortcut) {
+                let mut st = self.state.lock().unwrap();
+                st.events.push(format!("chord:{shortcut:?}"));
+                let _ = self.notify_tx.send(format!("chord:{shortcut:?}"));
+            }
+
+            fn restore_snapshot(&self, snapshot: &Self::Snapshot) {
+                let mut st = self.state.lock().unwrap();
+                st.current = snapshot.clone();
+                st.seq = st.seq.wrapping_add(1);
+                st.events.push(format!("restore:{snapshot}"));
+                let _ = self.notify_tx.send(format!("restore:{snapshot}"));
+            }
+        }
+
+        let state = Arc::new(Mutex::new(MockClipboardState {
+            current: "original-user-clip".to_string(),
+            seq: 10,
+            events: Vec::new(),
+        }));
+        let (tx, rx) = mpsc::channel();
+        let worker = ClipboardWorker::spawn_with_backend(
+            MockClipboardBackend {
+                state: Arc::clone(&state),
+                notify_tx: tx,
+            },
+            Arc::new(AtomicU64::new(1)),
+            Duration::from_millis(60),
+        );
+
+        // Chained transient pastes within the restore window MUST preserve "original-user-clip"
+        // (not clobber it with "line1\nline2") and restore it once after the delay.
+        worker.send_transient_paste(
+            "line1\nline2".to_string(),
+            TerminalPasteShortcut::CtrlShiftV,
+            Some(1),
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "swap:line1\nline2"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "chord:CtrlShiftV"
+        );
+
+        worker.send_transient_paste(
+            "line3\nline4".to_string(),
+            TerminalPasteShortcut::ShiftInsert,
+            Some(1),
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "swap:line3\nline4"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "chord:ShiftInsert"
+        );
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "restore:original-user-clip"
+        );
+        assert_eq!(state.lock().unwrap().current, "original-user-clip");
+
+        // Explicit write_text supersedes an armed transient restore so new remote clipboard text
+        // is never overwritten by a stale pre-paste snapshot.
+        worker.send_transient_paste(
+            "temp\npaste".to_string(),
+            TerminalPasteShortcut::CtrlShiftV,
+            Some(1),
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "swap:temp\npaste"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "chord:CtrlShiftV"
+        );
+        worker.send_text("synced-from-phone".to_string());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "write_text:synced-from-phone"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "explicit clipboard sync must cancel armed transient paste restore"
+        );
+        assert_eq!(state.lock().unwrap().current, "synced-from-phone");
+
+        // Clean shutdown restores any armed transient clipboard immediately on drop.
+        worker.send_transient_paste(
+            "drop\npaste".to_string(),
+            TerminalPasteShortcut::ShiftInsert,
+            Some(1),
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "swap:drop\npaste"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "chord:ShiftInsert"
+        );
+        drop(worker);
+        assert_eq!(state.lock().unwrap().current, "synced-from-phone");
+    }
+
+    #[test]
     fn capability_gated_pointer_delta_scaling_preserves_legacy_v081_and_negotiated_v083_1to1() {
         use crate::display::{ContentViewportPx, DisplayGeometrySnapshot, DisplayRectPx};
 
@@ -6403,5 +6976,91 @@ mod tests {
             desktop_policy: crate::lock_screen::DesktopSwitchPolicy::WinlogonOnly,
         }));
         assert_eq!(q.stats.depth, 2);
+    }
+
+    #[test]
+    fn fast_input_pointer_button_and_key_match_control_input_1_to_1() {
+        let bounds = (0, 0, 1920, 1080);
+
+        // 1. PointerButton (op=6): Left/Right/Middle, down/up, absolute & use_current_pos.
+        for &(button, down, use_current_pos, x_norm, y_norm) in &[
+            (MouseButton::Left, true, false, 0.25f32, 0.75f32),
+            (MouseButton::Right, false, false, 0.50f32, 0.50f32),
+            (MouseButton::Middle, true, true, 0.10f32, 0.20f32),
+        ] {
+            let pkt =
+                FastInputPacket::pointer_button(x_norm, y_norm, button, down, use_current_pos);
+            assert_eq!(pkt.op, FastInputOp::PointerButton as u8);
+            let decoded = pkt.decode_pointer_button().expect("decode PointerButton");
+            let expected = InputEvent::PointerButton {
+                x_norm,
+                y_norm,
+                button,
+                down,
+                use_current_pos,
+            };
+            assert_eq!(decoded, expected);
+
+            let mut vc_fast = VirtualCursorState::default();
+            let mut vc_ctrl = VirtualCursorState::default();
+            let mut rel_fast = RelativeMouseAccumulator::default();
+            let mut rel_ctrl = RelativeMouseAccumulator::default();
+            let res_fast = dispatch_fast_input_with_state_and_geometry(
+                &pkt,
+                bounds,
+                &mut vc_fast,
+                &mut rel_fast,
+                None,
+                false,
+            );
+            let res_ctrl = dispatch_input_event_with_state_and_geometry(
+                &expected,
+                bounds,
+                &mut vc_ctrl,
+                &mut rel_ctrl,
+                None,
+                false,
+            );
+            assert_eq!(res_fast, res_ctrl);
+        }
+
+        // 2. Key (op=7): mac_keycode + full 32-bit modifiers (low/high 16-bit split) + down/up.
+        for &(mac_keycode, modifiers, down) in &[
+            (0u16, 0u32, true),
+            (36u16, 0x001F_0001u32, true),
+            (53u16, 0xDEAD_BEEFu32, false),
+        ] {
+            let pkt = FastInputPacket::key(mac_keycode, modifiers, down);
+            assert_eq!(pkt.op, FastInputOp::Key as u8);
+            let decoded = pkt.decode_key().expect("decode Key");
+            let expected = InputEvent::Key {
+                mac_keycode,
+                modifiers,
+                down,
+            };
+            assert_eq!(decoded, expected);
+
+            let mut vc_fast = VirtualCursorState::default();
+            let mut vc_ctrl = VirtualCursorState::default();
+            let mut rel_fast = RelativeMouseAccumulator::default();
+            let mut rel_ctrl = RelativeMouseAccumulator::default();
+            let res_fast = dispatch_fast_input_with_state_and_geometry(
+                &pkt,
+                bounds,
+                &mut vc_fast,
+                &mut rel_fast,
+                None,
+                false,
+            );
+            let res_ctrl = dispatch_input_event_with_state_and_geometry(
+                &expected,
+                bounds,
+                &mut vc_ctrl,
+                &mut rel_ctrl,
+                None,
+                false,
+            );
+            assert_eq!(res_fast, res_ctrl);
+        }
     }
 }

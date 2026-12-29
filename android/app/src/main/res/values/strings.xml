@@ -590,6 +590,9 @@
     <string name="session_net_unresponsive_format">%1$s, connection unresponsive, reconnecting…</string>
     <string name="session_net_fast_reconnect_format">%1$s, fast reconnecting…</string>
     <string name="session_net_reprobe_candidates_format">%1$s, re-probing candidates…</string>
+    <string name="session_net_seamless_switched_format">Seamlessly switched · %1$s</string>
+    <string name="session_net_low_latency_found_label">Lower-latency direct route found</string>
+    <string name="session_net_low_latency_smooth_switch">Low-latency direct route detected, switching smoothly…</string>
     <string name="session_thermal_throttle_toast">Device is warm; switched to 60Hz / 8-bit power-saving mode</string>
     <string name="session_thermal_recovered_badge_format">Thermal recovered · %1$dHz</string>
     <string name="session_switched_portrait">Switched to portrait</string>

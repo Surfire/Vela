@@ -573,4 +573,67 @@ class VideoViewportRectTest {
         assertEquals(2560f, modernWin.logicalWidth, 1e-4f)
         assertEquals(1440f, modernWin.logicalHeight, 1e-4f)
     }
+
+    @Test
+    fun remoteDisplayGeometryInvalidatesStalePortraitBoundsOnLandscapeDisplayChanged() {
+        val state = RemoteDisplayGeometryState()
+        val portraitV2 = DisplayGeometryV2Payload(
+            displays = listOf(
+                DisplayGeometryEntryV2Payload(
+                    stableDeviceId = "vdd:6",
+                    displayId = "virtual",
+                    monitorRectPx = DisplayRectPx(3840, 2160, 1200, 2600),
+                    captureRectPx = DisplayRectPx(3840, 2160, 1200, 2600),
+                    dpiPercent = 200,
+                    isVirtual = true
+                )
+            ),
+            activeStableDeviceId = "vdd:6"
+        )
+        assertTrue(state.onDisplayGeometryV2(portraitV2))
+        assertEquals(600f, state.logicalWidth, 1e-4f)
+        assertEquals(1300f, state.logicalHeight, 1e-4f)
+
+        // Same-orientation ABR change must NOT clear authoritative DisplayGeometryV2.
+        assertFalse(state.onDisplayChanged(720, 1560))
+        assertTrue(state.hasGeometry)
+
+        // Rotating Portrait -> Landscape MUST invalidate stale Portrait logical dims (600x1300)
+        // so pointer prediction never divides Landscape dx by 600 (2.17x fast) and dy by 1300 (0.46x slow).
+        assertTrue(state.onDisplayChanged(2240, 1034))
+        assertFalse(state.hasGeometry)
+        val (dnx, dny) = RemotePointerDeltaSpace.computeNormalizedDelta(
+            dx = 112f,
+            dy = 51.7f,
+            hostOs = "windows",
+            remoteWidth = 2240,
+            remoteHeight = 1034,
+            remoteScale = 2,
+            viewportWidth = 2240,
+            viewportHeight = 1034,
+            remoteLogicalWidth = state.logicalWidth,
+            remoteLogicalHeight = state.logicalHeight,
+            supportsDisplayGeometryV2 = true
+        )
+        assertEquals(0.10f, dnx, 1e-3f)
+        assertEquals(0.10f, dny, 1e-3f)
+
+        // Fresh Landscape DisplayGeometryV2 restores exact 2600x1200 @200% (1300x600 logical).
+        val landscapeV2 = DisplayGeometryV2Payload(
+            displays = listOf(
+                DisplayGeometryEntryV2Payload(
+                    stableDeviceId = "vdd:6",
+                    displayId = "virtual",
+                    monitorRectPx = DisplayRectPx(3840, 2160, 2600, 1200),
+                    captureRectPx = DisplayRectPx(3840, 2160, 2600, 1200),
+                    dpiPercent = 200,
+                    isVirtual = true
+                )
+            ),
+            activeStableDeviceId = "vdd:6"
+        )
+        assertTrue(state.onDisplayGeometryV2(landscapeV2))
+        assertEquals(1300f, state.logicalWidth, 1e-4f)
+        assertEquals(600f, state.logicalHeight, 1e-4f)
+    }
 }

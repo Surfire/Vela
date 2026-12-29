@@ -590,6 +590,9 @@
     <string name="session_net_unresponsive_format">%1$s，连接无响应，正在重新连接…</string>
     <string name="session_net_fast_reconnect_format">%1$s，正在快速重连…</string>
     <string name="session_net_reprobe_candidates_format">%1$s，正在重赛连接候选…</string>
+    <string name="session_net_seamless_switched_format">已无缝切换 · %1$s</string>
+    <string name="session_net_low_latency_found_label">发现更低延迟直连</string>
+    <string name="session_net_low_latency_smooth_switch">检测到低延迟直连，正在平滑切换…</string>
     <string name="session_thermal_throttle_toast">设备温度较高，已切换 60Hz / 8-bit 节能模式</string>
     <string name="session_thermal_recovered_badge_format">温度恢复 · %1$dHz</string>
     <string name="session_switched_portrait">已切换竖屏</string>

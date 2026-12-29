@@ -73,6 +73,16 @@ pub const GCC_FPS_ZERO_LOSS_PROMOTE_DWELL: Duration = Duration::from_millis(1_00
 /// Longer anti-thrash dwell after a recent `60 -> 30fps` drop to prevent `30 <-> 60fps` oscillation.
 pub const GCC_FPS_POST_DROP_DWELL: Duration = Duration::from_secs(4);
 
+/// RTT jump ratio (`> 2.5x` baseline) that qualifies as a step-function path handover candidate.
+pub const GCC_HANDOVER_RTT_RATIO: f64 = 2.5;
+/// Maximum `|trendline_slope|` confirming a flat post-handover path (not an actively filling queue).
+pub const GCC_HANDOVER_MAX_ABS_SLOPE: f64 = 0.05;
+/// Stability dwell (`>= 500ms`) required to immediately re-anchor `baseline_rtt_ms` on handover.
+pub const GCC_HANDOVER_STABLE_DWELL: Duration = Duration::from_millis(500);
+/// Cellular DRX spike filter: single-group `recv_delta > 150ms && send_delta < 20ms`.
+pub const GCC_DRX_SPIKE_RECV_DELTA_MS: f64 = 150.0;
+pub const GCC_DRX_SPIKE_SEND_DELTA_MS: f64 = 20.0;
+
 const MAX_OVERUSE_DELTA_MS: f64 = 60.0;
 const MAX_THRESHOLD_UPDATE_DELTA_MS: f64 = 100.0;
 const THRESHOLD_OUTLIER_MARGIN: f64 = 15.0;
@@ -119,10 +129,14 @@ pub struct GccController {
     threshold_gamma: f64,
     overuse_time_ms: f64,
     overuse_counter: u32,
-    // Standing-queue min-RTT baseline (20s sliding window, handles Wi-Fi <-> 5G roaming)
+    consecutive_drx_spikes: u32,
+    // Standing-queue min-RTT baseline (20s sliding window + 500ms step-function handover re-anchor)
     rtt_window: VecDeque<(Instant, f64)>,
     baseline_rtt_ms: f64,
     standing_queue_since: Option<Instant>,
+    handover_candidate_since: Option<Instant>,
+    handover_min_rtt_ms: f64,
+    handover_max_rtt_ms: f64,
     wan_deficit_since: Option<Instant>,
     // AIMD rate control state
     in_startup: bool,
@@ -134,6 +148,11 @@ pub struct GccController {
     last_increase_at: Option<Instant>,
     promote_60_since: Option<Instant>,
     last_fps_drop_at: Option<Instant>,
+    // Burst warmup & active pacer state (protects idle -> burst transitions from diluted-acked slash)
+    burst_warmup_until: Option<Instant>,
+    was_app_limited: bool,
+    uncongested_deficit_ticks: u8,
+    pacer_queue_delay_ms: u32,
 }
 
 impl GccController {
@@ -161,9 +180,13 @@ impl GccController {
             threshold_gamma: GCC_INITIAL_GAMMA,
             overuse_time_ms: 0.0,
             overuse_counter: 0,
+            consecutive_drx_spikes: 0,
             rtt_window: VecDeque::with_capacity(64),
             baseline_rtt_ms: 0.0,
             standing_queue_since: None,
+            handover_candidate_since: None,
+            handover_min_rtt_ms: 0.0,
+            handover_max_rtt_ms: 0.0,
             wan_deficit_since: None,
             in_startup: true,
             observed_loss_rate: 0.0,
@@ -174,6 +197,35 @@ impl GccController {
             last_increase_at: None,
             promote_60_since: None,
             last_fps_drop_at: None,
+            burst_warmup_until: None,
+            was_app_limited: false,
+            uncongested_deficit_ticks: 0,
+            pacer_queue_delay_ms: 0,
+        }
+    }
+
+    /// Updates live pacer queued wire delay so active bursts draining through `FramePacer`
+    /// (`pacer_queue_delay_ms > 0`) are never misclassified as `app_limited`.
+    pub fn set_pacer_queue_delay_ms(&mut self, delay_ms: u32) {
+        self.pacer_queue_delay_ms = delay_ms;
+    }
+
+    pub fn pacer_queue_delay_ms(&self) -> u32 {
+        self.pacer_queue_delay_ms
+    }
+
+    pub fn had_recent_real_congestion(&self, now: Instant) -> bool {
+        self.last_real_congestion_backoff_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(10))
+    }
+
+    /// Arms burst warmup (`max(600ms, 2 * rtt)`) on `StreamPerFrame -> VelaRtc` entry when
+    /// `current_kbps > 3_200` so high-RTT paths also get full `2 * rtt` protection.
+    pub fn arm_burst_warmup(&mut self, now: Instant, rtt: Duration) {
+        if self.current_kbps > 3_200 {
+            let warmup = rtt.saturating_mul(2).max(Duration::from_millis(600));
+            self.burst_warmup_until = Some(now + warmup);
+            self.uncongested_deficit_ticks = 0;
         }
     }
 
@@ -219,9 +271,13 @@ impl GccController {
         self.threshold_gamma = GCC_INITIAL_GAMMA;
         self.overuse_time_ms = 0.0;
         self.overuse_counter = 0;
+        self.consecutive_drx_spikes = 0;
         self.rtt_window.clear();
         self.baseline_rtt_ms = 0.0;
         self.standing_queue_since = None;
+        self.handover_candidate_since = None;
+        self.handover_min_rtt_ms = 0.0;
+        self.handover_max_rtt_ms = 0.0;
         self.wan_deficit_since = None;
         self.last_backoff_at = None;
         self.last_real_congestion_backoff_at = None;
@@ -229,6 +285,53 @@ impl GccController {
         self.last_increase_at = Some(now);
         self.promote_60_since = None;
         self.last_fps_drop_at = None;
+        self.burst_warmup_until = if self.current_kbps > 3_200 {
+            Some(now + Duration::from_millis(600))
+        } else {
+            None
+        };
+        self.was_app_limited = false;
+        self.uncongested_deficit_ticks = 0;
+        self.pacer_queue_delay_ms = 0;
+    }
+
+    /// Clears trendline, RTT, warmup, and deficit history on `VelaRtc -> StreamPerFrame` exit
+    /// without altering the target bitrate envelope.
+    pub fn clear_history_on_exit(&mut self, now: Instant) {
+        self.usage = BandwidthUsage::Normal;
+        self.prev_group = None;
+        self.current_group = None;
+        self.accumulated_delay_ms = 0.0;
+        self.smoothed_delay_ms = 0.0;
+        self.elapsed_ms = 0.0;
+        self.num_of_deltas = 0;
+        self.delay_hist.clear();
+        self.trendline_slope = 0.0;
+        self.modified_trend = 0.0;
+        self.prev_trend = 0.0;
+        self.threshold_gamma = GCC_INITIAL_GAMMA;
+        self.overuse_time_ms = 0.0;
+        self.overuse_counter = 0;
+        self.consecutive_drx_spikes = 0;
+        self.rtt_window.clear();
+        self.baseline_rtt_ms = 0.0;
+        self.standing_queue_since = None;
+        self.handover_candidate_since = None;
+        self.handover_min_rtt_ms = 0.0;
+        self.handover_max_rtt_ms = 0.0;
+        self.wan_deficit_since = None;
+        self.observed_loss_rate = 0.0;
+        self.last_acked_receive_kbps = None;
+        self.last_backoff_at = None;
+        self.last_real_congestion_backoff_at = None;
+        self.last_backoff_anchored_to_acked = false;
+        self.last_increase_at = Some(now);
+        self.promote_60_since = None;
+        self.last_fps_drop_at = None;
+        self.burst_warmup_until = None;
+        self.was_app_limited = false;
+        self.uncongested_deficit_ticks = 0;
+        self.pacer_queue_delay_ms = 0;
     }
 
     pub fn on_feedback(
@@ -293,9 +396,10 @@ impl GccController {
             self.ingest_twcc_sample(*sample);
         }
 
-        let standing_queue_ms = self.update_standing_queue_ms(now, rtt);
+        let standing_queue_ms = self.update_standing_queue_ms(now, rtt, loss_rate);
         let is_wan_path = self.baseline_rtt_ms >= crate::abr::ABR_APP_LIMITED_MIN_RTT_MS;
-        let zero_loss_wan = is_wan_path && loss_rate <= 0.005;
+        // Tolerance `0.0055` absorbs u16 quantization of `0.5%` loss (`328 / 65535 = 0.005005`).
+        let zero_loss_wan = is_wan_path && loss_rate <= 0.0055;
         let standing_queue_backoff_ms = if zero_loss_wan {
             (self.baseline_rtt_ms * 0.75).max(GCC_WAN_STANDING_QUEUE_BACKOFF_MS)
         } else if is_wan_path {
@@ -367,7 +471,7 @@ impl GccController {
         self.current_action()
     }
 
-    fn update_standing_queue_ms(&mut self, now: Instant, rtt: Duration) -> f64 {
+    fn update_standing_queue_ms(&mut self, now: Instant, rtt: Duration, loss_rate: f64) -> f64 {
         let rtt_ms = (rtt.as_secs_f64() * 1000.0).max(0.5);
         self.rtt_window.push_back((now, rtt_ms));
         while let Some(&(ts, _)) = self.rtt_window.front() {
@@ -385,6 +489,45 @@ impl GccController {
             .map(|&(_, v)| v)
             .fold(f64::INFINITY, f64::min);
         self.baseline_rtt_ms = window_min.max(0.5);
+
+        // Step-function handover re-anchor: if RTT jumps > 2.5x baseline and stays stable with
+        // flat delay-gradient slope (|trendline_slope| < 0.05) and low loss (<= 3%) for >= 500ms,
+        // re-anchor `baseline_rtt_ms` immediately instead of starving for 20 seconds.
+        if self.baseline_rtt_ms > 0.0
+            && rtt_ms > self.baseline_rtt_ms * GCC_HANDOVER_RTT_RATIO
+            && self.trendline_slope.abs() < GCC_HANDOVER_MAX_ABS_SLOPE
+            && loss_rate <= 0.03
+        {
+            match self.handover_candidate_since {
+                None => {
+                    self.handover_candidate_since = Some(now);
+                    self.handover_min_rtt_ms = rtt_ms;
+                    self.handover_max_rtt_ms = rtt_ms;
+                }
+                Some(since) => {
+                    self.handover_min_rtt_ms = self.handover_min_rtt_ms.min(rtt_ms);
+                    self.handover_max_rtt_ms = self.handover_max_rtt_ms.max(rtt_ms);
+                    let spread = self.handover_max_rtt_ms - self.handover_min_rtt_ms;
+                    let max_stable_spread = (self.handover_min_rtt_ms * 0.35).max(30.0);
+                    if spread > max_stable_spread {
+                        // Actively ramping RTT (queue buildup), not a step-function handover.
+                        self.handover_candidate_since = Some(now);
+                        self.handover_min_rtt_ms = rtt_ms;
+                        self.handover_max_rtt_ms = rtt_ms;
+                    } else if now.saturating_duration_since(since) >= GCC_HANDOVER_STABLE_DWELL {
+                        let new_baseline = self.handover_min_rtt_ms.max(0.5);
+                        self.rtt_window.clear();
+                        self.rtt_window.push_back((now, new_baseline));
+                        self.baseline_rtt_ms = new_baseline;
+                        self.standing_queue_since = None;
+                        self.handover_candidate_since = None;
+                    }
+                }
+            }
+        } else {
+            self.handover_candidate_since = None;
+        }
+
         (rtt_ms - self.baseline_rtt_ms).max(0.0)
     }
 
@@ -403,9 +546,13 @@ impl GccController {
         self.threshold_gamma = GCC_INITIAL_GAMMA;
         self.overuse_time_ms = 0.0;
         self.overuse_counter = 0;
+        self.consecutive_drx_spikes = 0;
         self.rtt_window.clear();
         self.baseline_rtt_ms = 0.0;
         self.standing_queue_since = None;
+        self.handover_candidate_since = None;
+        self.handover_min_rtt_ms = 0.0;
+        self.handover_max_rtt_ms = 0.0;
         self.wan_deficit_since = None;
         self.in_startup = true;
         self.observed_loss_rate = 0.0;
@@ -416,6 +563,10 @@ impl GccController {
         self.last_increase_at = Some(now);
         self.promote_60_since = None;
         self.last_fps_drop_at = None;
+        self.burst_warmup_until = None;
+        self.was_app_limited = false;
+        self.uncongested_deficit_ticks = 0;
+        self.pacer_queue_delay_ms = 0;
     }
 
     /// Fully resets GCC for a new cold-start or roamed path with explicit seed `(initial_kbps, fps)`
@@ -489,8 +640,32 @@ impl GccController {
         };
 
         let send_since_group_start = wrapping_diff_us(sample.send_ts_us, cur.first_send_us);
-        // Ignore out-of-order packets belonging to an earlier send group.
         if send_since_group_start < 0 {
+            // Do not blindly drop mildly out-of-order cellular/5G TWCC samples: merge samples
+            // belonging to the current 5ms burst window into `cur` (or into `prev_group` if
+            // within one group window behind `cur`). Drop only severely stale arrivals (>10ms old).
+            let span_if_merged = wrapping_diff_us(cur.last_send_us, sample.send_ts_us);
+            if -send_since_group_start < GCC_GROUP_WINDOW_US && span_if_merged < GCC_GROUP_WINDOW_US
+            {
+                cur.first_send_us = sample.send_ts_us;
+                if wrapping_diff_us(sample.recv_ts_us, cur.last_recv_us) >= 0 {
+                    cur.last_recv_us = sample.recv_ts_us;
+                }
+                self.current_group = Some(cur);
+            } else if -send_since_group_start < GCC_GROUP_WINDOW_US * 2
+                && let Some(mut prev) = self.prev_group
+            {
+                let from_prev = wrapping_diff_us(sample.send_ts_us, prev.first_send_us);
+                if (0..GCC_GROUP_WINDOW_US).contains(&from_prev) {
+                    if wrapping_diff_us(sample.send_ts_us, prev.last_send_us) >= 0 {
+                        prev.last_send_us = sample.send_ts_us;
+                    }
+                    if wrapping_diff_us(sample.recv_ts_us, prev.last_recv_us) >= 0 {
+                        prev.last_recv_us = sample.recv_ts_us;
+                    }
+                    self.prev_group = Some(prev);
+                }
+            }
             return;
         }
 
@@ -516,6 +691,27 @@ impl GccController {
                 && send_delta_ms <= GCC_MAX_ANOMALY_DELAY_VAR_MS
                 && delay_var_ms.abs() <= GCC_MAX_ANOMALY_DELAY_VAR_MS
             {
+                // Filter isolated single-group cellular DRX wake spikes
+                // (`recv_delta > 150ms && send_delta < 20ms`) and single-group step-function
+                // handover jumps (`delay_var > 80ms && send_delta < 20ms`) from poisoning
+                // trendline & `overuse_time_ms`, while letting >= 2 consecutive stalls through.
+                let is_drx_or_step_spike = (recv_delta_ms > GCC_DRX_SPIKE_RECV_DELTA_MS
+                    || delay_var_ms > 80.0)
+                    && send_delta_ms < GCC_DRX_SPIKE_SEND_DELTA_MS;
+                if is_drx_or_step_spike {
+                    self.consecutive_drx_spikes = self.consecutive_drx_spikes.saturating_add(1);
+                    if self.consecutive_drx_spikes == 1 {
+                        self.prev_group = Some(cur);
+                        self.current_group = Some(PacketGroup {
+                            first_send_us: sample.send_ts_us,
+                            last_send_us: sample.send_ts_us,
+                            last_recv_us: sample.recv_ts_us,
+                        });
+                        return;
+                    }
+                } else {
+                    self.consecutive_drx_spikes = 0;
+                }
                 self.update_trendline(recv_delta_ms, delay_var_ms);
             }
         }
@@ -653,10 +849,13 @@ impl GccController {
             (((f64::from(acked)) * GCC_ACKED_BITRATE_UPPER_MULTIPLIER).round() as u32)
                 .clamp(self.min_kbps, self.max_kbps)
         });
+        let pacer_busy = self.pacer_queue_delay_ms > 0;
         // A stream is application-limited when actual send rate is well below the current target
-        // (< 45%) with normal delay gradient and low loss (<= 5%), so high-RTT in-flight lag
-        // (e.g. 240ms WAN startup) never falsely triggers an `acked_receive_kbps` slash.
-        let is_app_limited = self.usage == BandwidthUsage::Normal
+        // (< 45%) with normal delay gradient and low loss (<= 5%), and the pacer queue is empty,
+        // so high-RTT in-flight lag (e.g. 240ms WAN startup) never falsely triggers an
+        // `acked_receive_kbps` slash.
+        let is_app_limited = !pacer_busy
+            && self.usage == BandwidthUsage::Normal
             && loss_rate <= 0.05
             && standing_queue_ms < standing_queue_hold_ms
             && actual_send_kbps.is_some_and(|send_kbps| {
@@ -665,12 +864,46 @@ impl GccController {
         // Independent of transient `Overusing` or single-tick 5G RTT spikes so a static/low-rate
         // sender window (`send < 45% * current` with healthy `acked >= 80% * send`) never gets
         // guillotined down to `0.85 * acked` (e.g. 20 Mbps -> 2 Mbps on a 720 kbps STOP window).
-        let send_app_limited = actual_send_kbps.is_some_and(|send_kbps| {
-            u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 45
-                && acked_receive_kbps.is_none_or(|acked| {
-                    send_kbps == 0 || u64::from(acked) * 100 >= u64::from(send_kbps) * 80
-                })
-        });
+        let send_app_limited = !pacer_busy
+            && actual_send_kbps.is_some_and(|send_kbps| {
+                u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 45
+                    && acked_receive_kbps.is_none_or(|acked| {
+                        send_kbps == 0 || u64::from(acked) * 100 >= u64::from(send_kbps) * 80
+                    })
+            });
+        // On zero-loss WAN/cellular links (`loss <= 0.5%`, `Normal` delay, no sustained standing
+        // queue, empty pacer — or <= 25ms single-frame drain at <= 3.2 Mbps), an encoder emitting
+        // `< 45%` of target bitrate is still app-limited even during a transient 25–45ms cellular
+        // RTT jitter bump (`standing_queue_ms >= hold_ms`) or 1-RTT `acked/send` window skew
+        // (`60–75%`), preventing single-tick guillotines (`4.7–7.8 Mbps -> 2.0 Mbps`) and
+        // `2.0 Mbps / 30fps` recovery deadlocks without masking high-bitrate pacer bursts.
+        let pacer_uncongested_for_app_limit =
+            !pacer_busy || (self.current_kbps <= 8_000 && self.pacer_queue_delay_ms <= 25);
+        let zero_loss_app_limited = pacer_uncongested_for_app_limit
+            && self.usage == BandwidthUsage::Normal
+            && !sustained_standing_queue
+            && loss_rate <= 0.005
+            && actual_send_kbps.is_some_and(|send_kbps| {
+                u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 45
+            });
+        let currently_app_limited = is_app_limited || send_app_limited || zero_loss_app_limited;
+        if self.was_app_limited
+            && !currently_app_limited
+            && actual_send_kbps.is_some_and(|send_kbps| send_kbps > 0)
+            && loss_rate <= 0.005
+            && standing_queue_ms < standing_queue_hold_ms
+            && self.current_kbps > 3_200
+        {
+            let warmup = rtt.saturating_mul(2).max(Duration::from_millis(600));
+            self.burst_warmup_until = Some(now + warmup);
+            self.uncongested_deficit_ticks = 0;
+        }
+        self.was_app_limited = currently_app_limited;
+
+        let in_burst_warmup = self.burst_warmup_until.is_some_and(|until| now < until);
+        let in_zero_loss_burst_warmup =
+            in_burst_warmup && loss_rate <= 0.005 && !sustained_standing_queue;
+
         // When the network delivered >= 85% of our causally aligned wire send rate with flat delay
         // gradient (no sustained standing queue) and non-severe loss (<= 5%), the path is NOT
         // bottlenecked below our send rate (e.g. transient 5G spikes or 3% random-loss window jitter).
@@ -683,12 +916,17 @@ impl GccController {
                         .is_some_and(|acked| u64::from(acked) * 100 >= u64::from(send_kbps) * 85)
             });
 
-        let wire_bottlenecked = acked_receive_kbps.is_none()
+        let raw_wire_bottlenecked = acked_receive_kbps.is_none()
             || actual_send_kbps.is_some_and(|send_kbps| {
                 send_kbps > 0
                     && acked_receive_kbps
                         .is_some_and(|acked| u64::from(acked) * 100 < u64::from(send_kbps) * 75)
             });
+        let wire_bottlenecked = if in_zero_loss_burst_warmup {
+            false
+        } else {
+            raw_wire_bottlenecked
+        };
 
         // With normal delay and WAN random loss, one short ACK window between
         // the bottleneck (<75%) and healthy (>=85%) bands can be timing jitter.
@@ -717,9 +955,16 @@ impl GccController {
             self.wan_deficit_since = None;
         }
 
-        let app_limited_idle = actual_send_kbps.is_some_and(|send_kbps| {
-            u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 55
-        });
+        let app_limited_idle = !pacer_busy
+            && actual_send_kbps.is_some_and(|send_kbps| {
+                u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 55
+            });
+
+        // During a confirmed flat-slope low-loss step-function handover dwell (500ms before
+        // baseline_rtt_ms re-anchors), suppress transient handover-gap `1.5 * acked` slashing
+        // and `anchor_to_acked` cliff-drops (standing-queue may still take at most one gentle
+        // 0.85x step from `current_kbps` without collapsing to 2 Mbps).
+        let in_handover_dwell = self.handover_candidate_since.is_some();
 
         let standing_queue_congested =
             sustained_standing_queue && self.usage != BandwidthUsage::Underusing;
@@ -754,11 +999,14 @@ impl GccController {
                     && now.saturating_duration_since(cut_at)
                         < rtt.saturating_mul(2).max(GCC_MIN_BACKOFF_COOLDOWN)
             });
-            let loss_or_deficit_congestion = severe_loss || loss_rate > 0.005 || wire_bottlenecked;
+            let loss_or_deficit_congestion = severe_loss || loss_rate > 0.0055 || wire_bottlenecked;
             let real_video_congestion =
                 self.usage == BandwidthUsage::Overusing || loss_or_deficit_congestion;
-            let anchor_to_acked =
-                !send_app_limited && real_video_congestion && acked_receive_kbps.is_some();
+            let anchor_to_acked = !in_handover_dwell
+                && !send_app_limited
+                && !in_zero_loss_burst_warmup
+                && real_video_congestion
+                && acked_receive_kbps.is_some();
             let can_backoff = !stale_pre_cut_feedback
                 && self
                     .last_backoff_at
@@ -825,16 +1073,52 @@ impl GccController {
 
         // Enforce WebRTC `<= 1.5 * acked_receive_kbps` upper bound whenever the sender is pushing
         // above delivered wire capacity (bottleneck deficit) or under congestion/loss, never
-        // slashing a healthy zero-loss encoder-limited stream.
+        // slashing a healthy zero-loss encoder-limited stream or a single-tick burst warmup window.
         if let Some(upper) = acked_upper_kbps
+            && !in_handover_dwell
             && !is_app_limited
             && !send_app_limited
+            && !zero_loss_app_limited
             && !delivery_uncongested
             && !healthy_encoder_limited
             && self.current_kbps > upper
         {
-            self.current_kbps = upper.clamp(self.min_kbps, self.max_kbps);
-            self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked, app_limited_idle);
+            let post_warmup_pending = self.burst_warmup_until.is_some();
+            if post_warmup_pending
+                && loss_rate <= 0.005
+                && self.usage == BandwidthUsage::Normal
+                && !sustained_standing_queue
+            {
+                if in_zero_loss_burst_warmup {
+                    self.uncongested_deficit_ticks = 0;
+                } else {
+                    self.uncongested_deficit_ticks =
+                        self.uncongested_deficit_ticks.saturating_add(1);
+                    if self.uncongested_deficit_ticks >= 2 {
+                        self.burst_warmup_until = None;
+                        self.uncongested_deficit_ticks = 0;
+                        self.current_kbps = upper.clamp(self.min_kbps, self.max_kbps);
+                        self.update_fps_for_bitrate(
+                            loss_rate,
+                            now,
+                            wire_bottlenecked,
+                            app_limited_idle,
+                        );
+                    }
+                }
+            } else {
+                self.uncongested_deficit_ticks = 0;
+                if !in_burst_warmup {
+                    self.burst_warmup_until = None;
+                }
+                self.current_kbps = upper.clamp(self.min_kbps, self.max_kbps);
+                self.update_fps_for_bitrate(loss_rate, now, wire_bottlenecked, app_limited_idle);
+            }
+        } else {
+            self.uncongested_deficit_ticks = 0;
+            if delivery_uncongested && !in_burst_warmup {
+                self.burst_warmup_until = None;
+            }
         }
 
         if self.usage == BandwidthUsage::Underusing || standing_queue_ms >= standing_queue_hold_ms {
@@ -852,12 +1136,23 @@ impl GccController {
         let uncongested_wan_random_loss = delivery_uncongested
             && no_recent_backoff
             && (wan_random_loss || (rtt >= Duration::from_millis(50) && loss_rate <= 0.015));
+        let flat_wan_wireless_burst = rtt >= crate::rtc::router::ROUTER_WAN_RTT_TRIGGER
+            && self.usage == BandwidthUsage::Normal
+            && !sustained_standing_queue
+            && standing_queue_ms < 5.0
+            && loss_rate <= 0.075
+            && actual_send_kbps.is_some_and(|send_kbps| {
+                send_kbps > 0
+                    && acked_receive_kbps
+                        .is_some_and(|acked| u64::from(acked) * 100 >= u64::from(send_kbps) * 85)
+            });
 
         // On a shallow policer experiencing sustained > 2.5% tail-drop without delay-gradient
-        // overuse (`!uncongested_wan_random_loss`), converge smoothly down to `0.95 * acked` so
-        // `media * (1 + fec)` stops hammering the policer cap forever.
+        // overuse (`!uncongested_wan_random_loss && !flat_wan_wireless_burst`), converge smoothly
+        // down to `0.95 * acked` so `media * (1 + fec)` stops hammering the policer cap forever.
         if loss_rate > 0.025
             && !uncongested_wan_random_loss
+            && !flat_wan_wireless_burst
             && !is_app_limited
             && !send_app_limited
             && let Some(acked) = acked_receive_kbps
@@ -903,20 +1198,32 @@ impl GccController {
         // - Whenever active loss exceeds 1% on a bandwidth-limited path (`acked_receive_kbps`
         //   proven), never probe upward past `0.95 * acked` into shallow-policer tail-drop.
         const GCC_HEALTHY_IDLE_WAN_FLOOR_KBPS: u32 = 8_000;
+        const GCC_HEALTHY_IDLE_LOW_RTT_WAN_FLOOR_KBPS: u32 = 16_000;
+        let low_rate_zero_loss = loss_rate == 0.0
+            && !sustained_standing_queue
+            && acked_receive_kbps.is_some()
+            && actual_send_kbps.is_some_and(|send_kbps| {
+                u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 45
+            });
         let healthy_idle_recovery = loss_rate <= 0.005
             && self.usage == BandwidthUsage::Normal
-            && !wire_bottlenecked
+            && (!wire_bottlenecked || low_rate_zero_loss)
             && self
                 .last_real_congestion_backoff_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10));
         let healthy_idle_floor = if rtt < crate::rtc::router::ROUTER_LAN_CLEAN_RTT_MAX {
             crate::abr::ABR_APP_LIMITED_CEILING_KBPS
+        } else if rtt < Duration::from_millis(50) && loss_rate == 0.0 {
+            GCC_HEALTHY_IDLE_LOW_RTT_WAN_FLOOR_KBPS.max(crate::abr::ABR_MEASURED_CEILING_MIN_KBPS)
         } else {
             GCC_HEALTHY_IDLE_WAN_FLOOR_KBPS.max(crate::abr::ABR_MEASURED_CEILING_MIN_KBPS)
         }
         .clamp(self.min_kbps, self.max_kbps);
         let effective_acked_upper = if healthy_idle_recovery
-            && (app_limited_idle || (self.current_fps <= ABR_MIN_FPS && healthy_encoder_limited))
+            && (app_limited_idle
+                || (self.current_fps <= ABR_MIN_FPS
+                    && (healthy_encoder_limited
+                        || (loss_rate == 0.0 && self.pacer_queue_delay_ms <= 25))))
         {
             acked_upper_kbps.map(|upper| upper.max(healthy_idle_floor))
         } else {
@@ -943,7 +1250,8 @@ impl GccController {
             ramp_cap = ramp_cap.min(policer_cap);
         }
         if let Some(send_kbps) = actual_send_kbps {
-            let app_limited_rate = u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 55;
+            let app_limited_rate =
+                !pacer_busy && u64::from(send_kbps) * 100 < u64::from(self.current_kbps) * 55;
             if app_limited_rate {
                 let mut idle_cap = acked_receive_kbps
                     .map(|acked| {
@@ -957,6 +1265,13 @@ impl GccController {
             } else if acked_receive_kbps.is_none() && send_kbps >= 500 {
                 ramp_cap = ramp_cap.min(crate::abr::ABR_MEASURED_CEILING_MIN_KBPS);
             }
+        }
+
+        // During zero-loss burst warmup, hold bitrate steady instead of probing upward while
+        // `raw_wire_bottlenecked` is true (prevents overshooting a finite 12 Mbps bottleneck
+        // during static -> burst warmup while still protecting against diluted-acked slashes).
+        if in_zero_loss_burst_warmup && raw_wire_bottlenecked {
+            ramp_cap = ramp_cap.min(self.current_kbps);
         }
 
         if self.current_kbps >= ramp_cap {
@@ -2220,6 +2535,124 @@ mod tests {
     }
 
     #[test]
+    fn gcc_handover_30ms_to_250ms_reanchors_baseline_within_500ms() {
+        let mut gcc = GccController::new(20_000, 50_000, 60);
+        let t0 = Instant::now();
+        // Establish 30ms baseline RTT cleanly.
+        for step in 0..5u64 {
+            let _ = gcc.on_feedback_with_rates(
+                &make_feedback(step as u32 + 1, 0.0, Vec::new()),
+                t0 + Duration::from_millis(step * 50),
+                Duration::from_millis(30),
+                Some(12_000),
+                Some(12_000),
+            );
+        }
+        assert!((gcc.baseline_rtt_ms() - 30.0).abs() < 1.0);
+
+        // Step-function handover to stable 250ms RTT (flat slope, low loss):
+        // must re-anchor baseline_rtt_ms to ~250ms within ~500ms instead of waiting 20s!
+        let t_ho = t0 + Duration::from_millis(300);
+        let mut min_kbps = u32::MAX;
+        for step in 0..16u64 {
+            let now = t_ho + Duration::from_millis(step * 50); // 0..750ms
+            let act = gcc.on_feedback_with_rates(
+                &make_feedback(10 + step as u32, 0.005, Vec::new()),
+                now,
+                Duration::from_millis(250),
+                Some(12_000),
+                Some(12_000),
+            );
+            min_kbps = min_kbps.min(act.target_bitrate_kbps);
+        }
+        assert!(
+            gcc.baseline_rtt_ms() >= 240.0,
+            "step-function 30ms->250ms handover must re-anchor baseline_rtt_ms within 500ms, got {:.1}ms",
+            gcc.baseline_rtt_ms()
+        );
+        assert!(
+            min_kbps >= 15_000,
+            "handover re-anchor must avoid 20s standing-queue collapse: min_kbps={min_kbps}"
+        );
+    }
+
+    #[test]
+    fn gcc_single_group_cellular_drx_spike_filtered_from_overuse() {
+        let mut gcc = GccController::new(20_000, 50_000, 60);
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(60);
+        let mut send_us = 0u32;
+        let mut recv_us = 30_000u32;
+
+        // Warm up 12 clean 10ms groups, then inject a single-group 200ms cellular DRX wake spike
+        // (`send_delta = 10ms < 20ms`, `recv_delta = 200ms > 150ms`), followed by normal groups.
+        let mut min_kbps = u32::MAX;
+        for g in 0..40u32 {
+            let step_send = 10_000u32;
+            let step_recv = if g == 15 { 200_000u32 } else { 10_000u32 };
+            send_us = send_us.wrapping_add(step_send);
+            recv_us = recv_us.wrapping_add(step_recv);
+            let fb = make_feedback(
+                g + 1,
+                0.0,
+                vec![TwccArrivalSample {
+                    transport_seq: g + 1,
+                    send_ts_us: send_us,
+                    recv_ts_us: recv_us,
+                }],
+            );
+            let act = gcc.on_feedback(&fb, t0 + Duration::from_millis(u64::from(g + 1) * 15), rtt);
+            assert_ne!(
+                gcc.bandwidth_usage(),
+                BandwidthUsage::Overusing,
+                "single-group 200ms cellular DRX spike at group {g} must not trigger Overusing"
+            );
+            min_kbps = min_kbps.min(act.target_bitrate_kbps);
+        }
+        assert!(
+            min_kbps >= 20_000,
+            "DRX spike must hold bitrate: min={min_kbps}"
+        );
+    }
+
+    #[test]
+    fn gcc_mildly_out_of_order_twcc_samples_merged_without_blind_drop() {
+        let mut gcc = GccController::new(20_000, 50_000, 60);
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(40);
+        let mut seq = 1u32;
+
+        // Within each 10ms interval, deliver the later-sent shard (`+2ms`) slightly before the
+        // earlier-sent shard (`+0ms`) while simulating a clean flat link: mild 2ms reordering must
+        // merge into the burst group cleanly rather than dropping every earlier sample.
+        for g in 0..25u32 {
+            let base_send = g * 10_000;
+            let base_recv = base_send + 20_000;
+            let samples = vec![
+                TwccArrivalSample {
+                    transport_seq: seq + 1,
+                    send_ts_us: base_send + 2_000,
+                    recv_ts_us: base_recv + 2_000,
+                },
+                TwccArrivalSample {
+                    transport_seq: seq,
+                    send_ts_us: base_send,
+                    recv_ts_us: base_recv + 2_500,
+                },
+            ];
+            seq += 2;
+            let fb = make_feedback(g + 1, 0.0, samples);
+            let _ = gcc.on_feedback(&fb, t0 + Duration::from_millis(u64::from(g + 1) * 10), rtt);
+        }
+        assert_eq!(gcc.bandwidth_usage(), BandwidthUsage::Normal);
+        assert!(
+            gcc.trendline_slope().abs() < 0.05,
+            "mildly reordered flat-delay samples should keep trendline flat, got {}",
+            gcc.trendline_slope()
+        );
+    }
+
+    #[test]
     fn gcc_zero_loss_transient_rtt_spike_recovers_30_to_60fps_within_3s() {
         // Reproduce live GTA regression (09:42:10–09:44:18):
         // RTT spiked briefly to 311–340ms with lost=0/30 (loss=0.0%), knocking target_fps to 30fps
@@ -2323,6 +2756,165 @@ mod tests {
         assert!(
             last.target_bitrate_kbps >= 3_000,
             "target bitrate must climb cleanly past 3,000 kbps during recovery: last={last:?}"
+        );
+    }
+
+    #[test]
+    fn gcc_burst_warmup_protects_idle_to_burst_from_diluted_acked_in_normal_and_overusing() {
+        let mut gcc = GccController::new(20_000, 50_000, 60);
+        let t0 = Instant::now();
+        // Establish idle app-limited state (send=300 kbps << 45% * 20_000).
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(1, 0.0, Vec::new()),
+            t0,
+            Duration::from_millis(30),
+            Some(300),
+            Some(300),
+        );
+
+        // Sudden motion burst (send=16_000 kbps) arrives with diluted acked=2_500 kbps and 0% loss:
+        // triggers 600ms burst warmup; Normal mode MUST NOT slash to 1.5*2_500 = 3_750 kbps!
+        let during_warmup = gcc.on_feedback_with_rates(
+            &make_feedback(2, 0.0, Vec::new()),
+            t0 + Duration::from_millis(250),
+            Duration::from_millis(30),
+            Some(16_000),
+            Some(2_500),
+        );
+        assert!(
+            during_warmup.target_bitrate_kbps >= 19_000,
+            "Normal burst warmup must protect against single-tick diluted 1.5*acked slash, got {during_warmup:?}"
+        );
+
+        // Even if Overusing fires during zero-loss burst warmup, backoff must smoothly step
+        // 0.85 * current_kbps (~17_000), NEVER guillotine to 0.85 * diluted_acked (2_125)!
+        gcc.usage = BandwidthUsage::Overusing;
+        let during_overuse = gcc.on_feedback_with_rates(
+            &make_feedback(3, 0.0, Vec::new()),
+            t0 + Duration::from_millis(500),
+            Duration::from_millis(30),
+            Some(16_000),
+            Some(2_500),
+        );
+        assert!(
+            during_overuse.target_bitrate_kbps >= 15_000,
+            "Overusing during zero-loss burst warmup must smoothly back off 0.85*current, not guillotine to diluted acked: {during_overuse:?}"
+        );
+
+        // Post-warmup (> 600ms after burst start at t0+250ms -> t0+900ms):
+        // 1st Normal deficit window holds; 2nd consecutive deficit window clamps cleanly to 1.5*acked!
+        gcc.usage = BandwidthUsage::Normal;
+        let pre_post_warmup = gcc.current_action().target_bitrate_kbps;
+        let first_post = gcc.on_feedback_with_rates(
+            &make_feedback(4, 0.0, Vec::new()),
+            t0 + Duration::from_millis(900),
+            Duration::from_millis(30),
+            Some(16_000),
+            Some(4_000),
+        );
+        assert_eq!(
+            first_post.target_bitrate_kbps, pre_post_warmup,
+            "1st post-warmup zero-loss deficit window must not slash immediately"
+        );
+        let second_post = gcc.on_feedback_with_rates(
+            &make_feedback(5, 0.0, Vec::new()),
+            t0 + Duration::from_millis(1_150),
+            Duration::from_millis(30),
+            Some(16_000),
+            Some(4_000),
+        );
+        assert_eq!(
+            second_post.target_bitrate_kbps, 6_000,
+            "2nd consecutive post-warmup deficit window must clamp to 1.5 * 4_000 = 6_000 kbps"
+        );
+    }
+
+    #[test]
+    fn gcc_pacer_queue_delay_prevents_false_app_limited_and_low_rtt_wan_idle_recovers_to_16mbps() {
+        let mut gcc = GccController::new(20_000, 50_000, 60);
+        let t0 = Instant::now();
+        // With active pacer backlog (`pacer_queue_delay_ms = 12`), low send_kbps (4_000 < 45% * 20k)
+        // must NOT be classified app-limited, so a real congested deficit still caps cleanly.
+        gcc.set_pacer_queue_delay_ms(12);
+        let capped = gcc.on_feedback_with_rates(
+            &make_feedback(1, 0.02, Vec::new()),
+            t0 + Duration::from_millis(250),
+            Duration::from_millis(35),
+            Some(4_000),
+            Some(3_000),
+        );
+        assert!(
+            capped.target_bitrate_kbps <= 4_500,
+            "pacer_queue_delay_ms > 0 must block app_limited exemption, got {capped:?}"
+        );
+
+        // Clean < 50ms direct WAN (e.g. Tailscale 28ms, 0% loss) idle recovery climbs to >= 16 Mbps.
+        let mut direct_wan = GccController::new(2_000, 50_000, 60);
+        direct_wan.seed_rate(2_000, 30, t0);
+        let mut last = direct_wan.current_action();
+        for step in 1..=80u32 {
+            last = direct_wan.on_feedback_with_rates(
+                &make_feedback(step, 0.0, Vec::new()),
+                t0 + Duration::from_millis(u64::from(step) * 250),
+                Duration::from_millis(28),
+                Some(250),
+                Some(250),
+            );
+        }
+        assert!(
+            last.target_bitrate_kbps >= 16_000 && last.target_fps == 60,
+            "clean 28ms 0%-loss direct WAN idle recovery must reach >= 16 Mbps / 60fps, got {last:?}"
+        );
+    }
+
+    #[test]
+    fn gcc_cellular_zero_loss_jitter_never_guillotines_app_limited_stream_and_escapes_2mbps_with_single_frame_pacer_drain()
+     {
+        // Reproduce live 2026-12-26 08:36:47Z moving-cellular GTA sawtooth:
+        // Baseline 75ms RTT with a single-tick 117ms cellular jitter bump (+42ms, 0% loss, Normal
+        // delay, empty pacer) while encoder is app-limited (send=823k < 45% * 4712k, acked=571k)
+        // must NOT guillotine bitrate from 4_712 kbps down to 2_000 kbps.
+        let mut gcc = GccController::new(4_712, 50_000, 60);
+        let t0 = Instant::now();
+        gcc.seed_rate(4_712, 30, t0);
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(1, 0.0, Vec::new()),
+            t0 + Duration::from_millis(250),
+            Duration::from_millis(75),
+            Some(924),
+            Some(569),
+        );
+        let after_jitter = gcc.on_feedback_with_rates(
+            &make_feedback(2, 0.0, Vec::new()),
+            t0 + Duration::from_millis(500),
+            Duration::from_millis(117),
+            Some(823),
+            Some(571),
+        );
+        assert!(
+            after_jitter.target_bitrate_kbps >= 4_500,
+            "zero-loss app-limited cellular jitter must not guillotine 4712 -> 2000 kbps, got {after_jitter:?}"
+        );
+
+        // Reproduce live 2026-12-26 08:21:20Z 2 Mbps / 30fps recovery deadlock:
+        // With 0% loss, flat 95ms RTT, low acked (77 kbps), and a single frame draining in pacer
+        // (18ms <= 25ms), GCC must still climb out of 2_000 kbps / 30fps back to >= 6_000 kbps / 60fps.
+        let mut stuck = GccController::new(2_000, 50_000, 60);
+        stuck.seed_rate(2_000, 30, t0);
+        stuck.set_pacer_queue_delay_ms(18);
+        let mut recovered = stuck.current_action();
+        for step in 1..=35u32 {
+            recovered = stuck.on_feedback_with_rates(
+                &make_feedback(step, 0.0, Vec::new()),
+                t0 + Duration::from_millis(u64::from(step) * 250),
+                Duration::from_millis(95),
+                Some(120),
+                Some(77),
+            );
+        }
+        assert!(
+            recovered.target_bitrate_kbps >= 6_000 && recovered.target_fps == 60,
+            "zero-loss 2Mbps stream with single-frame pacer drain (18ms) must recover to >= 6Mbps / 60fps, got {recovered:?}"
         );
     }
 }

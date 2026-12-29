@@ -58,8 +58,9 @@ class TabletPortraitOrientationTest {
                 assertTrue("Landscape width must exceed height", land.pixelWidth > land.pixelHeight)
                 assertEquals("Exact transpose width", land.pixelHeight, port.pixelWidth)
                 assertEquals("Exact transpose height", land.pixelWidth, port.pixelHeight)
-                assertEquals(0, port.pixelWidth % 16)
-                assertEquals(0, port.pixelHeight % 16)
+                val align = if (preset == DisplayZoomPreset.NATIVE) 2 else 16
+                assertEquals(0, port.pixelWidth % align)
+                assertEquals(0, port.pixelHeight % align)
                 assertEquals(0, port.pixelWidth % 2)
                 assertEquals(0, port.pixelHeight % 2)
                 assertEquals(2, port.scale)
@@ -563,5 +564,46 @@ class TabletPortraitOrientationTest {
         assertEquals(1056, timeoutCommit.height)
         assertEquals(3, timeoutCommit.scale)
         assertFalse(coord.active)
+    }
+
+    @Test
+    fun backgroundAppSwitchNeverTriggersHostVirtualDisplayOrientationFlip() {
+        // Switching from a landscape fullscreen game to a portrait launcher/chat app drops
+        // foreground and/or window focus; host SetOrientation must be strictly suppressed so the
+        // Windows virtual display never bounces 2600x1200 -> 1200x2600 -> 2600x1200.
+        assertFalse(OrientationLayoutReconciler.canSyncHostGeometry(isForeground = false, hasWindowFocus = false))
+        assertFalse(OrientationLayoutReconciler.canSyncHostGeometry(isForeground = false, hasWindowFocus = true))
+        assertFalse(OrientationLayoutReconciler.canSyncHostGeometry(isForeground = true, hasWindowFocus = false))
+        assertTrue(OrientationLayoutReconciler.canSyncHostGeometry(isForeground = true, hasWindowFocus = true))
+
+        // First geometry sync after returning from background uses the full 250ms settle debounce
+        // instead of 30ms so brief OEM app-switch rotation animations finish before checking host sync.
+        assertEquals(
+            250L,
+            OrientationLayoutReconciler.resolveGeometrySyncDebounceMs(
+                trigger = GeometrySyncTrigger.ORIENTATION_FLIP,
+                orientationDebounceMs = 30L,
+                resizeDebounceMs = 250L,
+                resumeSettleActive = true
+            )
+        )
+        assertEquals(
+            30L,
+            OrientationLayoutReconciler.resolveGeometrySyncDebounceMs(
+                trigger = GeometrySyncTrigger.ORIENTATION_FLIP,
+                orientationDebounceMs = 30L,
+                resizeDebounceMs = 250L,
+                resumeSettleActive = false
+            )
+        )
+        assertEquals(
+            250L,
+            OrientationLayoutReconciler.resolveGeometrySyncDebounceMs(
+                trigger = GeometrySyncTrigger.GEOMETRY_RESIZE,
+                orientationDebounceMs = 30L,
+                resizeDebounceMs = 250L,
+                resumeSettleActive = false
+            )
+        )
     }
 }

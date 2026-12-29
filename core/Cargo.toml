@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "vela-domain",
+    "vela-client-core",
     "vela-protocol",
     "vela-transport",
     "vela-rfb",
@@ -10,7 +11,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.8.5"
+version = "0.9.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 authors = ["Surfire"]
@@ -36,3 +37,25 @@ lto = "thin"
 codegen-units = 1
 opt-level = "s"
 panic = "unwind"
+
+# Auto-vectorize and unroll hot-path FEC/RFB/crypto/codec loops without bloating cold CLI code.
+[profile.release.package.vela-transport]
+opt-level = 3
+
+[profile.release.package.vela-rfb]
+opt-level = 3
+
+[profile.release.package.vela-ffi]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3

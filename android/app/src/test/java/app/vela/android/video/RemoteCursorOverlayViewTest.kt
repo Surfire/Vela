@@ -467,6 +467,122 @@ class RemoteCursorOverlayViewTest {
     }
 
     @Test
+    fun dirtyRectBoundsAndUnionCoverPreviousAndCurrentCursorWithoutFullScreenInvalidate() {
+        // Hidden cursor yields null bounds
+        assertEquals(
+            null,
+            RemoteCursorOverlayView.computeCursorBoundsPx(
+                visible = false,
+                xNorm = 0.5f,
+                yNorm = 0.5f,
+                viewWidth = 2560,
+                viewHeight = 1600,
+                density = 2.0f
+            )
+        )
+
+        // Bitmap cursor at (0.5, 0.5) on 2560x1600 (4.1MP) tablet -> tiny ~48x48px dirty rect!
+        val prev = RemoteCursorOverlayView.computeCursorBoundsPx(
+            visible = true,
+            xNorm = 0.50f,
+            yNorm = 0.50f,
+            viewWidth = 2560,
+            viewHeight = 1600,
+            density = 2.0f,
+            bitmapWidth = 32,
+            bitmapHeight = 32,
+            hotX = 4,
+            hotY = 4
+        )!!
+        val curr = RemoteCursorOverlayView.computeCursorBoundsPx(
+            visible = true,
+            xNorm = 0.51f,
+            yNorm = 0.505f,
+            viewWidth = 2560,
+            viewHeight = 1600,
+            density = 2.0f,
+            bitmapWidth = 32,
+            bitmapHeight = 32,
+            hotX = 4,
+            hotY = 4
+        )!!
+        val union = RemoteCursorOverlayView.computeDirtyUnionPx(prev, curr)!!
+        assertEquals(minOf(prev.left, curr.left), union.left)
+        assertEquals(minOf(prev.top, curr.top), union.top)
+        assertEquals(maxOf(prev.right, curr.right), union.right)
+        assertEquals(maxOf(prev.bottom, curr.bottom), union.bottom)
+        val unionArea = (union.right - union.left) * (union.bottom - union.top)
+        assertTrue(
+            "Dirty union area ($unionArea px) must be tiny compared to full 4.1MP screen",
+            unionArea < 25_000
+        )
+
+        // Hiding cursor returns prev bounds alone so old cursor pixels are erased cleanly
+        assertEquals(prev, RemoteCursorOverlayView.computeDirtyUnionPx(prev, null))
+        assertEquals(curr, RemoteCursorOverlayView.computeDirtyUnionPx(null, curr))
+        assertEquals(null, RemoteCursorOverlayView.computeDirtyUnionPx(null, null))
+    }
+
+    @Test
+    fun deferredReconcileTimerOnlyArmsOnStateTransitionsAcross120HzDeltas() {
+        // First delta transitions unscheduled -> ARM_NEW
+        assertEquals(
+            RemoteCursorOverlayView.DeferredTimerTransition.ARM_NEW,
+            RemoteCursorOverlayView.decideDeferredTimerTransition(
+                currentlyScheduled = false,
+                currentDueAtMs = 0L,
+                nowMs = 1_000L,
+                desiredDelayMs = 96L
+            )
+        )
+
+        // Subsequent 120Hz deltas while already armed (due at 1096ms) must KEEP_EXISTING (0 reposts!)
+        for (tick in 1..10) {
+            val nowMs = 1_000L + tick * 8L
+            assertEquals(
+                RemoteCursorOverlayView.DeferredTimerTransition.KEEP_EXISTING,
+                RemoteCursorOverlayView.decideDeferredTimerTransition(
+                    currentlyScheduled = true,
+                    currentDueAtMs = 1_096L,
+                    nowMs = nowMs,
+                    desiredDelayMs = 96L
+                )
+            )
+        }
+
+        // Materially earlier wakeup (>8ms sooner) reschedules earlier
+        assertEquals(
+            RemoteCursorOverlayView.DeferredTimerTransition.RESCHEDULE_EARLIER,
+            RemoteCursorOverlayView.decideDeferredTimerTransition(
+                currentlyScheduled = true,
+                currentDueAtMs = 1_500L,
+                nowMs = 1_050L,
+                desiredDelayMs = 60L
+            )
+        )
+
+        // Zero delay cancels active timer (and no-ops when already unscheduled)
+        assertEquals(
+            RemoteCursorOverlayView.DeferredTimerTransition.CANCEL,
+            RemoteCursorOverlayView.decideDeferredTimerTransition(
+                currentlyScheduled = true,
+                currentDueAtMs = 1_096L,
+                nowMs = 1_020L,
+                desiredDelayMs = 0L
+            )
+        )
+        assertEquals(
+            RemoteCursorOverlayView.DeferredTimerTransition.KEEP_EXISTING,
+            RemoteCursorOverlayView.decideDeferredTimerTransition(
+                currentlyScheduled = false,
+                currentDueAtMs = 0L,
+                nowMs = 1_020L,
+                desiredDelayMs = 0L
+            )
+        )
+    }
+
+    @Test
     fun staleInputEchoSeqUpdatesShapeBitmapYetPreservesCursorPositionWithZeroSnapBack() {
         val view = RemoteCursorOverlayView(ApplicationProvider.getApplicationContext())
         val shape1 = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)

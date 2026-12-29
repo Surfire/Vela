@@ -1,10 +1,12 @@
 package app.vela.android.ui
 
 import android.view.KeyEvent
+import android.view.MotionEvent
 import app.vela.android.VIRTUAL_GAMEPAD_WIRE_NAME
 import app.vela.android.announceHardwareGamepadSlotWithVirtualMigration
 import app.vela.android.disconnectAnnouncedGamepadsDirect
 import app.vela.android.flushActiveGamepadsToNeutralDirect
+import app.vela.android.shouldRequestUnbufferedTouchDispatch
 import app.vela.android.input.GamepadButtons
 import app.vela.android.input.GamepadDeviceDescriptor
 import app.vela.android.input.GamepadEmulationMode
@@ -407,5 +409,44 @@ class GamepadWiringAndSettingsTest {
             sendGamepadDisconnect = { slot -> wireLog.add("disconnect($slot)") }
         )
         assertEquals(listOf("directNeutral(0)", "disconnect(0)"), wireLog)
+    }
+
+    @Test
+    fun unbufferedTouchDispatchRequestedOnlyOnActionDownWhenVirtualGamepadActiveOutsideEditMode() {
+        assertTrue(
+            shouldRequestUnbufferedTouchDispatch(
+                actionMasked = MotionEvent.ACTION_DOWN,
+                virtualGamepadVisible = true,
+                virtualGamepadEditMode = false
+            )
+        )
+        assertFalse(
+            shouldRequestUnbufferedTouchDispatch(
+                actionMasked = MotionEvent.ACTION_MOVE,
+                virtualGamepadVisible = true,
+                virtualGamepadEditMode = false
+            )
+        )
+        assertFalse(
+            shouldRequestUnbufferedTouchDispatch(
+                actionMasked = MotionEvent.ACTION_UP,
+                virtualGamepadVisible = true,
+                virtualGamepadEditMode = false
+            )
+        )
+        assertFalse(
+            shouldRequestUnbufferedTouchDispatch(
+                actionMasked = MotionEvent.ACTION_DOWN,
+                virtualGamepadVisible = false,
+                virtualGamepadEditMode = false
+            )
+        )
+        assertFalse(
+            shouldRequestUnbufferedTouchDispatch(
+                actionMasked = MotionEvent.ACTION_DOWN,
+                virtualGamepadVisible = true,
+                virtualGamepadEditMode = true
+            )
+        )
     }
 }

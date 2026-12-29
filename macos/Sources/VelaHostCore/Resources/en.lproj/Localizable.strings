@@ -15,6 +15,7 @@
 "updater.error.local_signing_ed25519_required" = "In-place updates in local-signing mode require an official Ed25519 signature; unsigned manifest rejected.";
 "updater.error.invalid_manifest" = "Invalid update manifest format, untrusted download URL, or missing SHA-256 checksum.";
 "updater.error.ed25519_verify_failed" = "Update manifest Ed25519 signature verification failed.";
+"updater.error.ed25519_verify_or_format_failed" = "Update manifest Ed25519 signature or format verification failed.";
 "updater.error.ed25519_signature_missing" = "Update manifest is missing the required Ed25519 signature.";
 "updater.error.ed25519_pubkey_missing" = "Update manifest is missing the required Ed25519 public key.";
 "updater.error.fetch_signed_manifest_failed" = "Unable to fetch signed update manifest.";

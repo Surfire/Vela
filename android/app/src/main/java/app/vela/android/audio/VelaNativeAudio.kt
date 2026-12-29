@@ -1,6 +1,31 @@
 package app.vela.android.audio
 
+import android.os.Build
+import java.util.Locale
 import kotlin.math.abs
+
+/**
+ * Device-quirk policy matching Google Oboe `QuirksManager`:
+ * - Huawei / Honor HarmonyOS & EMUI firmware frequently grants `AAUDIO_SHARING_MODE_EXCLUSIVE`
+ *   (MMAP) while outputting dead silence on built-in Histen quad-speaker pipelines.
+ * - Pre-Android 12 (`API < 31`) OEM MMAP Exclusive HALs also exhibit widespread silent/corrupt quirks.
+ *
+ * Returning `false` opens AAudio directly in `AAUDIO_SHARING_MODE_SHARED` + `LOW_LATENCY`
+ * (`USAGE_MEDIA`, AudioFlinger FAST mixer) while preserving `EXCLUSIVE` on Android 12+ non-Huawei devices.
+ */
+internal fun shouldAllowExclusiveAaudio(
+    manufacturer: String?,
+    brand: String?,
+    sdkInt: Int
+): Boolean {
+    if (sdkInt < 31) return false
+    val mfg = manufacturer?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    val br = brand?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    if (mfg.contains("huawei") || mfg.contains("honor") || br.contains("huawei") || br.contains("honor")) {
+        return false
+    }
+    return true
+}
 
 /**
  * Internal seam over `VelaNativeAudio` JNI methods so pure JVM tests can verify
@@ -9,15 +34,21 @@ import kotlin.math.abs
  */
 internal interface NativeAudioBridge {
     fun open(sampleRate: Int, channels: Int): Long
+    fun open(sampleRate: Int, channels: Int, allowExclusive: Boolean): Long =
+        open(sampleRate, channels)
     fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int
     fun writeOpus(handle: Long, opusBytes: ByteArray?, sampleRate: Int, channels: Int): Int = -2
     fun setMuted(handle: Long, muted: Boolean)
+    fun flush(handle: Long) {}
+    fun getTelemetry(handle: Long): LongArray? = null
     fun close(handle: Long)
+    fun attachDirectClient(clientHandle: Long, aaudioHandle: Long): Boolean = false
 }
 
 /**
  * JNI declarations matching Rust `core/vela-ffi/src/android_jni.rs` (`android_aaudio.rs`)
- * 1:1 for low-latency native AAudio output (`EXCLUSIVE` -> `SHARED` fallback with lock-free SPSC ring).
+ * 1:1 for low-latency native AAudio output (`EXCLUSIVE` -> `SHARED` fallback with lock-free SPSC ring)
+ * and zero-JNI pure-Rust `rusty-opus` direct session attachment.
  */
 object VelaNativeAudio {
     private val nativeLoaded: Boolean by lazy {
@@ -26,9 +57,16 @@ object VelaNativeAudio {
     }
 
     internal val jniBridge: NativeAudioBridge = object : NativeAudioBridge {
-        override fun open(sampleRate: Int, channels: Int): Long = try {
+        override fun open(sampleRate: Int, channels: Int): Long =
+            open(sampleRate, channels, allowExclusive = true)
+
+        override fun open(sampleRate: Int, channels: Int, allowExclusive: Boolean): Long = try {
             check(nativeLoaded)
-            nativeOpen(sampleRate, channels)
+            try {
+                nativeOpenEx(sampleRate, channels, allowExclusive)
+            } catch (_: UnsatisfiedLinkError) {
+                nativeOpen(sampleRate, channels)
+            }
         } catch (_: UnsatisfiedLinkError) {
             0L
         } catch (_: Throwable) {
@@ -59,6 +97,22 @@ object VelaNativeAudio {
             }
         }
 
+        override fun flush(handle: Long) {
+            try {
+                nativeFlush(handle)
+            } catch (_: UnsatisfiedLinkError) {
+            } catch (_: Throwable) {
+            }
+        }
+
+        override fun getTelemetry(handle: Long): LongArray? = try {
+            nativeGetTelemetry(handle)
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+
         override fun close(handle: Long) {
             try {
                 nativeClose(handle)
@@ -66,10 +120,38 @@ object VelaNativeAudio {
             } catch (_: Throwable) {
             }
         }
+
+        override fun attachDirectClient(clientHandle: Long, aaudioHandle: Long): Boolean = try {
+            check(nativeLoaded)
+            nativeAttachAudioDirect(clientHandle, aaudioHandle)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Attaches a live native AAudio handle directly onto a Rust QUIC client session handle so
+     * matching 1.0x desktop audio frames decode via pure-Rust `rusty-opus` straight into the
+     * lock-free SPSC ring with zero JNI hops. Pass `aaudioHandle = 0L` (or call [detachAudioDirect])
+     * to detach cleanly back to the JVM `onAudioFrame` path.
+     */
+    fun attachAudioDirect(clientHandle: Long, aaudioHandle: Long): Boolean {
+        if (clientHandle <= 0L) return false
+        return jniBridge.attachDirectClient(clientHandle, aaudioHandle)
+    }
+
+    fun detachAudioDirect(clientHandle: Long): Boolean {
+        if (clientHandle <= 0L) return false
+        return jniBridge.attachDirectClient(clientHandle, 0L)
     }
 
     @JvmStatic
     external fun nativeOpen(sampleRate: Int, channels: Int): Long
+
+    @JvmStatic
+    external fun nativeOpenEx(sampleRate: Int, channels: Int, allowExclusive: Boolean): Long
 
     @JvmStatic
     external fun nativeWritePcm16(handle: Long, pcm: ShortArray, count: Int): Int
@@ -81,7 +163,16 @@ object VelaNativeAudio {
     external fun nativeSetMuted(handle: Long, muted: Boolean)
 
     @JvmStatic
+    external fun nativeFlush(handle: Long)
+
+    @JvmStatic
+    external fun nativeGetTelemetry(handle: Long): LongArray?
+
+    @JvmStatic
     external fun nativeClose(handle: Long)
+
+    @JvmStatic
+    external fun nativeAttachAudioDirect(clientHandle: Long, aaudioHandle: Long): Boolean
 }
 
 /**
@@ -97,15 +188,24 @@ internal class AaudioPcmSink(
     private val bridge: NativeAudioBridge = VelaNativeAudio.jniBridge,
     private val fallbackSink: AudioPcmSink = AudioTrackPcmSink(),
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
-    private val sleepMs: (Long) -> Unit = { Thread.sleep(it) },
+    private val sleepMs: (Long) -> Unit = { ms -> Thread.sleep(ms) },
     private val maxRouteRetryAttempts: Int = DEFAULT_ROUTE_RETRY_ATTEMPTS,
     private val routeRetryIntervalMs: Long = DEFAULT_ROUTE_RETRY_INTERVAL_MS,
-    private val routeRetryWindowMs: Long = DEFAULT_ROUTE_RETRY_WINDOW_MS
+    private val routeRetryWindowMs: Long = DEFAULT_ROUTE_RETRY_WINDOW_MS,
+    private val allowExclusive: Boolean = shouldAllowExclusiveAaudio(
+        manufacturer = Build.MANUFACTURER,
+        brand = Build.BRAND,
+        sdkInt = Build.VERSION.SDK_INT
+    )
 ) : AudioPcmSink {
 
     private val nativeStateLock = Any()
     @Volatile
     private var nativeHandle: Long = 0L
+    @Volatile
+    private var attachedClientHandle: Long = 0L
+    @Volatile
+    private var directAudioAttached: Boolean = false
     @Volatile
     private var nativeMuted: Boolean = false
     @Volatile
@@ -130,8 +230,16 @@ internal class AaudioPcmSink(
     private var routeRetryDeadlineMs: Long = 0L
     private var fullRingDropCount: Long = 0L
 
+    @Volatile
+    private var nativeHandleChangedListener: ((Long) -> Unit)? = null
+
     internal val isUsingNativeAaudio: Boolean
         get() = synchronized(nativeStateLock) { nativeHandle != 0L && !usingFallback }
+
+    internal val isDirectAudioAttached: Boolean
+        get() = synchronized(nativeStateLock) {
+            directAudioAttached && attachedClientHandle != 0L && nativeHandle != 0L && !usingFallback
+        }
 
     internal val isUsingFallback: Boolean
         get() = synchronized(nativeStateLock) { usingFallback }
@@ -141,6 +249,117 @@ internal class AaudioPcmSink(
 
     internal val fullRingDrops: Long
         get() = synchronized(nativeStateLock) { fullRingDropCount }
+
+    /**
+     * Attaches the live native AAudio stream directly onto a Rust QUIC client handle for zero-JNI
+     * pure-Rust `rusty-opus` decoding -> single adaptive SPSC ring -> AAudio. Returns `false`
+     * cleanly when variable playback speed, Live speech format, or AudioTrack fallback is active.
+     */
+    internal fun attachDirectClient(
+        clientHandle: Long,
+        sampleRate: Int = VelaAudioPlayer.DEFAULT_SAMPLE_RATE,
+        channels: Int = VelaAudioPlayer.DEFAULT_CHANNELS,
+        initialMuted: Boolean = nativeMuted
+    ): Boolean {
+        if (clientHandle <= 0L) {
+            detachDirectClient()
+            return false
+        }
+        if (needsAudioTrackSink(sampleRate, channels)) {
+            detachDirectClient()
+            return false
+        }
+        if (!configure(sampleRate, channels)) {
+            return false
+        }
+        var prevClientToDetach = 0L
+        var handleToAttach = 0L
+        synchronized(nativeStateLock) {
+            if (usingFallback || nativeHandle == 0L) {
+                return false
+            }
+            nativeMuted = initialMuted
+            bridge.setMuted(nativeHandle, initialMuted)
+            if (directAudioAttached && attachedClientHandle == clientHandle) {
+                return true
+            }
+            if (attachedClientHandle != 0L && attachedClientHandle != clientHandle) {
+                prevClientToDetach = attachedClientHandle
+            }
+            handleToAttach = nativeHandle
+        }
+        if (prevClientToDetach != 0L) {
+            bridge.attachDirectClient(prevClientToDetach, 0L)
+        }
+        val attached = bridge.attachDirectClient(clientHandle, handleToAttach)
+        synchronized(nativeStateLock) {
+            if (attached && nativeHandle == handleToAttach && !usingFallback) {
+                attachedClientHandle = clientHandle
+                directAudioAttached = true
+                return true
+            }
+            if (attached) {
+                // Stream closed/switched concurrently while attach was in flight; undo attachment.
+                bridge.attachDirectClient(clientHandle, 0L)
+            }
+            if (attachedClientHandle == prevClientToDetach) {
+                attachedClientHandle = 0L
+            }
+            directAudioAttached = false
+            return false
+        }
+    }
+
+    internal fun detachDirectClient() {
+        val prevClient = synchronized(nativeStateLock) {
+            val prev = attachedClientHandle
+            attachedClientHandle = 0L
+            directAudioAttached = false
+            prev
+        }
+        if (prevClient != 0L) {
+            bridge.attachDirectClient(prevClient, 0L)
+        }
+    }
+
+    /**
+     * Propagates mute/unmute directly to the live Rust AAudio handle (single `AtomicBool` store).
+     */
+    internal fun setDirectMuted(muted: Boolean) {
+        synchronized(nativeStateLock) {
+            nativeMuted = muted
+            val handle = nativeHandle
+            if (handle != 0L && !usingFallback) {
+                bridge.setMuted(handle, muted)
+            }
+        }
+    }
+
+    override fun currentNativeHandle(): Long = synchronized(nativeStateLock) {
+        if (nativeHandle != 0L && !usingFallback && !speedFallbackActive && !speechFallbackActive) {
+            nativeHandle
+        } else {
+            0L
+        }
+    }
+
+    override fun getNativeTelemetry(): LongArray? {
+        val handle = synchronized(nativeStateLock) {
+            if (nativeHandle != 0L && !usingFallback) nativeHandle else 0L
+        }
+        return if (handle != 0L) bridge.getTelemetry(handle) else null
+    }
+
+    override fun setNativeHandleChangedListener(listener: ((Long) -> Unit)?) {
+        nativeHandleChangedListener = listener
+    }
+
+    private fun notifyNativeHandleChanged(handle: Long) {
+        try {
+            nativeHandleChangedListener?.invoke(handle)
+        } catch (_: Throwable) {
+        }
+    }
 
     override fun supportsNativeOpus(): Boolean = synchronized(nativeStateLock) {
         nativeHandle != 0L &&
@@ -165,20 +384,29 @@ internal class AaudioPcmSink(
         playbackSpeed = clamped
         fallbackSink.setPlaybackSpeed(clamped)
         val needFallback = needsSpeedFallback(clamped)
-        var closedNative = false
+        var closedHandle = 0L
+        var detachedClient = 0L
         synchronized(nativeStateLock) {
             speedFallbackActive = needFallback
-            if (needFallback && nativeHandle != 0L) {
-                val prev = nativeHandle
-                nativeHandle = 0L
-                nativeMuted = false
-                usingFallback = true
-                fallbackConfigured = false
-                bridge.close(prev)
-                closedNative = true
+            if (needFallback && (nativeHandle != 0L || attachedClientHandle != 0L)) {
+                detachedClient = attachedClientHandle
+                attachedClientHandle = 0L
+                directAudioAttached = false
+                if (nativeHandle != 0L) {
+                    closedHandle = nativeHandle
+                    nativeHandle = 0L
+                    nativeMuted = false
+                    usingFallback = true
+                    fallbackConfigured = false
+                }
             }
         }
-        if (closedNative) {
+        if (detachedClient != 0L) {
+            bridge.attachDirectClient(detachedClient, 0L)
+        }
+        if (closedHandle != 0L) {
+            notifyNativeHandleChanged(0L)
+            bridge.close(closedHandle)
             // Defer fallbackSink.configure(...) until real PCM arrives so changing playback speed
             // before 24kHz Live speech arrives never spawns a starved 48kHz zombie AudioTrack.
             logSinkState("deferred AAudio->AudioTrack switch for ${clamped}x playback speed until next frame")
@@ -231,7 +459,7 @@ internal class AaudioPcmSink(
             return false
         }
 
-        val handle = bridge.open(sampleRate, channels)
+        val handle = bridge.open(sampleRate, channels, allowExclusive)
         if (handle != 0L) {
             synchronized(nativeStateLock) {
                 nativeHandle = handle
@@ -247,6 +475,7 @@ internal class AaudioPcmSink(
             configuredRate = sampleRate
             configuredChannels = channels
             logSinkState("configured native AAudio rate=$sampleRate ch=$channels handle=$handle")
+            notifyNativeHandleChanged(handle)
             return true
         }
 
@@ -300,6 +529,7 @@ internal class AaudioPcmSink(
         var nativeHandled = false
         var bridgeErrCode = 0
         var fullRingRetries = 0
+        var reopenedHandleToNotify = -1L
         while (true) {
             var retryAfterSleep = false
             var unsupportedDecode = false
@@ -341,14 +571,23 @@ internal class AaudioPcmSink(
                     if (tryReopenNativeAndWriteOpusLocked(opusBytes)) {
                         resetRouteRetryState()
                         nativeHandled = true
+                        reopenedHandleToNotify = nativeHandle
                     } else if (nativeHandle != 0L && nativeOpusDisabled) {
                         // Reopened AAudio handle is healthy, only native Opus decode returned -2:
                         // keep AAudio active for MediaCodec -> writePcm() without leaking handle or falling back to AudioTrack.
                         resetRouteRetryState()
                         bridgeErrCode = 0
                         unsupportedDecode = true
+                        reopenedHandleToNotify = nativeHandle
+                    } else {
+                        reopenedHandleToNotify = 0L
                     }
                 }
+            }
+            if (reopenedHandleToNotify >= 0L) {
+                val toNotify = reopenedHandleToNotify
+                reopenedHandleToNotify = -1L
+                notifyNativeHandleChanged(toNotify)
             }
             if (unsupportedDecode) {
                 logSinkState("native AAudio Opus decode returned -2; falling back to MediaCodec Opus on active AAudio sink")
@@ -395,49 +634,55 @@ internal class AaudioPcmSink(
         var inFallback = false
         var nativeHandled = false
         var bridgeErrCode = 0
-        var fullRingRetries = 0
-        while (true) {
-            var retryAfterSleep = false
-            synchronized(nativeStateLock) {
-                val handle = nativeHandle
-                inFallback = usingFallback
-                if (handle != 0L && !inFallback) {
-                    if (fullRingRetries == 0) {
-                        prepareShortScratch(pcmBytes, alignedBytes, sampleCount)
+        var reattachClientHandle = 0L
+        var reattachNativeHandle = 0L
+        var reopenedHandleToNotify = -1L
+        synchronized(nativeStateLock) {
+            val handle = nativeHandle
+            inFallback = usingFallback
+            if (handle != 0L && !inFallback) {
+                prepareShortScratch(pcmBytes, alignedBytes, sampleCount)
+                val written = bridge.writePcm16(handle, shortScratch, sampleCount)
+                if (written > 0) {
+                    resetRouteRetryState()
+                    nativeHandled = true
+                } else if (written == 0) {
+                    // Non-blocking full-ring drop: NEVER sleep on the urgent-audio worker thread.
+                    fullRingDropCount += 1
+                    if (fullRingDropCount == 1L || fullRingDropCount % 25L == 0L) {
+                        logSinkState("native AAudio SPSC ring full (immediate drop, drops=$fullRingDropCount)")
                     }
-                    val written = bridge.writePcm16(handle, shortScratch, sampleCount)
-                    if (written > 0) {
+                    nativeHandled = true
+                } else {
+                    bridgeErrCode = written
+                    nativeHandle = 0L
+                    nativeMuted = false
+                    directAudioAttached = false
+                    bridge.close(handle)
+                    if (tryReopenNativeAndWriteLocked(sampleCount)) {
                         resetRouteRetryState()
+                        if (attachedClientHandle != 0L && nativeHandle != 0L) {
+                            reattachClientHandle = attachedClientHandle
+                            reattachNativeHandle = nativeHandle
+                        }
                         nativeHandled = true
-                    } else if (written == 0) {
-                        if (fullRingRetries < MAX_FULL_RING_RETRIES) {
-                            retryAfterSleep = true
-                        } else {
-                            fullRingDropCount += 1
-                            if (fullRingDropCount == 1L || fullRingDropCount % 25L == 0L) {
-                                logSinkState("native AAudio SPSC ring full after $MAX_FULL_RING_RETRIES retries (drops=$fullRingDropCount)")
-                            }
-                            nativeHandled = true
-                        }
+                        reopenedHandleToNotify = nativeHandle
                     } else {
-                        bridgeErrCode = written
-                        nativeHandle = 0L
-                        nativeMuted = false
-                        bridge.close(handle)
-                        if (tryReopenNativeAndWriteLocked(sampleCount)) {
-                            resetRouteRetryState()
-                            nativeHandled = true
-                        }
+                        reopenedHandleToNotify = 0L
                     }
                 }
             }
-            if (!retryAfterSleep) break
-            fullRingRetries += 1
-            try {
-                sleepMs(FULL_RING_RETRY_SLEEP_MS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                break
+        }
+        if (reopenedHandleToNotify >= 0L) {
+            notifyNativeHandleChanged(reopenedHandleToNotify)
+        }
+        if (reattachClientHandle != 0L && reattachNativeHandle != 0L) {
+            if (bridge.attachDirectClient(reattachClientHandle, reattachNativeHandle)) {
+                synchronized(nativeStateLock) {
+                    if (nativeHandle == reattachNativeHandle && attachedClientHandle == reattachClientHandle) {
+                        directAudioAttached = true
+                    }
+                }
             }
         }
         if (nativeHandled) {
@@ -498,11 +743,11 @@ internal class AaudioPcmSink(
             ) {
                 val nowMs = clockMs()
                 if (nowMs >= nextRouteRetryAtMs) {
-                    val repromoted = synchronized(nativeStateLock) {
+                    val repromotedHandle = synchronized(nativeStateLock) {
                         prepareShortScratch(pcmBytes, alignedBytes, sampleCount)
-                        tryReopenNativeAndWriteLocked(sampleCount)
+                        if (tryReopenNativeAndWriteLocked(sampleCount)) nativeHandle else 0L
                     }
-                    if (repromoted) {
+                    if (repromotedHandle != 0L) {
                         fallbackSink.pauseAndFlush()
                         fallbackSink.release()
                         synchronized(nativeStateLock) {
@@ -511,6 +756,7 @@ internal class AaudioPcmSink(
                         fallbackLatched = false
                         resetRouteRetryState()
                         logSinkState("re-promoted back to native AAudio after route stabilization")
+                        notifyNativeHandleChanged(repromotedHandle)
                         return true
                     }
                     routeRetryAttempts += 1
@@ -537,7 +783,7 @@ internal class AaudioPcmSink(
 
     private fun tryReopenNativeAndWriteOpusLocked(opusBytes: ByteArray?): Boolean {
         if (configuredRate <= 0 || configuredChannels <= 0) return false
-        val reopened = bridge.open(configuredRate, configuredChannels)
+        val reopened = bridge.open(configuredRate, configuredChannels, allowExclusive)
         if (reopened == 0L) return false
         val retryWritten = bridge.writeOpus(reopened, opusBytes, configuredRate, configuredChannels)
         if (retryWritten >= 0) {
@@ -562,7 +808,7 @@ internal class AaudioPcmSink(
 
     private fun tryReopenNativeAndWriteLocked(sampleCount: Int): Boolean {
         if (configuredRate <= 0 || configuredChannels <= 0) return false
-        val reopened = bridge.open(configuredRate, configuredChannels)
+        val reopened = bridge.open(configuredRate, configuredChannels, allowExclusive)
         if (reopened == 0L) return false
         val retryWritten = bridge.writePcm16(reopened, shortScratch, sampleCount)
         if (retryWritten >= 0) {
@@ -595,6 +841,7 @@ internal class AaudioPcmSink(
             val handle = nativeHandle
             if (handle != 0L && !usingFallback) {
                 bridge.setMuted(handle, true)
+                bridge.flush(handle)
                 nativeMuted = true
             }
             usingFallback && fallbackConfigured
@@ -622,13 +869,20 @@ internal class AaudioPcmSink(
     }
 
     private fun closeNativeOnly() {
-        val h = synchronized(nativeStateLock) {
+        val (prevClient, h) = synchronized(nativeStateLock) {
+            val client = attachedClientHandle
             val prev = nativeHandle
+            attachedClientHandle = 0L
+            directAudioAttached = false
             nativeHandle = 0L
             nativeMuted = false
-            prev
+            client to prev
+        }
+        if (prevClient != 0L) {
+            bridge.attachDirectClient(prevClient, 0L)
         }
         if (h != 0L) {
+            notifyNativeHandleChanged(0L)
             bridge.close(h)
         }
     }
