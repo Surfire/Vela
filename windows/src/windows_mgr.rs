@@ -577,6 +577,208 @@ pub fn resolve_window_id_in_locations(
         .map(|e| e.window_id)
 }
 
+/// Bounded LRU cache mapping Windows `pid -> (app_name, exe_name, full_path, creation_time)`
+/// validated against OS `GetProcessTimes` (`FILETIME`) to remain 100% immune to Windows PID reuse,
+/// while strictly rejecting `pid == 0` and `pid == self_pid`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedProcessIdentity {
+    pub app_name: String,
+    pub exe_name: String,
+    pub full_path: String,
+    pub creation_time: u64,
+}
+
+#[derive(Debug)]
+pub struct ProcessIdentityCache {
+    entries: HashMap<u32, CachedProcessIdentity>,
+    lru_order: Vec<u32>,
+    max_entries: usize,
+}
+
+impl Default for ProcessIdentityCache {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_MAX_ENTRIES)
+    }
+}
+
+impl ProcessIdentityCache {
+    pub const DEFAULT_MAX_ENTRIES: usize = 256;
+
+    pub fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            entries: HashMap::with_capacity(cap.min(256)),
+            lru_order: Vec::with_capacity(cap.min(256)),
+            max_entries: cap,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn touch(&mut self, pid: u32) {
+        if let Some(pos) = self.lru_order.iter().position(|&p| p == pid) {
+            self.lru_order.remove(pos);
+            self.lru_order.push(pid);
+        }
+    }
+
+    /// Returns a cached entry iff `pid` is valid (`!= 0 && != self_pid`), `creation_time > 0`,
+    /// and the stored `creation_time` matches the live OS `GetProcessTimes` timestamp.
+    pub fn get_validated(
+        &mut self,
+        pid: u32,
+        self_pid: u32,
+        live_creation_time: u64,
+    ) -> Option<CachedProcessIdentity> {
+        if pid == 0 || pid == self_pid || live_creation_time == 0 {
+            return None;
+        }
+        let matches = self
+            .entries
+            .get(&pid)
+            .is_some_and(|e| e.creation_time == live_creation_time);
+        if matches {
+            self.touch(pid);
+            return self.entries.get(&pid).cloned();
+        }
+        // PID was reused by a new process -> evict stale entry immediately.
+        if self.entries.remove(&pid).is_some()
+            && let Some(pos) = self.lru_order.iter().position(|&p| p == pid)
+        {
+            self.lru_order.remove(pos);
+        }
+        None
+    }
+
+    pub fn insert(&mut self, pid: u32, self_pid: u32, identity: CachedProcessIdentity) {
+        if pid == 0 || pid == self_pid || identity.creation_time == 0 {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.entries.entry(pid) {
+            e.insert(identity);
+            self.touch(pid);
+            return;
+        }
+        if self.entries.len() >= self.max_entries
+            && let Some(evict_pid) = self.lru_order.first().copied()
+        {
+            self.lru_order.remove(0);
+            self.entries.remove(&evict_pid);
+        }
+        self.entries.insert(pid, identity);
+        self.lru_order.push(pid);
+    }
+
+    /// Resolves `(app_name, exe_name, full_path)` using `live_creation_time` validation, invoking
+    /// `query_full_path` strictly on cache miss or PID reuse (never for `pid == 0` or `self_pid`).
+    pub fn resolve_with<FPath>(
+        &mut self,
+        pid: u32,
+        self_pid: u32,
+        live_creation_time: u64,
+        query_full_path: FPath,
+    ) -> Option<CachedProcessIdentity>
+    where
+        FPath: FnOnce() -> Option<String>,
+    {
+        if pid == 0 || pid == self_pid {
+            return None;
+        }
+        if let Some(hit) = self.get_validated(pid, self_pid, live_creation_time) {
+            return Some(hit);
+        }
+        let full_path = query_full_path()?;
+        let raw_file = full_path.rsplit(['\\', '/']).find(|s| !s.is_empty());
+        let exe_name = raw_file.unwrap_or("app.exe").to_ascii_lowercase();
+        let app_name = raw_file
+            .map(|f| match f.rsplit_once('.') {
+                Some((stem, _)) if !stem.is_empty() => stem,
+                _ => f,
+            })
+            .unwrap_or("Application")
+            .to_string();
+        let entry = CachedProcessIdentity {
+            app_name,
+            exe_name,
+            full_path,
+            creation_time: live_creation_time,
+        };
+        if live_creation_time > 0 {
+            self.insert(pid, self_pid, entry.clone());
+        }
+        Some(entry)
+    }
+}
+
+/// Planned action for [`WindowManager::pull_window`] so physical displays handle both
+/// single-monitor bring-to-front/unminimize and multi-monitor cross-display pulls cleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PullWindowAction {
+    /// Window is already visible on the active physical monitor — raise & focus in place
+    /// without needlessly shrinking/centering or polluting cross-display return tracking.
+    BringToFrontOnly,
+    /// Move (or unminimize) the window onto `target_monitor` at `dst` and record the move
+    /// against `target_display_id` (`"virtual"`, `"primary"`, or `"physical:..."`).
+    MoveAndRecord {
+        dst: SavedWindowRect,
+        target_display_id: String,
+    },
+}
+
+/// Resolves the canonical display ID (`"virtual"`, `"primary"`, or `"physical:..."`) matching
+/// `bounds` `(left, top, width, height)` in `displays`.
+pub fn resolve_display_id_for_bounds(
+    bounds: (i32, i32, i32, i32),
+    displays: &[DisplayPlacementBounds],
+) -> String {
+    if let Some(exact) = displays.iter().find(|d| d.monitor_rect == bounds) {
+        return exact.display_id.clone();
+    }
+    let cx = bounds.0 + bounds.2 / 2;
+    let cy = bounds.1 + bounds.3 / 2;
+    if let Some(containing) = displays
+        .iter()
+        .find(|d| is_center_in_monitor(cx, cy, d.monitor_rect))
+    {
+        return containing.display_id.clone();
+    }
+    "primary".to_string()
+}
+
+/// Resolves the canonical display ID containing the center of `rect`.
+pub fn resolve_display_id_for_rect(
+    rect: SavedWindowRect,
+    displays: &[DisplayPlacementBounds],
+) -> String {
+    resolve_display_id_for_bounds((rect.left, rect.top, rect.width, rect.height), displays)
+}
+
+/// Pure testable planner for `PullWindow` across both virtual and physical displays.
+pub fn plan_pull_window_action(
+    orig: SavedWindowRect,
+    was_iconic: bool,
+    origin_display_id: &str,
+    target_monitor: (i32, i32, i32, i32),
+    displays: &[DisplayPlacementBounds],
+) -> PullWindowAction {
+    let target_display_id = resolve_display_id_for_bounds(target_monitor, displays);
+    let already_on_target = origin_display_id.eq_ignore_ascii_case(&target_display_id);
+    if !was_iconic && already_on_target && !target_display_id.eq_ignore_ascii_case("virtual") {
+        return PullWindowAction::BringToFrontOnly;
+    }
+    let dst = compute_pulled_rect(orig, target_monitor);
+    PullWindowAction::MoveAndRecord {
+        dst,
+        target_display_id,
+    }
+}
+
 /// Manages window enumeration, cross-display spatial moves, pull/return state, app icons, and thumbnails.
 #[derive(Default)]
 pub struct WindowManager {
@@ -735,21 +937,47 @@ impl WindowManager {
     pub fn pull_window(&self, window_id: u32, target_monitor: (i32, i32, i32, i32)) {
         #[cfg(windows)]
         {
+            let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only_result();
             let displays = windows_impl::enumerate_display_placement_bounds_win32();
-            let origin_display_id = windows_impl::window_display_id_win32(window_id, &displays);
-            if let Some(prev) = windows_impl::move_window_to_monitor(window_id, target_monitor)
-                && let Ok(mut tracker) = self.spatial.lock()
-            {
-                let (pid, app_name, bundle_id) = windows_impl::window_identity_win32(window_id);
-                tracker.record_move(
-                    window_id,
-                    pid,
-                    app_name,
-                    bundle_id,
-                    origin_display_id,
-                    "virtual".to_string(),
-                    prev,
-                );
+            if let Some((orig, was_iconic)) = windows_impl::snapshot_window_rect_win32(window_id) {
+                let origin_display_id = resolve_display_id_for_rect(orig, &displays);
+                match plan_pull_window_action(
+                    orig,
+                    was_iconic,
+                    &origin_display_id,
+                    target_monitor,
+                    &displays,
+                ) {
+                    PullWindowAction::BringToFrontOnly => {
+                        windows_impl::focus_window_win32(window_id);
+                    }
+                    PullWindowAction::MoveAndRecord {
+                        dst,
+                        target_display_id,
+                    } => {
+                        windows_impl::apply_pulled_window_rect_win32(
+                            window_id,
+                            dst,
+                            was_iconic,
+                            orig.was_maximized,
+                        );
+                        if !origin_display_id.eq_ignore_ascii_case(&target_display_id)
+                            && let Ok(mut tracker) = self.spatial.lock()
+                        {
+                            let (pid, app_name, bundle_id) =
+                                windows_impl::window_identity_win32(window_id);
+                            tracker.record_move(
+                                window_id,
+                                pid,
+                                app_name,
+                                bundle_id,
+                                origin_display_id,
+                                target_display_id,
+                                orig,
+                            );
+                        }
+                    }
+                }
             }
         }
         #[cfg(not(windows))]
@@ -1465,18 +1693,18 @@ pub fn capture_display_thumbnails(
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        APP_ICON_SIZE, DisplayPlacementBounds, MAX_WINDOW_THUMBNAILS, MonitorDescriptor,
-        SavedWindowRect, bgra_to_rgba, capture_display_thumbnails_with, compute_evacuated_rect,
-        compute_pulled_rect, compute_thumbnail_dimensions, encode_bgra_thumbnail_base64,
-        encode_rgba_png_base64, is_auto_follow_window_size, is_center_in_monitor,
-        scale_rgba_bilinear,
+        APP_ICON_SIZE, CachedProcessIdentity, DisplayPlacementBounds, MAX_WINDOW_THUMBNAILS,
+        MonitorDescriptor, ProcessIdentityCache, SavedWindowRect, bgra_to_rgba,
+        capture_display_thumbnails_with, compute_evacuated_rect, compute_thumbnail_dimensions,
+        encode_bgra_thumbnail_base64, encode_rgba_png_base64, is_auto_follow_window_size,
+        is_center_in_monitor, scale_rgba_bilinear,
     };
     use crate::png_util;
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
     use vela_protocol::{DisplayThumbnailEntry, WindowInfo, WindowThumbnailEntry};
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -1486,19 +1714,20 @@ mod windows_impl {
     };
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyIcon, EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE,
-        GetAncestor, GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetIconInfo,
-        GetShellWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic,
-        IsWindow, IsWindowVisible, IsZoomed, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SW_MAXIMIZE,
-        SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW,
-        SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT,
-        WM_GETICON, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        BringWindowToTop, DestroyIcon, EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM,
+        GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassLongPtrW, GetClassNameW, GetForegroundWindow,
+        GetIconInfo, GetShellWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+        GetWindowTextW, GetWindowThreadProcessId, HICON, HWND_TOP, ICON_BIG, ICON_SMALL,
+        ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PW_RENDERFULLCONTENT,
+        SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
+        SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_GETICON, WS_CHILD,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     use windows_core::{BOOL, PCWSTR, PWSTR};
 
@@ -1636,52 +1865,81 @@ mod windows_impl {
         true
     }
 
-    fn process_exe_full_path(pid: u32) -> Option<String> {
-        if pid == 0 {
+    struct ProcessHandleGuard(HANDLE);
+    impl Drop for ProcessHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn process_identity_cache() -> &'static Mutex<ProcessIdentityCache> {
+        static CACHE: OnceLock<Mutex<ProcessIdentityCache>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(ProcessIdentityCache::default()))
+    }
+
+    fn query_process_identity_cached(pid: u32) -> Option<CachedProcessIdentity> {
+        let self_pid = std::process::id();
+        if pid == 0 || pid == self_pid {
             return None;
         }
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                PWSTR::from_raw(buf.as_mut_ptr()),
-                &mut len,
-            )
-            .is_ok()
-        };
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        if !ok || len == 0 {
-            return None;
-        }
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
+        let _handle_guard = ProcessHandleGuard(handle);
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let creation_time =
+            if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+                .is_ok()
+            {
+                (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+            } else {
+                0
+            };
+
+        let mut cache = process_identity_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.resolve_with(pid, self_pid, creation_time, || {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR::from_raw(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok()
+            };
+            if !ok || len == 0 {
+                None
+            } else {
+                Some(String::from_utf16_lossy(&buf[..len as usize]))
+            }
+        })
+    }
+
+    fn process_exe_full_path(pid: u32) -> Option<String> {
+        query_process_identity_cached(pid).map(|id| id.full_path)
     }
 
     fn process_exe_info(pid: u32) -> (String, String) {
-        let Some(full) = process_exe_full_path(pid) else {
+        let Some(id) = query_process_identity_cached(pid) else {
             return ("Application".to_string(), format!("pid:{pid}"));
         };
-        let path = Path::new(&full);
-        let exe_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("app.exe")
-            .to_ascii_lowercase();
-        let app_name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Application")
-            .to_string();
-        (app_name, exe_name)
+        (id.app_name, id.exe_name)
     }
 
     pub fn enumerate_user_windows(target_monitor: (i32, i32, i32, i32)) -> Vec<WindowInfo> {
         struct Ctx {
             shell: HWND,
+            self_pid: u32,
             target_monitor: (i32, i32, i32, i32),
             windows: Vec<WindowInfo>,
         }
@@ -1711,6 +1969,9 @@ mod windows_impl {
             unsafe {
                 let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
+            if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
             let (app_name, bundle_id) = process_exe_info(pid);
 
             ctx.windows.push(WindowInfo {
@@ -1727,6 +1988,7 @@ mod windows_impl {
 
         let mut ctx = Ctx {
             shell: unsafe { GetShellWindow() },
+            self_pid: std::process::id(),
             target_monitor,
             windows: Vec::new(),
         };
@@ -1748,12 +2010,49 @@ mod windows_impl {
         if id == 0 { None } else { Some(id) }
     }
 
-    pub fn move_window_to_monitor(
-        window_id: u32,
-        target_monitor: (i32, i32, i32, i32),
-    ) -> Option<SavedWindowRect> {
+    /// Reliably raises and focuses `hwnd` even when invoked from a background session-agent
+    /// process subject to Windows `ForegroundLockTimeout` (attaching thread input to the current
+    /// foreground thread for the duration of the raise, and always detaching).
+    fn bring_window_to_front_win32(hwnd: HWND) {
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only_result();
+        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+            return;
+        }
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let cur_tid = GetCurrentThreadId();
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if !fg_hwnd.0.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+    }
+
+    pub fn snapshot_window_rect_win32(window_id: u32) -> Option<(SavedWindowRect, bool)> {
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only_result();
         let hwnd = HWND(window_id as usize as *mut c_void);
-        if hwnd.0.is_null() {
+        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
             return None;
         }
         let was_iconic = unsafe { IsIconic(hwnd).as_bool() };
@@ -1775,38 +2074,53 @@ mod windows_impl {
             unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
             r
         };
-        let orig = SavedWindowRect {
-            left: rect.left,
-            top: rect.top,
-            width: (rect.right - rect.left).max(320),
-            height: (rect.bottom - rect.top).max(240),
-            was_maximized,
-        };
+        Some((
+            SavedWindowRect {
+                left: rect.left,
+                top: rect.top,
+                width: (rect.right - rect.left).max(320),
+                height: (rect.bottom - rect.top).max(240),
+                was_maximized,
+            },
+            was_iconic,
+        ))
+    }
+
+    pub fn apply_pulled_window_rect_win32(
+        window_id: u32,
+        dst: SavedWindowRect,
+        was_iconic: bool,
+        was_maximized: bool,
+    ) {
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only_result();
+        let hwnd = HWND(window_id as usize as *mut c_void);
+        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+            return;
+        }
         if was_iconic || was_maximized {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
         }
-        let dst = compute_pulled_rect(orig, target_monitor);
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
-                None,
+                Some(HWND_TOP),
                 dst.left,
                 dst.top,
                 dst.width,
                 dst.height,
-                SWP_NOZORDER,
+                SWP_SHOWWINDOW,
             );
             if was_maximized {
                 let _ = ShowWindow(hwnd, SW_MAXIMIZE);
             }
-            let _ = SetForegroundWindow(hwnd);
         }
-        Some(orig)
+        bring_window_to_front_win32(hwnd);
     }
 
     pub fn restore_window_rect(window_id: u32, rect: SavedWindowRect) {
+        let _ = crate::lock_screen::switch_current_thread_to_default_desktop_only_result();
         let hwnd = HWND(window_id as usize as *mut c_void);
         if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
             return;
@@ -1987,15 +2301,7 @@ mod windows_impl {
 
     pub fn focus_window_win32(window_id: u32) {
         let hwnd = HWND(window_id as usize as *mut c_void);
-        if hwnd.0.is_null() {
-            return;
-        }
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
-        }
+        bring_window_to_front_win32(hwnd);
     }
 
     // ---- App Icon Extraction (`WM_GETICON` -> `GetClassLongPtrW` -> `SHGetFileInfoW`) ----
@@ -2452,25 +2758,6 @@ mod windows_impl {
         let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         let (app_name, bundle_id) = process_exe_info(pid);
         (pid, app_name, bundle_id)
-    }
-
-    pub fn window_display_id_win32(window_id: u32, displays: &[DisplayPlacementBounds]) -> String {
-        let hwnd = HWND(window_id as isize as *mut c_void);
-        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
-            return "primary".to_string();
-        }
-        let mut rect = RECT::default();
-        let rect_tuple = if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
-            (
-                rect.left,
-                rect.top,
-                (rect.right - rect.left).max(1),
-                (rect.bottom - rect.top).max(1),
-            )
-        } else {
-            (0, 0, 1, 1)
-        };
-        resolve_hwnd_display_id(hwnd, displays, rect_tuple)
     }
 
     fn resolve_hwnd_display_id(
@@ -3017,8 +3304,11 @@ mod tests {
         assert_eq!(png[24], 8);
         assert_eq!(png[25], 6);
 
-        // Extract IDAT chunk and verify zlib stream decompresses cleanly to 32 * (1 + 32*4) bytes.
-        let idat_offset = 8 + 4 + 4 + 13 + 4;
+        // Verify standard 13-byte sRGB chunk precedes IDAT, then verify zlib stream decompresses
+        // cleanly to 32 * (1 + 32*4) bytes.
+        let srgb_offset = 8 + 4 + 4 + 13 + 4;
+        assert_eq!(&png[srgb_offset + 4..srgb_offset + 8], b"sRGB");
+        let idat_offset = srgb_offset + 4 + 4 + 1 + 4;
         let idat_len =
             u32::from_be_bytes(png[idat_offset..idat_offset + 4].try_into().unwrap()) as usize;
         assert_eq!(&png[idat_offset + 4..idat_offset + 8], b"IDAT");
@@ -3283,7 +3573,12 @@ mod tests {
         #[cfg(not(windows))]
         {
             assert_eq!(&decoded[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-            let idat_offset = 8 + 4 + 4 + 13 + 4;
+            // Opaque PNG fallback emits PNG color type 2 (RGB24, 3 B/px) with sRGB chunk.
+            assert_eq!(decoded[25], 2, "expected RGB24 color type 2 for opaque PNG");
+            let srgb_offset = 8 + 4 + 4 + 13 + 4;
+            assert_eq!(&decoded[srgb_offset + 4..srgb_offset + 8], b"sRGB");
+            let idat_offset = srgb_offset + 4 + 4 + 1 + 4;
+            assert_eq!(&decoded[idat_offset + 4..idat_offset + 8], b"IDAT");
             let idat_len =
                 u32::from_be_bytes(decoded[idat_offset..idat_offset + 4].try_into().unwrap())
                     as usize;
@@ -3291,9 +3586,9 @@ mod tests {
             ZlibDecoder::new(&decoded[idat_offset + 8..idat_offset + 8 + idat_len])
                 .read_to_end(&mut raw)
                 .unwrap();
-            assert_eq!(raw.len(), 600 * (1 + 960 * 4));
-            // Filter byte 1 (Sub) followed by first pixel RGBA [0x30, 0x20, 0x10, 0xFF].
-            assert_eq!(&raw[1..5], &[0x30, 0x20, 0x10, 0xFF]);
+            assert_eq!(raw.len(), 600 * (1 + 960 * 3));
+            // Filter byte 1 (Sub) followed by first pixel RGB [0x30, 0x20, 0x10].
+            assert_eq!(&raw[1..4], &[0x30, 0x20, 0x10]);
         }
 
         // Also verify secondary physical ID mapping when all monitors succeed at 384x240.
@@ -3514,6 +3809,192 @@ mod tests {
             (-4000, -4000, 800, 600),
             vdd,
             primary_work
+        ));
+    }
+
+    #[test]
+    fn process_identity_cache_validates_creation_time_guards_self_pid_and_evicts_lru() {
+        let mut cache = ProcessIdentityCache::new(2);
+        let self_pid = 4242u32;
+        let mut os_queries = 0usize;
+
+        // Strictly guards pid == 0 and pid == self_pid without touching OS query closure.
+        assert!(
+            cache
+                .resolve_with(0, self_pid, 100, || {
+                    os_queries += 1;
+                    Some(r"C:\bad.exe".into())
+                })
+                .is_none()
+        );
+        assert!(
+            cache
+                .resolve_with(self_pid, self_pid, 100, || {
+                    os_queries += 1;
+                    Some(r"C:\vela.exe".into())
+                })
+                .is_none()
+        );
+        assert_eq!(os_queries, 0);
+
+        // First lookup misses and populates cache.
+        let id1 = cache
+            .resolve_with(1001, self_pid, 999_001, || {
+                os_queries += 1;
+                Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into())
+            })
+            .expect("chrome identity");
+        assert_eq!(id1.app_name, "chrome");
+        assert_eq!(id1.exe_name, "chrome.exe");
+        assert_eq!(os_queries, 1);
+
+        // Repeat lookup with matching creation_time hits cache with ZERO OS path query.
+        let id1_hit = cache
+            .resolve_with(1001, self_pid, 999_001, || {
+                panic!("expected cache hit for matching (pid, creation_time)")
+            })
+            .expect("cached chrome");
+        assert_eq!(id1_hit, id1);
+
+        // Windows PID reuse: same PID 1001, NEW creation_time -> invalidates stale entry & refreshes!
+        let id1_reused = cache
+            .resolve_with(1001, self_pid, 999_999, || {
+                os_queries += 1;
+                Some(r"C:\Windows\System32\notepad.exe".into())
+            })
+            .expect("reused pid notepad");
+        assert_eq!(id1_reused.app_name, "notepad");
+        assert_eq!(id1_reused.exe_name, "notepad.exe");
+        assert_eq!(os_queries, 2);
+
+        // Bounded LRU eviction: inserting 2 more PIDs evicts oldest without exceeding max_entries=2.
+        let _ = cache.resolve_with(2002, self_pid, 100_002, || {
+            os_queries += 1;
+            Some(r"C:\Apps\Code.exe".into())
+        });
+        assert_eq!(cache.len(), 2);
+        // Touch 1001 so 2002 becomes LRU.
+        let _ = cache.get_validated(1001, self_pid, 999_999).unwrap();
+        let _ = cache.resolve_with(3003, self_pid, 100_003, || {
+            os_queries += 1;
+            Some(r"C:\Apps\wt.exe".into())
+        });
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get_validated(1001, self_pid, 999_999).is_some());
+        assert!(cache.get_validated(2002, self_pid, 100_002).is_none());
+        assert!(cache.get_validated(3003, self_pid, 100_003).is_some());
+    }
+
+    #[test]
+    fn pull_window_planner_handles_single_and_multi_monitor_physical_and_virtual_displays() {
+        let primary = DisplayPlacementBounds {
+            display_id: "primary".into(),
+            label: "Primary".into(),
+            device_name: r"\\.\DISPLAY1".into(),
+            is_virtual: false,
+            is_primary: true,
+            monitor_rect: (0, 0, 1920, 1080),
+            work_area: (0, 0, 1920, 1040),
+        };
+        let secondary = DisplayPlacementBounds {
+            display_id: r"physical:\\.\DISPLAY2".into(),
+            label: "Secondary".into(),
+            device_name: r"\\.\DISPLAY2".into(),
+            is_virtual: false,
+            is_primary: false,
+            monitor_rect: (1920, 0, 2560, 1440),
+            work_area: (1920, 0, 2560, 1400),
+        };
+        let vdd = DisplayPlacementBounds {
+            display_id: "virtual".into(),
+            label: "Vela Virtual".into(),
+            device_name: r"\\.\DISPLAY3".into(),
+            is_virtual: true,
+            is_primary: false,
+            monitor_rect: (-1200, 0, 1200, 2000),
+            work_area: (-1200, 0, 1200, 2000),
+        };
+        let displays = vec![primary.clone(), secondary.clone(), vdd.clone()];
+
+        // 1. Single-monitor / same physical monitor visible window -> BringToFrontOnly (no resize/tracker pollution).
+        let on_primary = SavedWindowRect {
+            left: 100,
+            top: 100,
+            width: 900,
+            height: 600,
+            was_maximized: false,
+        };
+        assert_eq!(
+            resolve_display_id_for_rect(on_primary, &displays),
+            "primary"
+        );
+        assert_eq!(
+            plan_pull_window_action(on_primary, false, "primary", (0, 0, 1920, 1080), &displays),
+            PullWindowAction::BringToFrontOnly
+        );
+
+        // 2. Minimized window whose normal rect is on the same physical monitor -> restores & fits cleanly.
+        assert!(matches!(
+            plan_pull_window_action(on_primary, true, "primary", (0, 0, 1920, 1080), &displays),
+            PullWindowAction::MoveAndRecord {
+                ref target_display_id,
+                ..
+            } if target_display_id == "primary"
+        ));
+
+        // 3. Multi-monitor physical pull (Secondary -> Primary): moves onto Primary, records actual
+        //    "primary" target_display_id (NOT hardcoded "virtual"), and returns cleanly to Secondary!
+        let on_secondary = SavedWindowRect {
+            left: 2100,
+            top: 120,
+            width: 1200,
+            height: 800,
+            was_maximized: false,
+        };
+        let origin = resolve_display_id_for_rect(on_secondary, &displays);
+        assert_eq!(origin, r"physical:\\.\DISPLAY2");
+        let action =
+            plan_pull_window_action(on_secondary, false, &origin, (0, 0, 1920, 1080), &displays);
+        let (dst, target_id) = match action {
+            PullWindowAction::MoveAndRecord {
+                dst,
+                target_display_id,
+            } => (dst, target_display_id),
+            other => panic!("expected MoveAndRecord, got {other:?}"),
+        };
+        assert_eq!(target_id, "primary");
+        assert!(
+            is_center_in_monitor(
+                dst.left + dst.width / 2,
+                dst.top + dst.height / 2,
+                (0, 0, 1920, 1080)
+            ),
+            "pulled rect must land inside active physical monitor: {dst:?}"
+        );
+
+        let mut tracker = WindowSpatialTracker::new();
+        tracker.record_move(
+            777,
+            4242,
+            "Code".into(),
+            "code.exe".into(),
+            origin.clone(),
+            target_id,
+            on_secondary,
+        );
+        let returned = tracker
+            .remove_return(777)
+            .expect("tracked physical pull must return");
+        assert_eq!(returned.original_display_id, r"physical:\\.\DISPLAY2");
+        assert_eq!(returned.original_rect, on_secondary);
+
+        // 4. Virtual display pull still targets "virtual".
+        assert!(matches!(
+            plan_pull_window_action(on_primary, false, "primary", (-1200, 0, 1200, 2000), &displays),
+            PullWindowAction::MoveAndRecord {
+                ref target_display_id,
+                ..
+            } if target_display_id == "virtual"
         ));
     }
 }

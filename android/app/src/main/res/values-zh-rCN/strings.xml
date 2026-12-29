@@ -108,6 +108,7 @@
     <string name="settings_zoom_comfort">舒适大字</string>
     <string name="settings_zoom_standard">标准</string>
     <string name="settings_zoom_compact">精细</string>
+    <string name="settings_zoom_native">原生 1:1</string>
     <string name="settings_default_control">默认操控</string>
     <string name="settings_control_trackpad">触控板</string>
     <string name="settings_control_direct_touch">直触</string>

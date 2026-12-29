@@ -12,11 +12,12 @@ class VelaDisplayProfileTest {
         containerW: Int,
         containerH: Int,
         spec: TargetDisplaySpec,
-        maxAspectError: Double = 0.03
+        maxAspectError: Double = 0.03,
+        alignmentPx: Int = 16
     ) {
         assertEquals("scale must always be @2x HiDPI", 2, spec.scale)
-        assertEquals("width must be 16px aligned", 0, spec.pixelWidth % 16)
-        assertEquals("height must be 16px aligned", 0, spec.pixelHeight % 16)
+        assertEquals("width must be ${alignmentPx}px aligned", 0, spec.pixelWidth % alignmentPx)
+        assertEquals("height must be ${alignmentPx}px aligned", 0, spec.pixelHeight % alignmentPx)
         assertEquals(containerH >= containerW, spec.isPortrait)
 
         val shortPx = minOf(spec.pixelWidth, spec.pixelHeight)
@@ -85,9 +86,10 @@ class VelaDisplayProfileTest {
         for (preset in DisplayZoomPreset.entries) {
             val portrait = VelaDisplayProfile.computeTargetVirtualDisplay(h, w, density, preset)
             val landscape = VelaDisplayProfile.computeTargetVirtualDisplay(w, h, density, preset)
+            val align = if (preset == DisplayZoomPreset.NATIVE) 2 else 16
             assertEquals(DeviceFormFactor.PHONE, landscape.formFactor)
             assertFalse(landscape.isPortrait)
-            assertSpecInvariants(w, h, landscape)
+            assertSpecInvariants(w, h, landscape, alignmentPx = align)
             // Landscape is exact transpose of Portrait for same container dimensions
             assertEquals(portrait.pixelHeight, landscape.pixelWidth)
             assertEquals(portrait.pixelWidth, landscape.pixelHeight)
@@ -134,14 +136,15 @@ class VelaDisplayProfileTest {
         for (preset in DisplayZoomPreset.entries) {
             val land = VelaDisplayProfile.computeTargetVirtualDisplay(landW, landH, density, preset)
             val port = VelaDisplayProfile.computeTargetVirtualDisplay(landH, landW, density, preset)
+            val align = if (preset == DisplayZoomPreset.NATIVE) 2 else 16
 
             assertEquals(DeviceFormFactor.TABLET, land.formFactor)
             assertFalse(land.isPortrait)
-            assertSpecInvariants(landW, landH, land)
+            assertSpecInvariants(landW, landH, land, alignmentPx = align)
 
             assertEquals(DeviceFormFactor.TABLET, port.formFactor)
             assertTrue(port.isPortrait)
-            assertSpecInvariants(landH, landW, port)
+            assertSpecInvariants(landH, landW, port, alignmentPx = align)
 
             assertEquals(land.pixelWidth, port.pixelHeight)
             assertEquals(land.pixelHeight, port.pixelWidth)
@@ -221,5 +224,56 @@ class VelaDisplayProfileTest {
         }
         assertEquals(DisplayZoomPreset.STANDARD, DisplayZoomPreset.fromKey(null))
         assertEquals(DisplayZoomPreset.STANDARD, DisplayZoomPreset.fromKey("unknown"))
+    }
+
+    @Test
+    fun phoneNativeProfileMatches1To1PhysicalDimensionsAndEffectivePresetPolicy() {
+        // vivo V2547A 2800x1260 @ 3.0x -> exact 1:1 (2px even aligned, zero pillarbox blur)
+        val landNative = VelaDisplayProfile.computeTargetVirtualDisplay(2800, 1260, 3.0f, DisplayZoomPreset.NATIVE)
+        assertEquals(DeviceFormFactor.PHONE, landNative.formFactor)
+        assertFalse(landNative.isPortrait)
+        assertEquals(2800, landNative.pixelWidth)
+        assertEquals(1260, landNative.pixelHeight)
+        assertSpecInvariants(2800, 1260, landNative, alignmentPx = 2)
+
+        val portNative = VelaDisplayProfile.computeTargetVirtualDisplay(1260, 2800, 3.0f, DisplayZoomPreset.NATIVE)
+        assertEquals(DeviceFormFactor.PHONE, portNative.formFactor)
+        assertTrue(portNative.isPortrait)
+        assertEquals(1260, portNative.pixelWidth)
+        assertEquals(2800, portNative.pixelHeight)
+        assertSpecInvariants(1260, 2800, portNative, alignmentPx = 2)
+
+        // 13" Tablet 2960x1848 @ 2.0x -> exact 2960x1848 under NATIVE
+        val tabletNative = VelaDisplayProfile.computeTargetVirtualDisplay(2960, 1848, 2.0f, DisplayZoomPreset.NATIVE)
+        assertEquals(DeviceFormFactor.TABLET, tabletNative.formFactor)
+        assertEquals(2960, tabletNative.pixelWidth)
+        assertEquals(1848, tabletNative.pixelHeight)
+        assertSpecInvariants(2960, 1848, tabletNative, alignmentPx = 2)
+
+        // STANDARD portrait phone stays STANDARD for readable desktop use
+        assertEquals(
+            DisplayZoomPreset.STANDARD,
+            VelaDisplayProfile.resolveEffectivePreset(DisplayZoomPreset.STANDARD, 1260, 2800, 3.0f, gameModeActive = false)
+        )
+        // STANDARD landscape phone upgrades to NATIVE 1:1
+        assertEquals(
+            DisplayZoomPreset.NATIVE,
+            VelaDisplayProfile.resolveEffectivePreset(DisplayZoomPreset.STANDARD, 2800, 1260, 3.0f, gameModeActive = false)
+        )
+        // Phone in game mode upgrades to NATIVE 1:1 even in portrait
+        assertEquals(
+            DisplayZoomPreset.NATIVE,
+            VelaDisplayProfile.resolveEffectivePreset(DisplayZoomPreset.STANDARD, 1260, 2800, 3.0f, gameModeActive = true)
+        )
+        // Explicit COMFORT in landscape (non-game) stays COMFORT
+        assertEquals(
+            DisplayZoomPreset.COMFORT,
+            VelaDisplayProfile.resolveEffectivePreset(DisplayZoomPreset.COMFORT, 2800, 1260, 3.0f, gameModeActive = false)
+        )
+        // Tablet stays on its chosen preset (STANDARD is already 1:1 on tablets)
+        assertEquals(
+            DisplayZoomPreset.STANDARD,
+            VelaDisplayProfile.resolveEffectivePreset(DisplayZoomPreset.STANDARD, 2560, 1600, 2.0f, gameModeActive = true)
+        )
     }
 }

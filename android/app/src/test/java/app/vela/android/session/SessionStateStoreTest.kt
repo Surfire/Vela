@@ -993,4 +993,51 @@ class SessionStateStoreTest {
         assertNull(store.current.gamepadDriverReady)
         assertNull(store.current.gamepadStatusMessage)
     }
+
+    @Test
+    fun highFrequencyTelemetryUpdatesEmitOnlyOnTelemetryStateAndNotStructuralUiState() {
+        val store = SessionStateStore()
+        store.onConnected("192.168.1.50:47890", "已连接 · 局域网")
+
+        val structuralBefore = store.state.value
+        assertEquals(0, store.telemetryState.value.liveFps)
+        assertEquals(0f, store.telemetryState.value.rttMs, 0.001f)
+
+        // 4-6Hz FPS, 250ms live QUIC RTT, Pong, loss%, and remote-input timestamps must NEVER
+        // mutate `store.state` (preserving reference identity -> ZERO Compose recompositions when HUD hidden).
+        store.onVideoStatsUpdated(fps = 120, stillActive = false)
+        store.onTransportRttSample(rttMs = 3.5f, sampleAtMs = 1_000L)
+        store.onPongReceived(
+            sample = PongTelemetrySample(tsUs = 100_000L, hostRttUs = 4_000L, hostFps = 120, bitrateKbps = 24_000),
+            nowUs = 104_500L,
+            receivedAtMs = 1_250L
+        )
+        store.onLossPctUpdated(lossPct = 1.25f)
+        store.onRemoteInputSent(nowMs = 1_300L)
+
+        assertTrue(
+            "High-frequency telemetry ticks must NOT emit onto structural store.state",
+            store.state.value === structuralBefore
+        )
+
+        val leaf = store.telemetryState.value
+        assertEquals(120, leaf.liveFps)
+        assertEquals(120, leaf.hostFps)
+        assertTrue(leaf.hasReceivedFpsSample)
+        assertEquals(4.5f, leaf.rttMs, 0.01f)
+        assertEquals(24_000, leaf.bitrateKbps)
+        assertEquals(1.25f, leaf.lossPct, 0.001f)
+        assertEquals(1_250L, leaf.lastPongAtMs)
+        assertEquals(1_300L, leaf.lastRemoteInputAtMs)
+        assertEquals(2, leaf.sampleCount)
+
+        // Merged `store.current` and `withTelemetry` remain 100% consistent for imperative callers & leaf UI.
+        val merged = store.current
+        assertEquals(120, merged.liveFps)
+        assertEquals(4.5f, merged.telemetry.rttMs, 0.01f)
+        assertEquals(1.25f, merged.telemetry.lossPct, 0.001f)
+        assertEquals(24_000, merged.telemetry.bitrateKbps)
+        assertEquals(1_250L, merged.lastPongAtMs)
+        assertEquals(1_300L, merged.lastRemoteInputAtMs)
+    }
 }

@@ -110,6 +110,34 @@ class MultiHostSessionHubTest {
     }
 
     @Test
+    fun reconnectAcceptsFirstWindowsLockStillEvenAfterLateOldConnectionVideo() {
+        val (hub, _) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "PC", "windows"), makeActive = true)!!
+        slot.connectGeneration++
+        val old = slot.connection.stillFrameGuard
+        old.onVideoFrame(gopId = 8, frameId = 90, width = 1920, height = 1080)
+        old.onCodecReleased()
+        old.onStillCleared()
+        assertNull(slot.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+        val other = hub.openOrGetSlot(HostSessionSpec("other", "Other", "windows"), makeActive = false)!!
+        other.connectGeneration = slot.connectGeneration
+        hub.switchToHost("other")
+        assertNotNull(hub.activeSlot!!.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+        hub.switchToHost("win")
+        assertNull(hub.activeSlot!!.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+
+        val pending = old.snapshotIfAccepted(8, 91, 1920, 1080)!!
+        assertTrue(old.isGenerationCurrent(pending, slot.connection.stillFrameGuard))
+
+        slot.connectGeneration++
+        assertFalse(old.isGenerationCurrent(pending, slot.connection.stillFrameGuard))
+        // A callback that passed the slot gate before reconnect can finish after it.
+        old.onVideoFrame(gopId = 9, frameId = 91, width = 1920, height = 1080)
+        assertNotNull(slot.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+        assertNotNull(slot.connection.stillFrameGuard.snapshotIfAccepted(1, 2, 1280, 720))
+    }
+
+    @Test
     fun windowsUnlockTimeoutIsAOneShotHandoffOnlyOnTheSendingConnection() {
         val (hub, _) = createHub()
         val slot = hub.openOrGetSlot(HostSessionSpec("win", "PC", "windows"), makeActive = true)!!
@@ -1067,6 +1095,53 @@ class MultiHostSessionHubTest {
         val macSummary = afterDisconnect.first { it.hostId == "mac-1" }
         assertEquals(HostSlotStatus.DISCONNECTED, macSummary.status)
         assertTrue(macSummary.displays.isEmpty())
+    }
+
+    @Test
+    fun inboundTrafficLivenessRefreshKeepsLockScreenAliveAndRejectsStaleGeneration() {
+        val (hub, _) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win-1", "Windows PC", "windows"), makeActive = true)!!
+        slot.connectGeneration = 2
+        hub.onSlotConnected("win-1", "100.64.0.10:47890", "已连接", currentSurface = null)
+        hub.onSlotHelloAcked("win-1", connectGeneration = 2)
+
+        val startedAtMs = 10_000L
+        // Stale generation-1 traffic must NEVER refresh generation-2 liveness.
+        assertFalse(slot.recordInboundTraffic(generation = 1, nowMs = 15_000L))
+        assertEquals(0L, slot.lastInboundTrafficAtMs)
+
+        // Active-generation StillFrame / Cursor / Audio traffic keeps watchdog HEALTHY past 9.5s even with zero Pongs.
+        assertTrue(slot.recordInboundTraffic(generation = 2, nowMs = 14_000L))
+        assertTrue(slot.recordInboundTraffic(generation = 2, nowMs = 18_000L))
+        assertEquals(18_000L, slot.lastInboundTrafficAtMs)
+        // Out-of-order older timestamp never regresses lastInboundTrafficAtMs.
+        assertTrue(slot.recordInboundTraffic(generation = 2, nowMs = 16_000L))
+        assertEquals(18_000L, slot.lastInboundTrafficAtMs)
+
+        val lastAliveAt21s = maxOf(slot.lastPongAtMs, slot.lastInboundTrafficAtMs, startedAtMs)
+        assertEquals(
+            LivenessCheckResult.HEALTHY,
+            ConnectionLivenessWatchdog.evaluate(
+                nowMs = 21_000L,
+                lastAliveAtMs = lastAliveAt21s,
+                isConnected = slot.isConnected,
+                isForeground = true
+            )
+        )
+
+        // Intentional disconnect rejects liveness updates; prolonged silence still triggers DEAD_RECONNECT.
+        slot.intentionalDisconnect = true
+        assertFalse(slot.recordInboundTraffic(generation = 2, nowMs = 27_000L))
+        slot.intentionalDisconnect = false
+        assertEquals(
+            LivenessCheckResult.DEAD_RECONNECT,
+            ConnectionLivenessWatchdog.evaluate(
+                nowMs = 28_000L,
+                lastAliveAtMs = maxOf(slot.lastPongAtMs, slot.lastInboundTrafficAtMs, startedAtMs),
+                isConnected = slot.isConnected,
+                isForeground = true
+            )
+        )
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

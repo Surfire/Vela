@@ -114,17 +114,21 @@
 
       if (dispDriver) {
         if (st === "active" || st === "installed") {
+          dispDriver.hidden = false;
           dispDriver.textContent = driverLabel;
           dispDriver.className = "badge green";
         } else if (st === "need-reboot" || st === "admin-required") {
+          dispDriver.hidden = false;
           dispDriver.textContent = hasKind
             ? driverLabel
             : (zh ? "虚拟副屏驱动：待处理" : "Virtual Driver: Action Needed");
           dispDriver.className = "badge amber";
         } else if (st === "checking") {
+          dispDriver.hidden = false;
           dispDriver.textContent = zh ? "虚拟副屏驱动：检测中…" : "Virtual Driver: Checking…";
           dispDriver.className = "badge subtle";
         } else if (st === "unknown") {
+          dispDriver.hidden = false;
           dispDriver.textContent = hasKind
             ? `${driverLabel} · ${zh ? "待确认" : "Unverified"}`
             : (zh ? "虚拟副屏驱动：状态未知" : "Virtual Driver: Unknown");
@@ -134,6 +138,7 @@
             ? "虚拟副屏驱动：未安装（可选）"
             : "Virtual Driver: Not Installed (Optional)";
           dispDriver.className = "badge subtle";
+          dispDriver.hidden = st === "missing";
         }
       }
 
@@ -312,6 +317,7 @@
     const hasDriver = rawDriverLabel !== "None (Mirror Mode)";
     const driverLabel = humanizeDriverLabel(rawDriverLabel, zh);
     if (dispDriver) {
+      dispDriver.hidden = false;
       dispDriver.textContent = driverLabel;
       dispDriver.className = hasDriver ? "badge green" : "badge subtle";
     }
@@ -394,11 +400,18 @@
 
   function switchTab(target) {
     document.querySelectorAll(".nav-item").forEach((b) => {
-      b.classList.toggle("active", b.getAttribute("data-tab") === target);
+      const active = b.getAttribute("data-tab") === target;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+      b.setAttribute("tabindex", active ? "0" : "-1");
     });
     document.querySelectorAll(".panel").forEach((p) => {
       p.hidden = p.id !== `panel-${target}`;
     });
+    const canvases = document.querySelectorAll(".vela-canvas");
+    if (canvases && canvases[0]) {
+      canvases[0].scrollTop = 0;
+    }
   }
 
   function humanizeDriverLabel(raw, zh) {
@@ -428,9 +441,43 @@
     return !currentState || !currentState.config || currentState.config.language !== "en";
   }
 
+  function syncViewerManualTitle(zh) {
+    const titleEl = document.getElementById("viewer-manual-title");
+    if (!titleEl) return;
+    if (editingSavedHostId !== null) {
+      titleEl.textContent = zh ? "编辑已保存主机" : "EDIT SAVED COMPUTER";
+    } else {
+      titleEl.textContent = zh ? "手动连接与保存" : "MANUAL CONNECTION";
+    }
+  }
+
+  function openViewerManualCard(isEditing) {
+    const card = document.getElementById("viewer-manual-card");
+    if (!card) return;
+    if (!isEditing) {
+      editingSavedHostId = null;
+    }
+    syncViewerManualTitle(isZh());
+    card.hidden = false;
+    if (typeof card.scrollIntoView === "function") {
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    const nameEl = document.getElementById("v-name");
+    if (nameEl && typeof nameEl.focus === "function") {
+      nameEl.focus();
+    }
+  }
+
+  function closeViewerManualCard() {
+    const card = document.getElementById("viewer-manual-card");
+    editingSavedHostId = null;
+    if (card) card.hidden = true;
+    syncViewerManualTitle(isZh());
+  }
+
   function applyLocale() {
     const zh = isZh();
-    if (document.documentElement) {
+    if (document.documentElement && typeof document.documentElement.setAttribute === "function") {
       document.documentElement.setAttribute("lang", zh ? "zh-CN" : "en");
     }
     document.querySelectorAll("[data-zh]").forEach((el) => {
@@ -439,13 +486,14 @@
         el.textContent = txt;
       }
     });
-    document.querySelectorAll("[data-zh-placeholder]").forEach((el) => {
-      const ph = zh ? el.getAttribute("data-zh-placeholder") : el.getAttribute("data-en-placeholder");
+    document.querySelectorAll("[data-placeholder-zh]").forEach((el) => {
+      const ph = zh ? el.getAttribute("data-placeholder-zh") : el.getAttribute("data-placeholder-en");
       if (ph !== null) {
         el.placeholder = ph;
         el.setAttribute("placeholder", ph);
       }
     });
+    syncViewerManualTitle(zh);
     const suffix = document.getElementById("about-colophon-suffix");
     if (suffix) suffix.hidden = !zh;
     const colophon = document.getElementById("about-colophon");
@@ -1115,6 +1163,9 @@
     }
 
     const canStopSession = !!(isConnected && s.session_controls_available);
+    if (pill && pillText) {
+      pill.setAttribute("title", pillText.textContent || "");
+    }
     if (sessionActions) {
       sessionActions.hidden = !canStopSession;
     }
@@ -1151,17 +1202,21 @@
     if (updatePill && updatePillText) {
       if (availVer) {
         updatePill.hidden = false;
-        updatePillText.textContent = zh
+        const label = zh
           ? `发现新版本 v${availVer}`
           : `Update v${availVer} Available`;
+        updatePillText.textContent = label;
+        updatePill.setAttribute("title", label);
       } else {
         updatePill.hidden = true;
+        updatePill.setAttribute("title", "");
       }
     }
     if (navUpdateBadge) {
       navUpdateBadge.hidden = !availVer;
       if (availVer) {
-        navUpdateBadge.textContent = `v${availVer}`;
+        navUpdateBadge.textContent = "NEW";
+        navUpdateBadge.setAttribute("title", `v${availVer}`);
       }
     }
 
@@ -1189,6 +1244,7 @@
     renderReadinessSummary(s, zh);
 
     const vigemBadge = document.getElementById("vigem-badge");
+    const vigemActiveRow = document.getElementById("vigem-active-row");
     const vigemActivePill = document.getElementById("vigem-active-pill");
     const vigemHint = document.getElementById("vigem-hint");
     const btnVigemDownload = document.getElementById("btn-vigem-download");
@@ -1199,6 +1255,9 @@
       vigemBadge.textContent = vigemInstalled
         ? (zh ? "已就绪" : "Installed")
         : (zh ? "未安装（可选）" : "Not Installed (Optional)");
+    }
+    if (vigemActiveRow) {
+      vigemActiveRow.hidden = activeGamepads.length === 0;
     }
     if (vigemActivePill) {
       vigemActivePill.hidden = activeGamepads.length === 0;
@@ -1419,8 +1478,7 @@
           document.getElementById("v-token").value = host.pairing_token || "";
           document.getElementById("v-p2p").value = host.p2p_endpoint_id || "";
           document.getElementById("v-mode").value = host.display_mode || "auto";
-          const manualCard = document.getElementById("viewer-manual-card");
-          if (manualCard) manualCard.hidden = false;
+          openViewerManualCard(true);
         });
         const btnDel = document.createElement("button");
         btnDel.type = "button";
@@ -1541,6 +1599,7 @@
         : (zh ? "立即检查更新" : "Check for Updates");
     }
     if (checking && el) {
+      el.className = "update-status";
       el.textContent = zh
         ? "正在检查更新（优先 GitHub 直连 + 国内签名加速源）…"
         : "Checking for updates (GitHub Direct + signed CDN/mirror)…";
@@ -1548,6 +1607,7 @@
   }
 
   function startUpdateCheck() {
+    if (updateCheckInFlight) return;
     setUpdateCheckingUi(true);
     const channelEl = document.getElementById("opt-channel");
     const channel = (channelEl && channelEl.value) ? channelEl.value : "stable";
@@ -1561,6 +1621,7 @@
     if (outcome.kind === "available" && outcome.manifest) {
       const mBuild = outcome.manifest.build ? ` (build ${outcome.manifest.build})` : "";
       const silent = canUseSilentUpdateForCurrentOutcome();
+      el.className = "update-status is-ok";
       el.textContent = silent
         ? (zh
           ? `发现新版本 Vela v${outcome.manifest.version}${mBuild}（支持后台免 UAC 无感升级 · Ed25519 + SHA-256）`
@@ -1575,11 +1636,13 @@
       syncInstallUpdateButtonCopy(zh);
     } else if (outcome.kind === "up_to_date") {
       const curBuild = currentState && currentState.build ? ` · build ${currentState.build}` : "";
+      el.className = "update-status";
       el.textContent = zh
         ? `当前已是最新版本 (v${outcome.current}${curBuild})`
         : `Vela is up to date (v${outcome.current}${curBuild})`;
       if (btnInstall) btnInstall.hidden = true;
     } else {
+      el.className = "update-status is-err";
       el.textContent = zh
         ? `检查更新失败：${outcome.message || "网络错误"}`
         : `Update check failed: ${outcome.message || "Network error"}`;
@@ -1629,7 +1692,13 @@
     if (us && phase !== "idle" && statusEl) {
       const targetVer = us.target_version || us.current_version || s.version || "";
       const targetBuild = us.target_build ? ` (build ${us.target_build})` : "";
-      statusEl.classList.toggle("is-warn", phase === "rolled_back" || phase === "error");
+      if (phase === "rolled_back" || phase === "error") {
+        statusEl.className = "update-status is-warn";
+      } else if (phase === "succeeded" || phase === "ready_pending_idle") {
+        statusEl.className = "update-status is-ok";
+      } else {
+        statusEl.className = "update-status";
+      }
       if (phase === "checking") {
         statusEl.textContent = zh
           ? "后台服务正在检查官方签名更新…"
@@ -1676,7 +1745,7 @@
     }
 
     if (statusEl) {
-      statusEl.classList.remove("is-warn");
+      statusEl.className = "update-status";
     }
     if (lastUpdateOutcome) {
       applyUpdateOutcomeToDom(lastUpdateOutcome, zh);
@@ -1847,10 +1916,25 @@
 
   document.getElementById("btn-retry-settings").addEventListener("click", saveSettings);
 
-  // Tab navigation
-  document.querySelectorAll(".nav-item").forEach((btn) => {
+  // Tab navigation (click + ArrowUp/ArrowDown/Home/End keyboard support)
+  const navItems = Array.from(document.querySelectorAll(".nav-item"));
+  navItems.forEach((btn, idx) => {
     btn.addEventListener("click", () => {
       switchTab(btn.getAttribute("data-tab"));
+    });
+    btn.addEventListener("keydown", (ev) => {
+      if (!ev || !navItems.length) return;
+      let nextIdx = -1;
+      if (ev.key === "ArrowDown") nextIdx = (idx + 1) % navItems.length;
+      else if (ev.key === "ArrowUp") nextIdx = (idx - 1 + navItems.length) % navItems.length;
+      else if (ev.key === "Home") nextIdx = 0;
+      else if (ev.key === "End") nextIdx = navItems.length - 1;
+      if (nextIdx >= 0) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        const nextBtn = navItems[nextIdx];
+        switchTab(nextBtn.getAttribute("data-tab"));
+        if (typeof nextBtn.focus === "function") nextBtn.focus();
+      }
     });
   });
 
@@ -1940,24 +2024,51 @@
   if (btnViewerToggleManual) {
     btnViewerToggleManual.addEventListener("click", () => {
       const card = document.getElementById("viewer-manual-card");
-      if (card) {
-        card.hidden = !card.hidden;
-        if (card.hidden) editingSavedHostId = null;
+      if (!card) return;
+      if (!card.hidden && editingSavedHostId === null) {
+        closeViewerManualCard();
+        return;
       }
+      editingSavedHostId = null;
+      document.getElementById("v-name").value = "";
+      document.getElementById("v-addr").value = "";
+      document.getElementById("v-token").value = "";
+      document.getElementById("v-p2p").value = "";
+      document.getElementById("v-mode").value = "auto";
+      openViewerManualCard(false);
+    });
+  }
+  const btnViewerCancelManual = document.getElementById("btn-viewer-cancel-manual");
+  if (btnViewerCancelManual) {
+    btnViewerCancelManual.addEventListener("click", () => {
+      closeViewerManualCard();
     });
   }
   function submitManualViewerForm(connectNow) {
+    const address = document.getElementById("v-addr").value.trim();
+    const p2pEndpointId = document.getElementById("v-p2p").value.trim();
+    if (!address && !p2pEndpointId) {
+      showToast(
+        isZh()
+          ? "请填写主机地址 (IP:端口) 或 P2P Endpoint ID"
+          : "Enter a host address (IP:Port) or P2P Endpoint ID",
+        true
+      );
+      const addrEl = document.getElementById("v-addr");
+      if (addrEl && typeof addrEl.focus === "function") addrEl.focus();
+      return;
+    }
     const payload = {
       type: "viewer_save_manual",
       id: editingSavedHostId,
       name: document.getElementById("v-name").value.trim(),
-      address: document.getElementById("v-addr").value.trim(),
+      address,
       pairing_token: document.getElementById("v-token").value.trim(),
-      p2p_endpoint_id: document.getElementById("v-p2p").value.trim(),
+      p2p_endpoint_id: p2pEndpointId,
       display_mode: document.getElementById("v-mode").value || "auto",
       connect_now: connectNow,
     };
-    editingSavedHostId = null;
+    closeViewerManualCard();
     postToHost(payload);
   }
   const btnViewerSaveOnly = document.getElementById("btn-viewer-save-only");
@@ -2042,6 +2153,21 @@
     const el = document.getElementById(id);
     if (el) {
       el.addEventListener("change", () => {
+        if (id === "opt-channel") {
+          lastUpdateOutcome = null;
+          const livePhase = currentState?.update_status?.phase || "idle";
+          if (!updateCheckInFlight && livePhase === "idle") {
+            const btnInstall = document.getElementById("btn-install-update");
+            if (btnInstall) btnInstall.hidden = true;
+            const statusEl = document.getElementById("update-status");
+            if (statusEl) {
+              statusEl.className = "update-status";
+              statusEl.textContent = isZh()
+                ? "更新通道已切换，点击「立即检查更新」获取该通道最新版本。"
+                : "Update channel changed. Click Check for Updates to check this channel.";
+            }
+          }
+        }
         editedSettings.set(id, ++settingsRevision);
         if (id === "opt-lang" && currentState?.config) {
           currentState = { ...currentState, config: { ...currentState.config, language: el.value || "zh-Hans" } };

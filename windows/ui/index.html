@@ -38,30 +38,30 @@
         </div>
       </div>
 
-      <nav class="sidebar-nav" role="tablist">
-        <button class="nav-item active" data-tab="pair" type="button">
+      <nav class="sidebar-nav" role="tablist" aria-orientation="vertical">
+        <button id="tab-pair" class="nav-item active" data-tab="pair" type="button" role="tab" aria-selected="true" aria-controls="panel-pair" tabindex="0">
           <span class="nav-title" data-zh="配对与连接" data-en="Pairing & Status">配对与连接</span>
           <span class="nav-sub" data-zh="二维码、网络与显示器" data-en="QR, network & display">二维码、网络与显示器</span>
         </button>
-        <button class="nav-item" data-tab="viewer" type="button">
+        <button id="tab-viewer" class="nav-item" data-tab="viewer" type="button" role="tab" aria-selected="false" aria-controls="panel-viewer" tabindex="-1">
           <span class="nav-title-row">
             <span class="nav-title" data-zh="控制其他电脑" data-en="Remote Viewer">控制其他电脑</span>
             <span id="nav-viewer-badge" class="nav-update-badge" hidden>0</span>
           </span>
           <span class="nav-sub" data-zh="直连 Windows / Mac 桌面" data-en="Control Windows &amp; Mac">直连 Windows / Mac 桌面</span>
         </button>
-        <button class="nav-item" data-tab="drivers" type="button">
+        <button id="tab-drivers" class="nav-item" data-tab="drivers" type="button" role="tab" aria-selected="false" aria-controls="panel-drivers" tabindex="-1">
           <span class="nav-title-row">
             <span class="nav-title" data-zh="驱动与健康" data-en="Drivers &amp; Health">驱动与健康</span>
             <span id="nav-drivers-badge" class="nav-update-badge is-warn" hidden data-zh="注意" data-en="Alert">注意</span>
           </span>
           <span class="nav-sub" data-zh="USB、虚拟副屏与手柄" data-en="USB, virtual display &amp; gamepad">USB、虚拟副屏与手柄</span>
         </button>
-        <button class="nav-item" data-tab="settings" type="button">
+        <button id="tab-settings" class="nav-item" data-tab="settings" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" tabindex="-1">
           <span class="nav-title" data-zh="偏好设置" data-en="Settings">偏好设置</span>
           <span class="nav-sub" data-zh="自启动、剪贴板与授权" data-en="Startup, clipboard &amp; authorization">自启动、剪贴板与授权</span>
         </button>
-        <button class="nav-item" data-tab="about" type="button">
+        <button id="tab-about" class="nav-item" data-tab="about" type="button" role="tab" aria-selected="false" aria-controls="panel-about" tabindex="-1">
           <span class="nav-title-row">
             <span class="nav-title" data-zh="更新与关于" data-en="Updates & About">更新与关于</span>
             <span id="nav-update-badge" class="nav-update-badge" hidden>NEW</span>
@@ -80,14 +80,14 @@
           <span id="update-pill-text"></span>
         </button>
         <div id="service-mode-pill" class="service-meta" data-zh="桌面模式" data-en="Desktop Mode">桌面模式</div>
-        <div id="version-meta" class="version-meta">v0.8.4 · AGPL-3.0-or-later</div>
+        <div id="version-meta" class="version-meta">v0.9.0 · AGPL-3.0-or-later</div>
       </div>
     </aside>
 
     <!-- Main Editorial Canvas -->
     <main class="vela-canvas">
       <!-- Panel 1: Pairing & Virtual Display -->
-      <section id="panel-pair" class="panel">
+      <section id="panel-pair" class="panel" role="tabpanel" aria-labelledby="tab-pair">
         <header class="section-header">
           <div class="section-kicker" data-zh="ANDROID / PC → WINDOWS 远程桌面" data-en="ANDROID / PC → WINDOWS REMOTE DESKTOP">ANDROID / PC → WINDOWS 远程桌面</div>
           <h1 id="pair-page-title" data-zh="连接状态与配对" data-en="Connection &amp; Pairing">连接状态与配对</h1>
@@ -213,7 +213,7 @@
       </section>
 
       <!-- Panel 1.5: Remote Desktop Viewer (PC -> Windows / Mac) -->
-      <section id="panel-viewer" class="panel" hidden>
+      <section id="panel-viewer" class="panel" role="tabpanel" aria-labelledby="tab-viewer" hidden>
         <header class="section-header viewer-header">
           <div>
             <div class="section-kicker" data-zh="WINDOWS → WINDOWS / MAC 桌面控制" data-en="WINDOWS → WINDOWS / MAC REMOTE DESKTOP">WINDOWS → WINDOWS / MAC 桌面控制</div>
@@ -255,12 +255,12 @@
 
         <article id="viewer-manual-card" class="card viewer-section" hidden>
           <div class="card-head">
-            <span class="card-title" data-zh="手动连接与保存" data-en="MANUAL CONNECTION">手动连接与保存</span>
+            <span id="viewer-manual-title" class="card-title" data-zh="手动连接与保存" data-en="MANUAL CONNECTION">手动连接与保存</span>
           </div>
           <div class="viewer-form-grid">
             <div class="field-row">
               <label for="v-name" class="row-title" data-zh="备注名称" data-en="Display Name">备注名称</label>
-              <input id="v-name" type="text" class="text-input" placeholder="例如：办公室 Windows / MacBook Pro" data-zh-placeholder="例如：办公室 Windows / MacBook Pro" data-en-placeholder="e.g. Office Windows / MacBook Pro" />
+              <input id="v-name" type="text" class="text-input" placeholder="例如：办公室 Windows / MacBook Pro" data-placeholder-zh="例如：办公室 Windows / MacBook Pro" data-placeholder-en="e.g., Office Windows / MacBook Pro" />
             </div>
             <div class="field-row">
               <label for="v-addr" class="row-title" data-zh="地址 (IP:端口)" data-en="Address (IP:Port)">地址 (IP:端口)</label>
@@ -268,26 +268,27 @@
             </div>
             <div class="field-row">
               <label for="v-token" class="row-title" data-zh="配对码（首次配对必填，已配对可留空）" data-en="Pairing Token (First-time only)">配对码（首次配对必填，已配对可留空）</label>
-              <input id="v-token" type="password" class="text-input mono-input" placeholder="粘贴目标电脑的一次性配对码" data-zh-placeholder="粘贴目标电脑的一次性配对码" data-en-placeholder="Paste one-time pairing token from target PC" />
+              <input id="v-token" type="password" class="text-input mono-input" placeholder="粘贴目标电脑的一次性配对码" data-placeholder-zh="粘贴目标电脑的一次性配对码" data-placeholder-en="Paste one-time pairing token" />
             </div>
             <div class="field-row">
               <label for="v-p2p" class="row-title" data-zh="P2P Endpoint ID（可选）" data-en="P2P Endpoint ID (Optional)">P2P Endpoint ID（可选）</label>
-              <input id="v-p2p" type="text" class="text-input mono-input" placeholder="跨网直连 ID" data-zh-placeholder="跨网直连 ID" data-en-placeholder="Direct P2P Endpoint ID" />
+              <input id="v-p2p" type="text" class="text-input mono-input" placeholder="跨网直连 ID" data-placeholder-zh="跨网直连 ID" data-placeholder-en="Cross-network Endpoint ID" />
             </div>
           </div>
           <div class="viewer-form-footer">
             <div class="field-row">
               <label for="v-mode" class="row-title" data-zh="虚拟副屏分辨率策略" data-en="Display Scale Mode">虚拟副屏分辨率策略</label>
               <select id="v-mode" class="text-input short">
-                <option value="auto" data-zh="匹配本机比例（推荐）" data-en="Match Local Aspect (Recommended)">匹配本机比例（推荐）</option>
+                <option value="auto" data-zh="匹配本机比例（推荐）" data-en="Match Display Aspect (Recommended)">匹配本机比例（推荐）</option>
                 <option value="hd1080p" data-zh="1080p · 100%" data-en="1080p · 100%">1080p · 100%</option>
-                <option value="uhd4k" data-zh="4K 高清 · 200%" data-en="4K HiDPI · 200%">4K 高清 · 200%</option>
+                <option value="uhd4k" data-zh="4K 高清 · 200%" data-en="4K Sharp · 200%">4K 高清 · 200%</option>
                 <option value="qhd1440p" data-zh="2K (1440p) · 100%" data-en="2K (1440p) · 100%">2K (1440p) · 100%</option>
                 <option value="native1x" data-zh="自适应 · 100%" data-en="Adaptive · 100%">自适应 · 100%</option>
-                <option value="retina2x" data-zh="自适应高清 · 200%" data-en="Adaptive HiDPI · 200%">自适应高清 · 200%</option>
+                <option value="retina2x" data-zh="自适应高清 · 200%" data-en="Adaptive Sharp · 200%">自适应高清 · 200%</option>
               </select>
             </div>
             <div class="inline-actions">
+              <button id="btn-viewer-cancel-manual" class="btn ghost" type="button" data-zh="取消" data-en="Cancel">取消</button>
               <button id="btn-viewer-save-only" class="btn ghost" type="button" data-zh="仅保存" data-en="Save Only">仅保存</button>
               <button id="btn-viewer-save-connect" class="btn primary" type="button" data-zh="保存并连接" data-en="Save &amp; Connect">保存并连接</button>
             </div>
@@ -296,7 +297,7 @@
       </section>
 
       <!-- Panel 2: Drivers & Health -->
-      <section id="panel-drivers" class="panel" hidden>
+      <section id="panel-drivers" class="panel" role="tabpanel" aria-labelledby="tab-drivers" hidden>
         <header class="section-header">
           <div class="section-kicker" data-zh="服务健康与可选驱动" data-en="SYSTEM HEALTH &amp; OPTIONAL DRIVERS">服务健康与可选驱动</div>
           <h1 data-zh="驱动与健康" data-en="Drivers &amp; Health">驱动与健康</h1>
@@ -364,7 +365,7 @@
             <span class="card-title" data-zh="虚拟手柄驱动 (ViGEmBus)" data-en="VIRTUAL GAMEPAD DRIVER (VIGEMBUS)">虚拟手柄驱动 (ViGEmBus)</span>
             <span id="vigem-badge" class="badge subtle" data-zh="未安装（可选）" data-en="Not Installed (Optional)">未安装（可选）</span>
           </div>
-          <div class="display-meta-row">
+          <div id="vigem-active-row" class="display-meta-row" hidden>
             <span id="vigem-active-pill" class="badge green" hidden>0 个虚拟手柄</span>
           </div>
           <p id="vigem-hint" class="card-desc" data-zh="未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。" data-en="ViGEmBus driver not detected (optional). Install ViGEmBus to emulate Xbox 360 / DualShock 4 controllers with rumble feedback from Android.">未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。</p>
@@ -376,7 +377,7 @@
       </section>
 
       <!-- Panel 3: Settings -->
-      <section id="panel-settings" class="panel" hidden>
+      <section id="panel-settings" class="panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
         <header class="section-header">
           <div class="section-kicker" data-zh="宿主机配置" data-en="HOST PREFERENCES">宿主机配置</div>
           <h1 data-zh="偏好设置" data-en="Preferences">偏好设置</h1>
@@ -457,7 +458,7 @@
         </article>
 
         <article class="card settings-card pair-section">
-          <div class="toggle-row">
+          <div class="action-row">
             <div>
               <div class="row-title" data-zh="问题排查与诊断日志" data-en="Troubleshooting &amp; Diagnostics">问题排查与诊断日志</div>
               <div class="row-desc" data-zh="导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、配对码与密钥），方便反馈排查" data-en="Exports a redacted bundle with logs, display topology, and VDD status (IPs, tokens, and secrets are automatically stripped)">导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、配对码与密钥），方便反馈排查</div>
@@ -486,7 +487,7 @@
       </section>
 
       <!-- Panel 3: Updates & About -->
-      <section id="panel-about" class="panel" hidden>
+      <section id="panel-about" class="panel" role="tabpanel" aria-labelledby="tab-about" hidden>
         <header class="section-header">
           <div class="section-kicker" data-zh="版本与开源" data-en="RELEASES & ABOUT">版本与开源</div>
           <h1 data-zh="更新与关于" data-en="Updates & About">更新与关于</h1>
@@ -498,7 +499,7 @@
             <span class="card-title" data-zh="检查更新" data-en="SOFTWARE UPDATES">检查更新</span>
             <div class="hero-badges">
               <span id="update-phase-badge" class="badge subtle" hidden></span>
-              <span id="about-version-pill" class="badge">v0.8.4</span>
+              <span id="about-version-pill" class="badge">v0.9.0</span>
             </div>
           </div>
           <label class="toggle-row">
@@ -509,11 +510,11 @@
             <input id="opt-auto-update" type="checkbox" class="switch" checked />
           </label>
           <div class="hairline"></div>
-          <div class="field-row split">
-            <div>
+          <div class="field-row split update-channel-row">
+            <div class="field-col update-channel-col">
               <label for="opt-channel" class="row-title" data-zh="更新通道" data-en="Update Channel">更新通道</label>
               <select id="opt-channel" class="text-input short">
-                <option value="stable" data-zh="正式版 Stable" data-en="Stable">正式版 Stable</option>
+                <option value="stable" data-zh="正式版 Stable" data-en="Stable Release">正式版 Stable</option>
                 <option value="prerelease" data-zh="抢先测试版 RC" data-en="Prerelease (RC)">抢先测试版 RC</option>
               </select>
             </div>

@@ -1297,4 +1297,84 @@ class TouchpadGestureEngine2Test {
             h.buttons
         )
     }
+
+    @Test
+    fun historicalMoveSamplesAreSummedForHighRateTouchAndPreservedForStylusStrokes() {
+        // 1. 360Hz curved 1-finger move batch: intermediate historical sample crosses slop and
+        //    curved arc length boosts velocity cleanly while emitting ONE summed onMoveDelta.
+        val h = Harness(density = 2f)
+        h.down1(0L, 500f, 500f)
+        val ok = h.engine.processFingerMoveBatchForTest(
+            xsBatch = arrayOf(floatArrayOf(510f), floatArrayOf(520f), floatArrayOf(530f)),
+            ysBatch = arrayOf(floatArrayOf(515f), floatArrayOf(500f), floatArrayOf(510f)),
+            ids = intArrayOf(0),
+            eventTimesMs = longArrayOf(3L, 6L, 9L)
+        )
+        assertTrue(ok)
+        assertEquals("Batched 360Hz move must emit ONE summed delta per VSYNC frame", 1, h.moveDeltas.size)
+        val (dxSum, dySum) = h.moveDeltas[0]
+        assertTrue("Summed X displacement must be positive (got $dxSum)", dxSum > 0f)
+        assertTrue("Summed Y displacement must be positive (got $dySum)", dySum > 0f)
+        assertEquals(3.0f, dxSum / dySum, 0.05f)
+
+        // 2. 2-finger historical scroll batch emits ONE summed scroll covering all sub-frame samples.
+        val h2 = Harness(density = 2f)
+        h2.down1(0L, 400f, 500f)
+        h2.send(MotionEvent.ACTION_POINTER_DOWN, 10L, Triple(0, 400f, 500f), Triple(1, 500f, 500f), actionIndex = 1)
+        assertTrue(
+            h2.engine.processFingerMoveBatchForTest(
+                xsBatch = arrayOf(
+                    floatArrayOf(400f, 500f),
+                    floatArrayOf(400f, 500f),
+                    floatArrayOf(400f, 500f)
+                ),
+                ysBatch = arrayOf(
+                    floatArrayOf(530f, 530f),
+                    floatArrayOf(555f, 555f),
+                    floatArrayOf(580f, 580f)
+                ),
+                ids = intArrayOf(0, 1),
+                eventTimesMs = longArrayOf(13L, 16L, 19L)
+            )
+        )
+        assertEquals("Batched 2-finger scroll must emit ONE summed scroll", 1, h2.scrolls.size)
+        assertEquals("Began", h2.scrolls[0].phase)
+        assertTrue("Scroll dy must include full 80px travel", h2.scrolls[0].dy > 80f)
+
+        // 3. 240-360Hz stylus historical ink samples are ALL delivered with exact pressure & immediate=true.
+        val stylusSamples = mutableListOf<Triple<Float, Float, Float>>()
+        val stylusImmediateFlags = mutableListOf<Boolean>()
+        val stylusEngine = TouchpadGestureEngine(
+            isDirectMode = { false },
+            getViewportRect = { VideoViewportRect(0, 0, 1000, 1000) },
+            onMoveDelta = { _, _ -> },
+            onMoveAbsolute = { _, _ -> },
+            onButton = { _, _, _, _, _ -> },
+            onScroll = { _, _, _, _, _ -> },
+            density = 2f,
+            onStylus = { nx, ny, pressure, _, _, _, immediate ->
+                stylusSamples.add(Triple(nx, ny, pressure))
+                stylusImmediateFlags.add(immediate)
+            },
+            scheduler = FakeGestureScheduler()
+        )
+        assertTrue(
+            stylusEngine.processStylusMoveBatchForTest(
+                xs = floatArrayOf(100f, 200f, 300f),
+                ys = floatArrayOf(400f, 450f, 500f),
+                pressures = floatArrayOf(0.25f, 0.50f, 0.75f),
+                tilts = floatArrayOf(0f, 0f, 0f),
+                orientations = floatArrayOf(0f, 0f, 0f),
+                eventTimesMs = longArrayOf(103L, 106L, 109L)
+            )
+        )
+        assertEquals(3, stylusSamples.size)
+        assertEquals(0.1f, stylusSamples[0].first, 1e-4f)
+        assertEquals(0.2f, stylusSamples[1].first, 1e-4f)
+        assertEquals(0.3f, stylusSamples[2].first, 1e-4f)
+        assertEquals(0.25f, stylusSamples[0].third, 1e-4f)
+        assertEquals(0.50f, stylusSamples[1].third, 1e-4f)
+        assertEquals(0.75f, stylusSamples[2].third, 1e-4f)
+        assertTrue(stylusImmediateFlags.all { it })
+    }
 }

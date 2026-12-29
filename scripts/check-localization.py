@@ -16,8 +16,8 @@ Checks:
    - AndroidManifest.xml registers android:localeConfig="@xml/locales_config"
 3. Windows:
    - windows/ui/index.html pairs every data-zh with data-en
-   - Every data-zh-placeholder is paired with data-en-placeholder
-   - No placeholder containing CJK is missing data-en-placeholder
+   - Every data-placeholder-zh is paired with data-placeholder-en
+   - No placeholder containing CJK is missing data-placeholder-en
    - No <option> containing CJK (outside #opt-lang) is missing data-en
 """
 
@@ -218,21 +218,21 @@ class _WindowsHtmlAudit(HTMLParser):
             elif CJK_RE.search(attr_map["data-en"]):
                 self.errors.append(f"<{tag}> data-en contains CJK: {attr_map['data-en']!r}")
 
-        if "data-zh-placeholder" in attr_map:
-            if not attr_map.get("data-en-placeholder", "").strip():
+        if "data-placeholder-zh" in attr_map:
+            if not attr_map.get("data-placeholder-en", "").strip():
                 self.errors.append(
-                    f"<{tag}> with data-zh-placeholder={attr_map['data-zh-placeholder']!r} is missing data-en-placeholder"
+                    f"<{tag}> with data-placeholder-zh={attr_map['data-placeholder-zh']!r} is missing data-placeholder-en"
                 )
-            elif CJK_RE.search(attr_map["data-en-placeholder"]):
+            elif CJK_RE.search(attr_map["data-placeholder-en"]):
                 self.errors.append(
-                    f"<{tag}> data-en-placeholder contains CJK: {attr_map['data-en-placeholder']!r}"
+                    f"<{tag}> data-placeholder-en contains CJK: {attr_map['data-placeholder-en']!r}"
                 )
 
         placeholder = attr_map.get("placeholder", "")
         if placeholder and CJK_RE.search(placeholder):
-            if not attr_map.get("data-en-placeholder", "").strip():
+            if not attr_map.get("data-placeholder-en", "").strip():
                 self.errors.append(
-                    f"<{tag} id={attr_map.get('id', '')!r}> has CJK placeholder {placeholder!r} without data-en-placeholder"
+                    f"<{tag} id={attr_map.get('id', '')!r}> has CJK placeholder {placeholder!r} without data-placeholder-en"
                 )
 
     def handle_data(self, data: str) -> None:
@@ -323,7 +323,7 @@ def run_self_test() -> int:
 
         (root / "windows" / "ui").mkdir(parents=True)
         (root / "windows" / "ui" / "index.html").write_text(
-            '<input id="a" placeholder="中文" data-zh-placeholder="中文" data-en-placeholder="English" />'
+            '<input id="a" placeholder="中文" data-placeholder-zh="中文" data-placeholder-en="English" />'
             '<select id="m"><option data-zh="自动" data-en="Auto">自动</option></select>',
             encoding="utf-8",
         )

@@ -12,6 +12,10 @@ private func _velaCGSCurrentCursorSeed() -> Int32
 
 /// Snapshot of the macOS system cursor ready for binary `CursorUpdate` emission.
 public struct VelaCursorUpdate: Sendable, Equatable {
+    public static let metaFlagHasInputEcho: UInt8 = 0x01
+    public static let metaFlagInBounds: UInt8 = 0x02
+    public static let metaFlagSettle: UInt8 = 0x04
+
     public let visible: Bool
     public let inBounds: Bool
     public let hotX: UInt16
@@ -22,6 +26,8 @@ public struct VelaCursorUpdate: Sendable, Equatable {
     public let yNorm: Float
     public let shapeHash: UInt64
     public let inputEchoSeq: UInt16
+    /// True when this update is a post-motion reliable `0x06` settle anchor (`META_FLAG_SETTLE`).
+    public let isSettle: Bool
     /// Populated ONLY when `shapeHash` changed since the last emission; empty otherwise (30-byte update).
     public let pngBytes: Data
 
@@ -36,7 +42,8 @@ public struct VelaCursorUpdate: Sendable, Equatable {
         shapeHash: UInt64,
         pngBytes: Data,
         inBounds: Bool? = nil,
-        inputEchoSeq: UInt16 = 0
+        inputEchoSeq: UInt16 = 0,
+        isSettle: Bool = false
     ) {
         self.visible = visible
         self.inBounds = inBounds ?? visible
@@ -48,7 +55,25 @@ public struct VelaCursorUpdate: Sendable, Equatable {
         self.yNorm = yNorm
         self.shapeHash = shapeHash
         self.inputEchoSeq = inputEchoSeq
+        self.isSettle = isSettle
         self.pngBytes = pngBytes
+    }
+
+    /// Computes the `CursorUpdateHeader` metadata flags byte (`[0xAC, flags, echo]` when `pngBytes.isEmpty`),
+    /// setting `META_FLAG_SETTLE` (`0x04`) on post-motion reliable `0x06` settle anchors.
+    public func wireMetaFlags() -> UInt8 {
+        guard pngBytes.isEmpty else { return 0 }
+        var flags: UInt8 = 0
+        if inputEchoSeq != 0 {
+            flags |= Self.metaFlagHasInputEcho
+        }
+        if inBounds || visible {
+            flags |= Self.metaFlagInBounds
+        }
+        if isSettle {
+            flags |= Self.metaFlagSettle
+        }
+        return flags
     }
 }
 
@@ -588,9 +613,10 @@ public final class CursorOverlayTracker: @unchecked Sendable {
         )
 
         tickCount &+= 1
-        // Gate shape refresh on CGSCurrentCursorSeed() so idle polls skip MainActor, NSCursor.currentSystem,
-        // and PNG encoding completely until WindowServer actually changes the cursor sprite.
-        if visible && (tickCount % 4 == 0 || shape == nil) {
+        // Check CGSCurrentCursorSeed() on every visible poll tick (<1us shared-memory read);
+        // MainActor NSCursor.currentSystem fetch and PNG rasterization remain strictly gated on
+        // seed changes so idle CPU stays ~0% while cursor shape-change lag drops from 400ms to <33ms.
+        if visible {
             let currentSeed = _velaCGSCurrentCursorSeed()
             if shape == nil || currentSeed != lastObservedCursorSeed {
                 lastObservedCursorSeed = currentSeed
@@ -629,7 +655,8 @@ public final class CursorOverlayTracker: @unchecked Sendable {
                     shapeHash: shapeHash,
                     pngBytes: Data(),
                     inBounds: inBounds,
-                    inputEchoSeq: lastAppliedInputSeq
+                    inputEchoSeq: lastAppliedInputSeq,
+                    isSettle: true
                 )
                 callback(settle)
             }

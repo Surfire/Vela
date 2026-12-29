@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use qrcode::{EcLevel, QrCode, render::svg};
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Classification of a local IPv4 address for pairing discovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +19,16 @@ pub struct InterfaceIpv4 {
     pub name: String,
     pub ip: Ipv4Addr,
     pub is_primary: bool,
+}
+
+/// Candidate network interface IPv6 address for deterministic Global Unicast IPv6 selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterfaceIpv6 {
+    pub name: String,
+    pub ip: Ipv6Addr,
+    pub is_primary: bool,
+    pub is_temporary: bool,
+    pub is_deprecated_or_invalid: bool,
 }
 
 /// Compact pairing JSON payload compatible with BOTH Vela v0.1 Android (`lan`, `ts`)
@@ -317,7 +327,23 @@ pub fn classify_ipv4(ip: Ipv4Addr, iface_name: &str) -> Ipv4Kind {
     }
 
     let lower = iface_name.to_ascii_lowercase();
-    let ignored_tokens = [
+    if is_ignored_virtual_interface_name(&lower) {
+        return Ipv4Kind::Other;
+    }
+
+    let is_rfc1918 = (a == 192 && b == 168) || a == 10 || (a == 172 && (16..=31).contains(&b));
+    if is_rfc1918 {
+        return Ipv4Kind::Lan;
+    }
+
+    Ipv4Kind::Other
+}
+
+/// Returns `true` when `iface_name` matches a known virtual, container, or VPN/TUN adapter that
+/// must be excluded from direct LAN IPv4 / Global IPv6 advertisement.
+pub fn is_ignored_virtual_interface_name(iface_name: &str) -> bool {
+    let lower = iface_name.to_ascii_lowercase();
+    const IGNORED_TOKENS: &[&str] = &[
         "loopback",
         "vethernet",
         "wsl",
@@ -336,17 +362,103 @@ pub fn classify_ipv4(ip: Ipv4Addr, iface_name: &str) -> Ipv4Kind {
         "llw",
         "bridge",
         "npcap",
+        "teredo",
+        "isatap",
+        "6to4",
+        "tunnel",
+        "wireguard",
+        "sing-box",
+        "tap-windows",
+        "openvpn",
     ];
-    if ignored_tokens.iter().any(|tok| lower.contains(tok)) {
-        return Ipv4Kind::Other;
-    }
+    IGNORED_TOKENS.iter().any(|tok| lower.contains(tok))
+}
 
-    let is_rfc1918 = (a == 192 && b == 168) || a == 10 || (a == 172 && (16..=31).contains(&b));
-    if is_rfc1918 {
-        return Ipv4Kind::Lan;
+/// Returns `true` iff `ip` is a routable Global Unicast IPv6 address (`2000::/3`), strictly
+/// excluding loopback (`::1`), unspecified (`::`), link-local (`fe80::/10`), ULA (`fc00::/7`,
+/// including Tailscale `fd7a:115c:a1e0::/48`), multicast (`ff00::/8`), IPv4-mapped
+/// (`::ffff:0:0/96`), and RFC 3849 documentation (`2001:db8::/32`).
+pub fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip.to_ipv4_mapped().is_some()
+    {
+        return false;
     }
+    let segs = ip.segments();
+    // Global unicast prefix is `2000::/3` (top 3 bits == 001 -> first segment 0x2000..=0x3fff).
+    if (segs[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // Exclude RFC 3849 documentation prefix `2001:db8::/32` and Teredo `2001:0::/32`.
+    if segs[0] == 0x2001 && (segs[1] == 0x0db8 || segs[1] == 0x0000) {
+        return false;
+    }
+    true
+}
 
-    Ipv4Kind::Other
+/// Parses and validates a bare Global Unicast IPv6 string literal (rejecting brackets, scope `%`,
+/// whitespace, or non-global prefixes).
+pub fn is_global_unicast_ipv6_str(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.contains('[')
+        || raw.contains(']')
+        || raw.contains('%')
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    raw.parse::<Ipv6Addr>().is_ok_and(is_global_unicast_ipv6)
+}
+
+/// Deterministically selects up to `max_count` preferred Global Unicast IPv6 addresses on physical
+/// adapters: non-temporary stable IPv6 first, primary gateway adapters first, Ethernet before Wi-Fi.
+pub fn select_global_ipv6s(candidates: &[InterfaceIpv6], max_count: usize) -> Vec<String> {
+    if max_count == 0 {
+        return Vec::new();
+    }
+    let mut eligible: Vec<&InterfaceIpv6> = candidates
+        .iter()
+        .filter(|c| {
+            !c.is_deprecated_or_invalid
+                && is_global_unicast_ipv6(c.ip)
+                && !is_ignored_virtual_interface_name(&c.name)
+        })
+        .collect();
+
+    eligible.sort_by_key(|c| {
+        let lower = c.name.to_ascii_lowercase();
+        let iface_rank: u8 =
+            if lower.contains("ethernet") || lower.starts_with("eth") || c.name.contains("以太网")
+            {
+                0
+            } else if lower.contains("wi-fi")
+                || lower.contains("wifi")
+                || lower.contains("wlan")
+                || c.name.contains("无线")
+            {
+                1
+            } else {
+                2
+            };
+        (
+            c.is_temporary,
+            !c.is_primary,
+            iface_rank,
+            c.name.clone(),
+            c.ip.octets(),
+        )
+    });
+
+    let mut out = Vec::with_capacity(max_count.min(eligible.len()));
+    for cand in eligible {
+        let formatted = cand.ip.to_string();
+        if !out.contains(&formatted) {
+            out.push(formatted);
+            if out.len() >= max_count {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Deterministically selects `(primary_lan_ip, tailscale_ip)` from discovered interfaces.
@@ -430,6 +542,127 @@ fn udp_probe_local_ipv4() -> Option<String> {
         std::net::IpAddr::V4(v4) if classify_ipv4(v4, "") == Ipv4Kind::Lan => Some(v4.to_string()),
         _ => None,
     }
+}
+
+/// Detects up to 2 live, non-deprecated Global Unicast IPv6 addresses on physical interfaces.
+pub fn detect_local_global_ipv6s() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        if let Some(adapters) = windows_enumerate_ipv6s() {
+            let selected = select_global_ipv6s(&adapters, 2);
+            if !selected.is_empty() {
+                return selected;
+            }
+        }
+        udp_probe_local_global_ipv6().into_iter().collect()
+    }
+    #[cfg(not(windows))]
+    {
+        udp_probe_local_global_ipv6().into_iter().collect()
+    }
+}
+
+fn udp_probe_local_global_ipv6() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("[::]:0").ok()?;
+    sock.connect("[2606:4700:4700::1111]:53").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V6(v6) if is_global_unicast_ipv6(v6) => Some(v6.to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn windows_enumerate_ipv6s() -> Option<Vec<InterfaceIpv6>> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::Networking::WinSock::{
+        AF_INET6, IpDadStatePreferred, IpSuffixOriginRandom, SOCKADDR_IN6,
+    };
+
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_INCLUDE_GATEWAYS;
+
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+
+    let mut ok = false;
+    for _ in 0..3 {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_INET6.0),
+                flags,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut buf_len,
+            )
+        };
+        if rc == ERROR_BUFFER_OVERFLOW.0 {
+            buf.resize(buf_len as usize, 0);
+            continue;
+        }
+        if rc != ERROR_SUCCESS.0 {
+            return None;
+        }
+        ok = true;
+        break;
+    }
+    if !ok {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !cur.is_null() {
+        let adapter = unsafe { &*cur };
+        // Skip non-operational, software loopback (IF_TYPE_SOFTWARE_LOOPBACK = 24), and tunnel
+        // (IF_TYPE_TUNNEL = 131) adapters regardless of custom FriendlyName.
+        if adapter.OperStatus.0 == 1 && adapter.IfType != 24 && adapter.IfType != 131 {
+            let name = if !adapter.FriendlyName.is_null() {
+                unsafe { adapter.FriendlyName.to_string() }.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let description = if !adapter.Description.is_null() {
+                unsafe { adapter.Description.to_string() }.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if is_ignored_virtual_interface_name(&description) {
+                cur = adapter.Next;
+                continue;
+            }
+            let has_gateway = !adapter.FirstGatewayAddress.is_null();
+
+            let mut unicast = adapter.FirstUnicastAddress;
+            while !unicast.is_null() {
+                let ua = unsafe { &*unicast };
+                let sa = ua.Address.lpSockaddr;
+                if !sa.is_null() && unsafe { (*sa).sa_family } == AF_INET6 {
+                    let sin6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
+                    let bytes = unsafe { sin6.sin6_addr.u.Byte };
+                    let ip = Ipv6Addr::from(bytes);
+                    let is_deprecated_or_invalid =
+                        ua.DadState != IpDadStatePreferred || ua.PreferredLifetime == 0;
+                    let is_temporary = ua.SuffixOrigin == IpSuffixOriginRandom;
+                    out.push(InterfaceIpv6 {
+                        name: name.clone(),
+                        ip,
+                        is_primary: has_gateway,
+                        is_temporary,
+                        is_deprecated_or_invalid,
+                    });
+                }
+                unicast = ua.Next;
+            }
+        }
+        cur = adapter.Next;
+    }
+    Some(out)
 }
 
 #[cfg(windows)]
@@ -575,6 +808,90 @@ mod tests {
         assert_eq!(
             select_primary_ips(&candidates),
             ("192.168.1.42".to_string(), "100.101.2.3".to_string())
+        );
+    }
+
+    #[test]
+    fn filters_and_prioritizes_global_unicast_ipv6_addresses() {
+        assert!(is_global_unicast_ipv6("240e:390:1234::1".parse().unwrap()));
+        assert!(is_global_unicast_ipv6(
+            "2606:4700:4700::1111".parse().unwrap()
+        ));
+        assert!(!is_global_unicast_ipv6("::1".parse().unwrap())); // loopback
+        assert!(!is_global_unicast_ipv6("::".parse().unwrap())); // unspecified
+        assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap())); // link-local
+        assert!(!is_global_unicast_ipv6("fc00::1".parse().unwrap())); // ULA
+        assert!(!is_global_unicast_ipv6(
+            "fd7a:115c:a1e0::1".parse().unwrap()
+        )); // Tailscale ULA
+        assert!(!is_global_unicast_ipv6("ff02::1".parse().unwrap())); // multicast
+        assert!(!is_global_unicast_ipv6(
+            "::ffff:192.168.1.10".parse().unwrap()
+        )); // IPv4-mapped
+        assert!(!is_global_unicast_ipv6("2001:db8::1".parse().unwrap())); // documentation
+        assert!(!is_global_unicast_ipv6("2001::1".parse().unwrap())); // Teredo
+
+        assert!(is_global_unicast_ipv6_str("240e:390::abcd"));
+        assert!(!is_global_unicast_ipv6_str("[240e:390::abcd]"));
+        assert!(!is_global_unicast_ipv6_str("fe80::1%12"));
+        assert!(!is_global_unicast_ipv6_str("192.168.1.10"));
+
+        let candidates = vec![
+            InterfaceIpv6 {
+                name: "Tailscale".into(),
+                ip: "fd7a:115c:a1e0::5".parse().unwrap(),
+                is_primary: true,
+                is_temporary: false,
+                is_deprecated_or_invalid: false,
+            },
+            InterfaceIpv6 {
+                name: "Clash TUN".into(),
+                ip: "240e:390::dead".parse().unwrap(),
+                is_primary: true,
+                is_temporary: false,
+                is_deprecated_or_invalid: false,
+            },
+            InterfaceIpv6 {
+                name: "Ethernet".into(),
+                ip: "fe80::a1b2".parse().unwrap(),
+                is_primary: true,
+                is_temporary: false,
+                is_deprecated_or_invalid: false,
+            },
+            InterfaceIpv6 {
+                name: "Ethernet".into(),
+                ip: "240e:390::9999".parse().unwrap(),
+                is_primary: true,
+                is_temporary: false,
+                is_deprecated_or_invalid: true, // deprecated/tentative
+            },
+            InterfaceIpv6 {
+                name: "Ethernet".into(),
+                ip: "240e:390::2222".parse().unwrap(),
+                is_primary: true,
+                is_temporary: true,
+                is_deprecated_or_invalid: false,
+            },
+            InterfaceIpv6 {
+                name: "Wi-Fi".into(),
+                ip: "240e:390::3333".parse().unwrap(),
+                is_primary: true,
+                is_temporary: false,
+                is_deprecated_or_invalid: false,
+            },
+            InterfaceIpv6 {
+                name: "Ethernet".into(),
+                ip: "240e:390::1111".parse().unwrap(),
+                is_primary: true,
+                is_temporary: false,
+                is_deprecated_or_invalid: false,
+            },
+        ];
+
+        // Stable Ethernet first, then stable Wi-Fi (capped at 2); excludes Tailscale/Clash/link-local/deprecated.
+        assert_eq!(
+            select_global_ipv6s(&candidates, 2),
+            vec!["240e:390::1111".to_string(), "240e:390::3333".to_string()]
         );
     }
 

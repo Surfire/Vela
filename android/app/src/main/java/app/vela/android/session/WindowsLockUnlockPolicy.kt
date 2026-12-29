@@ -66,12 +66,29 @@ object WindowsLockUnlockPolicy {
     const val PASSWORD_ENTER_DELAY_MS: Long = 80L
 
     const val SECURE_PROMPT_PILL_TEXT: String = "UAC / 安全输入模式 — 可直接点击或键入"
+    const val WINDOWS_SECURE_PROMPT_SERVICE_REQUIRED_PILL_TEXT: String =
+        "安全桌面 (UAC) — 请以系统服务 (VelaHostService) 运行以查看和控制"
     const val TRANSITIONING_PILL_TEXT: String = "正在切换桌面…"
     const val MAC_ACCESS_DENIED_MESSAGE: String = "请在远程 Mac 开启「屏幕共享」"
     const val WINDOWS_ACCESS_DENIED_MESSAGE: String = "请以系统服务安装 Vela 以支持远程解锁"
 
     fun isWindowsHost(hostOs: String?): Boolean =
         hostOs?.trim().equals("windows", ignoreCase = true)
+
+    // WTS can report a locked session before the input desktop switches from Default.
+    fun isWinlogonReady(desktop: DesktopStateV2Payload?): Boolean =
+        desktop != null && (desktop.state == DesktopStateKind.LOCKED || desktop.state == DesktopStateKind.PRE_LOGON) &&
+            desktop.desktopName.equals("Winlogon", ignoreCase = true)
+
+    /**
+     * Once a v2 host has provided authoritative `DesktopStateV2`, ignore trailing legacy
+     * `ScreenLockState` updates (both `locked=true` and `locked=false`) so a `ScreenLockState(locked=false)`
+     * emitted alongside `DesktopStateV2(SECURE_PROMPT)` or `TRANSITIONING` never wipes UAC state.
+     */
+    fun shouldIgnoreLegacyScreenLockState(
+        supportsDesktopStateV2: Boolean,
+        desktopStateV2: DesktopStateV2Payload?
+    ): Boolean = supportsDesktopStateV2 && desktopStateV2 != null
 
     fun hostDisplayLabel(hostOs: String?): String =
         if (isWindowsHost(hostOs)) "Windows" else "Mac"
@@ -211,7 +228,8 @@ object WindowsLockUnlockPolicy {
                 screenSharingAvailable = screenSharingAvailable
             )
             return if (isWin && useQuicUnlock && legacy.showWindowsUnlockBar) {
-                legacy.copy(useQuicUnlockSession = true)
+                // The legacy lock bit can precede the authoritative V2 desktop/capabilities.
+                legacy.copy(canSendSas = false, showWindowsUnlockBar = false, showUnlockBar = false)
             } else {
                 legacy
             }
@@ -228,17 +246,24 @@ object WindowsLockUnlockPolicy {
                 showWindowsUserModeCard = false
             )
 
-            DesktopStateKind.SECURE_PROMPT -> LockScreenDecision(
-                mode = LockScreenMode.SECURE_PROMPT,
-                isLocked = false,
-                useMacRfb = false,
-                keepLiveStream = true,
-                canSendSas = false,
-                showWindowsUnlockBar = false,
-                showWindowsUserModeCard = false,
-                showSecurePromptPill = true,
-                statusBannerText = SECURE_PROMPT_PILL_TEXT
-            )
+            DesktopStateKind.SECURE_PROMPT -> {
+                val canCaptureUac = !isWin || desktopState.canCaptureSecureDesktop
+                LockScreenDecision(
+                    mode = LockScreenMode.SECURE_PROMPT,
+                    isLocked = false,
+                    useMacRfb = false,
+                    keepLiveStream = true,
+                    canSendSas = false,
+                    showWindowsUnlockBar = false,
+                    showWindowsUserModeCard = false,
+                    showSecurePromptPill = true,
+                    statusBannerText = if (canCaptureUac) {
+                        SECURE_PROMPT_PILL_TEXT
+                    } else {
+                        WINDOWS_SECURE_PROMPT_SERVICE_REQUIRED_PILL_TEXT
+                    }
+                )
+            }
 
             DesktopStateKind.ACCESS_DENIED -> LockScreenDecision(
                 mode = LockScreenMode.ACCESS_DENIED,
@@ -272,16 +297,16 @@ object WindowsLockUnlockPolicy {
                         desktopState.canSendSas ||
                         screenSharingAvailable
                     if (canOperate) {
+                        val ready = !useQuicUnlock || isWinlogonReady(desktopState)
                         LockScreenDecision(
                             mode = LockScreenMode.WINDOWS_LIVE_SERVICE,
                             isLocked = true,
                             useMacRfb = false,
                             keepLiveStream = true,
-                            canSendSas = desktopState.canSendSas || screenSharingAvailable,
-                            showWindowsUnlockBar = true,
+                            canSendSas = desktopState.canSendSas || (!useQuicUnlock && screenSharingAvailable),
+                            showWindowsUnlockBar = ready,
                             showWindowsUserModeCard = false,
-                            useQuicUnlockSession = useQuicUnlock,
-                            showUnlockBar = true,
+                            useQuicUnlockSession = useQuicUnlock && ready,
                             isPreLogon = isPreLogon
                         )
                     } else {

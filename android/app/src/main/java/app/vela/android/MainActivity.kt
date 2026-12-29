@@ -3165,6 +3165,7 @@ private fun localizedZoomPresetLabel(preset: DisplayZoomPreset): String = when (
     DisplayZoomPreset.COMFORT -> stringResource(R.string.settings_zoom_comfort)
     DisplayZoomPreset.STANDARD -> stringResource(R.string.settings_zoom_standard)
     DisplayZoomPreset.COMPACT -> stringResource(R.string.settings_zoom_compact)
+    DisplayZoomPreset.NATIVE -> stringResource(R.string.settings_zoom_native)
 }
 
 @Composable

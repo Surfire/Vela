@@ -108,9 +108,275 @@ pub fn dxgi_should_process_frame(
     accumulated_frames > 0 || last_present_time > 0
 }
 
+/// Dirty-area percentage threshold (`< 60%`) below which DXGI Desktop Duplication copies only
+/// changed sub-rectangles (`CopySubresourceRegion`) and restricts downstream GPU YUV conversion
+/// to the dirty union instead of touching the entire 4K frame.
+pub const DXGI_DIRTY_AREA_FULL_COPY_THRESHOLD_PCT: u64 = 60;
+
+/// Maximum accumulated partial dirty/move rectangles before collapsing cleanly to a full-frame
+/// copy (prevents excessive per-rect `CopySubresourceRegion` command overhead).
+pub const DXGI_MAX_ACCUMULATED_DIRTY_RECTS: usize = 64;
+
+/// Maximum per-frame DXGI metadata rect count queried into reusable scratch buffers (`2048` rects).
+#[cfg_attr(not(windows), allow(dead_code))]
+const DXGI_MAX_QUERY_META_RECTS: usize = 2048;
+
+/// Platform-independent half-open `[left, right) x [top, bottom)` dirty pixel rectangle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl DirtyRect {
+    pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub const fn full_frame(width: u32, height: u32) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        }
+    }
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.right > self.left && self.bottom > self.top
+    }
+
+    #[inline]
+    pub const fn width(self) -> u32 {
+        if self.right > self.left {
+            (self.right - self.left) as u32
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub const fn height(self) -> u32 {
+        if self.bottom > self.top {
+            (self.bottom - self.top) as u32
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub const fn area(self) -> u64 {
+        (self.width() as u64) * (self.height() as u64)
+    }
+
+    /// Clamps `self` to `[0, frame_w] x [0, frame_h]`, returning `None` if empty after clamping.
+    #[inline]
+    pub fn clamp(self, frame_w: u32, frame_h: u32) -> Option<Self> {
+        let max_w = i32::try_from(frame_w).unwrap_or(i32::MAX);
+        let max_h = i32::try_from(frame_h).unwrap_or(i32::MAX);
+        let r = Self {
+            left: self.left.clamp(0, max_w),
+            top: self.top.clamp(0, max_h),
+            right: self.right.clamp(0, max_w),
+            bottom: self.bottom.clamp(0, max_h),
+        };
+        r.is_valid().then_some(r)
+    }
+
+    /// Returns the minimal axis-aligned bounding box containing both `self` and `other`.
+    #[inline]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    /// Expands `self` outward to even `[left, right) x [top, bottom)` boundaries clamped to
+    /// `(frame_w & !1, frame_h & !1)` so 4:2:0 NV12/P010 chroma 2x2 blocks align cleanly.
+    #[inline]
+    pub fn align_even_for_yuv420(self, frame_w: u32, frame_h: u32) -> Option<Self> {
+        let even_w = (frame_w & !1) as i32;
+        let even_h = (frame_h & !1) as i32;
+        if even_w < 2 || even_h < 2 {
+            return None;
+        }
+        let clamped = self.clamp(even_w as u32, even_h as u32)?;
+        let left = clamped.left & !1;
+        let top = clamped.top & !1;
+        let right = ((clamped.right + 1) & !1).min(even_w);
+        let bottom = ((clamped.bottom + 1) & !1).min(even_h);
+        let aligned = Self {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        aligned.is_valid().then_some(aligned)
+    }
+}
+
+/// Returns `true` when `dirty_area` is strictly below `DXGI_DIRTY_AREA_FULL_COPY_THRESHOLD_PCT`
+/// (`60%`) of `frame_w * frame_h`.
+#[inline]
+pub const fn is_dirty_area_below_full_copy_threshold(
+    dirty_area: u64,
+    frame_w: u32,
+    frame_h: u32,
+) -> bool {
+    let frame_area = (frame_w as u64).saturating_mul(frame_h as u64);
+    if frame_area == 0 || dirty_area == 0 {
+        return false;
+    }
+    dirty_area.saturating_mul(100)
+        < frame_area.saturating_mul(DXGI_DIRTY_AREA_FULL_COPY_THRESHOLD_PCT)
+}
+
+/// Concrete GPU texture update plan computed from accumulated DXGI dirty & move rects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DxgiCopyPlan {
+    /// Copy the entire frame via `CopyResource` (first frame, rotation, topology reset,
+    /// `DXGI_ERROR_MORE_DATA`, empty metadata, or dirty area `>= 60%`).
+    FullCopy,
+    /// Copy only `copy_rects` via `CopySubresourceRegion` and notify downstream converters of
+    /// their bounding `dirty_union`.
+    PartialCopy {
+        copy_rects: Vec<DirtyRect>,
+        dirty_union: DirtyRect,
+    },
+}
+
+/// Accumulates DXGI Desktop Duplication dirty & move destination rectangles across frames
+/// (including skipped/pointer-only frames) until synchronized into `last_frame_tex`.
+#[derive(Clone, Debug)]
+pub struct DxgiDirtyRectAccumulator {
+    pending_rects: Vec<DirtyRect>,
+    force_full_frame: bool,
+}
+
+impl Default for DxgiDirtyRectAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DxgiDirtyRectAccumulator {
+    pub fn new() -> Self {
+        Self {
+            pending_rects: Vec::with_capacity(16),
+            force_full_frame: true,
+        }
+    }
+
+    /// Forces the next copy plan to emit [`DxgiCopyPlan::FullCopy`] (e.g. on initial frame,
+    /// allocation/resize, rotation, `DXGI_ERROR_MORE_DATA`, or topology reset).
+    pub fn mark_full_frame(&mut self) {
+        self.force_full_frame = true;
+        self.pending_rects.clear();
+    }
+
+    pub fn is_full_frame_forced(&self) -> bool {
+        self.force_full_frame
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending_rects.len()
+    }
+
+    /// Accumulates one frame's DXGI `GetFrameDirtyRects` and `GetFrameMoveRects` destination
+    /// rectangles into the pending set. Because DXGI already composites move rects into the
+    /// acquired desktop surface, copying every `move.DestinationRect` alongside dirty rects keeps
+    /// `last_frame_tex` bit-exact without needing intermediate scratch copies.
+    pub fn accumulate(
+        &mut self,
+        dirty_rects: &[DirtyRect],
+        move_dest_rects: &[DirtyRect],
+        frame_w: u32,
+        frame_h: u32,
+    ) {
+        if self.force_full_frame || frame_w == 0 || frame_h == 0 {
+            self.force_full_frame = true;
+            self.pending_rects.clear();
+            return;
+        }
+        if dirty_rects.is_empty() && move_dest_rects.is_empty() {
+            // Defensive fallback: some IddCx virtual drivers report 0 metadata bytes even after
+            // updating pixels on a fresh present.
+            self.mark_full_frame();
+            return;
+        }
+
+        let mut added_any = false;
+        for &raw in dirty_rects.iter().chain(move_dest_rects.iter()) {
+            if let Some(clamped) = raw.clamp(frame_w, frame_h) {
+                added_any = true;
+                if self.pending_rects.len() < DXGI_MAX_ACCUMULATED_DIRTY_RECTS {
+                    self.pending_rects.push(clamped);
+                } else {
+                    // Collapse overflow into a single bounding union so command count stays bounded.
+                    let mut u = clamped;
+                    for &existing in &self.pending_rects {
+                        u = u.union(existing);
+                    }
+                    self.pending_rects.clear();
+                    self.pending_rects.push(u);
+                }
+            }
+        }
+        if !added_any {
+            self.mark_full_frame();
+        }
+    }
+
+    /// Consumes accumulated rects and returns the optimal [`DxgiCopyPlan`] for a `frame_w x frame_h`
+    /// surface, resetting pending state for subsequent frames.
+    pub fn take_copy_plan(&mut self, frame_w: u32, frame_h: u32) -> DxgiCopyPlan {
+        if self.force_full_frame || self.pending_rects.is_empty() || frame_w == 0 || frame_h == 0 {
+            self.force_full_frame = false;
+            self.pending_rects.clear();
+            return DxgiCopyPlan::FullCopy;
+        }
+
+        let mut union = self.pending_rects[0];
+        let mut sum_area: u64 = 0;
+        for &r in &self.pending_rects {
+            union = union.union(r);
+            sum_area = sum_area.saturating_add(r.area());
+        }
+
+        // Use min(sum_area, union.area()) as conservative dirty coverage estimate for partial copy,
+        // and require the bounding union itself to stay <60% when deciding whether partial copy
+        // wins cleanly over a single DMA `CopyResource`.
+        let effective_area = sum_area.min(union.area());
+        if !is_dirty_area_below_full_copy_threshold(effective_area, frame_w, frame_h) {
+            self.force_full_frame = false;
+            self.pending_rects.clear();
+            return DxgiCopyPlan::FullCopy;
+        }
+
+        let copy_rects = std::mem::take(&mut self.pending_rects);
+        self.force_full_frame = false;
+        DxgiCopyPlan::PartialCopy {
+            copy_rects,
+            dirty_union: union,
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
     use super::{
+        DXGI_MAX_QUERY_META_RECTS, DirtyRect, DxgiCopyPlan, DxgiDirtyRectAccumulator,
         dxgi_acquire_wait_ms, dxgi_should_bootstrap_initial_frame, dxgi_should_process_frame,
         resolve_target_monitor_from_list,
     };
@@ -127,9 +393,9 @@ pub(crate) mod win32 {
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
-    use windows::Win32::Foundation::E_ACCESSDENIED;
+    use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
         ID3D11Texture2D,
     };
@@ -139,10 +405,11 @@ pub(crate) mod win32 {
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
-        DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
-        DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
-        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIFactory1,
-        IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource,
+        DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_MORE_DATA,
+        DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
+        DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+        IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource,
     };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
@@ -246,10 +513,111 @@ pub(crate) mod win32 {
         false
     }
 
+    /// Queries DXGI Desktop Duplication dirty & move rectangles into reusable scratch vectors.
+    /// Retries once on `DXGI_ERROR_MORE_DATA` up to [`DXGI_MAX_QUERY_META_RECTS`]; returns `None`
+    /// on overflow or any driver error so callers fall back cleanly to a full `CopyResource`.
+    fn query_dxgi_frame_rects(
+        duplication: &IDXGIOutputDuplication,
+        total_meta_bytes: u32,
+        move_buf: &mut Vec<DXGI_OUTDUPL_MOVE_RECT>,
+        dirty_buf: &mut Vec<RECT>,
+        out_dirty: &mut Vec<DirtyRect>,
+        out_move_dest: &mut Vec<DirtyRect>,
+    ) -> Option<()> {
+        out_dirty.clear();
+        out_move_dest.clear();
+        if total_meta_bytes == 0 {
+            return None;
+        }
+        let move_elem = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+        let dirty_elem = std::mem::size_of::<RECT>();
+
+        let initial_moves =
+            ((total_meta_bytes as usize) / move_elem).clamp(8, DXGI_MAX_QUERY_META_RECTS);
+        if move_buf.len() < initial_moves {
+            move_buf.resize(initial_moves, DXGI_OUTDUPL_MOVE_RECT::default());
+        }
+        let mut move_bytes_req: u32 = 0;
+        let mut move_res = unsafe {
+            duplication.GetFrameMoveRects(
+                (move_buf.len() * move_elem) as u32,
+                move_buf.as_mut_ptr(),
+                &mut move_bytes_req,
+            )
+        };
+        if let Err(ref e) = move_res
+            && e.code() == DXGI_ERROR_MORE_DATA
+        {
+            let needed = (move_bytes_req as usize).div_ceil(move_elem);
+            if needed == 0 || needed > DXGI_MAX_QUERY_META_RECTS {
+                return None;
+            }
+            move_buf.resize(needed, DXGI_OUTDUPL_MOVE_RECT::default());
+            move_res = unsafe {
+                duplication.GetFrameMoveRects(
+                    (move_buf.len() * move_elem) as u32,
+                    move_buf.as_mut_ptr(),
+                    &mut move_bytes_req,
+                )
+            };
+        }
+        if move_res.is_err() {
+            return None;
+        }
+        let move_count = ((move_bytes_req as usize) / move_elem).min(move_buf.len());
+        for mv in &move_buf[..move_count] {
+            let r = mv.DestinationRect;
+            out_move_dest.push(DirtyRect::new(r.left, r.top, r.right, r.bottom));
+        }
+
+        let initial_dirty =
+            ((total_meta_bytes as usize) / dirty_elem).clamp(16, DXGI_MAX_QUERY_META_RECTS);
+        if dirty_buf.len() < initial_dirty {
+            dirty_buf.resize(initial_dirty, RECT::default());
+        }
+        let mut dirty_bytes_req: u32 = 0;
+        let mut dirty_res = unsafe {
+            duplication.GetFrameDirtyRects(
+                (dirty_buf.len() * dirty_elem) as u32,
+                dirty_buf.as_mut_ptr(),
+                &mut dirty_bytes_req,
+            )
+        };
+        if let Err(ref e) = dirty_res
+            && e.code() == DXGI_ERROR_MORE_DATA
+        {
+            let needed = (dirty_bytes_req as usize).div_ceil(dirty_elem);
+            if needed == 0 || needed > DXGI_MAX_QUERY_META_RECTS {
+                return None;
+            }
+            dirty_buf.resize(needed, RECT::default());
+            dirty_res = unsafe {
+                duplication.GetFrameDirtyRects(
+                    (dirty_buf.len() * dirty_elem) as u32,
+                    dirty_buf.as_mut_ptr(),
+                    &mut dirty_bytes_req,
+                )
+            };
+        }
+        if dirty_res.is_err() {
+            return None;
+        }
+        let dirty_count = ((dirty_bytes_req as usize) / dirty_elem).min(dirty_buf.len());
+        for r in &dirty_buf[..dirty_count] {
+            out_dirty.push(DirtyRect::new(r.left, r.top, r.right, r.bottom));
+        }
+        Some(())
+    }
+
     /// Result of polling a [`CaptureSource`] for a new desktop texture.
     pub(crate) enum AcquireTextureOutcome {
         /// A new desktop texture was acquired and is ready for GPU conversion & encoding.
-        Frame(ID3D11Texture2D),
+        /// `dirty_union == None` indicates a full-frame update; `Some(rect)` indicates only
+        /// pixels inside `rect` changed since the previous frame.
+        Frame {
+            texture: ID3D11Texture2D,
+            dirty_union: Option<DirtyRect>,
+        },
         /// Non-blocking poll found no new desktop frame (WGC, GDI, or DXGI `wait_ms == 0`).
         NoFrame,
         /// DXGI Desktop Duplication blocked on the kernel present event (`wait_ms > 0`) and timed
@@ -257,6 +625,7 @@ pub(crate) mod win32 {
         TimedOutAfterWait,
     }
 
+    #[allow(clippy::large_enum_variant)]
     pub(crate) enum CaptureSource {
         Wgc {
             frame_pool: Direct3D11CaptureFramePool,
@@ -279,6 +648,11 @@ pub(crate) mod win32 {
             hide_cursor: bool,
             initial_timeout_count: u32,
             bootstrap_bgra_buf: Vec<u8>,
+            move_rects_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+            dirty_rects_buf: Vec<RECT>,
+            dirty_scratch: Vec<DirtyRect>,
+            move_scratch: Vec<DirtyRect>,
+            dirty_accum: DxgiDirtyRectAccumulator,
         },
         Gdi {
             left: i32,
@@ -362,7 +736,10 @@ pub(crate) mod win32 {
                         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
                         let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
                         *last_capture_frame = Some(frame);
-                        Ok(AcquireTextureOutcome::Frame(src_tex))
+                        Ok(AcquireTextureOutcome::Frame {
+                            texture: src_tex,
+                            dirty_union: None,
+                        })
                     } else {
                         Ok(AcquireTextureOutcome::NoFrame)
                     }
@@ -381,6 +758,11 @@ pub(crate) mod win32 {
                     hide_cursor,
                     initial_timeout_count,
                     bootstrap_bgra_buf,
+                    move_rects_buf,
+                    dirty_rects_buf,
+                    dirty_scratch,
+                    move_scratch,
+                    dirty_accum,
                 } => {
                     let total_wait_ms =
                         dxgi_acquire_wait_ms(last_frame_tex.is_some(), has_pending_encoder_output);
@@ -422,100 +804,204 @@ pub(crate) mod win32 {
                                     last_frame_tex.is_some(),
                                     *hide_cursor,
                                 );
-                                let res_tex: Result<Option<ID3D11Texture2D>> = if !should_copy {
-                                    Ok(None)
-                                } else {
-                                    (|| {
-                                        if let Some(res_obj) = res_opt {
-                                            let src_tex: ID3D11Texture2D = res_obj.cast()?;
-                                            let mut desc = D3D11_TEXTURE2D_DESC::default();
-                                            unsafe { src_tex.GetDesc(&mut desc) };
-                                            let rot = resolve_dxgi_capture_rotation(
-                                                *dupl_rotation_raw,
-                                                *output_rotation_raw,
-                                                desc.Width,
-                                                desc.Height,
-                                                *mon_w,
-                                                *mon_h,
-                                            );
-                                            let (dst_w, dst_h) =
-                                                rot.output_dimensions(desc.Width, desc.Height);
-                                            let need_alloc = match last_frame_tex.as_ref() {
-                                                None => true,
-                                                Some(t) => {
-                                                    let mut cur = D3D11_TEXTURE2D_DESC::default();
-                                                    unsafe { t.GetDesc(&mut cur) };
-                                                    cur.Width != dst_w
-                                                        || cur.Height != dst_h
-                                                        || cur.Format != desc.Format
-                                                }
-                                            };
-                                            if need_alloc {
-                                                let mut cdesc = desc;
-                                                cdesc.Width = dst_w;
-                                                cdesc.Height = dst_h;
-                                                cdesc.Usage = D3D11_USAGE_DEFAULT;
-                                                cdesc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0
-                                                    | D3D11_BIND_RENDER_TARGET.0)
-                                                    as u32;
-                                                cdesc.CPUAccessFlags = 0;
-                                                cdesc.MiscFlags = 0;
-                                                let mut copy_tex: Option<ID3D11Texture2D> = None;
-                                                unsafe {
-                                                    device.CreateTexture2D(
-                                                        &cdesc,
-                                                        None,
-                                                        Some(&mut copy_tex),
-                                                    )
-                                                }?;
-                                                *last_frame_tex = copy_tex;
-                                                *last_frame_rtv = None;
-                                            }
-                                            if let Some(dst_tex) = last_frame_tex.as_ref() {
-                                                if rot.is_identity() {
-                                                    unsafe {
-                                                        context.CopyResource(dst_tex, &src_tex);
-                                                    }
-                                                } else {
-                                                    if last_frame_rtv.is_none() {
-                                                        let mut rtv_opt = None;
-                                                        unsafe {
-                                                            device.CreateRenderTargetView(
-                                                                dst_tex,
-                                                                None,
-                                                                Some(&mut rtv_opt),
-                                                            )
-                                                        }?;
-                                                        *last_frame_rtv = rtv_opt;
-                                                    }
-                                                    if rotator.is_none() {
-                                                        *rotator =
-                                                            Some(GpuRotationBlitter::create(
-                                                                device, context,
-                                                            )?);
-                                                    }
-                                                    let rtv = last_frame_rtv.as_ref().ok_or_else(
-                                                        || anyhow!("DXGI rotation RTV missing"),
-                                                    )?;
-                                                    let blitter =
-                                                        rotator.as_mut().ok_or_else(|| {
-                                                            anyhow!("DXGI rotation blitter missing")
-                                                        })?;
-                                                    blitter.rotate_into(
-                                                        &src_tex, rtv, dst_w, dst_h, rot,
-                                                    )?;
-                                                }
-                                                return Ok(Some(dst_tex.clone()));
+                                let res_tex: Result<Option<(ID3D11Texture2D, Option<DirtyRect>)>> =
+                                    if !should_copy {
+                                        // Accumulate any dirty/move metadata from skipped frames
+                                        // so the next copied frame never loses intermediate updates.
+                                        if info.TotalMetadataBufferSize > 0
+                                            && last_frame_tex.is_some()
+                                        {
+                                            if query_dxgi_frame_rects(
+                                                duplication,
+                                                info.TotalMetadataBufferSize,
+                                                move_rects_buf,
+                                                dirty_rects_buf,
+                                                dirty_scratch,
+                                                move_scratch,
+                                            )
+                                            .is_some()
+                                            {
+                                                dirty_accum.accumulate(
+                                                    dirty_scratch,
+                                                    move_scratch,
+                                                    *mon_w,
+                                                    *mon_h,
+                                                );
+                                            } else {
+                                                dirty_accum.mark_full_frame();
                                             }
                                         }
                                         Ok(None)
-                                    })()
-                                };
+                                    } else {
+                                        (|| {
+                                            if let Some(res_obj) = res_opt {
+                                                let src_tex: ID3D11Texture2D = res_obj.cast()?;
+                                                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                                                unsafe { src_tex.GetDesc(&mut desc) };
+                                                let rot = resolve_dxgi_capture_rotation(
+                                                    *dupl_rotation_raw,
+                                                    *output_rotation_raw,
+                                                    desc.Width,
+                                                    desc.Height,
+                                                    *mon_w,
+                                                    *mon_h,
+                                                );
+                                                let (dst_w, dst_h) =
+                                                    rot.output_dimensions(desc.Width, desc.Height);
+                                                let need_alloc = match last_frame_tex.as_ref() {
+                                                    None => true,
+                                                    Some(t) => {
+                                                        let mut cur =
+                                                            D3D11_TEXTURE2D_DESC::default();
+                                                        unsafe { t.GetDesc(&mut cur) };
+                                                        cur.Width != dst_w
+                                                            || cur.Height != dst_h
+                                                            || cur.Format != desc.Format
+                                                    }
+                                                };
+                                                if need_alloc {
+                                                    let mut cdesc = desc;
+                                                    cdesc.Width = dst_w;
+                                                    cdesc.Height = dst_h;
+                                                    cdesc.Usage = D3D11_USAGE_DEFAULT;
+                                                    cdesc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0
+                                                        | D3D11_BIND_RENDER_TARGET.0)
+                                                        as u32;
+                                                    cdesc.CPUAccessFlags = 0;
+                                                    cdesc.MiscFlags = 0;
+                                                    let mut copy_tex: Option<ID3D11Texture2D> =
+                                                        None;
+                                                    unsafe {
+                                                        device.CreateTexture2D(
+                                                            &cdesc,
+                                                            None,
+                                                            Some(&mut copy_tex),
+                                                        )
+                                                    }?;
+                                                    *last_frame_tex = copy_tex;
+                                                    *last_frame_rtv = None;
+                                                    dirty_accum.mark_full_frame();
+                                                }
+                                                if let Some(dst_tex) = last_frame_tex.as_ref() {
+                                                    if rot.is_identity() {
+                                                        if !need_alloc
+                                                            && info.TotalMetadataBufferSize > 0
+                                                            && query_dxgi_frame_rects(
+                                                                duplication,
+                                                                info.TotalMetadataBufferSize,
+                                                                move_rects_buf,
+                                                                dirty_rects_buf,
+                                                                dirty_scratch,
+                                                                move_scratch,
+                                                            )
+                                                            .is_some()
+                                                        {
+                                                            dirty_accum.accumulate(
+                                                                dirty_scratch,
+                                                                move_scratch,
+                                                                dst_w,
+                                                                dst_h,
+                                                            );
+                                                        } else {
+                                                            dirty_accum.mark_full_frame();
+                                                        }
+                                                        match dirty_accum
+                                                            .take_copy_plan(dst_w, dst_h)
+                                                        {
+                                                            DxgiCopyPlan::FullCopy => {
+                                                                unsafe {
+                                                                    context.CopyResource(
+                                                                        dst_tex, &src_tex,
+                                                                    );
+                                                                }
+                                                                return Ok(Some((
+                                                                    dst_tex.clone(),
+                                                                    None,
+                                                                )));
+                                                            }
+                                                            DxgiCopyPlan::PartialCopy {
+                                                                copy_rects,
+                                                                dirty_union,
+                                                            } => {
+                                                                for r in copy_rects {
+                                                                    let src_box = D3D11_BOX {
+                                                                        left: r.left as u32,
+                                                                        top: r.top as u32,
+                                                                        front: 0,
+                                                                        right: r.right as u32,
+                                                                        bottom: r.bottom as u32,
+                                                                        back: 1,
+                                                                    };
+                                                                    unsafe {
+                                                                        context
+                                                                            .CopySubresourceRegion(
+                                                                                dst_tex,
+                                                                                0,
+                                                                                r.left as u32,
+                                                                                r.top as u32,
+                                                                                0,
+                                                                                &src_tex,
+                                                                                0,
+                                                                                Some(&src_box),
+                                                                            );
+                                                                    }
+                                                                }
+                                                                return Ok(Some((
+                                                                    dst_tex.clone(),
+                                                                    Some(dirty_union),
+                                                                )));
+                                                            }
+                                                        }
+                                                    } else {
+                                                        dirty_accum.mark_full_frame();
+                                                        let _ = dirty_accum
+                                                            .take_copy_plan(dst_w, dst_h);
+                                                        if last_frame_rtv.is_none() {
+                                                            let mut rtv_opt = None;
+                                                            unsafe {
+                                                                device.CreateRenderTargetView(
+                                                                    dst_tex,
+                                                                    None,
+                                                                    Some(&mut rtv_opt),
+                                                                )
+                                                            }?;
+                                                            *last_frame_rtv = rtv_opt;
+                                                        }
+                                                        if rotator.is_none() {
+                                                            *rotator =
+                                                                Some(GpuRotationBlitter::create(
+                                                                    device, context,
+                                                                )?);
+                                                        }
+                                                        let rtv = last_frame_rtv
+                                                            .as_ref()
+                                                            .ok_or_else(|| {
+                                                                anyhow!("DXGI rotation RTV missing")
+                                                            })?;
+                                                        let blitter =
+                                                            rotator.as_mut().ok_or_else(|| {
+                                                                anyhow!(
+                                                                    "DXGI rotation blitter missing"
+                                                                )
+                                                            })?;
+                                                        blitter.rotate_into(
+                                                            &src_tex, rtv, dst_w, dst_h, rot,
+                                                        )?;
+                                                        return Ok(Some((dst_tex.clone(), None)));
+                                                    }
+                                                }
+                                            }
+                                            Ok(None)
+                                        })()
+                                    };
                                 let _ = unsafe { duplication.ReleaseFrame() };
                                 match res_tex? {
-                                    Some(tex) => {
+                                    Some((tex, dirty_union)) => {
                                         *initial_timeout_count = 0;
-                                        return Ok(AcquireTextureOutcome::Frame(tex));
+                                        return Ok(AcquireTextureOutcome::Frame {
+                                            texture: tex,
+                                            dirty_union,
+                                        });
                                     }
                                     None if wait_deadline.is_some()
                                         && attempt < MAX_POINTER_ONLY_SKIPS =>
@@ -590,6 +1076,8 @@ pub(crate) mod win32 {
                                             }
                                             *last_frame_tex = Some(dst_tex.clone());
                                             *last_frame_rtv = None;
+                                            dirty_accum.mark_full_frame();
+                                            let _ = dirty_accum.take_copy_plan(*mon_w, *mon_h);
                                             *initial_timeout_count = 0;
                                             bootstrap_bgra_buf.clear();
                                             bootstrap_bgra_buf.shrink_to_fit();
@@ -598,7 +1086,10 @@ pub(crate) mod win32 {
                                                 *mon_w,
                                                 *mon_h
                                             );
-                                            return Ok(AcquireTextureOutcome::Frame(dst_tex));
+                                            return Ok(AcquireTextureOutcome::Frame {
+                                                texture: dst_tex,
+                                                dirty_union: None,
+                                            });
                                         }
                                     }
                                 }
@@ -685,7 +1176,10 @@ pub(crate) mod win32 {
                                 0,
                             );
                         }
-                        Ok(AcquireTextureOutcome::Frame(upload_clone))
+                        Ok(AcquireTextureOutcome::Frame {
+                            texture: upload_clone,
+                            dirty_union: None,
+                        })
                     } else {
                         Ok(AcquireTextureOutcome::NoFrame)
                     }
@@ -877,6 +1371,11 @@ pub(crate) mod win32 {
                         hide_cursor,
                         initial_timeout_count: 0,
                         bootstrap_bgra_buf: Vec::new(),
+                        move_rects_buf: Vec::with_capacity(16),
+                        dirty_rects_buf: Vec::with_capacity(32),
+                        dirty_scratch: Vec::with_capacity(32),
+                        move_scratch: Vec::with_capacity(16),
+                        dirty_accum: DxgiDirtyRectAccumulator::new(),
                     },
                     mon_w,
                     mon_h,
@@ -1312,5 +1811,101 @@ pub(crate) mod win32 {
             i += step;
         }
         h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dxgi_dirty_rect_accumulator_handles_partial_move_threshold_and_skipped_frames() {
+        let mut accum = DxgiDirtyRectAccumulator::new();
+        assert!(accum.is_full_frame_forced());
+
+        // First frame always forces a full copy to seed `last_frame_tex`.
+        accum.accumulate(&[DirtyRect::new(0, 0, 100, 100)], &[], 1920, 1080);
+        assert_eq!(accum.take_copy_plan(1920, 1080), DxgiCopyPlan::FullCopy);
+        assert!(!accum.is_full_frame_forced());
+
+        // Frame 2: small dirty rect + move destination rect (< 60% of 1920x1080) -> PartialCopy.
+        accum.accumulate(
+            &[DirtyRect::new(10, 20, 210, 120)],
+            &[DirtyRect::new(300, 400, 600, 650)],
+            1920,
+            1080,
+        );
+        match accum.take_copy_plan(1920, 1080) {
+            DxgiCopyPlan::PartialCopy {
+                copy_rects,
+                dirty_union,
+            } => {
+                assert_eq!(copy_rects.len(), 2);
+                assert_eq!(dirty_union, DirtyRect::new(10, 20, 600, 650));
+            }
+            other => panic!("expected PartialCopy, got {other:?}"),
+        }
+
+        // Frame 3 (skipped) + Frame 4 (copied): dirty rects accumulate cleanly across skipped frames.
+        accum.accumulate(&[DirtyRect::new(50, 50, 150, 150)], &[], 1920, 1080);
+        accum.accumulate(&[DirtyRect::new(200, 100, 300, 220)], &[], 1920, 1080);
+        assert_eq!(accum.pending_count(), 2);
+        match accum.take_copy_plan(1920, 1080) {
+            DxgiCopyPlan::PartialCopy {
+                copy_rects,
+                dirty_union,
+            } => {
+                assert_eq!(copy_rects.len(), 2);
+                assert_eq!(dirty_union, DirtyRect::new(50, 50, 300, 220));
+            }
+            other => panic!("expected accumulated PartialCopy, got {other:?}"),
+        }
+
+        // Frame 5: dirty area >= 60% (e.g. 1600x900 = 1,440,000 >= 60% of 2,073,600 = 1,244,160) -> FullCopy!
+        accum.accumulate(&[DirtyRect::new(0, 0, 1600, 900)], &[], 1920, 1080);
+        assert_eq!(accum.take_copy_plan(1920, 1080), DxgiCopyPlan::FullCopy);
+
+        // Frame 6: empty metadata falls back safely to FullCopy.
+        accum.accumulate(&[], &[], 1920, 1080);
+        assert_eq!(accum.take_copy_plan(1920, 1080), DxgiCopyPlan::FullCopy);
+
+        // Frame 7: >64 small rects collapse cleanly without unbounded Vec growth.
+        let many: Vec<DirtyRect> = (0..80)
+            .map(|i| DirtyRect::new(i * 4, 10, i * 4 + 4, 20))
+            .collect();
+        accum.accumulate(&many, &[], 1920, 1080);
+        assert!(accum.pending_count() <= DXGI_MAX_ACCUMULATED_DIRTY_RECTS);
+        match accum.take_copy_plan(1920, 1080) {
+            DxgiCopyPlan::PartialCopy { dirty_union, .. } => {
+                assert_eq!(dirty_union, DirtyRect::new(0, 10, 320, 20));
+            }
+            other => panic!("expected bounded collapsed PartialCopy, got {other:?}"),
+        }
+
+        // Frame 8: mark_full_frame (e.g. DXGI_ERROR_MORE_DATA / rotation / topology reset) forces FullCopy.
+        accum.accumulate(&[DirtyRect::new(0, 0, 50, 50)], &[], 1920, 1080);
+        accum.mark_full_frame();
+        assert_eq!(accum.take_copy_plan(1920, 1080), DxgiCopyPlan::FullCopy);
+    }
+
+    #[test]
+    fn dirty_rect_even_alignment_and_clamping_keep_yuv420_chroma_intact() {
+        let odd = DirtyRect::new(3, 5, 101, 203);
+        assert_eq!(
+            odd.align_even_for_yuv420(1920, 1080),
+            Some(DirtyRect::new(2, 4, 102, 204))
+        );
+        // Out-of-bounds rect clamps cleanly to even frame bounds.
+        let oob = DirtyRect::new(-10, -5, 1925, 1085);
+        assert_eq!(
+            oob.align_even_for_yuv420(1920, 1080),
+            Some(DirtyRect::new(0, 0, 1920, 1080))
+        );
+        assert!(is_dirty_area_below_full_copy_threshold(
+            1_244_159, 1920, 1080
+        ));
+        assert!(!is_dirty_area_below_full_copy_threshold(
+            1_244_160, 1920, 1080
+        ));
     }
 }

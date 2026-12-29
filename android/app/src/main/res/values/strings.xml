@@ -108,6 +108,7 @@
     <string name="settings_zoom_comfort">Large</string>
     <string name="settings_zoom_standard">Standard</string>
     <string name="settings_zoom_compact">Compact</string>
+    <string name="settings_zoom_native">Native 1:1</string>
     <string name="settings_default_control">Default Input Mode</string>
     <string name="settings_control_trackpad">Trackpad</string>
     <string name="settings_control_direct_touch">Direct Touch</string>

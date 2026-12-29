@@ -58,10 +58,16 @@ pub const PACER_MAX_QUEUE_SHARDS: usize = 2048;
 pub const PACER_DISPOSABLE_MAX_QUEUE_DELAY: Duration = Duration::from_millis(25);
 
 const PACER_MAX_URGENT_SHARDS: usize = PACER_MAX_QUEUE_SHARDS / 2;
-const PACER_BURST_HORIZON_SECS: f64 = 0.0020; // 2.0ms adaptive burst horizon (absorbs 1.2-1.5ms OS timer slack)
+const PACER_BURST_HORIZON_SECS: f64 = 0.0020; // 2.0ms adaptive burst horizon on <= 15 Mbps links
+const PACER_HIGH_BW_BURST_HORIZON_SECS: f64 = 0.0040; // 4.0ms burst horizon above 15 Mbps
+const PACER_HIGH_BW_BURST_THRESHOLD_KBPS: u32 = 15_000;
 const PACER_MIN_BURST_BYTES: f64 = (2 * RTC_MAX_DATAGRAM_BYTES) as f64;
-const PACER_MAX_BURST_BYTES: f64 = (6 * RTC_MAX_DATAGRAM_BYTES) as f64;
-const PACER_RETRANSMIT_MAX_BURST_BYTES: f64 = (2 * RTC_MAX_DATAGRAM_BYTES) as f64;
+const PACER_BASE_MAX_BURST_BYTES: f64 = (6 * RTC_MAX_DATAGRAM_BYTES) as f64;
+const PACER_DYNAMIC_MAX_BURST_CEILING_BYTES: f64 = (32 * RTC_MAX_DATAGRAM_BYTES) as f64;
+/// Allow burst NACK retransmissions (up to 6 shards) to leave immediately in one burst so
+/// correlated Gilbert-Elliott drops (B=3..6) heal within 1 RTT instead of stalling in urgent_queue
+/// until Fast-PLI fires a 100 KiB IDR.
+const PACER_RETRANSMIT_MAX_BURST_BYTES: f64 = (6 * RTC_MAX_DATAGRAM_BYTES) as f64;
 const TOKEN_EPSILON: f64 = 1e-6;
 
 #[derive(Debug, Clone)]
@@ -84,10 +90,12 @@ struct QueuedUrgentShard {
 }
 
 pub struct FramePacer {
+    target_bitrate_kbps: u32,
     pacing_rate_bps: u64,
     urgent_queue: VecDeque<QueuedUrgentShard>,
     normal_queue: VecDeque<QueuedNormalShard>,
     queued_normal_bytes: usize,
+    queued_disposable_shards: usize,
     in_progress_normal_frame: Option<(u32, u32)>,
     tokens_bytes: f64,
     retransmit_tokens_bytes: f64,
@@ -101,10 +109,12 @@ pub struct FramePacer {
 impl FramePacer {
     pub fn new(initial_target_bitrate_kbps: u32, now: Instant) -> Self {
         let mut pacer = Self {
+            target_bitrate_kbps: initial_target_bitrate_kbps.max(PACER_MIN_BITRATE_KBPS),
             pacing_rate_bps: 0,
             urgent_queue: VecDeque::new(),
             normal_queue: VecDeque::new(),
             queued_normal_bytes: 0,
+            queued_disposable_shards: 0,
             in_progress_normal_frame: None,
             tokens_bytes: 0.0,
             retransmit_tokens_bytes: PACER_RETRANSMIT_MAX_BURST_BYTES,
@@ -121,9 +131,21 @@ impl FramePacer {
 
     pub fn set_target_bitrate_kbps(&mut self, bitrate_kbps: u32) {
         let clamped = bitrate_kbps.max(PACER_MIN_BITRATE_KBPS);
+        self.target_bitrate_kbps = clamped;
         let mult = effective_rate_multiplier(clamped);
         self.pacing_rate_bps =
             (((f64::from(clamped) * 1000.0) * mult).round() as u64).max(PACER_MIN_PACING_RATE_BPS);
+        self.tokens_bytes = self.tokens_bytes.min(self.max_burst_bytes());
+    }
+
+    /// Sets the exact wire pacing rate in kbps directly (no extra `effective_rate_multiplier`
+    /// stacking) for byte-conservation Layer-2 pacing where `B_pacer_wire * phase_gain` already
+    /// accounts for FEC, headers, RTX, and BBR-Media pacing gain.
+    pub fn set_exact_wire_pacing_kbps(&mut self, wire_kbps: u32) {
+        let clamped = wire_kbps.max(PACER_MIN_BITRATE_KBPS);
+        self.target_bitrate_kbps = clamped;
+        self.pacing_rate_bps =
+            (u64::from(clamped).saturating_mul(1_000)).max(PACER_MIN_PACING_RATE_BPS);
         self.tokens_bytes = self.tokens_bytes.min(self.max_burst_bytes());
     }
 
@@ -131,9 +153,20 @@ impl FramePacer {
         self.pacing_rate_bps
     }
 
+    /// Adaptive burst ceiling:
+    /// - `<= 15 Mbps` (incl. constrained `<= 10 Mbps` links): tight `2..=6 * MTU` (`2ms` horizon).
+    /// - `> 15 Mbps`: scales dynamically `max(6 * MTU, min(32 * MTU, rate_bps * 0.004 / 8))` so
+    ///   OS timer coalescing never starves high-bitrate streams.
     pub fn max_burst_bytes(&self) -> f64 {
-        (self.bytes_per_sec() * PACER_BURST_HORIZON_SECS)
-            .clamp(PACER_MIN_BURST_BYTES, PACER_MAX_BURST_BYTES)
+        if self.target_bitrate_kbps > PACER_HIGH_BW_BURST_THRESHOLD_KBPS {
+            (self.bytes_per_sec() * PACER_HIGH_BW_BURST_HORIZON_SECS).clamp(
+                PACER_BASE_MAX_BURST_BYTES,
+                PACER_DYNAMIC_MAX_BURST_CEILING_BYTES,
+            )
+        } else {
+            (self.bytes_per_sec() * PACER_BURST_HORIZON_SECS)
+                .clamp(PACER_MIN_BURST_BYTES, PACER_BASE_MAX_BURST_BYTES)
+        }
     }
 
     pub fn queued_normal_delay(&self) -> Duration {
@@ -232,7 +265,10 @@ impl FramePacer {
 
         let count = shards.len();
         let has_parity = first.header.parity_shards_r > 0;
-        let space_tiny_fec = has_parity && count <= 5;
+        // ULP: space tiny FEC frames (count <= 5) AND small reference P-frames (K <= 6, even when
+        // count > 5) by >= 2ms between shards to defeat UDP coalescing and micro-bursts.
+        let space_small_fec = has_parity
+            && (count <= 5 || (!is_disposable && !is_keyframe && first.header.data_shards_k <= 6));
         let base_time = self
             .normal_queue
             .back()
@@ -248,7 +284,7 @@ impl FramePacer {
                 continue;
             }
             let wire_bytes = Self::shard_wire_bytes(&shard);
-            let release_at = if space_tiny_fec && idx > 0 {
+            let release_at = if space_small_fec && idx > 0 {
                 base_time + PACER_FEC_MIN_SHARD_SPACING.saturating_mul(idx as u32)
             } else {
                 now
@@ -284,11 +320,24 @@ impl FramePacer {
                 .map_or(min_gop_id, |cur| cur.max(min_gop_id)),
         );
         let before = self.normal_queue.len() + self.urgent_queue.len();
-        self.normal_queue
-            .retain(|entry| entry.shard.header.gop_id >= min_gop_id);
+        let mut removed_bytes = 0usize;
+        let mut removed_disp = 0usize;
+        self.normal_queue.retain(|entry| {
+            if entry.shard.header.gop_id >= min_gop_id {
+                true
+            } else {
+                removed_bytes = removed_bytes.saturating_add(entry.wire_bytes);
+                if entry.shard.header.is_disposable() {
+                    removed_disp = removed_disp.saturating_add(1);
+                }
+                false
+            }
+        });
         self.urgent_queue
             .retain(|entry| entry.shard.header.gop_id >= min_gop_id);
-        self.recompute_normal_bookkeeping();
+        self.queued_normal_bytes = self.queued_normal_bytes.saturating_sub(removed_bytes);
+        self.queued_disposable_shards = self.queued_disposable_shards.saturating_sub(removed_disp);
+        self.sync_in_progress_normal_frame();
         before.saturating_sub(self.normal_queue.len() + self.urgent_queue.len())
     }
 
@@ -296,6 +345,7 @@ impl FramePacer {
         self.urgent_queue.clear();
         self.normal_queue.clear();
         self.queued_normal_bytes = 0;
+        self.queued_disposable_shards = 0;
         self.in_progress_normal_frame = None;
         self.latest_gop_id = None;
         self.min_retransmit_gop_id = None;
@@ -336,6 +386,9 @@ impl FramePacer {
         let item = self.normal_queue.pop_front()?;
         self.tokens_bytes = (self.tokens_bytes - needed).max(0.0);
         self.queued_normal_bytes = self.queued_normal_bytes.saturating_sub(item.wire_bytes);
+        if item.shard.header.is_disposable() {
+            self.queued_disposable_shards = self.queued_disposable_shards.saturating_sub(1);
+        }
         let popped_key = (item.shard.header.gop_id, item.shard.header.frame_id);
         self.in_progress_normal_frame = self.normal_queue.front().and_then(|next| {
             let next_key = (next.shard.header.gop_id, next.shard.header.frame_id);
@@ -390,22 +443,36 @@ impl FramePacer {
     }
 
     fn evict_unsent_disposable_frames(&mut self) {
+        if self.queued_disposable_shards == 0 {
+            return;
+        }
         let in_progress = self.in_progress_normal_frame;
         let before = self.normal_queue.len();
+        let mut removed_bytes = 0usize;
+        let mut removed_disp = 0usize;
         self.normal_queue.retain(|q| {
             let key = (q.shard.header.gop_id, q.shard.header.frame_id);
-            !q.shard.header.is_disposable() || Some(key) == in_progress
+            if !q.shard.header.is_disposable() || Some(key) == in_progress {
+                true
+            } else {
+                removed_bytes = removed_bytes.saturating_add(q.wire_bytes);
+                removed_disp = removed_disp.saturating_add(1);
+                false
+            }
         });
         let dropped = before.saturating_sub(self.normal_queue.len());
         if dropped > 0 {
             self.dropped_overflow_shards =
                 self.dropped_overflow_shards.saturating_add(dropped as u64);
-            self.recompute_normal_bookkeeping();
+            self.queued_normal_bytes = self.queued_normal_bytes.saturating_sub(removed_bytes);
+            self.queued_disposable_shards =
+                self.queued_disposable_shards.saturating_sub(removed_disp);
+            self.sync_in_progress_normal_frame();
         }
     }
 
-    fn recompute_normal_bookkeeping(&mut self) {
-        self.queued_normal_bytes = self.normal_queue.iter().map(|q| q.wire_bytes).sum();
+    #[inline]
+    fn sync_in_progress_normal_frame(&mut self) {
         if let Some(in_prog) = self.in_progress_normal_frame {
             let still_at_front = self
                 .normal_queue
@@ -420,23 +487,38 @@ impl FramePacer {
     fn push_normal(&mut self, item: QueuedNormalShard) {
         if self.normal_queue.len() >= PACER_MAX_QUEUE_SHARDS {
             // Prefer evicting an entire disposable frame first rather than shredding a single
-            // shard off an in-flight mid-GOP reference frame.
-            if let Some(pos) = self
-                .normal_queue
-                .iter()
-                .position(|q| q.shard.header.is_disposable())
+            // shard off an in-flight mid-GOP reference frame (O(1) fast skip when none exist).
+            if self.queued_disposable_shards > 0
+                && let Some(pos) = self
+                    .normal_queue
+                    .iter()
+                    .position(|q| q.shard.header.is_disposable())
             {
                 let target_key = (
                     self.normal_queue[pos].shard.header.gop_id,
                     self.normal_queue[pos].shard.header.frame_id,
                 );
                 let before = self.normal_queue.len();
-                self.normal_queue
-                    .retain(|q| (q.shard.header.gop_id, q.shard.header.frame_id) != target_key);
+                let mut removed_bytes = 0usize;
+                let mut removed_disp = 0usize;
+                self.normal_queue.retain(|q| {
+                    if (q.shard.header.gop_id, q.shard.header.frame_id) != target_key {
+                        true
+                    } else {
+                        removed_bytes = removed_bytes.saturating_add(q.wire_bytes);
+                        if q.shard.header.is_disposable() {
+                            removed_disp = removed_disp.saturating_add(1);
+                        }
+                        false
+                    }
+                });
                 self.dropped_overflow_shards = self
                     .dropped_overflow_shards
                     .saturating_add((before - self.normal_queue.len()) as u64);
-                self.recompute_normal_bookkeeping();
+                self.queued_normal_bytes = self.queued_normal_bytes.saturating_sub(removed_bytes);
+                self.queued_disposable_shards =
+                    self.queued_disposable_shards.saturating_sub(removed_disp);
+                self.sync_in_progress_normal_frame();
             } else if let Some(oldest) = self.normal_queue.front() {
                 // Hard engineering red line: NEVER silently drop a single mid-GOP reference
                 // P-frame while leaving subsequent dependent P-frames in the same GOP queued.
@@ -456,6 +538,9 @@ impl FramePacer {
             }
         }
         self.queued_normal_bytes = self.queued_normal_bytes.saturating_add(item.wire_bytes);
+        if item.shard.header.is_disposable() {
+            self.queued_disposable_shards = self.queued_disposable_shards.saturating_add(1);
+        }
         self.normal_queue.push_back(item);
     }
 
@@ -607,16 +692,16 @@ mod tests {
         assert_eq!(idr_times.len(), 144);
         let idr_burst = idr_times.iter().filter(|&&ts| ts == t0).count();
         assert!(
-            idr_burst <= 6,
-            "20 Mbps IDR burst must stay <= 6 shards, got {idr_burst}"
+            idr_burst <= 12,
+            "20 Mbps IDR dynamic 4ms burst must stay <= 12 shards, got {idr_burst}"
         );
         let idr_span = idr_times
             .last()
             .unwrap()
             .saturating_duration_since(*idr_times.first().unwrap());
         assert!(
-            idr_span >= Duration::from_millis(45) && idr_span <= Duration::from_millis(60),
-            "155 KB IDR at 25 Mbps pacing must drain in ~49ms, got {idr_span:?}"
+            idr_span >= Duration::from_millis(42) && idr_span <= Duration::from_millis(60),
+            "155 KB IDR at 25 Mbps pacing must drain in ~46ms, got {idr_span:?}"
         );
     }
 
@@ -1088,6 +1173,79 @@ mod tests {
         assert!(
             kbps >= 32_000.0,
             "35 Mbps pacer under 1.5ms OS timer slack must sustain >= 32 Mbps, got {kbps:.0} kbps"
+        );
+
+        // Verify dynamic burst scaling strictly above 15 Mbps while keeping <= 10 Mbps tight.
+        let p_10m = FramePacer::new(10_000, t0);
+        assert!(p_10m.max_burst_bytes() <= (6 * RTC_MAX_DATAGRAM_BYTES) as f64);
+        let p_15m = FramePacer::new(15_000, t0);
+        assert!(p_15m.max_burst_bytes() <= (6 * RTC_MAX_DATAGRAM_BYTES) as f64);
+        let p_50m = FramePacer::new(50_000, t0);
+        assert!(
+            p_50m.max_burst_bytes() > (20 * RTC_MAX_DATAGRAM_BYTES) as f64
+                && p_50m.max_burst_bytes() <= (32 * RTC_MAX_DATAGRAM_BYTES) as f64,
+            "50 Mbps pacer burst should scale dynamically within 6..=32 MTU, got {}",
+            p_50m.max_burst_bytes()
+        );
+
+        // ULP: small reference P-frame (K = 6, R = 2, count = 8 > 5) must still space shards >= 2ms.
+        let mut ulp_pacer = FramePacer::new(20_000, t0);
+        let mut small_ref = Vec::new();
+        for idx in 0..8u8 {
+            let mut s = make_shard(1, 50, idx, 6, 900, false);
+            s.header.parity_shards_r = 2;
+            small_ref.push(s);
+        }
+        ulp_pacer.enqueue_frame(small_ref, t0);
+        let first = ulp_pacer.poll_ready(t0).expect("shard 0 immediate");
+        assert_eq!(first.shard.header.shard_idx, 0);
+        assert!(
+            ulp_pacer.poll_ready(t0).is_none(),
+            "K<=6 reference P-frame with count>5 must space subsequent shards >= 2ms"
+        );
+        let dl = ulp_pacer.next_send_deadline().expect("shard 1 deadline");
+        assert_eq!(
+            dl.saturating_duration_since(t0),
+            PACER_FEC_MIN_SHARD_SPACING
+        );
+    }
+
+    #[test]
+    fn high_bitrate_pacer_sustains_50mbps_burst_without_breaking_weak_link_floor() {
+        let t0 = Instant::now();
+        // Weak link (2 Mbps) stays strictly pinned to 2-datagram burst (2,160 B).
+        let weak = FramePacer::new(2_000, t0);
+        assert!(
+            (weak.max_burst_bytes() - (2 * RTC_MAX_DATAGRAM_BYTES) as f64).abs() < 1e-6,
+            "2 Mbps pacer burst must remain 2 datagrams"
+        );
+
+        // 50 Mbps target (62.5 Mbps pacing) polled every 1.5ms OS timer coalescing window
+        // must sustain >= 48 Mbps instead of clipping at ~34.5 Mbps under the old 6-datagram cap.
+        let mut fast = FramePacer::new(50_000, t0);
+        assert!(
+            fast.max_burst_bytes() <= PACER_DYNAMIC_MAX_BURST_CEILING_BYTES + 1e-6,
+            "burst cap must stay <= 32 datagrams (34,560 B)"
+        );
+        for fid in 0..16u32 {
+            fast.enqueue_frame(
+                make_frame(1, fid, 120, RTC_MAX_SHARD_PAYLOAD_BYTES, fid == 0),
+                t0,
+            );
+        }
+        let mut now = t0;
+        let mut bytes_sent = 0usize;
+        let end = t0 + Duration::from_millis(120);
+        while now < end {
+            while let Some(item) = fast.poll_ready(now) {
+                bytes_sent += FramePacer::shard_wire_bytes(&item.shard);
+            }
+            now += Duration::from_micros(1_500);
+        }
+        let kbps = (bytes_sent as f64 * 8.0) / (0.120 * 1000.0);
+        assert!(
+            kbps >= 48_000.0,
+            "50 Mbps pacer under 1.5ms OS timer slack must sustain >= 48 Mbps, got {kbps:.0} kbps"
         );
     }
 }
