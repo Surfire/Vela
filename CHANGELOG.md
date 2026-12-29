@@ -5,6 +5,33 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0-rc.3] - 2026-12-29
+
+> **Vela v0.9.0-rc.3 候选版（build 61）：弱网拥塞控制四层正交重构（4 状态 BBR-Media 线速预算 + 严格字节守恒与免跳帧污染编码器超发伺服 + 零 PLI 探测轻盾 + 单一权威 QUIC CWND + Windows Host SmoothMotion BPP DRS 接线 + WAN 有界 ULL 播放平滑 & 20ms WASAPI 节拍感知自适应音频环 + 20 项历史错题仿真考场与 24 场景随机 Holdout 验证）以及 Windows Host UI 对齐与交互体验修复**
+
+### 核心更新（简体中文）
+
+- **四层正交弱网拥塞控制与画质/音画稳态重构**
+  - **Layer 1（BBR-Media 线速预算与单一权威 QUIC CWND）**：以 4 状态机（`Startup / Cruise / ProbeUp / Drain`）替换原多布尔补丁 AIMD，跨静屏记忆已证实链路天花板（杜绝静屏盲目飙升至 16 Mbps 撞墙），以投递率缺口（`acked < 0.85 * send`）区分 policer 饱和与随机/突发无线丢包，加速 512 KiB 深缓冲 DERP 排空（`p95` 排队压至 `< 5ms`），并将 QUIC `DelayBoundedBbr` CWND 底线与 Layer-1 连续对齐。
+  - **Layer 2（严格字节守恒与免跳帧污染编码器超发伺服）**：逐帧追踪真实 P 帧体积对比编码器命令码率（`enc_gain_ewma`），根除 Windows NVENC MFT +45%~+65% 超发撑爆 `FramePacer` 导致的 25%~41% 采集丢帧；移除丢包期将 FEC 归零的上限截断并在 `ProbeUp` 配备 1.8% 轻盾（Cruise/LAN 零开销）；放宽紧急 NACK 突发配额（`6` MTU）与 Fast-PLI 等待窗（`1.85 RTT`）。
+  - **Layer 3（Windows Host `SmoothMotion` BPP DRS 接线）**：暴露 `wire_budget_kbps` 与 `enc_gain_ewma` 至 `RtcSenderTelemetry`、`VelaSession` 及 `[abr]` 日志；Windows Host 在 `VelaRtc` 模式下按真实媒体预算（`wire_budget - audio`）一步降档并采用 `52 mBPP / 15s` 升档死区与 `12s` 重启冷却，静屏文字零降分辨率。
+  - **Layer 4（WAN 有界 ULL 播放平滑 & 节拍感知自适应 AAudio 水位）**：WAN 开启手柄 ULL 时启用有界平滑（目标上限 `20ms` / 排程上限 `24ms`，LAN 维持 `0.0ms` 零税）；AAudio 感知 Windows 20ms WASAPI 突发节拍并将 WAN 自适应目标扩展至 `70ms`（LAN 保持 `8~12ms`），彻底消除 20ms 突发导致的音频欠载。
+  - **历史错题全量仿真考场（`E01..E19b` + 24 场景随机 Holdout）**：新增 20 项闭环考题（含真实 `quinn` Socket 4.5M policer 端到端与 24 场景随机盲测），全量通过（原 `rc.2` 基线 `0/19`）。
+- **Windows Host WebView2 UI 对齐与交互修复**
+  - 修复状态栏/更新区「检查更新」按钮垂直对齐、设置项卡片排版、按钮反馈态与相关 IPC 交互合约回归测试。
+
+### Highlights (English)
+
+- **4-Layer Uncoupled Congestion Control & Weak-Network Stability Overhaul**:
+  - Replaced legacy patch-heavy AIMD with a 4-state BBR-Media controller (`Startup / Cruise / ProbeUp / Drain`) preserving proven ceilings across static idle, separating policer delivery deficits (`acked < 0.85 * send`) from wireless random/burst loss, draining deep-buffer DERP queues to `< 5ms` p95, and aligning QUIC `DelayBoundedBbr` CWND continuously with Layer-1 pacing.
+  - Added skip-immune per-frame encoder overshoot servo (`enc_gain_ewma`) and strict wire byte conservation (eliminating 25–41% MFT overshoot pacer skips and never zeroing FEC under active loss), lightweight `1.8%` `ProbeUp` FEC shield (zero Cruise/LAN tax), expanded urgent NACK burst allowance (`6` MTUs), and `1.85 RTT` Fast-PLI grace.
+  - Wired `SmoothMotion` `BppDrsController` (`wire_budget - audio`, one-step downscale, `52 mBPP / 15s` upscale deadband, `12s` restart cooldown, static-text native guard) into Windows Host `VelaRtc` sessions with `wire_budget_kbps` / `enc_gain_ewma` telemetry.
+  - Bounded WAN ULL playout smoothing (`<= 20ms` target / `<= 24ms` schedule-ahead; strict `0.0ms` on LAN) and cadence-aware adaptive AAudio ring (`8..=70ms` WAN / `8..12ms` LAN) eliminating 20ms WASAPI burst underruns.
+  - Added `congestion_exam_suite` (20 closed-loop historical-incident exams including real `quinn` socket 4.5 Mbps policer E2E and 24-regime randomized Holdout sweep: `20/20` pass vs `0/19` baseline on `rc.2`).
+- **Windows Host WebView2 UI Polish**: Fixed check-for-updates button alignment and interactive layout/state polish with expanded IPC contract tests.
+
+---
+
 ## [0.9.0-rc.2] - 2026-12-29
 
 > **Vela v0.9.0-rc.2 候选版：全栈架构与性能跃迁大版本（13.6×–15.4× NEON/AVX2 SIMD GF(2^8) FEC、46× O(1) TWCC 环、Gilbert-Elliott 突发丢包 + ULP + Fast-PLI + 5G 切网重锚、0x19/0x1A 音频 RED 与 0x1B/0x1C 聚合输入数据报、零 JNI rusty-opus AAudio、BinaryAsset Stream-0 分流、TLS 1.3 0-RTT PSK 与 Android MBB <200ms 漫游、BPP DRS + 时间衰减播放节拍器 + V5 MediaCapabilitiesV2、Windows/macOS 零拷贝管线提速、vela-domain 统一更新引擎与 PR #134 局域网/音画/升级稳定性修复）**

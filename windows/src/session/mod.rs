@@ -2617,9 +2617,9 @@ async fn handle_session_with_endpoints(
     let _ = session.set_abr_caps(ABR_HARD_MAX_KBPS, initial_policy.max_fps);
     session.seed_abr_cold_start(initial_bitrate_kbps, initial_policy.initial_fps);
     let latest_abr = Arc::new(Mutex::new(session.current_abr_action()));
-    let resolution_ladder = Arc::new(Mutex::new(crate::capture::EncodeResolutionLadder::new(
-        1920, 1080,
-    )));
+    let resolution_ladder = Arc::new(Mutex::new(
+        crate::capture::EncodeResolutionLadder::new_smooth_motion(1920, 1080),
+    ));
     let (res_change_tx, mut res_change_rx) = mpsc::channel::<(u16, u16, &'static str)>(4);
     let pending_offers =
         PendingFileOfferRegistry::for_host_peer(host_auth.clone(), session.peer_auth_id());
@@ -3076,9 +3076,19 @@ async fn handle_session_with_endpoints(
                     sample.congestion_events_delta,
                     rtc_tel.bandwidth_usage,
                 );
-                let bitrate_reduced = action.target_bitrate_kbps
+                let media_budget_kbps = if mode == VideoTransportMode::VelaRtc {
+                    rtc_tel
+                        .wire_budget_kbps
+                        .saturating_sub(audio_kbps_abr.load(Ordering::Relaxed))
+                        .max(600)
+                } else {
+                    action.target_bitrate_kbps
+                };
+                let is_static_text =
+                    !is_congested && sample.actual_send_kbps.is_some_and(|send| send < 600);
+                let bitrate_reduced = media_budget_kbps
                     <= (path_baseline_kbps.saturating_mul(85) / 100)
-                    || action.target_bitrate_kbps <= 5_000;
+                    || media_budget_kbps <= 5_000;
                 let is_healthy = !is_paused
                     && loss_permille.is_none_or(|l| l <= 5)
                     && sample.congestion_events_delta == 0
@@ -3091,23 +3101,35 @@ async fn handle_session_with_endpoints(
                     sample.congestion_events_delta,
                     rtc_tel.bandwidth_usage,
                     rtt_ms,
-                    action.target_bitrate_kbps,
+                    media_budget_kbps,
                 );
 
                 if !is_paused {
                     let step = {
                         let mut guard = ladder_ref.lock().unwrap_or_else(|e| e.into_inner());
-                        crate::capture::coordinate_resolution_step(
-                            &mut guard,
-                            &mut four_k_guard,
-                            now,
-                            !has_vdd_abr.load(Ordering::Relaxed),
-                            is_congested,
-                            bitrate_reduced,
-                            can_upscale,
-                            action.target_bitrate_kbps,
-                            action.target_fps,
-                        )
+                        if mode == VideoTransportMode::VelaRtc {
+                            crate::capture::coordinate_resolution_step_bpp(
+                                &mut guard,
+                                &mut four_k_guard,
+                                now,
+                                !has_vdd_abr.load(Ordering::Relaxed),
+                                media_budget_kbps,
+                                is_static_text,
+                                action.target_fps,
+                            )
+                        } else {
+                            crate::capture::coordinate_resolution_step(
+                                &mut guard,
+                                &mut four_k_guard,
+                                now,
+                                !has_vdd_abr.load(Ordering::Relaxed),
+                                is_congested,
+                                bitrate_reduced,
+                                can_upscale,
+                                media_budget_kbps,
+                                action.target_fps,
+                            )
+                        }
                     };
                     if let Some((new_w, new_h, reason)) = step {
                         last_adaptation_reason = reason;
@@ -3135,9 +3157,11 @@ async fn handle_session_with_endpoints(
                     last_logged_state = Some((mode, action.target_bitrate_kbps, action.target_fps));
                     last_log_at = now;
                     info!(
-                        "[abr] mode={:?} target={}kbps {}fps rtt={}ms cwnd={}KiB send={}kbps lost={}/{} cong={} rtc(loss={:.1}% acked={}k fec={}% rtx={} pli={} locked={}) reason={}",
+                        "[abr] mode={:?} target={}kbps wire={}kbps gain={:.2}x {}fps rtt={}ms cwnd={}KiB send={}kbps lost={}/{} cong={} rtc(loss={:.1}% acked={}k fec={}% rtx={} pli={} locked={}) reason={}",
                         mode,
                         action.target_bitrate_kbps,
+                        rtc_tel.wire_budget_kbps,
+                        rtc_tel.enc_gain_ewma,
                         action.target_fps,
                         rtt_ms,
                         sample.cwnd_bytes / 1024,

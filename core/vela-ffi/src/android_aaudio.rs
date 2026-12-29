@@ -44,18 +44,21 @@ const SOFT_TRIM_CROSSFADE_FRAMES: usize = 240;
 const CALLBACK_CHUNK_SAMPLES: usize = 512;
 /// Extra stack headroom per chunk for ~3% linear-interpolated soft-catchup decimation.
 const SOFT_CATCHUP_CHUNK_EXTRA_SAMPLES: usize = 64;
-/// Single adaptive target watermark bounds: LAN/low-jitter `8..=12ms`, WAN/jittery `20..=35ms`.
-pub(crate) const AAUDIO_MIN_TARGET_MS: usize = 8;
+/// Single adaptive target watermark bounds: LAN/low-jitter `8..=12ms`, WAN/jittery `20..=70ms`
+/// (shared with `vela_transport::playout_pacer` so 20ms WASAPI bursts + WAN jitter stay glitch-free).
+pub(crate) const AAUDIO_MIN_TARGET_MS: usize =
+    vela_transport::playout_pacer::AUDIO_ADAPTIVE_MIN_TARGET_MS;
 pub(crate) const AAUDIO_INITIAL_TARGET_MS: usize = 10;
-pub(crate) const AAUDIO_MAX_TARGET_MS: usize = 35;
+pub(crate) const AAUDIO_MAX_TARGET_MS: usize =
+    vela_transport::playout_pacer::AUDIO_ADAPTIVE_MAX_TARGET_MS;
 /// Target AAudio HAL buffer size in hardware bursts (2 bursts = lowest stable double-buffered HAL).
 pub(crate) const AAUDIO_HAL_BUFFER_BURSTS: i32 = 2;
 /// Moderate latency drift above `target_ms + 25ms` engages smooth ~3% linear micro-decimation.
 const SOFT_CATCHUP_START_EXTRA_MS: usize = 25;
-/// Severe Wi-Fi stall burst above `(target_ms + 75ms).clamp(80, 110)` engages 5ms OLA trim.
+/// Severe Wi-Fi stall burst above `(target_ms + 75ms).clamp(80, 150)` engages 5ms OLA trim.
 const HARD_TRIM_EXTRA_MS: usize = 75;
 /// Post-trim cushion above the live adaptive target watermark.
-const TRIM_TARGET_EXTRA_MS: usize = 12;
+const TRIM_TARGET_EXTRA_MS: usize = 18;
 /// Maximum consecutive missing sequence numbers concealed with Opus PLC before hard resync.
 const MAX_PLC_FRAMES: u32 = 4;
 /// Backward PTS jump threshold (80ms) indicating a remote audio stream restart.
@@ -394,11 +397,20 @@ impl AaudioSharedState {
     }
 
     fn compute_watermarks(ch: usize, sr: usize, target_ms: usize) -> (usize, usize, usize, usize) {
+        Self::compute_watermarks_with_soft_extra(ch, sr, target_ms, SOFT_CATCHUP_START_EXTRA_MS)
+    }
+
+    fn compute_watermarks_with_soft_extra(
+        ch: usize,
+        sr: usize,
+        target_ms: usize,
+        soft_extra_ms: usize,
+    ) -> (usize, usize, usize, usize) {
         let clamped_ms = target_ms.clamp(AAUDIO_MIN_TARGET_MS, AAUDIO_MAX_TARGET_MS);
         let preroll = ((sr * clamped_ms) / 1000 * ch).min(PCM16_RING_CAPACITY / 4);
         let trim_ms = clamped_ms + TRIM_TARGET_EXTRA_MS;
-        let soft_ms = clamped_ms + SOFT_CATCHUP_START_EXTRA_MS;
-        let max_ms = (clamped_ms + HARD_TRIM_EXTRA_MS).clamp(80, 110);
+        let soft_ms = clamped_ms + soft_extra_ms.max(SOFT_CATCHUP_START_EXTRA_MS);
+        let max_ms = (clamped_ms + HARD_TRIM_EXTRA_MS).clamp(80, 150);
         let max_lat = ((sr * max_ms) / 1000 * ch).min(PCM16_RING_CAPACITY * 3 / 4);
         let trim_target = ((sr * trim_ms) / 1000 * ch).max(preroll).min(max_lat);
         let soft = ((sr * soft_ms) / 1000 * ch).max(trim_target).min(max_lat);
@@ -449,10 +461,19 @@ impl AaudioSharedState {
         }
     }
 
-    /// Updates the single adaptive target watermark (`8..=35ms`) lock-free from the producer side.
+    /// Updates the single adaptive target watermark (`8..=70ms`) lock-free from the producer side.
+    #[allow(dead_code)]
     pub(crate) fn update_adaptive_target_ms(&self, target_ms: usize) {
-        let (preroll, soft, max_lat, trim_target) =
-            Self::compute_watermarks(self.channels, self.sample_rate, target_ms);
+        self.update_adaptive_watermarks(target_ms, SOFT_CATCHUP_START_EXTRA_MS);
+    }
+
+    pub(crate) fn update_adaptive_watermarks(&self, target_ms: usize, soft_extra_ms: usize) {
+        let (preroll, soft, max_lat, trim_target) = Self::compute_watermarks_with_soft_extra(
+            self.channels,
+            self.sample_rate,
+            target_ms,
+            soft_extra_ms,
+        );
         self.preroll_samples.store(preroll, Ordering::Relaxed);
         self.soft_catchup_samples.store(soft, Ordering::Relaxed);
         self.max_latency_samples.store(max_lat, Ordering::Relaxed);
@@ -979,6 +1000,7 @@ pub(crate) struct NativeAudioPipeline {
     last_arrival_ms: u64,
     last_pts_us: u64,
     ewma_jitter_ms: f32,
+    burst_cadence_ms: f32,
     last_underrun_callbacks: u64,
     frames_decoded: u64,
     plc_frames_emitted: u64,
@@ -1005,6 +1027,7 @@ impl NativeAudioPipeline {
             last_arrival_ms: 0,
             last_pts_us: 0,
             ewma_jitter_ms: 0.0,
+            burst_cadence_ms: 10.0,
             last_underrun_callbacks: initial_underruns,
             frames_decoded: 0,
             plc_frames_emitted: 0,
@@ -1057,6 +1080,10 @@ impl NativeAudioPipeline {
         if self.has_timing && pts_us > self.last_pts_us {
             let expected_delta_ms = ((pts_us - self.last_pts_us) as f32 / 1000.0).clamp(1.0, 100.0);
             let actual_delta_ms = now_ms.saturating_sub(self.last_arrival_ms) as f32;
+            if actual_delta_ms >= 1.0 {
+                self.burst_cadence_ms =
+                    self.burst_cadence_ms * 0.85 + actual_delta_ms.min(40.0) * 0.15;
+            }
             let transit_var = (actual_delta_ms - expected_delta_ms).abs().min(80.0);
             self.ewma_jitter_ms += (transit_var - self.ewma_jitter_ms) / 16.0;
         }
@@ -1068,18 +1095,24 @@ impl NativeAudioPipeline {
         // smoothly widen jitter cushion.
         if cur_underruns > self.last_underrun_callbacks {
             let delta = (cur_underruns - self.last_underrun_callbacks).min(4) as f32;
-            self.ewma_jitter_ms = (self.ewma_jitter_ms + delta * 3.0).min(20.0);
+            self.ewma_jitter_ms = (self.ewma_jitter_ms + delta * 3.0).min(30.0);
             self.last_underrun_callbacks = cur_underruns;
         }
 
-        // Single adaptive watermark:
-        // - 0..2ms LAN/USB jitter -> 8..12ms target
-        // - 6..13.5ms+ WAN/5G jitter -> 20..35ms target
-        let target_ms = (AAUDIO_MIN_TARGET_MS as f32 + self.ewma_jitter_ms * 2.0)
-            .round()
-            .clamp(AAUDIO_MIN_TARGET_MS as f32, AAUDIO_MAX_TARGET_MS as f32)
-            as usize;
-        self.shared.update_adaptive_target_ms(target_ms);
+        // Single adaptive watermark (shared with `vela_transport::playout_pacer`):
+        // - 0..2ms LAN/USB jitter -> 8..12ms target (0 added LAN latency)
+        // - WAN/5G + 20ms WASAPI bursts -> scales cleanly up to 70ms with jitter-aware catchup
+        let target_ms = vela_transport::playout_pacer::compute_adaptive_audio_target_ms(
+            self.ewma_jitter_ms,
+            self.burst_cadence_ms,
+        );
+        let soft_extra_ms =
+            vela_transport::playout_pacer::compute_adaptive_audio_soft_catchup_extra_ms(
+                self.ewma_jitter_ms,
+                self.burst_cadence_ms,
+            );
+        self.shared
+            .update_adaptive_watermarks(target_ms, soft_extra_ms);
     }
 
     fn ensure_opus_decoder(&mut self) -> Option<&mut OpusDecoder> {

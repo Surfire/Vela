@@ -672,9 +672,9 @@ pub fn compute_encode_dimensions(
 pub const RESOLUTION_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_millis(2_500);
 /// Conservative healthy hold duration (`12s`) required before stepping encode resolution up one rung.
 pub const RESOLUTION_UPSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(12);
-/// Compact cooldown (`3s`) between consecutive MFT resolution restarts (replacing the old `45s`
-/// cooldown that caused a `15s + 45s + 45s = 105s` multi-rung bottleneck).
-pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3);
+/// Anti-thrash cooldown (`12s`) between consecutive MFT resolution restarts (matching the 12s
+/// upscale hysteresis and preventing 6 restarts in 63s on constrained WAN policers).
+pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// Minimum relative bitrate delta (`8%`) that triggers an in-place dynamic encoder bitrate update.
 pub const DYNAMIC_BITRATE_UPDATE_MIN_PCT: u32 = 8;
@@ -724,10 +724,41 @@ pub struct EncodeResolutionLadder {
 
 impl EncodeResolutionLadder {
     pub fn new(base_width: u16, base_height: u16) -> Self {
-        Self::with_base_fps(base_width, base_height, 60)
+        Self::with_base_fps_and_priority(
+            base_width,
+            base_height,
+            60,
+            vela_transport::rate_control::BppDrsPriority::Sharpness,
+        )
+    }
+
+    /// Creates a motion-prioritized resolution ladder (`BppDrsPriority::SmoothMotion`) that
+    /// preserves silky `60fps` across spatial rungs and jumps directly to the target BPP rung in
+    /// one MFT restart with wide upscale deadband (`52 mBPP / 15s`).
+    pub fn new_smooth_motion(base_width: u16, base_height: u16) -> Self {
+        Self::with_base_fps_and_priority(
+            base_width,
+            base_height,
+            60,
+            vela_transport::rate_control::BppDrsPriority::SmoothMotion,
+        )
     }
 
     pub fn with_base_fps(base_width: u16, base_height: u16, base_fps: u32) -> Self {
+        Self::with_base_fps_and_priority(
+            base_width,
+            base_height,
+            base_fps,
+            vela_transport::rate_control::BppDrsPriority::Sharpness,
+        )
+    }
+
+    pub fn with_base_fps_and_priority(
+        base_width: u16,
+        base_height: u16,
+        base_fps: u32,
+        priority: vela_transport::rate_control::BppDrsPriority,
+    ) -> Self {
         let bw = base_width.max(2) & !1;
         let bh = base_height.max(2) & !1;
         let base_long = bw.max(bh);
@@ -745,10 +776,11 @@ impl EncodeResolutionLadder {
             congested_since: None,
             healthy_since: None,
             last_step_at: None,
-            bpp_drs: vela_transport::rate_control::BppDrsController::new(
+            bpp_drs: vela_transport::rate_control::BppDrsController::with_priority(
                 u32::from(bw),
                 u32::from(bh),
                 base_fps,
+                priority,
             ),
             last_bpp_advice: None,
         }
@@ -792,7 +824,8 @@ impl EncodeResolutionLadder {
 
     pub fn reset_base(&mut self, base_width: u16, base_height: u16) {
         let (_, _, fps) = self.bpp_drs.base_geometry();
-        *self = Self::with_base_fps(base_width, base_height, fps);
+        let priority = self.bpp_drs.priority();
+        *self = Self::with_base_fps_and_priority(base_width, base_height, fps, priority);
     }
 
     /// Returns the long-edge dimension that the next upscale step would move to, if downscaled.
@@ -822,6 +855,16 @@ impl EncodeResolutionLadder {
         bitrate_kbps: u32,
         is_static_text: bool,
     ) -> Option<(u16, u16, vela_transport::rate_control::BppDrsAdvice, bool)> {
+        self.on_bpp_sample_guarded(now, bitrate_kbps, is_static_text, true)
+    }
+
+    pub fn on_bpp_sample_guarded(
+        &mut self,
+        now: std::time::Instant,
+        bitrate_kbps: u32,
+        is_static_text: bool,
+        allow_upscale: bool,
+    ) -> Option<(u16, u16, vela_transport::rate_control::BppDrsAdvice, bool)> {
         let advice = self.bpp_drs.update(bitrate_kbps, is_static_text, now);
         self.last_bpp_advice = Some(advice);
 
@@ -833,6 +876,9 @@ impl EncodeResolutionLadder {
             .unwrap_or(self.rungs.len().saturating_sub(1));
 
         if desired_idx == self.rung_index {
+            return None;
+        }
+        if desired_idx < self.rung_index && !allow_upscale {
             return None;
         }
         let in_restart_cooldown = self
@@ -1147,6 +1193,47 @@ pub fn coordinate_resolution_step(
             "4k_bitrate_downscale"
         } else {
             "4k_bitrate_restore"
+        };
+        return Some((new_w, new_h, reason));
+    }
+
+    None
+}
+
+/// Decoupled Layer-3 BPP DRS coordinator for `VelaRtc` sessions:
+/// - Drives [`EncodeResolutionLadder::on_bpp_sample`] strictly from true Layer-1 pixel media
+///   budget (`wire_budget_kbps - audio_kbps`, never divided by `enc_gain_ewma`).
+/// - Preserves native resolution when `is_static_text == true` and respects `four_k_guard`
+///   4K upscale ceilings while sharing [`RESOLUTION_RESTART_COOLDOWN`] (`12s`).
+#[allow(clippy::too_many_arguments)]
+pub fn coordinate_resolution_step_bpp(
+    ladder: &mut EncodeResolutionLadder,
+    four_k_guard: &mut FourKBitrateDownscaleGuard,
+    now: std::time::Instant,
+    is_physical_display: bool,
+    media_budget_kbps: u32,
+    is_static_text: bool,
+    fps: u8,
+) -> Option<(u16, u16, &'static str)> {
+    let base_dims = ladder.base_dimensions();
+    if four_k_guard.base_dimensions() != base_dims {
+        four_k_guard.reset_base(base_dims.0, base_dims.1);
+    }
+
+    let allow_upscale = !four_k_guard.blocks_upscale(
+        is_physical_display,
+        media_budget_kbps,
+        fps,
+        ladder.next_upscale_long_edge(),
+    );
+    if let Some((new_w, new_h, _advice, stepped_down)) =
+        ladder.on_bpp_sample_guarded(now, media_budget_kbps, is_static_text, allow_upscale)
+    {
+        four_k_guard.sync_external_transition(now, new_w, new_h);
+        let reason = if stepped_down {
+            "bpp_drs_downscale"
+        } else {
+            "bpp_drs_recovery"
         };
         return Some((new_w, new_h, reason));
     }
@@ -5493,41 +5580,41 @@ mod tests {
         assert_eq!(step1, Some((1920, 1200, true)));
         assert_eq!(ladder.current_long_edge(), 1920);
 
-        // Compact 3s cooldown replaces old 45s bottleneck (full 3-rung drop takes ~8.5s, not 105s!).
+        // Anti-thrash 12s cooldown prevents 6 back-to-back MFT restarts in 63s on WAN policers.
         let t1 = t0 + std::time::Duration::from_millis(2_500);
         assert!(ladder.on_sample(t1, true, true, false).is_none());
         assert!(
             ladder
                 .on_sample(
-                    t1 + std::time::Duration::from_millis(2_900),
+                    t1 + RESOLUTION_RESTART_COOLDOWN - std::time::Duration::from_millis(100),
                     true,
                     true,
                     false
                 )
                 .is_none(),
-            "3s restart cooldown prevents immediate back-to-back restarts"
+            "restart cooldown prevents immediate back-to-back restarts"
         );
         assert_eq!(
-            ladder.on_sample(t1 + std::time::Duration::from_secs(3), true, true, false),
+            ladder.on_sample(t1 + RESOLUTION_RESTART_COOLDOWN, true, true, false),
             Some((1600, 1000, true))
         );
 
-        let t2 = t1 + std::time::Duration::from_secs(3);
+        let t2 = t1 + RESOLUTION_RESTART_COOLDOWN;
         assert!(ladder.on_sample(t2, true, true, false).is_none());
         assert_eq!(
-            ladder.on_sample(t2 + std::time::Duration::from_secs(3), true, true, false),
+            ladder.on_sample(t2 + RESOLUTION_RESTART_COOLDOWN, true, true, false),
             Some((1280, 800, true))
         );
         // Floor holds at 1280.
-        let t3 = t2 + std::time::Duration::from_secs(3);
+        let t3 = t2 + RESOLUTION_RESTART_COOLDOWN;
         assert!(
             ladder
-                .on_sample(t3 + std::time::Duration::from_secs(10), true, true, false)
+                .on_sample(t3 + RESOLUTION_RESTART_COOLDOWN, true, true, false)
                 .is_none()
         );
 
         // Conservative 12s upscale hysteresis prevents oscillation on flaky links.
-        let th = t3 + std::time::Duration::from_secs(4);
+        let th = t3 + RESOLUTION_RESTART_COOLDOWN;
         assert!(ladder.on_sample(th, false, false, true).is_none());
         assert!(
             ladder
@@ -6768,5 +6855,83 @@ mod tests {
             None
         );
         assert_eq!(ladder.current_long_edge(), 1920);
+    }
+
+    #[test]
+    fn coordinate_resolution_step_bpp_smooth_motion_single_jump_no_4_5m_thrash() {
+        let mut ladder = EncodeResolutionLadder::new_smooth_motion(2240, 1400);
+        let mut four_k = FourKBitrateDownscaleGuard::new(2240, 1400);
+        let t0 = std::time::Instant::now();
+
+        // Static desktop text must never downscale even at 1.5 Mbps.
+        for sec in 0..=10 {
+            assert_eq!(
+                coordinate_resolution_step_bpp(
+                    &mut ladder,
+                    &mut four_k,
+                    t0 + std::time::Duration::from_secs(sec),
+                    false,
+                    1_500,
+                    true,
+                    60,
+                ),
+                None
+            );
+        }
+        assert_eq!(ladder.current_long_edge(), 2240);
+
+        // Sustained 4.07 Mbps active motion (4.5 Mbps WAN - 128 kbps audio):
+        // after 4s hold, jumps directly to 1600x1000 in ONE single MFT restart (no 1920 -> 1600
+        // cascade), and NEVER thrashes across BBR Cruise/ProbeUp swings (3.8..4.6 Mbps).
+        let mut restarts = 0u32;
+        let t_active = t0 + std::time::Duration::from_secs(11);
+        for sec in 0..=60 {
+            let bw = match sec % 6 {
+                0 => 4_600, // ProbeUp
+                1 => 3_800, // brief Drain
+                _ => 4_100, // Cruise
+            };
+            if let Some((w, h, reason)) = coordinate_resolution_step_bpp(
+                &mut ladder,
+                &mut four_k,
+                t_active + std::time::Duration::from_secs(sec),
+                false,
+                bw,
+                false,
+                60,
+            ) {
+                restarts += 1;
+                assert_eq!(reason, "bpp_drs_downscale");
+                assert_eq!((w, h), (1600, 1000));
+            }
+        }
+        assert_eq!(
+            restarts, 1,
+            "SmoothMotion BPP DRS must settle in 1 restart on 4.5 Mbps WAN without thrashing"
+        );
+        assert_eq!(ladder.current_long_edge(), 1600);
+
+        // Sustained 12 Mbps clean recovery upscales back toward native after >= 15s hold.
+        let t_rec = t_active + std::time::Duration::from_secs(62);
+        let mut upscaled = false;
+        for sec in 0..=20 {
+            if let Some((_, _, reason)) = coordinate_resolution_step_bpp(
+                &mut ladder,
+                &mut four_k,
+                t_rec + std::time::Duration::from_secs(sec),
+                false,
+                12_000,
+                false,
+                60,
+            ) {
+                assert_eq!(reason, "bpp_drs_recovery");
+                upscaled = true;
+                break;
+            }
+        }
+        assert!(
+            upscaled,
+            "sustained 12 Mbps must recover resolution cleanly"
+        );
     }
 }
