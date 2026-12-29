@@ -21,6 +21,69 @@
 pub const PLAYOUT_JITTER_ACTIVATION_NS: i64 = 4_000_000;
 /// Upper bound on adaptive playout delay (65ms) to keep interactive remote control snappy.
 pub const PLAYOUT_MAX_DELAY_NS: i64 = 65_000_000;
+/// Tighter upper bound on adaptive playout delay (20ms, ~1.2 frames @ 60Hz) when gamepad
+/// ultra-low-latency mode is active on a jittery WAN/5G link: keeps clean LAN strictly 0.0ms
+/// (`peak_jitter < 4ms`) while absorbing WAN arrival jitter instead of exposing raw stutter.
+pub const PLAYOUT_ULL_MAX_DELAY_NS: i64 = 20_000_000;
+/// Tight schedule-ahead horizon (24ms) in gamepad ULL mode so early-jittered frames never stack
+/// past 24ms ahead of arrival.
+pub const PLAYOUT_ULL_MAX_SCHEDULE_AHEAD_NS: i64 = 24_000_000;
+/// Adaptive audio ring target bounds (ms): keeps LAN/USB ultra-tight (`8..=12ms`) while giving
+/// jittery WAN links receiving `20ms` WASAPI bursts enough cushion (`up to 70ms`) for 0 underruns.
+pub const AUDIO_ADAPTIVE_MIN_TARGET_MS: usize = 8;
+pub const AUDIO_ADAPTIVE_MAX_TARGET_MS: usize = 70;
+
+/// Single-source-of-truth adaptive audio ring target watermark (ms) shared across Android AAudio
+/// and closed-loop simulation tests:
+/// - Clean LAN/USB (`jitter <= 2ms`, `10ms` cadence): `8..=12ms` (zero added latency tax).
+/// - WAN/5G with `20ms` host WASAPI bursts + arrival jitter: scales smoothly with
+///   `burst_cadence_ms + 2.4 * ewma_jitter_ms` up to `70ms`, preventing underrun storms.
+pub fn compute_adaptive_audio_target_ms(ewma_jitter_ms: f32, burst_cadence_ms: f32) -> usize {
+    let jitter = if ewma_jitter_ms.is_finite() {
+        ewma_jitter_ms.max(0.0)
+    } else {
+        0.0
+    };
+    let cadence = if burst_cadence_ms.is_finite() {
+        burst_cadence_ms.clamp(0.0, 40.0)
+    } else {
+        0.0
+    };
+    let burst_floor = if cadence >= 15.0 && jitter >= 3.0 {
+        cadence * 1.15
+    } else {
+        0.0
+    };
+    let raw = (AUDIO_ADAPTIVE_MIN_TARGET_MS as f32 + burst_floor + jitter * 2.4).round();
+    raw.clamp(
+        AUDIO_ADAPTIVE_MIN_TARGET_MS as f32,
+        AUDIO_ADAPTIVE_MAX_TARGET_MS as f32,
+    ) as usize
+}
+
+/// Adaptive headroom above `target_ms` before soft catch-up trimming engages:
+/// - Clean LAN/USB (`jitter < 3ms`): stays tight (`25ms`, zero added latency).
+/// - Jittery WAN + `20ms` WASAPI bursts: widens to absorb peak-to-peak early/late swings so
+///   an early burst is NEVER trimmed right before a late burst arrives (preventing underruns!).
+pub fn compute_adaptive_audio_soft_catchup_extra_ms(
+    ewma_jitter_ms: f32,
+    burst_cadence_ms: f32,
+) -> usize {
+    let jitter = if ewma_jitter_ms.is_finite() {
+        ewma_jitter_ms.max(0.0)
+    } else {
+        0.0
+    };
+    let cadence = if burst_cadence_ms.is_finite() {
+        burst_cadence_ms.clamp(0.0, 40.0)
+    } else {
+        0.0
+    };
+    if jitter < 3.0 {
+        return 25;
+    }
+    (cadence + jitter * 2.0).round().clamp(25.0, 65.0) as usize
+}
 /// Maximum lookahead horizon (80ms) ahead of `now_ns` when scheduling burst presentations.
 pub const PLAYOUT_MAX_SCHEDULE_AHEAD_NS: i64 = 80_000_000;
 /// Idle / discontinuity threshold (250ms) that cleanly re-anchors PTS-to-wall-clock mapping.
@@ -195,23 +258,32 @@ impl AdaptivePlayoutPacer {
         self.last_arrival_ns = now_ns;
         self.last_pts_us = frame_pts_us;
 
-        // Ultra-low-latency & active interactive input bypass: 0.0ms immediate presentation.
-        let interactive_recent = last_user_input_ns > 0
-            && now_ns.saturating_sub(last_user_input_ns) < PLAYOUT_INTERACTIVE_INPUT_WINDOW_NS;
-        if ultra_low_latency
-            || (interactive_recent && self.peak_jitter_ns < PLAYOUT_INTERACTIVE_MAX_JITTER_NS)
-        {
-            self.last_scheduled_render_ns = now_ns;
-            return None;
-        }
-
-        // Zero-tax LAN/USB invariant: clean low-jitter paths present immediately with 0.0ms delay.
+        // Zero-tax LAN/USB invariant: clean low-jitter paths ALWAYS present immediately with 0.0ms
+        // delay (including gamepad `ultra_low_latency` mode!).
         if self.peak_jitter_ns < PLAYOUT_JITTER_ACTIVATION_NS as f64 {
             self.last_scheduled_render_ns = now_ns;
             return None;
         }
 
-        let playout_delay_ns = ((self.peak_jitter_ns * 1.15) as i64).clamp(0, PLAYOUT_MAX_DELAY_NS);
+        // Active desktop interactive input bypass: on moderate jitter (< 20ms) without gamepad
+        // ULL smoothing needed, keep cursor dragging ultra-direct.
+        let interactive_recent = last_user_input_ns > 0
+            && now_ns.saturating_sub(last_user_input_ns) < PLAYOUT_INTERACTIVE_INPUT_WINDOW_NS;
+        if !ultra_low_latency
+            && interactive_recent
+            && self.peak_jitter_ns < PLAYOUT_INTERACTIVE_MAX_JITTER_NS
+        {
+            self.last_scheduled_render_ns = now_ns;
+            return None;
+        }
+
+        // In gamepad `ultra_low_latency` mode on a genuinely jittery WAN/5G link (`peak >= 4ms`),
+        // apply a tightly bounded 20ms smoothing cushion instead of 0.0ms raw jitter pass-through.
+        let playout_delay_ns = if ultra_low_latency {
+            (self.peak_jitter_ns as i64).clamp(0, PLAYOUT_ULL_MAX_DELAY_NS)
+        } else {
+            ((self.peak_jitter_ns * 1.15) as i64).clamp(0, PLAYOUT_MAX_DELAY_NS)
+        };
         let pts_offset_ns = frame_pts_us
             .checked_sub(self.anchor_pts_us)
             .and_then(|us| us.checked_mul(1_000))
@@ -235,9 +307,14 @@ impl AdaptivePlayoutPacer {
         } else {
             now_ns
         };
+        let max_ahead_ns = if ultra_low_latency {
+            PLAYOUT_ULL_MAX_SCHEDULE_AHEAD_NS
+        } else {
+            PLAYOUT_MAX_SCHEDULE_AHEAD_NS
+        };
         let scheduled_ns = now_ns
             .max(pts_target_ns.max(min_spaced_ns))
-            .min(now_ns.saturating_add(PLAYOUT_MAX_SCHEDULE_AHEAD_NS));
+            .min(now_ns.saturating_add(max_ahead_ns));
         self.last_scheduled_render_ns = scheduled_ns;
         Some(scheduled_ns)
     }

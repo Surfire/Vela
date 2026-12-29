@@ -69,19 +69,21 @@ pub use framing::{
 };
 pub use p2p::VELA_P2P_ALPN;
 pub use playout_pacer::{
-    AdaptivePlayoutPacer, PLAYOUT_IDLE_RESET_GAP_NS, PLAYOUT_JITTER_ACTIVATION_NS,
-    PLAYOUT_JITTER_HALF_LIFE_NS, PLAYOUT_MAX_CADENCE_FPS, PLAYOUT_MAX_DELAY_NS,
-    PLAYOUT_MAX_SCHEDULE_AHEAD_NS, PLAYOUT_MIN_CADENCE_FPS,
+    AUDIO_ADAPTIVE_MAX_TARGET_MS, AUDIO_ADAPTIVE_MIN_TARGET_MS, AdaptivePlayoutPacer,
+    PLAYOUT_IDLE_RESET_GAP_NS, PLAYOUT_JITTER_ACTIVATION_NS, PLAYOUT_JITTER_HALF_LIFE_NS,
+    PLAYOUT_MAX_CADENCE_FPS, PLAYOUT_MAX_DELAY_NS, PLAYOUT_MAX_SCHEDULE_AHEAD_NS,
+    PLAYOUT_MIN_CADENCE_FPS, PLAYOUT_ULL_MAX_DELAY_NS, PLAYOUT_ULL_MAX_SCHEDULE_AHEAD_NS,
+    compute_adaptive_audio_soft_catchup_extra_ms, compute_adaptive_audio_target_ms,
 };
 pub use rate_control::{
     BPP_DRS_DOWNSCALE_HOLD, BPP_DRS_FPS_RUNGS, BPP_DRS_SPATIAL_RUNGS, BPP_DRS_TARGET_MILLIBITS,
     BPP_DRS_UPSCALE_HOLD, BPP_DRS_UPSCALE_MIN_MILLIBITS, BppDrsAdvice, BppDrsController,
-    DIRECT_MEASURED_LAN_MAX_RTT, InitialVideoCapabilities, InitialVideoPolicy, PathIdentity,
-    PathSwitchHysteresis, SAME_ENDPOINT_LAN_PROMOTE_POLLS, SAME_ENDPOINT_WAN_DEMOTE_MIN_RTT,
-    SAME_ENDPOINT_WAN_DEMOTE_POLLS, STARTUP_AUDIO_RESERVE_KBPS, STARTUP_GOOD_WAN_MAX_RTT,
-    STARTUP_HIGH_RTT_THRESHOLD, STARTUP_LAN_KBPS, STARTUP_RELAY_OR_UNKNOWN_KBPS, STARTUP_USB_KBPS,
-    STARTUP_WAN_DEFAULT_KBPS, STARTUP_WAN_GOOD_KBPS, TransportPathKind, UnifiedRateController,
-    initial_video_policy,
+    BppDrsPriority, DIRECT_MEASURED_LAN_MAX_RTT, InitialVideoCapabilities, InitialVideoPolicy,
+    PathIdentity, PathSwitchHysteresis, SAME_ENDPOINT_LAN_PROMOTE_POLLS,
+    SAME_ENDPOINT_WAN_DEMOTE_MIN_RTT, SAME_ENDPOINT_WAN_DEMOTE_POLLS, STARTUP_AUDIO_RESERVE_KBPS,
+    STARTUP_GOOD_WAN_MAX_RTT, STARTUP_HIGH_RTT_THRESHOLD, STARTUP_LAN_KBPS,
+    STARTUP_RELAY_OR_UNKNOWN_KBPS, STARTUP_USB_KBPS, STARTUP_WAN_DEFAULT_KBPS,
+    STARTUP_WAN_GOOD_KBPS, TransportPathKind, UnifiedRateController, initial_video_policy,
 };
 pub use server::{IncomingClient, VelaServer};
 pub use tls::{
@@ -921,6 +923,12 @@ impl VelaSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .telemetry()
+    }
+
+    /// Returns the Layer-1 wire bandwidth budget in kbps (before encoder overshoot compensation),
+    /// suitable for feeding Layer-3 resolution scaling (`BppDrsController`) after subtracting audio.
+    pub fn rtc_wire_budget_kbps(&self) -> u32 {
+        self.rtc_sender_telemetry().wire_budget_kbps
     }
 
     fn sample_quic_loss_rate(&self, now: Instant) -> f64 {

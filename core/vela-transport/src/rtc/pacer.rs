@@ -64,7 +64,10 @@ const PACER_HIGH_BW_BURST_THRESHOLD_KBPS: u32 = 15_000;
 const PACER_MIN_BURST_BYTES: f64 = (2 * RTC_MAX_DATAGRAM_BYTES) as f64;
 const PACER_BASE_MAX_BURST_BYTES: f64 = (6 * RTC_MAX_DATAGRAM_BYTES) as f64;
 const PACER_DYNAMIC_MAX_BURST_CEILING_BYTES: f64 = (32 * RTC_MAX_DATAGRAM_BYTES) as f64;
-const PACER_RETRANSMIT_MAX_BURST_BYTES: f64 = (2 * RTC_MAX_DATAGRAM_BYTES) as f64;
+/// Allow burst NACK retransmissions (up to 6 shards) to leave immediately in one burst so
+/// correlated Gilbert-Elliott drops (B=3..6) heal within 1 RTT instead of stalling in urgent_queue
+/// until Fast-PLI fires a 100 KiB IDR.
+const PACER_RETRANSMIT_MAX_BURST_BYTES: f64 = (6 * RTC_MAX_DATAGRAM_BYTES) as f64;
 const TOKEN_EPSILON: f64 = 1e-6;
 
 #[derive(Debug, Clone)]
@@ -132,6 +135,17 @@ impl FramePacer {
         let mult = effective_rate_multiplier(clamped);
         self.pacing_rate_bps =
             (((f64::from(clamped) * 1000.0) * mult).round() as u64).max(PACER_MIN_PACING_RATE_BPS);
+        self.tokens_bytes = self.tokens_bytes.min(self.max_burst_bytes());
+    }
+
+    /// Sets the exact wire pacing rate in kbps directly (no extra `effective_rate_multiplier`
+    /// stacking) for byte-conservation Layer-2 pacing where `B_pacer_wire * phase_gain` already
+    /// accounts for FEC, headers, RTX, and BBR-Media pacing gain.
+    pub fn set_exact_wire_pacing_kbps(&mut self, wire_kbps: u32) {
+        let clamped = wire_kbps.max(PACER_MIN_BITRATE_KBPS);
+        self.target_bitrate_kbps = clamped;
+        self.pacing_rate_bps =
+            (u64::from(clamped).saturating_mul(1_000)).max(PACER_MIN_PACING_RATE_BPS);
         self.tokens_bytes = self.tokens_bytes.min(self.max_burst_bytes());
     }
 

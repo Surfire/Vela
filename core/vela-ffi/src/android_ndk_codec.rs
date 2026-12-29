@@ -2110,13 +2110,18 @@ mod tests {
             None
         );
 
-        // 1. Ultra-low-latency mode MUST bypass smoothing with 0ms even on a 50ms stall!
+        // 1. Ultra-low-latency mode stays strictly 0.0ms on clean LAN (jitter < 4ms), and applies
+        //    tightly bounded <= 24ms smoothing (not 0ms raw stutter or 65ms desktop delay) on a
+        //    50ms WAN stall!
         now_ns += frame_interval_ns + 50_000_000;
         pts_us += 16_667;
-        assert_eq!(
-            pacer.compute_render_timestamp_ns_with_mode(now_ns, pts_us, 60, true, 0),
-            None,
-            "ultra_low_latency must force 0ms immediate releaseOutputBuffer even after 50ms stall"
+        let ull_sched = pacer
+            .compute_render_timestamp_ns_with_mode(now_ns, pts_us, 60, true, 0)
+            .expect("ultra_low_latency must apply bounded smoothing on 50ms WAN stall");
+        let ull_delay_ms = (ull_sched - now_ns) / 1_000_000;
+        assert!(
+            (0..=24).contains(&ull_delay_ms),
+            "ultra_low_latency delay on 50ms stall must stay tightly bounded <= 24ms, got {ull_delay_ms}ms"
         );
 
         // 2. Active interactive input (< 5s ago) with < 20ms jitter forces 0ms bypass & queue cap = 2.

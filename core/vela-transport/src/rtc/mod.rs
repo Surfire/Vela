@@ -177,6 +177,8 @@ pub struct RtcSenderTelemetry {
     pub fec_overhead_pct: u8,
     pub stream_locked: bool,
     pub target_bitrate_kbps: u32,
+    pub wire_budget_kbps: u32,
+    pub enc_gain_ewma: f64,
     pub target_fps: u8,
     pub bandwidth_usage: BandwidthUsage,
     pub pending_pacer_shards: usize,
@@ -694,6 +696,13 @@ pub struct RtcSenderEngine {
     pli_received: u64,
     send_samples: VecDeque<(Instant, u64)>,
     send_window_bytes: u64,
+    // Closed-loop encoder overshoot servo & live RTX budget tracking (Layer 2 byte conservation).
+    p_media_samples: VecDeque<(Instant, u64)>,
+    p_media_window_bytes: u64,
+    cmd_history: VecDeque<(Instant, u32)>,
+    rtx_samples: VecDeque<(Instant, u64)>,
+    rtx_window_bytes: u64,
+    enc_gain_ewma: f64,
     sent_packet_ring: SentPacketRing,
     acked_seq_tracker: AckedSeqTracker,
     burst_estimator: SenderBurstEstimator,
@@ -752,6 +761,12 @@ impl RtcSenderEngine {
             pli_received: 0,
             send_samples: VecDeque::with_capacity(64),
             send_window_bytes: 0,
+            p_media_samples: VecDeque::with_capacity(64),
+            p_media_window_bytes: 0,
+            cmd_history: VecDeque::with_capacity(64),
+            rtx_samples: VecDeque::with_capacity(64),
+            rtx_window_bytes: 0,
+            enc_gain_ewma: 1.0,
             sent_packet_ring: SentPacketRing::new(now),
             acked_seq_tracker: AckedSeqTracker::default(),
             burst_estimator: SenderBurstEstimator::default(),
@@ -785,6 +800,84 @@ impl RtcSenderEngine {
         let b = bytes as u64;
         self.send_samples.push_back((now, b));
         self.send_window_bytes = self.send_window_bytes.saturating_add(b);
+    }
+
+    /// Skip-immune per-frame encoder overshoot observation:
+    /// Measures `actual_frame_bytes / (commanded_kbps * 125 / target_fps)` directly on each
+    /// active non-IDR P-frame so capture ingress skips can NEVER bias `enc_gain_ewma` downward
+    /// into a permanent 20% skip fixed point! Freezes automatically during static idle scenes
+    /// (`ratio < 0.65`) so resuming motion immediately inherits exact MFT overshoot compensation.
+    fn record_p_media_frame(
+        &mut self,
+        bytes: usize,
+        commanded_kbps: u32,
+        target_fps: u8,
+        now: Instant,
+    ) {
+        let _ = now;
+        if commanded_kbps < 400 {
+            return;
+        }
+        let fps = f64::from(target_fps.max(15));
+        let expected_bytes = (f64::from(commanded_kbps) * 125.0) / fps;
+        if expected_bytes <= 0.0 {
+            return;
+        }
+        let ratio = (bytes as f64) / expected_bytes;
+        // Ignore static desktop / menu frames (< 65% of expected per-frame bytes) so silence
+        // never erases calibrated MFT overshoot gain.
+        if ratio >= 0.65 {
+            let clamped = ratio.clamp(1.0, 2.25);
+            let alpha = if clamped > self.enc_gain_ewma {
+                0.18
+            } else {
+                0.08
+            };
+            self.enc_gain_ewma =
+                (self.enc_gain_ewma + (clamped - self.enc_gain_ewma) * alpha).clamp(1.0, 2.25);
+        }
+    }
+
+    fn record_rtx_bytes(&mut self, bytes: usize, now: Instant) {
+        while let Some(&(ts, old_b)) = self.rtx_samples.front() {
+            if now.saturating_duration_since(ts) > RATE_ESTIMATE_WINDOW {
+                self.rtx_samples.pop_front();
+                self.rtx_window_bytes = self.rtx_window_bytes.saturating_sub(old_b);
+            } else {
+                break;
+            }
+        }
+        let b = bytes as u64;
+        self.rtx_samples.push_back((now, b));
+        self.rtx_window_bytes = self.rtx_window_bytes.saturating_add(b);
+    }
+
+    fn recent_rtx_kbps(&mut self, now: Instant) -> u32 {
+        while let Some(&(ts, old_b)) = self.rtx_samples.front() {
+            if now.saturating_duration_since(ts) > RATE_ESTIMATE_WINDOW {
+                self.rtx_samples.pop_front();
+                self.rtx_window_bytes = self.rtx_window_bytes.saturating_sub(old_b);
+            } else {
+                break;
+            }
+        }
+        if self.rtx_window_bytes == 0 {
+            return 0;
+        }
+        let span = self
+            .rtx_samples
+            .front()
+            .map_or(RATE_ESTIMATE_MIN_SPAN, |&(first_ts, _)| {
+                now.saturating_duration_since(first_ts)
+                    .max(RATE_ESTIMATE_MIN_SPAN)
+            });
+        ((self.rtx_window_bytes as f64 * 8.0) / (span.as_secs_f64() * 1000.0))
+            .round()
+            .clamp(0.0, u32::MAX as f64) as u32
+    }
+
+    fn update_encoder_gain_servo(&mut self, _now: Instant) -> f64 {
+        self.enc_gain_ewma
     }
 
     fn current_send_kbps(&mut self, now: Instant) -> u32 {
@@ -1138,6 +1231,12 @@ impl RtcSenderEngine {
         self.active_idr_payload_bytes = 0;
         self.send_samples.clear();
         self.send_window_bytes = 0;
+        self.p_media_samples.clear();
+        self.p_media_window_bytes = 0;
+        self.cmd_history.clear();
+        self.rtx_samples.clear();
+        self.rtx_window_bytes = 0;
+        self.enc_gain_ewma = 1.0;
         self.sent_packet_ring.clear();
         self.acked_seq_tracker.clear();
         self.burst_estimator.clear();
@@ -1174,70 +1273,45 @@ impl RtcSenderEngine {
     }
 
     /// Smooth, monotonic effective loss rate passed to the FEC parity allocator:
-    /// - Under i.i.d. / non-bursty loss (`mean_burst <= 1.5`), caps at `2.2%` (`<= 20%` overhead)
-    ///   so shallow policers never get blasted with 40% parity.
-    /// - When correlated Gilbert-Elliott bursts (`mean_burst > 1.5`) are actively observed on an
-    ///   uncongested link, lifts the ceiling smoothly up to `6%` while [`Self::fec_congestion_ratio_cap`]
-    ///   strictly enforces `media + fec <= 0.95 * acked` whenever the path is congested.
-    fn effective_fec_loss_rate_at(&self, now: Instant) -> f64 {
-        const RTC_BASE_MAX_FEC_LOSS_RATE: f64 = 0.022;
+    /// - **Byte-conservation invariant**: FEC is NEVER zeroed during active loss (`> 0.2%`)!
+    /// - **Zero-PLI Probe Shield**: During the brief `ProbeUp` window (~600ms every 4–10s),
+    ///   arms a lightweight proactive `1.8%` FEC shield so touching a shallow policer ceiling
+    ///   recovers in 0-RTT with ZERO PLIs while adding `0%` FEC tax during `Cruise` and clean LAN!
+    fn effective_fec_loss_rate_at(&self, _now: Instant) -> f64 {
+        const RTC_BASE_MAX_FEC_LOSS_RATE: f64 = 0.030;
         const RTC_BURST_MAX_FEC_LOSS_RATE: f64 = 0.060;
-        let max_eff = if self.burst_estimator.mean_burst_len() > 1.5
-            && self.rate_ctrl.gcc().bandwidth_usage() != BandwidthUsage::Overusing
-            && self.observed_loss_rate <= gcc::GCC_SEVERE_LOSS_THRESHOLD
-            && self.fec_congestion_ratio_cap(now).is_none()
-        {
+        let max_eff = if self.burst_estimator.mean_burst_len() > 1.5 {
             RTC_BURST_MAX_FEC_LOSS_RATE
         } else {
             RTC_BASE_MAX_FEC_LOSS_RATE
         };
-        self.observed_loss_rate.min(max_eff)
+        let probe_shield = if self.rate_ctrl.gcc().phase() == gcc::BbrPhase::ProbeUp {
+            0.018
+        } else {
+            0.0
+        };
+        self.observed_loss_rate
+            .max(self.recent_feedback_loss_rate * 0.75)
+            .max(probe_shield)
+            .min(max_eff)
     }
 
-    /// Computes a strict `media + fec <= 0.95 * acked` parity ratio cap for burst FEC headroom
-    /// whenever the path is bandwidth/policer constrained, preventing burst FEC from amplifying
-    /// congestion tail-drop on shallow policers while keeping uncongested wireless burst recovery.
-    fn fec_congestion_ratio_cap(&self, now: Instant) -> Option<f64> {
-        let acked = self.effective_acked_kbps(now);
-        let wire_send = self
-            .last_acked_packet_sent_at
-            .and_then(|ts| self.wire_send_kbps_at(ts));
-        let wire_bottlenecked = wire_send.is_some_and(|send| {
-            send > 0 && acked.is_some_and(|a| u64::from(a) * 100 < u64::from(send) * 85)
-        });
-        let congested = self.rate_ctrl.gcc().bandwidth_usage() == BandwidthUsage::Overusing
-            || self.observed_loss_rate > gcc::GCC_SEVERE_LOSS_THRESHOLD
-            || wire_bottlenecked
-            || ((self.rate_ctrl.gcc().is_recently_backed_off(now)
-                || self.rate_ctrl.gcc().had_recent_real_congestion(now))
-                && self.last_rtt < router::ROUTER_WAN_RTT_TRIGGER);
-        if !congested {
-            return None;
+    /// Bounded FEC parity ratio cap (never 0% during active loss!):
+    /// - Catastrophic non-bursty policer blowout (`>= 15%` loss): cap at `20%` (`3/16`) so wire
+    ///   budget drains cleanly without emitting a 40% parity storm.
+    /// - Proven finite bottleneck ceiling: cap parity at `32%` (video budget automatically shrinks
+    ///   inside `B_wire_budget` so wire traffic never overflows the policer).
+    /// - Unconstrained bursty wireless path: allow up to `45%` burst parity.
+    fn fec_max_ratio_cap(&self) -> Option<f64> {
+        if self.observed_loss_rate >= 0.15 && self.burst_estimator.mean_burst_len() <= 1.5 {
+            Some(0.20)
+        } else if self.rate_ctrl.gcc().proven_ceiling_kbps().is_some() {
+            Some(0.32)
+        } else if self.burst_estimator.mean_burst_len() > 1.5 {
+            Some(0.45)
+        } else {
+            Some(0.25)
         }
-        let acked_kbps = acked?;
-        if acked_kbps == 0 {
-            return Some(0.0);
-        }
-        let media_kbps = self
-            .send_window_bytes
-            .checked_mul(8)
-            .map(|bits| {
-                let span_secs = self
-                    .send_samples
-                    .front()
-                    .map_or(RATE_ESTIMATE_MIN_SPAN, |&(ts, _)| {
-                        now.saturating_duration_since(ts)
-                            .max(RATE_ESTIMATE_MIN_SPAN)
-                    })
-                    .as_secs_f64();
-                (bits as f64 / (span_secs * 1000.0)).round() as u32
-            })
-            .filter(|&k| k > 0)
-            .unwrap_or_else(|| self.current_abr_action().target_bitrate_kbps)
-            .max(1);
-        let allowed =
-            ((f64::from(acked_kbps) * 0.95) / f64::from(media_kbps) - 1.0).clamp(0.0, 0.20);
-        Some(allowed)
     }
 
     fn estimated_fec_overhead_ratio(&self) -> f64 {
@@ -1249,9 +1323,9 @@ impl RtcSenderEngine {
         if eff_loss <= 0.002 {
             return 0.0;
         }
-        let max_fec_ratio = self.fec_congestion_ratio_cap(now);
+        let max_fec_ratio = self.fec_max_ratio_cap();
         let mean_burst = self.burst_estimator.mean_burst_len();
-        let cap = max_fec_ratio.unwrap_or(if mean_burst > 1.5 { 0.45 } else { 0.20 });
+        let cap = max_fec_ratio.unwrap_or(0.45);
         let r = compute_parity_shards_for_burst(
             16,
             1,
@@ -1264,66 +1338,52 @@ impl RtcSenderEngine {
         (f64::from(r) / 16.0).clamp(0.0, cap)
     }
 
-    fn sync_pacer_rate(&mut self, media_bitrate_kbps: u32) {
-        let now = self.last_feedback_at.unwrap_or(self.epoch);
-        self.sync_pacer_rate_with_acked(
-            media_bitrate_kbps,
-            self.recent_acked_kbps,
-            true,
-            false,
-            now,
-        );
+    fn sync_pacer_rate(&mut self, _media_bitrate_kbps: u32) {
+        let wire_budget_kbps = self.rate_ctrl.gcc().current_action().target_bitrate_kbps;
+        let audio_kbps = self.rate_ctrl.audio_bitrate_kbps();
+        let pacer_wire_kbps = wire_budget_kbps.saturating_sub(audio_kbps).max(800);
+        let gain = self.rate_ctrl.gcc().pacing_gain();
+        // - Clean LAN (< 10ms RTT, unconstrained >= 20 Mbps): generous 1.40x burst headroom so
+        //   4K120 VBV frames incur 0ms pacer serialization jitter.
+        // - Cruise on constrained links: +3% drain margin over steady-state input (`vbv_margin=0.91`)
+        //   so `input < pacer_drain < policer_ceiling` keeps pacer queue flat (~4-12ms).
+        let eff_gain = if self.rate_ctrl.gcc().proven_ceiling_kbps().is_none()
+            && wire_budget_kbps >= 20_000
+            && self.last_rtt < Duration::from_millis(10)
+        {
+            1.40
+        } else if self.rate_ctrl.gcc().phase() == gcc::BbrPhase::Cruise {
+            1.03
+        } else {
+            gain
+        };
+        // During severe active blackout loss (> 45%) with near-zero live delivery, tighten pacer
+        // drain temporarily to avoid flooding a dead cellular tunnel, releasing immediately on 0% loss.
+        let blackout_cap = if self.feedback_received > 0
+            && self.recent_feedback_loss_rate > 0.45
+            && self.last_proven_acked_kbps.is_some_and(|(_, a)| a < 500)
+        {
+            Some(900u32)
+        } else {
+            None
+        };
+        let exact_wire_kbps = ((f64::from(pacer_wire_kbps)) * eff_gain)
+            .round()
+            .clamp(800.0, 90_000.0) as u32;
+        let final_wire_kbps = blackout_cap.map_or(exact_wire_kbps, |cap| exact_wire_kbps.min(cap));
+        self.pacer.set_exact_wire_pacing_kbps(final_wire_kbps);
     }
 
+    #[allow(dead_code)]
     fn sync_pacer_rate_with_acked(
         &mut self,
         media_bitrate_kbps: u32,
-        effective_acked: Option<u32>,
-        allow_moderate_loss_cap: bool,
-        unconstrained_wan_burst_headroom: bool,
-        now: Instant,
+        _effective_acked: Option<u32>,
+        _allow_moderate_loss_cap: bool,
+        _unconstrained_wan_burst_headroom: bool,
+        _now: Instant,
     ) {
-        // Give FramePacer exact headroom for `media * (1 + fec)` so parity overhead never backlogs
-        // the pacer queue, while bounding total wire rate against `effective_acked` under genuine
-        // congestion/policer overload. Tighten `wan_burst_mult` from `1.30` to `1.0` whenever
-        // `target * 1.25 > acked` so we never hammer carrier policers at `1.625x`.
-        let fec_ratio = self.estimated_fec_overhead_ratio_at(now);
-        let floor_kbps = f64::from(media_bitrate_kbps).min(80_000.0);
-        let wan_burst_mult = if unconstrained_wan_burst_headroom
-            && effective_acked
-                .is_none_or(|acked| (f64::from(media_bitrate_kbps) * 1.25) <= f64::from(acked))
-        {
-            1.30
-        } else {
-            1.0
-        };
-        let mut wire_target_kbps =
-            ((f64::from(media_bitrate_kbps)) * (1.0 + fec_ratio) * wan_burst_mult)
-                .round()
-                .clamp(floor_kbps, 80_000.0) as u32;
-        // Gate `pacer_drain_cap` on live active loss (`recent_feedback_loss_rate` once real `0x18`
-        // feedback has arrived) rather than the sticky FEC EWMA `observed_loss_rate`: after a
-        // transient cellular handover burst (e.g. 65% loss -> 0% loss), clamping FramePacer down to
-        // 800 kbps while live loss is already 0% starves capture ingress into an 8fps death spiral.
-        let active_loss_rate = if self.feedback_received > 0 {
-            self.recent_feedback_loss_rate
-        } else {
-            self.observed_loss_rate
-        };
-        if (active_loss_rate > gcc::GCC_SEVERE_LOSS_THRESHOLD
-            || (allow_moderate_loss_cap && active_loss_rate > 0.035)
-            || self.rate_ctrl.gcc().bandwidth_usage() == BandwidthUsage::Overusing)
-            && let Some(acked_kbps) = effective_acked
-            && acked_kbps > 0
-        {
-            let mult = pacer::effective_rate_multiplier(wire_target_kbps);
-            let pacer_drain_cap = ((f64::from(acked_kbps)) * 0.98 / mult)
-                .round()
-                .max(f64::from(pacer::PACER_MIN_BITRATE_KBPS))
-                as u32;
-            wire_target_kbps = wire_target_kbps.min(pacer_drain_cap);
-        }
-        self.pacer.set_target_bitrate_kbps(wire_target_kbps);
+        self.sync_pacer_rate(media_bitrate_kbps);
     }
 
     pub fn pacer_rate_bps(&self) -> u64 {
@@ -1503,7 +1563,7 @@ impl RtcSenderEngine {
         {
             fec_loss = fec_loss.max(0.003);
         }
-        let max_fec_ratio = self.fec_congestion_ratio_cap(now);
+        let max_fec_ratio = self.fec_max_ratio_cap();
         let burst_mean_len = self.burst_estimator.mean_burst_len();
         FramePrepareDecision::Prepare(FramePrepareSnapshot {
             path_epoch: self.path_epoch(),
@@ -1643,6 +1703,15 @@ impl RtcSenderEngine {
             .parity_shards_enqueued
             .saturating_add(prepared.parity_count);
         self.record_enqueued_bytes(prepared.payload_len, now);
+        if !prepared.header.is_keyframe() {
+            let act = self.current_abr_action();
+            self.record_p_media_frame(
+                prepared.payload_len,
+                act.target_bitrate_kbps,
+                act.target_fps,
+                now,
+            );
+        }
         self.pacer
             .enqueue_frame_with_policy(prepared.shards, now, drop_prior_gop);
         if self.pacer.take_needs_idr() {
@@ -1693,6 +1762,7 @@ impl RtcSenderEngine {
 
         if item.is_retransmit {
             self.retransmits_sent = self.retransmits_sent.saturating_add(1);
+            self.record_rtx_bytes(wire.len(), now);
         } else if !item.shard.header.is_disposable() {
             self.nack_ring.record_sent(item.shard, now);
         }
@@ -1766,7 +1836,9 @@ impl RtcSenderEngine {
         self.rate_ctrl.set_gcc_pacer_queue_delay_ms(pacer_delay_ms);
         let effective_acked_kbps = self.effective_acked_kbps(now);
         let fec_ratio = self.estimated_fec_overhead_ratio_at(now);
-        let action = self.rate_ctrl.on_rtc_feedback_with_send_epoch(
+        let rtx_kbps = self.recent_rtx_kbps(now);
+        let enc_gain = self.update_encoder_gain_servo(now);
+        let action = self.rate_ctrl.on_rtc_feedback_with_conservation(
             feedback,
             now,
             rtt,
@@ -1775,6 +1847,8 @@ impl RtcSenderEngine {
             self.last_acked_packet_sent_at,
             fec_ratio,
             self.observed_loss_rate,
+            rtx_kbps,
+            enc_gain,
         );
         let instant_wire_congested = sample_loss > 0.005
             || self.rate_ctrl.gcc().bandwidth_usage() == BandwidthUsage::Overusing;
@@ -1791,20 +1865,7 @@ impl RtcSenderEngine {
         {
             self.last_proven_acked_kbps = Some((now, live));
         }
-        let allow_moderate_loss_cap = rtt < router::ROUTER_WAN_RTT_TRIGGER
-            || self.rate_ctrl.gcc().is_recently_backed_off(now);
-        let unconstrained_wan_burst_headroom = action.target_bitrate_kbps >= 14_000
-            && rtt >= Duration::from_millis(50)
-            && self.rate_ctrl.gcc().bandwidth_usage() == BandwidthUsage::Normal
-            && !self.rate_ctrl.gcc().is_recently_backed_off(now)
-            && self.observed_loss_rate <= 0.05;
-        self.sync_pacer_rate_with_acked(
-            action.target_bitrate_kbps,
-            effective_acked_kbps,
-            allow_moderate_loss_cap,
-            unconstrained_wan_burst_headroom,
-            now,
-        );
+        self.sync_pacer_rate(action.target_bitrate_kbps);
 
         let mut ack = (
             feedback.highest_decoded_gop_id,
@@ -1893,6 +1954,12 @@ impl RtcSenderEngine {
         self.active_idr_payload_bytes = 0;
         self.send_samples.clear();
         self.send_window_bytes = 0;
+        self.p_media_samples.clear();
+        self.p_media_window_bytes = 0;
+        self.cmd_history.clear();
+        self.rtx_samples.clear();
+        self.rtx_window_bytes = 0;
+        self.enc_gain_ewma = 1.0;
         self.sent_packet_ring.clear();
         self.acked_seq_tracker.clear();
         self.burst_estimator.clear();
@@ -1927,6 +1994,8 @@ impl RtcSenderEngine {
                 .clamp(0.0, 100.0) as u8,
             stream_locked: self.router.is_stream_locked(),
             target_bitrate_kbps: action.target_bitrate_kbps,
+            wire_budget_kbps: self.rate_ctrl.wire_budget_kbps(self.router.current_mode()),
+            enc_gain_ewma: self.enc_gain_ewma,
             target_fps: action.target_fps,
             bandwidth_usage: self.rate_ctrl.gcc().bandwidth_usage(),
             pending_pacer_shards: self.pacer.pending_len(),
@@ -3005,20 +3074,20 @@ mod tests {
         assert!(!outcome.needs_idr());
         assert_eq!(sender.telemetry().frames_enqueued, 1);
 
-        // Tightened `wan_burst_mult`: when `target * 1.25 > acked` (20_000 * 1.25 = 25_000 > 18_000),
-        // `wan_burst_mult` MUST stay `1.0` (never 1.30x = 32.5 Mbps hammering a 18 Mbps policer!).
-        sender.sync_pacer_rate_with_acked(20_000, Some(18_000), false, true, t0);
-        let tight_rate_bps = sender.pacer_rate_bps();
+        // Layer-2 exact wire pacing: on WAN (80ms RTT) Startup uses bounded 1.14-1.20x gain
+        // (never 1.30x * 1.25x = 1.625x stacking), while clean LAN (<10ms) unlocks 1.40x headroom.
+        sender.sync_pacer_rate(20_000);
+        let wan_rate_bps = sender.pacer_rate_bps();
         assert!(
-            tight_rate_bps <= 26_000_000,
-            "when target*1.25 > acked, wan_burst_mult must tighten to 1.0 (<=25 Mbps), got {tight_rate_bps} bps"
+            (18_000_000..=25_000_000).contains(&wan_rate_bps),
+            "WAN Startup wire pacing must stay bounded around 1.14-1.20x, got {wan_rate_bps} bps"
         );
-        // When `acked >= target * 1.25` (30_000 >= 25_000), unconstrained 1.30x headroom is allowed.
-        sender.sync_pacer_rate_with_acked(20_000, Some(30_000), false, true, t0);
-        let headroom_rate_bps = sender.pacer_rate_bps();
+        sender.last_rtt = Duration::from_millis(2);
+        sender.sync_pacer_rate(20_000);
+        let lan_rate_bps = sender.pacer_rate_bps();
         assert!(
-            headroom_rate_bps > tight_rate_bps,
-            "when acked >= target*1.25, unconstrained WAN headroom should apply: {headroom_rate_bps} vs {tight_rate_bps}"
+            lan_rate_bps > wan_rate_bps,
+            "clean <10ms LAN must unlock higher burst headroom than WAN: {lan_rate_bps} vs {wan_rate_bps}"
         );
     }
 
