@@ -949,7 +949,10 @@ impl ClipboardBackend for DefaultClipboardBackend {
     type Snapshot = windows_impl::SavedClipboardSnapshot;
 
     fn set_desktop_epoch(&self, epoch: u64) {
-        windows_impl::set_thread_desktop_epoch(epoch);
+        windows_impl::set_thread_desktop_context(
+            epoch,
+            crate::lock_screen::DesktopSwitchPolicy::DefaultOnly,
+        );
     }
 
     fn write_text(&self, text: &str) {

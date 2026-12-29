@@ -3264,7 +3264,7 @@ mod windows_pipeline {
                 }
                 match res
                     .still_scaler
-                    .as_ref()
+                    .as_mut()
                     .and_then(|s| s.scale(&src_tex).ok())
                 {
                     Some(scaled_tex) => scaled_tex,

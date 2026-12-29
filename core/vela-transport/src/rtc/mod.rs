@@ -183,6 +183,19 @@ pub struct RtcSenderTelemetry {
     pub nack_ring_bytes: usize,
 }
 
+impl RtcSenderTelemetry {
+    /// Live active packet loss rate for congestion gating: prefers the latest `0x18` receiver
+    /// feedback window once real feedback has arrived, falling back to the asymmetric FEC EWMA
+    /// (`observed_loss_rate`) before the first feedback.
+    pub fn active_loss_rate(&self) -> f64 {
+        if self.feedback_received > 0 {
+            self.recent_feedback_loss_rate
+        } else {
+            self.observed_loss_rate
+        }
+    }
+}
+
 const RATE_ESTIMATE_WINDOW: Duration = Duration::from_millis(500);
 const RATE_ESTIMATE_MIN_SPAN: Duration = Duration::from_millis(250);
 /// Minimum idle gap (`max(250ms, 3 * rtt)`) between acknowledged bursts that resets the active

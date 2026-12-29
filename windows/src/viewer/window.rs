@@ -3190,7 +3190,6 @@ mod win32 {
                                 color_range,
                             } => {
                                 worker_state.on_set_color_space(is_hdr_pq, color_range);
-                                renderer.set_color_range(color_range);
                             }
                             ViewerMediaCmd::SoftReconnect => {
                                 decoder.hard_reset();
@@ -3201,7 +3200,6 @@ mod win32 {
                                 playout_pacer.reset();
                                 last_video_conn_gen = 0;
                                 worker_state.on_reset(Instant::now());
-                                renderer.set_color_range(VideoColorRange::Limited);
                                 renderer.clear_black();
                             }
                             ViewerMediaCmd::StillFrame {

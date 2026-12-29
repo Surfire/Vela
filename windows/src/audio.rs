@@ -1108,20 +1108,20 @@ mod windows_impl {
         }
     }
 
+    struct OpenedLoopback {
+        client: IAudioClient,
+        sample_rate: u32,
+        channels: usize,
+        sample_format: WasapiSampleFormat,
+        event_guard: Option<EventHandleGuard>,
+        mode_label: &'static str,
+    }
+
     /// Three-tier low-latency WASAPI loopback initializer:
     /// 1. `IAudioClient3::InitializeSharedAudioStream` at minimal engine period + event callback.
     /// 2. `IAudioClient::Initialize` 20ms shared mode + `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`.
     /// 3. Fresh `IAudioClient::Initialize` 20ms shared mode polled fallback for virtual/legacy drivers.
-    fn open_low_latency_loopback(
-        device: &IMMDevice,
-    ) -> Result<(
-        IAudioClient,
-        u32,
-        usize,
-        WasapiSampleFormat,
-        Option<EventHandleGuard>,
-        &'static str,
-    )> {
+    fn open_low_latency_loopback(device: &IMMDevice) -> Result<OpenedLoopback> {
         // Tier 1: IAudioClient3 minimal shared engine period + event-driven loopback.
         if let Ok(client3) = unsafe { device.Activate::<IAudioClient3>(CLSCTX_ALL, None) }
             && let Ok(mix_ptr) = unsafe { client3.GetMixFormat() }
@@ -1161,14 +1161,14 @@ mod windows_impl {
                     && unsafe { client3.SetEventHandle(ev_guard.0) }.is_ok()
                     && let Ok(base_client) = client3.cast::<IAudioClient>()
                 {
-                    return Ok((
-                        base_client,
+                    return Ok(OpenedLoopback {
+                        client: base_client,
                         sample_rate,
                         channels,
                         sample_format,
-                        Some(ev_guard),
-                        "iaudioclient3_event",
-                    ));
+                        event_guard: Some(ev_guard),
+                        mode_label: "iaudioclient3_event",
+                    });
                 }
             }
         }
@@ -1191,14 +1191,14 @@ mod windows_impl {
         } else {
             "iaudioclient_poll_20ms"
         };
-        Ok((
+        Ok(OpenedLoopback {
             client,
             sample_rate,
             channels,
             sample_format,
             event_guard,
             mode_label,
-        ))
+        })
     }
 
     /// Two-tier low-latency WASAPI loopback initializer (20ms buffer):
@@ -1336,14 +1336,20 @@ mod windows_impl {
                 }
             };
             let active_device_id = read_device_id(&device);
-            let (client, sample_rate, channels, sample_format, event_guard, mode_label) =
-                match open_low_latency_loopback(&device) {
-                    Ok(opened) => opened,
-                    Err(_) => {
-                        sleep_interruptible(running, Duration::from_millis(250));
-                        continue;
-                    }
-                };
+            let OpenedLoopback {
+                client,
+                sample_rate,
+                channels,
+                sample_format,
+                event_guard,
+                mode_label,
+            } = match open_low_latency_loopback(&device) {
+                Ok(opened) => opened,
+                Err(_) => {
+                    sleep_interruptible(running, Duration::from_millis(250));
+                    continue;
+                }
+            };
             let wait_strategy = select_wasapi_loopback_wait_strategy(event_guard.is_some());
             tracing::info!(
                 "[vela-win-audio] WASAPI loopback opened mode={mode_label} sr={sample_rate}Hz ch={channels} prefer_opus={prefer_opus} frame_10ms={}",

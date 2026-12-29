@@ -505,7 +505,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                                 bps,
                                 srtt,
                                 tel.bandwidth_usage,
-                                tel.observed_loss_rate,
+                                tel.active_loss_rate(),
                                 srtt_jumped_2x,
                             );
                             (sender.next_send_deadline().is_some(), active, bps, floor)
@@ -692,7 +692,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             pacer_rate_bps_atomic.load(Ordering::Relaxed),
                             srtt,
                             tel.bandwidth_usage,
-                            tel.observed_loss_rate,
+                            tel.active_loss_rate(),
                             srtt_jumped_2x,
                         )
                     } else {
@@ -731,7 +731,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                     bps,
                     srtt,
                     tel.bandwidth_usage,
-                    tel.observed_loss_rate,
+                    tel.active_loss_rate(),
                     srtt_jumped_2x,
                 );
                 let deadline = sender.next_send_deadline();

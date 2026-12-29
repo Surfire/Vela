@@ -1067,8 +1067,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 .ok_or_else(|| anyhow!("FP16 SRV staging texture missing"))?;
             unsafe { self.context.CopyResource(staging, src_tex) };
             self.srv_view
-                .as_ref()
-                .cloned()
+                .clone()
                 .ok_or_else(|| anyhow!("FP16 SRV cached view missing"))
         }
 

@@ -1317,13 +1317,13 @@ impl Drop for ViewerAudioPlayer {
 
 /// Enforces strict teardown ordering: inner Media Foundation / COM resources (`R`) are ALWAYS
 /// dropped BEFORE invoking the `MFShutdown` teardown closure (`F`).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 struct MfResourceScope<R, F: FnOnce()> {
     resources: Option<R>,
     shutdown: Option<F>,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 impl<R, F: FnOnce()> MfResourceScope<R, F> {
     fn new(resources: R, shutdown: F) -> Self {
         Self {
@@ -1337,6 +1337,7 @@ impl<R, F: FnOnce()> MfResourceScope<R, F> {
     }
 }
 
+#[cfg(test)]
 impl<R, F: FnOnce()> Drop for MfResourceScope<R, F> {
     fn drop(&mut self) {
         // Strictly release all MF/COM interfaces BEFORE MFShutdown() executes.
@@ -1480,16 +1481,18 @@ mod win32 {
                 .map_err(|e| format!("GetDefaultAudioEndpoint failed: {e}"))?;
             let device_id = read_device_id(&device);
 
+            struct OpenedRenderClient {
+                client: IAudioClient,
+                render_event: Option<EventHandleGuard>,
+                out_rate: u32,
+                out_channels: usize,
+                sample_fmt: WasapiSampleFormat,
+                mode_label: &'static str,
+            }
+
             // 1. Prefer `IAudioClient3::InitializeSharedAudioStream` with minimal engine period
             //    and `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` (~2.67–10ms WASAPI ring latency!).
-            let mut initialized_client: Option<(
-                IAudioClient,
-                Option<EventHandleGuard>,
-                u32,
-                usize,
-                WasapiSampleFormat,
-                &'static str,
-            )> = None;
+            let mut initialized_client: Option<OpenedRenderClient> = None;
 
             if let Ok(client3) = unsafe { device.Activate::<IAudioClient3>(CLSCTX_ALL, None) }
                 && let Ok(mix_ptr) = unsafe { client3.GetMixFormat() }
@@ -1533,99 +1536,104 @@ mod win32 {
                         && unsafe { client3.SetEventHandle(ev.handle()) }.is_ok()
                         && let Ok(client) = client3.cast::<IAudioClient>()
                     {
-                        initialized_client = Some((
+                        initialized_client = Some(OpenedRenderClient {
                             client,
-                            Some(ev),
+                            render_event: Some(ev),
                             out_rate,
                             out_channels,
                             sample_fmt,
-                            "IAudioClient3_event_min_period",
-                        ));
+                            mode_label: "IAudioClient3_event_min_period",
+                        });
                     }
                 }
                 unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
             }
 
             // 2. Fallback to standard `IAudioClient` (event-driven 30ms first, then polling 40ms).
-            let (client, render_event, out_rate, out_channels, sample_fmt, mode_label) =
-                if let Some(init) = initialized_client {
-                    init
+            let OpenedRenderClient {
+                client,
+                render_event,
+                out_rate,
+                out_channels,
+                sample_fmt,
+                mode_label,
+            } = if let Some(init) = initialized_client {
+                init
+            } else {
+                let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                    .map_err(|e| format!("IMMDevice::Activate(IAudioClient) failed: {e}"))?;
+                let mix_ptr = unsafe { client.GetMixFormat() }
+                    .map_err(|e| format!("IAudioClient::GetMixFormat failed: {e}"))?;
+                let mix = unsafe { *mix_ptr };
+                let out_rate = mix.nSamplesPerSec.max(8_000);
+                let out_channels = usize::from(mix.nChannels.max(1));
+                let sample_fmt = detect_mix_format(mix_ptr);
+                if sample_fmt == WasapiSampleFormat::Unsupported {
+                    unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+                    return Err("unsupported WASAPI mix format".to_string());
+                }
+
+                let mut ev_opt = EventHandleGuard::create_auto_reset();
+                let event_ok = if let Some(ref ev) = ev_opt {
+                    let buf_30ms_100ns = 300_000i64;
+                    unsafe {
+                        client.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            buf_30ms_100ns,
+                            0,
+                            mix_ptr,
+                            None,
+                        )
+                    }
+                    .is_ok()
+                        && unsafe { client.SetEventHandle(ev.handle()) }.is_ok()
                 } else {
-                    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
-                        .map_err(|e| format!("IMMDevice::Activate(IAudioClient) failed: {e}"))?;
-                    let mix_ptr = unsafe { client.GetMixFormat() }
-                        .map_err(|e| format!("IAudioClient::GetMixFormat failed: {e}"))?;
-                    let mix = unsafe { *mix_ptr };
-                    let out_rate = mix.nSamplesPerSec.max(8_000);
-                    let out_channels = usize::from(mix.nChannels.max(1));
-                    let sample_fmt = detect_mix_format(mix_ptr);
-                    if sample_fmt == WasapiSampleFormat::Unsupported {
-                        unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
-                        return Err("unsupported WASAPI mix format".to_string());
-                    }
-
-                    let mut ev_opt = EventHandleGuard::create_auto_reset();
-                    let event_ok = if let Some(ref ev) = ev_opt {
-                        let buf_30ms_100ns = 300_000i64;
-                        unsafe {
-                            client.Initialize(
-                                AUDCLNT_SHAREMODE_SHARED,
-                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                buf_30ms_100ns,
-                                0,
-                                mix_ptr,
-                                None,
-                            )
-                        }
-                        .is_ok()
-                            && unsafe { client.SetEventHandle(ev.handle()) }.is_ok()
-                    } else {
-                        false
-                    };
-
-                    if event_ok {
-                        unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
-                        (
-                            client,
-                            ev_opt,
-                            out_rate,
-                            out_channels,
-                            sample_fmt,
-                            "IAudioClient_event_30ms",
-                        )
-                    } else {
-                        ev_opt = None;
-                        // Re-activate fresh client for clean polling fallback if event Initialize failed.
-                        drop(client);
-                        let client_poll: IAudioClient =
-                            unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
-                                unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
-                                format!("IMMDevice::Activate(IAudioClient poll) failed: {e}")
-                            })?;
-                        let buf_40ms_100ns = 400_000i64;
-                        let init_res = unsafe {
-                            client_poll.Initialize(
-                                AUDCLNT_SHAREMODE_SHARED,
-                                0,
-                                buf_40ms_100ns,
-                                0,
-                                mix_ptr,
-                                None,
-                            )
-                        };
-                        unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
-                        init_res
-                            .map_err(|e| format!("WASAPI IAudioClient::Initialize failed: {e}"))?;
-                        (
-                            client_poll,
-                            ev_opt,
-                            out_rate,
-                            out_channels,
-                            sample_fmt,
-                            "IAudioClient_poll_40ms",
-                        )
-                    }
+                    false
                 };
+
+                if event_ok {
+                    unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+                    OpenedRenderClient {
+                        client,
+                        render_event: ev_opt,
+                        out_rate,
+                        out_channels,
+                        sample_fmt,
+                        mode_label: "IAudioClient_event_30ms",
+                    }
+                } else {
+                    ev_opt = None;
+                    // Re-activate fresh client for clean polling fallback if event Initialize failed.
+                    drop(client);
+                    let client_poll: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                        .map_err(|e| {
+                            unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+                            format!("IMMDevice::Activate(IAudioClient poll) failed: {e}")
+                        })?;
+                    let buf_40ms_100ns = 400_000i64;
+                    let init_res = unsafe {
+                        client_poll.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            0,
+                            buf_40ms_100ns,
+                            0,
+                            mix_ptr,
+                            None,
+                        )
+                    };
+                    unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+                    init_res.map_err(|e| format!("WASAPI IAudioClient::Initialize failed: {e}"))?;
+                    OpenedRenderClient {
+                        client: client_poll,
+                        render_event: ev_opt,
+                        out_rate,
+                        out_channels,
+                        sample_fmt,
+                        mode_label: "IAudioClient_poll_40ms",
+                    }
+                }
+            };
 
             let buffer_frames = unsafe { client.GetBufferSize() }
                 .map_err(|e| format!("GetBufferSize failed: {e}"))?;

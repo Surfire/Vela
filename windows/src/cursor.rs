@@ -268,6 +268,7 @@ struct CursorShapeCacheState {
     entries: Vec<CachedCursorShape>,
     in_flight: Option<isize>,
     latest_meta: Option<CursorShapeMeta>,
+    generation: u64,
 }
 
 impl CursorShapeCacheState {
@@ -303,7 +304,7 @@ impl CursorShapeCacheState {
 
 #[derive(Default)]
 struct CursorShapeWorkQueue {
-    pending: Option<RawCursorBitmap>,
+    pending: Option<(u64, RawCursorBitmap)>,
     closed: bool,
 }
 
@@ -344,7 +345,7 @@ impl CursorShapeEncodeWorker {
                             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let Some(raw) = job else {
+                    let Some((job_gen, raw)) = job else {
                         break;
                     };
                     let encoded = scale_rgba_cursor(
@@ -368,7 +369,9 @@ impl CursorShapeEncodeWorker {
                         })
                     });
                     let mut notify_ready = false;
-                    if let Ok(mut guard) = cache_bg.lock() {
+                    if let Ok(mut guard) = cache_bg.lock()
+                        && guard.generation == job_gen
+                    {
                         if guard.in_flight == Some(raw.hcursor_raw) {
                             guard.in_flight = None;
                         }
@@ -399,6 +402,20 @@ impl CursorShapeEncodeWorker {
             .and_then(|guard| guard.latest_meta.clone())
     }
 
+    /// Clears all cached cursor shapes and invalidates any pending/in-flight encode from a
+    /// previous desktop epoch (e.g. after switching between Default and Winlogon desktops).
+    pub fn clear_cache(&self) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.entries.clear();
+            guard.in_flight = None;
+            guard.latest_meta = None;
+        }
+        if let Ok(mut guard) = self.work.0.lock() {
+            guard.pending = None;
+        }
+    }
+
     /// Looks up `hcursor_raw` in the bounded LRU cache. On miss, extracts raw RGBA via
     /// `extract_raw` and submits PNG encoding asynchronously to `"vela-win-cursor-shape"`,
     /// returning the latest cached shape immediately without stalling position echoes.
@@ -406,7 +423,7 @@ impl CursorShapeEncodeWorker {
     where
         E: FnOnce() -> Option<RawCursorBitmap>,
     {
-        let fallback = {
+        let (job_gen, fallback) = {
             let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(meta) = guard.get_and_promote(hcursor_raw) {
                 return Some(meta);
@@ -415,11 +432,12 @@ impl CursorShapeEncodeWorker {
                 return guard.latest_meta.clone();
             }
             guard.in_flight = Some(hcursor_raw);
-            guard.latest_meta.clone()
+            (guard.generation, guard.latest_meta.clone())
         };
 
         let Some(raw) = extract_raw() else {
             if let Ok(mut guard) = self.cache.lock()
+                && guard.generation == job_gen
                 && guard.in_flight == Some(hcursor_raw)
             {
                 guard.in_flight = None;
@@ -431,7 +449,7 @@ impl CursorShapeEncodeWorker {
         if let Ok(mut guard) = lock.lock()
             && !guard.closed
         {
-            guard.pending = Some(raw);
+            guard.pending = Some((job_gen, raw));
             cvar.notify_one();
         }
         fallback
@@ -1612,7 +1630,7 @@ mod windows_impl {
                 is_system && captured_epoch.is_some() && captured_epoch != last_attached_epoch;
             if epoch_changed {
                 desktop_attached = false;
-                cached_shape = None;
+                shape_worker.clear_cache();
             }
             if is_system && !desktop_attached {
                 if epoch_changed || last_desktop_attach.elapsed() >= Duration::from_millis(250) {
@@ -2151,6 +2169,34 @@ mod tests {
             .expect("hcursor 101 must remain cached");
         assert_eq!(extract_calls, 2);
         assert_eq!(hit_again.shape_hash, cached.shape_hash);
+
+        // Clearing cache on desktop epoch switch drops cached entries and forces re-extraction.
+        worker.clear_cache();
+        assert!(worker.latest_meta().is_none());
+        let after_clear = worker.lookup_or_submit(101, || {
+            extract_calls += 1;
+            Some(RawCursorBitmap {
+                hcursor_raw: 101,
+                rgba: vec![0x99u8; 32 * 32 * 4],
+                src_w: 32,
+                src_h: 32,
+                hot_x: 2,
+                hot_y: 3,
+            })
+        });
+        assert!(after_clear.is_none());
+        assert_eq!(extract_calls, 3);
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("re-encoded shape ready notification expected");
+        let recached = worker
+            .lookup_or_submit(101, || {
+                extract_calls += 1;
+                None
+            })
+            .expect("re-encoded shape expected after clear_cache");
+        assert_eq!(extract_calls, 3);
+        assert_ne!(recached.shape_hash, cached.shape_hash);
         drop(worker);
     }
 }

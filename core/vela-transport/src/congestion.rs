@@ -206,19 +206,31 @@ pub(crate) fn compute_rtc_cwnd_floor_bytes(pacing_rate_bps: u64, srtt: Duration)
     )
 }
 
-/// Sliding 1-second minimum-SRTT tracker used to gate `rtc_cwnd_floor` to `0` immediately
-/// whenever path SRTT jumps `> 2x` within 1s (bufferbloat / sudden congestion onset), while
-/// preserving `DIRECT_QUIC_MIN_WINDOW_BYTES` (`16 KiB`) inside [`DelayBoundState`].
+/// Minimum sustained duration (`200ms`) that path SRTT must stay `> 2x` its 1-second minimum
+/// before [`RtcCwndFloorSrttTracker`] gates `rtc_cwnd_floor` to `0`.
+///
+/// Filters out transient 5G radio scheduling spikes (`50ms` every `500ms`) and OS/VM timer jitter
+/// while still zeroing the cooperative floor promptly on genuine sustained bufferbloat.
+pub(crate) const RTC_CWND_FLOOR_SRTT_JUMP_SUSTAINED_DWELL: Duration = Duration::from_millis(200);
+
+/// Sliding 1-second minimum-SRTT tracker used to gate `rtc_cwnd_floor` to `0` whenever path SRTT
+/// stays `> 2x` its 1s minimum for at least [`RTC_CWND_FLOOR_SRTT_JUMP_SUSTAINED_DWELL`]
+/// (sustained bufferbloat / congestion onset), while ignoring single-spike 5G/scheduler jitter
+/// and preserving `DIRECT_QUIC_MIN_WINDOW_BYTES` (`16 KiB`) inside [`DelayBoundState`].
 #[derive(Debug, Default)]
 pub(crate) struct RtcCwndFloorSrttTracker {
     samples: VecDeque<(Instant, Duration)>,
     last_recorded_at: Option<Instant>,
+    elevated_since: Option<Instant>,
 }
 
 impl RtcCwndFloorSrttTracker {
     pub(crate) fn observe(&mut self, now: Instant, srtt: Duration) -> bool {
         const WINDOW: Duration = Duration::from_secs(1);
         const MIN_SAMPLE_STEP: Duration = Duration::from_millis(20);
+        if srtt.is_zero() {
+            return false;
+        }
         while let Some(&(ts, _)) = self.samples.front() {
             if now.saturating_duration_since(ts) > WINDOW {
                 self.samples.pop_front();
@@ -227,14 +239,20 @@ impl RtcCwndFloorSrttTracker {
             }
         }
         let min_1s = self.samples.iter().map(|&(_, r)| r).min();
-        let jumped_2x = min_1s.is_some_and(|m| {
+        let currently_jumped_2x = min_1s.is_some_and(|m| {
             let base = m.max(Duration::from_millis(2));
             srtt > base.saturating_mul(2)
         });
-        if !srtt.is_zero()
-            && self
-                .last_recorded_at
-                .is_none_or(|prev| now.saturating_duration_since(prev) >= MIN_SAMPLE_STEP)
+        let sustained_jump = if currently_jumped_2x {
+            let since = *self.elevated_since.get_or_insert(now);
+            now.saturating_duration_since(since) >= RTC_CWND_FLOOR_SRTT_JUMP_SUSTAINED_DWELL
+        } else {
+            self.elevated_since = None;
+            false
+        };
+        if self
+            .last_recorded_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= MIN_SAMPLE_STEP)
         {
             if self.samples.len() >= 64 {
                 self.samples.pop_front();
@@ -242,18 +260,19 @@ impl RtcCwndFloorSrttTracker {
             self.samples.push_back((now, srtt));
             self.last_recorded_at = Some(now);
         }
-        jumped_2x
+        sustained_jump
     }
 
     pub(crate) fn clear(&mut self) {
         self.samples.clear();
         self.last_recorded_at = None;
+        self.elevated_since = None;
     }
 }
 
-/// Congestion-gated cooperative `rtc_cwnd_floor`: immediately drops to `0` (retaining
+/// Congestion-gated cooperative `rtc_cwnd_floor`: drops to `0` (retaining
 /// `DIRECT_QUIC_MIN_WINDOW_BYTES = 16 KiB` in `DelayBoundState`) whenever GCC is `Overusing`,
-/// `observed_loss_rate > 3%`, or `srtt` jumped `> 2x` within `1s`.
+/// live `active_loss_rate > 3%`, or `srtt` stays `> 2x` its 1s minimum for `>= 200ms`.
 pub(crate) fn compute_gated_rtc_cwnd_floor_bytes(
     active_rtc: bool,
     pacing_rate_bps: u64,
@@ -563,11 +582,10 @@ impl DelayBoundState {
         lost_bytes: u64,
     ) {
         self.in_persistent_congestion = is_persistent_congestion;
-        if self.delay_cap_bytes < u64::MAX {
-            self.delay_cap_bytes = self
-                .delay_cap_bytes
-                .min(inner_window.max(DIRECT_QUIC_MIN_WINDOW_BYTES));
-        }
+        // Keep `delay_cap_bytes` strictly delay-driven (`on_ack_rtt`): clamping it down to
+        // `inner_window` on packet-loss events couples single-packet QUIC reordering (where
+        // `quinn::Bbr` enters `RecoveryState::Conservation` with `inner_window ~= 17 KiB`) into
+        // an overriding `delay_cap_bytes = 17 KiB` trap that ignores `rtc_cwnd_floor`.
         if is_persistent_congestion || lost_bytes == 0 {
             return;
         }
@@ -655,8 +673,21 @@ impl DelayBoundState {
                 if target_cap < current || can_escalate_override {
                     if catastrophic_override_rtc {
                         self.loss_cap_overrides_rtc_floor = true;
+                    } else if rtc_floor == 0 {
+                        // A trim taken while `rtc_floor == 0` already applies down to
+                        // `DIRECT_QUIC_MIN_WINDOW_BYTES`; clearing any stale override flag ensures
+                        // that once the congestion gate re-opens (`rtc_floor > 0`), a small
+                        // `loss_cap_bytes` cannot stay latched over a healthy BDP floor.
+                        self.loss_cap_overrides_rtc_floor = false;
                     }
-                    self.loss_cap_bytes = self.loss_cap_bytes.min(target_cap);
+                    self.loss_cap_bytes = if can_escalate_override {
+                        // Escalating from non-overriding to overriding must trim smoothly from
+                        // `current` (`0.7 * current`) rather than teleporting down to a stale
+                        // smaller `loss_cap_bytes` left over from an earlier `rtc_floor == 0` window.
+                        target_cap
+                    } else {
+                        self.loss_cap_bytes.min(target_cap)
+                    };
                     self.last_loss_trim_at = Some(now);
                     self.last_severe_loss_epoch_at = Some(now);
                     self.loss_window_start = Some(now);
@@ -1304,12 +1335,19 @@ mod tests {
             ),
             0
         );
-        // 3. SRTT jumped > 2x within 1s (40ms -> 90ms) -> 0
-        let jumped =
-            srtt_tracker.observe(t0 + Duration::from_millis(300), Duration::from_millis(90));
+        // 3. Sustained SRTT jump > 2x within 1s (40ms -> 90ms held >= 200ms) -> 0,
+        //    while a single transient blip does not prematurely zero the floor.
+        assert!(
+            !srtt_tracker.observe(t0 + Duration::from_millis(300), Duration::from_millis(90)),
+            "single transient 40ms -> 90ms tick must wait for sustained dwell"
+        );
+        let jumped = srtt_tracker.observe(
+            t0 + Duration::from_millis(300) + RTC_CWND_FLOOR_SRTT_JUMP_SUSTAINED_DWELL,
+            Duration::from_millis(90),
+        );
         assert!(
             jumped,
-            "40ms -> 90ms within 1s must trigger 2x SRTT jump gate"
+            "sustained 40ms -> 90ms jump within 1s must trigger 2x SRTT jump gate"
         );
         assert_eq!(
             compute_gated_rtc_cwnd_floor_bytes(
@@ -1327,6 +1365,235 @@ mod tests {
         let floor_atomic = Arc::new(AtomicU64::new(0));
         let state = DelayBoundState::with_rtc_cwnd_floor(1200, floor_atomic);
         assert_eq!(state.effective_window(4_096), DIRECT_QUIC_MIN_WINDOW_BYTES);
+    }
+
+    #[test]
+    fn periodic_5g_50ms_spikes_do_not_trigger_srtt_jump_gate_while_sustained_bloat_does() {
+        let t0 = Instant::now();
+        let mut tracker = RtcCwndFloorSrttTracker::default();
+
+        // Simulate 10 seconds of `mobile_5g_60ms_spikes` RTT dynamics: 52..68ms slow wave plus
+        // periodic 50ms 5G spike + 20ms VM scheduling jitter pushing SRTT to 116ms for 100ms
+        // every 500ms. Must NEVER collapse `rtc_cwnd_floor` to 0!
+        for step in 0..500u64 {
+            let now = t0 + Duration::from_millis(step * 20);
+            let cycle_ms = (step * 20) % 500;
+            let srtt_ms = if (400..500).contains(&cycle_ms) {
+                116
+            } else if cycle_ms < 200 {
+                52
+            } else {
+                66
+            };
+            let srtt = Duration::from_millis(srtt_ms);
+            let jumped = tracker.observe(now, srtt);
+            assert!(
+                !jumped,
+                "transient 100ms 5G/VM spike at t={}ms (srtt={srtt_ms}ms) must not zero rtc_cwnd_floor",
+                step * 20
+            );
+            let floor = compute_gated_rtc_cwnd_floor_bytes(
+                true,
+                20_000_000,
+                srtt,
+                rtc::BandwidthUsage::Normal,
+                0.005,
+                jumped,
+            );
+            assert!(
+                floor >= DIRECT_QUIC_INITIAL_WINDOW_BYTES,
+                "healthy 5G spike cycle must keep positive rtc_cwnd_floor, got {floor}"
+            );
+        }
+
+        // Now inject genuine sustained bufferbloat (52ms baseline -> 118ms held >= 200ms).
+        let bloat_start = t0 + Duration::from_secs(10);
+        assert!(!tracker.observe(bloat_start, Duration::from_millis(52)));
+        assert!(!tracker.observe(
+            bloat_start + Duration::from_millis(40),
+            Duration::from_millis(118),
+        ));
+        assert!(!tracker.observe(
+            bloat_start + Duration::from_millis(180),
+            Duration::from_millis(118),
+        ));
+        let sustained = tracker.observe(
+            bloat_start + Duration::from_millis(240),
+            Duration::from_millis(118),
+        );
+        assert!(
+            sustained,
+            "sustained >= 200ms >2x SRTT bufferbloat must still gate rtc_cwnd_floor to 0"
+        );
+        assert_eq!(
+            compute_gated_rtc_cwnd_floor_bytes(
+                true,
+                20_000_000,
+                Duration::from_millis(118),
+                rtc::BandwidthUsage::Normal,
+                0.005,
+                sustained,
+            ),
+            0
+        );
+
+        // Once SRTT drains back to normal (62ms), the jump gate clears immediately.
+        assert!(!tracker.observe(
+            bloat_start + Duration::from_millis(280),
+            Duration::from_millis(62),
+        ));
+    }
+
+    #[test]
+    fn delay_bound_state_survives_5g_reordering_with_low_bbr_conservation_window() {
+        let t0 = Instant::now();
+        let rtc_floor = Arc::new(AtomicU64::new(280 * 1024));
+        let mut state = DelayBoundState::with_rtc_cwnd_floor(1200, rtc_floor.clone());
+
+        // Establish 52ms 5G baseline.
+        let t1 = t0 + Duration::from_millis(60);
+        assert!(!state.on_ack_rtt(t1, 36_000, false, Duration::from_millis(52), 18 * 1024));
+        assert_eq!(state.effective_window(18 * 1024), 280 * 1024);
+
+        // 1. Trap 2A regression: a transient 106ms spike trims `delay_cap_bytes` gently by 0.75x
+        //    (280K -> 210K). Subsequent spurious 1-packet reordering congestion events while
+        //    `quinn::Bbr` is in Conservation (`inner_window = 18 KiB`) MUST NOT slam
+        //    `delay_cap_bytes` down to `18 KiB`!
+        let t2 = t1 + Duration::from_millis(200);
+        let _ = state.on_ack_rtt(t2, 24_000, false, Duration::from_millis(106), 18 * 1024);
+        let t3 = t2 + Duration::from_millis(20);
+        let _ = state.on_ack_rtt(t3, 24_000, false, Duration::from_millis(108), 18 * 1024);
+        let expected_delay_cap = (280 * 1024 * 3) / 4;
+        assert_eq!(state.delay_cap_bytes(), expected_delay_cap);
+
+        for i in 1..=10u64 {
+            state.on_congestion_event(t3 + Duration::from_millis(i * 5), 18 * 1024, false, 1200);
+            assert_eq!(
+                state.delay_cap_bytes(),
+                expected_delay_cap,
+                "reordering loss event #{i} must not clamp delay_cap_bytes down to BBR inner_window"
+            );
+            assert!(
+                state.effective_window(18 * 1024) >= expected_delay_cap,
+                "cwnd must stay healthy (> 64 KiB) during 5G reordering, got {}",
+                state.effective_window(18 * 1024)
+            );
+        }
+
+        // Clean ACKs back at 60ms relax `delay_cap_bytes` smoothly back to u64::MAX.
+        let mut t_rec = t3 + Duration::from_millis(100);
+        for _ in 0..20 {
+            t_rec += Duration::from_millis(20);
+            let _ = state.on_ack_rtt(
+                t_rec,
+                64 * 1024,
+                false,
+                Duration::from_millis(60),
+                18 * 1024,
+            );
+        }
+        assert_eq!(state.delay_cap_bytes(), u64::MAX);
+        assert_eq!(state.effective_window(18 * 1024), 280 * 1024);
+
+        // 2. Trap 2B regression: an earlier catastrophic override (`override=true`) followed by a
+        //    brief congestion-gated `rtc_floor = 0` trim down to 16 KiB must STILL enforce 16 KiB
+        //    while `rtc_floor == 0`, yet MUST NOT leave `16 KiB` latched over `rtc_floor = 280K`
+        //    after congestion clears, nor teleport `280K -> 16K` on a later override escalation.
+        let t_ov = t_rec + Duration::from_millis(200);
+        let _ = state.on_ack_rtt(t_ov, 24_000, false, Duration::from_millis(60), 18 * 1024);
+        state.on_congestion_event(t_ov + Duration::from_millis(10), 18 * 1024, false, 108_000);
+        assert_eq!(state.effective_window(18 * 1024), (280 * 1024 * 7) / 10);
+
+        // Brief genuine congestion gates `rtc_floor` to 0 -> loss trims down to 16 KiB.
+        rtc_floor.store(0, Ordering::Relaxed);
+        let t_cong = t_ov + Duration::from_millis(250);
+        state.on_congestion_event(t_cong, 18 * 1024, false, 60_000);
+        assert_eq!(
+            state.effective_window(18 * 1024),
+            DIRECT_QUIC_MIN_WINDOW_BYTES,
+            "while rtc_floor == 0, genuine congestion must trim cleanly to 16 KiB"
+        );
+
+        // Congestion clears and `rtc_floor` restores to 280 KiB -> cwnd restores immediately!
+        rtc_floor.store(280 * 1024, Ordering::Relaxed);
+        assert_eq!(
+            state.effective_window(18 * 1024),
+            280 * 1024,
+            "stale 16 KiB loss_cap from rtc_floor==0 must not stay latched over healthy rtc_floor"
+        );
+
+        // If a later catastrophic blowout escalates `override=true` at 280 KiB, it trims smoothly
+        // by 0.7x (196 KiB) rather than teleporting down to the stale 16 KiB cap.
+        let t_later = t_cong + Duration::from_millis(250);
+        let _ = state.on_ack_rtt(t_later, 24_000, false, Duration::from_millis(60), 18 * 1024);
+        state.on_congestion_event(
+            t_later + Duration::from_millis(10),
+            18 * 1024,
+            false,
+            108_000,
+        );
+        assert_eq!(
+            state.effective_window(18 * 1024),
+            (280 * 1024 * 7) / 10,
+            "override escalation must apply 0.7x from current cwnd, not teleport to stale 16 KiB"
+        );
+    }
+
+    #[test]
+    fn rtc_cwnd_floor_loss_gate_uses_live_feedback_loss_rather_than_sticky_fec_ewma() {
+        let mut tel = rtc::RtcSenderTelemetry {
+            mode: rtc::VideoTransportMode::VelaRtc,
+            mode_switches: 1,
+            frames_enqueued: 120,
+            shards_enqueued: 2400,
+            parity_shards_enqueued: 120,
+            datagrams_sent: 2400,
+            retransmits_sent: 10,
+            feedback_received: 20,
+            pli_received: 0,
+            // Sticky FEC EWMA still decaying above 3% after an older burst, while live feedback
+            // has already recovered to 0.5%.
+            observed_loss_rate: 0.042,
+            recent_feedback_loss_rate: 0.005,
+            acked_receive_kbps: Some(15_000),
+            fec_overhead_pct: 12,
+            stream_locked: false,
+            target_bitrate_kbps: 18_000,
+            target_fps: 60,
+            bandwidth_usage: rtc::BandwidthUsage::Normal,
+            pending_pacer_shards: 0,
+            nack_ring_bytes: 0,
+        };
+        assert!((tel.active_loss_rate() - 0.005).abs() < 1e-9);
+        assert!(
+            compute_gated_rtc_cwnd_floor_bytes(
+                true,
+                20_000_000,
+                Duration::from_millis(60),
+                tel.bandwidth_usage,
+                tel.active_loss_rate(),
+                false,
+            ) >= DIRECT_QUIC_INITIAL_WINDOW_BYTES,
+            "recovered live loss (0.5%) must restore rtc_cwnd_floor even while sticky FEC EWMA decays"
+        );
+
+        // Active live loss > 3% still gates rtc_cwnd_floor to 0.
+        tel.recent_feedback_loss_rate = 0.045;
+        assert_eq!(
+            compute_gated_rtc_cwnd_floor_bytes(
+                true,
+                20_000_000,
+                Duration::from_millis(60),
+                tel.bandwidth_usage,
+                tel.active_loss_rate(),
+                false,
+            ),
+            0
+        );
+
+        // Before any 0x18 feedback arrives, falls back to observed_loss_rate.
+        tel.feedback_received = 0;
+        assert!((tel.active_loss_rate() - 0.042).abs() < 1e-9);
     }
 
     #[test]

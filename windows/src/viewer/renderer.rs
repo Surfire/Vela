@@ -980,7 +980,6 @@ pub(crate) mod win32 {
         offscreen_rt: Option<ID3D11Texture2D>,
         canvas_w: u32,
         canvas_h: u32,
-        color_range: VideoColorRange,
         vp: Option<VideoProcState>,
     }
 
@@ -1086,7 +1085,6 @@ pub(crate) mod win32 {
                 offscreen_rt: None,
                 canvas_w: cw,
                 canvas_h: ch,
-                color_range: VideoColorRange::Limited,
                 vp: None,
             })
         }
@@ -1107,17 +1105,8 @@ pub(crate) mod win32 {
                 offscreen_rt: Some(rt),
                 canvas_w: cw,
                 canvas_h: ch,
-                color_range: VideoColorRange::Limited,
                 vp: None,
             })
-        }
-
-        pub fn set_color_range(&mut self, range: VideoColorRange) {
-            self.color_range = range;
-        }
-
-        pub fn color_range(&self) -> VideoColorRange {
-            self.color_range
         }
 
         pub fn device(&self) -> ID3D11Device {
@@ -1181,29 +1170,6 @@ pub(crate) mod win32 {
                 }
                 self.present_swapchain();
             }
-        }
-
-        /// Converts GPU NV12 / P010 `src_tex` directly into the SwapChain backbuffer via
-        /// `ID3D11VideoProcessor` with aspect-fitted letterboxing and presents immediately,
-        /// using the renderer's configured [`VideoColorRange`].
-        pub fn present_video_texture(
-            &mut self,
-            src_tex: &ID3D11Texture2D,
-            subresource: u32,
-            src_w: u32,
-            src_h: u32,
-            is_p010: bool,
-            is_hdr_pq: bool,
-        ) -> Result<()> {
-            self.present_video_texture_with_range(
-                src_tex,
-                subresource,
-                src_w,
-                src_h,
-                is_p010,
-                is_hdr_pq,
-                self.color_range,
-            )
         }
 
         /// Converts GPU NV12 / P010 `src_tex` directly into the SwapChain backbuffer via

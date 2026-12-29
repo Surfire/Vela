@@ -1244,7 +1244,7 @@ impl VelaSession {
                                 bps,
                                 rtt,
                                 tel.bandwidth_usage,
-                                tel.observed_loss_rate,
+                                tel.active_loss_rate(),
                                 srtt_jumped_2x,
                             );
                             RtcSnapshotStep::Skip {
@@ -1335,7 +1335,18 @@ impl VelaSession {
 
                     // Phase 3 (brief lock): commit pre-sharded datagrams to pacer & update CWND gate.
                     let commit_now = Instant::now();
-                    let commit_rtt = self.conn.rtt();
+                    let raw_commit_rtt = self.conn.rtt();
+                    let commit_rtt =
+                        if self.is_via_usb_bridge() && raw_commit_rtt == QUIC_INITIAL_RTT {
+                            Duration::from_millis(1)
+                        } else {
+                            raw_commit_rtt
+                        };
+                    let commit_srtt_jumped_2x = self
+                        .rtc_cwnd_srtt_tracker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .observe(commit_now, commit_rtt);
                     let (
                         outcome,
                         pacer_delay_ms,
@@ -1357,8 +1368,8 @@ impl VelaSession {
                             bps,
                             commit_rtt,
                             tel.bandwidth_usage,
-                            tel.observed_loss_rate,
-                            srtt_jumped_2x,
+                            tel.active_loss_rate(),
+                            commit_srtt_jumped_2x,
                         );
                         let delay_ms = if active {
                             sender.pacer_queue_delay_ms()

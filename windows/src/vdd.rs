@@ -3417,9 +3417,7 @@ impl VirtualDisplayManager {
                 && self.auto_detach_virtual_display()
                 && let Some(ref dev_name) = detach_candidate
             {
-                let (next_guard, detached) = self.try_auto_detach_win32(op_guard, my_gen, dev_name);
-                op_guard = next_guard;
-                let _ = op_guard;
+                let (_op_guard, detached) = self.try_auto_detach_win32(op_guard, my_gen, dev_name);
                 if detached {
                     remove_display_lease_at(&lease_path, dev_name);
                 } else if let Some(mut lease) = active_lease {
