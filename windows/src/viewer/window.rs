@@ -560,6 +560,7 @@ struct OnDemandPointerTimer {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl OnDemandPointerTimer {
+    #[cfg(test)]
     fn is_armed(&self) -> bool {
         self.armed
     }
@@ -736,6 +737,7 @@ struct RawMouseCaptureController {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl RawMouseCaptureController {
+    #[cfg(test)]
     fn is_opted_in(&self) -> bool {
         self.opted_in
     }

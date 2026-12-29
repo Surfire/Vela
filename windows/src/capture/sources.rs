@@ -625,6 +625,7 @@ pub(crate) mod win32 {
         TimedOutAfterWait,
     }
 
+    #[allow(clippy::large_enum_variant)]
     pub(crate) enum CaptureSource {
         Wgc {
             frame_pool: Direct3D11CaptureFramePool,
