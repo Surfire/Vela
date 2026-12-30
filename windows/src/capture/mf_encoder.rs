@@ -609,11 +609,105 @@ impl<S, B> PersistentOutputSampleCache<S, B> {
     }
 }
 
+/// Ordered Media Foundation encoder enumeration tiers used for lazy activation.
+///
+/// `Software` (`MFTEnumEx(sw_all)`) invokes Windows 11 AppX/UWP/DCOM codec activation and can
+/// stall 20–35 seconds under `LocalSystem` service contexts. Lazy tiering ensures `Software`
+/// is NEVER enumerated unless every hardware tier fails.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MftEnumTier {
+    SameAdapterHardware,
+    AnyAdapterHardware,
+    Software,
+}
+
+impl MftEnumTier {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn is_hardware(self) -> bool {
+        !matches!(self, Self::Software)
+    }
+}
+
+/// Returns the ordered MFT enumeration tiers to try lazily.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn mft_enum_tiers(has_preferred_adapter: bool) -> &'static [MftEnumTier] {
+    if has_preferred_adapter {
+        &[
+            MftEnumTier::SameAdapterHardware,
+            MftEnumTier::AnyAdapterHardware,
+            MftEnumTier::Software,
+        ]
+    } else {
+        &[MftEnumTier::AnyAdapterHardware, MftEnumTier::Software]
+    }
+}
+
+/// Outcome of lazy tiered MFT selection.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) enum MftLazyOpenError<E> {
+    Cancelled,
+    NoCandidates,
+    Failed(E),
+}
+
+/// Lazily enumerates and attempts MFT encoder candidates one tier at a time, deduplicating
+/// candidate IDs across tiers, checking `is_cancelled()` before each tier and candidate, and
+/// returning immediately upon the first successful activation/configuration so later tiers
+/// (especially `MftEnumTier::Software`) are never enumerated once hardware succeeds.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn try_open_mft_tiers_lazy<Id, Cand, Out, E, EnumFn, OpenFn, CancelFn>(
+    tiers: &[MftEnumTier],
+    mut enumerate_tier: EnumFn,
+    mut open_candidate: OpenFn,
+    mut is_cancelled: CancelFn,
+) -> std::result::Result<(Out, MftEnumTier), MftLazyOpenError<E>>
+where
+    Id: PartialEq,
+    EnumFn: FnMut(MftEnumTier) -> Vec<(Option<Id>, Cand)>,
+    OpenFn: FnMut(MftEnumTier, Cand) -> std::result::Result<Out, E>,
+    CancelFn: FnMut() -> bool,
+{
+    let mut seen_ids: Vec<(Id, bool)> = Vec::new();
+    let mut last_err: Option<E> = None;
+
+    for &tier in tiers {
+        if is_cancelled() {
+            return Err(MftLazyOpenError::Cancelled);
+        }
+        let is_hw = tier.is_hardware();
+        let candidates = enumerate_tier(tier);
+        for (id_opt, cand) in candidates {
+            if is_cancelled() {
+                return Err(MftLazyOpenError::Cancelled);
+            }
+            if let Some(id) = id_opt {
+                if seen_ids.iter().any(|(g, hw)| g == &id && *hw == is_hw) {
+                    continue;
+                }
+                seen_ids.push((id, is_hw));
+            }
+            match open_candidate(tier, cand) {
+                Ok(out) => return Ok((out, tier)),
+                Err(err) => last_err = Some(err),
+            }
+        }
+    }
+
+    if let Some(err) = last_err {
+        Err(MftLazyOpenError::Failed(err))
+    } else {
+        Err(MftLazyOpenError::NoCandidates)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
     use super::{
-        AsyncMftEventKind, AsyncMftPipelineState, MftPipelineBackend, PersistentDxgiSampleCache,
-        PersistentInputRing, PersistentOutputSampleCache, make_video_header,
+        AsyncMftEventKind, AsyncMftPipelineState, MftEnumTier, MftLazyOpenError,
+        MftPipelineBackend, PersistentDxgiSampleCache, PersistentInputRing,
+        PersistentOutputSampleCache, make_video_header, mft_enum_tiers, try_open_mft_tiers_lazy,
         vui_descriptor_for_profile,
     };
     use crate::capture::gpu_yuv::win32::{GpuYuvConverter, create_d3d11_device};
@@ -968,14 +1062,14 @@ pub(crate) mod win32 {
         out
     }
 
-    /// Enumerates all Media Foundation encoder MFT candidates ordered strictly as:
-    /// `[SameAdapterLUID_HW, AnyAdapter_HW, Software_Sync/Async]` so hybrid Optimus/iGPU+dGPU
-    /// laptops prefer zero-copy same-GPU encoding and NVENC session-limit failures fall through
-    /// cleanly to remaining hardware or software encoders.
-    pub(crate) fn enumerate_video_encoder_candidates(
+    /// Enumerates Media Foundation encoder MFT candidates strictly for ONE tier so hardware
+    /// sessions never pay the Windows 11 AppX/DCOM `MFTEnumEx(sw_all)` stall unless all hardware
+    /// tiers actually fail.
+    pub(crate) fn enumerate_video_encoder_tier(
         codec: VideoCodec,
         preferred_adapter_luid: Option<u64>,
-    ) -> Vec<(IMFActivate, bool)> {
+        tier: MftEnumTier,
+    ) -> Vec<(Option<GUID>, IMFActivate)> {
         let subtype: GUID = match codec {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
@@ -992,57 +1086,73 @@ pub(crate) mod win32 {
             MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
         );
 
-        let mut candidates: Vec<(IMFActivate, bool)> = Vec::new();
-        let mut seen_clsids: Vec<(GUID, bool)> = Vec::new();
-
-        let mut push_dedup = |activates: Vec<IMFActivate>, is_hw: bool| {
-            for act in activates {
-                let clsid = unsafe { act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) }.ok();
-                if let Some(id) = clsid {
-                    if seen_clsids.iter().any(|&(g, hw)| g == id && hw == is_hw) {
-                        continue;
+        let mut raw_activates: Vec<IMFActivate> = Vec::new();
+        match tier {
+            MftEnumTier::SameAdapterHardware => {
+                if let Some(luid) = preferred_adapter_luid {
+                    let mut attrs_opt: Option<IMFAttributes> = None;
+                    if unsafe { MFCreateAttributes(&mut attrs_opt, 1) }.is_ok()
+                        && let Some(attrs) = attrs_opt
+                        && unsafe { attrs.SetUINT64(&MFT_ENUM_ADAPTER_LUID, luid) }.is_ok()
+                    {
+                        raw_activates.extend(collect_mft_activates(
+                            &out_info,
+                            hw_async,
+                            Some(&attrs),
+                        ));
+                        raw_activates.extend(collect_mft_activates(
+                            &out_info,
+                            hw_sync,
+                            Some(&attrs),
+                        ));
                     }
-                    seen_clsids.push((id, is_hw));
                 }
-                candidates.push((act, is_hw));
             }
-        };
-
-        // Pass 1: Hardware MFTs matching the exact capture D3D11 adapter LUID (zero-copy optimal).
-        if let Some(luid) = preferred_adapter_luid {
-            let mut attrs_opt: Option<IMFAttributes> = None;
-            if unsafe { MFCreateAttributes(&mut attrs_opt, 1) }.is_ok()
-                && let Some(attrs) = attrs_opt
-                && unsafe { attrs.SetUINT64(&MFT_ENUM_ADAPTER_LUID, luid) }.is_ok()
-            {
-                push_dedup(
-                    collect_mft_activates(&out_info, hw_async, Some(&attrs)),
-                    true,
-                );
-                push_dedup(
-                    collect_mft_activates(&out_info, hw_sync, Some(&attrs)),
-                    true,
-                );
+            MftEnumTier::AnyAdapterHardware => {
+                raw_activates.extend(collect_mft_activates(&out_info, hw_async, None));
+                raw_activates.extend(collect_mft_activates(&out_info, hw_sync, None));
+            }
+            MftEnumTier::Software => {
+                raw_activates.extend(collect_mft_activates(&out_info, sw_all, None));
             }
         }
 
-        // Pass 2: Any remaining hardware MFTs (secondary GPU fallback).
-        push_dedup(collect_mft_activates(&out_info, hw_async, None), true);
-        push_dedup(collect_mft_activates(&out_info, hw_sync, None), true);
-
-        // Pass 3: Software fallback (when HW sessions are exhausted or driver refuses D3D11).
-        push_dedup(collect_mft_activates(&out_info, sw_all, None), false);
-
-        candidates
+        let mut out: Vec<(Option<GUID>, IMFActivate)> = Vec::with_capacity(raw_activates.len());
+        let mut seen: Vec<GUID> = Vec::new();
+        for act in raw_activates {
+            let clsid = unsafe { act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) }.ok();
+            if let Some(id) = clsid {
+                if seen.contains(&id) {
+                    continue;
+                }
+                seen.push(id);
+            }
+            out.push((clsid, act));
+        }
+        out
     }
 
     pub(crate) fn find_video_encoder_mft(codec: VideoCodec) -> Result<(IMFTransform, bool)> {
-        for (act, is_hw) in enumerate_video_encoder_candidates(codec, None) {
-            if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
-                return Ok((mft, is_hw));
+        match try_open_mft_tiers_lazy(
+            mft_enum_tiers(false),
+            |tier| enumerate_video_encoder_tier(codec, None, tier),
+            |tier, act| {
+                unsafe { act.ActivateObject::<IMFTransform>() }
+                    .map(|mft| (mft, tier.is_hardware()))
+                    .map_err(anyhow::Error::from)
+            },
+            || false,
+        ) {
+            Ok((res, _)) => Ok(res),
+            Err(MftLazyOpenError::Cancelled) => {
+                anyhow::bail!(
+                    "cancelled while searching Media Foundation encoder MFT for {codec:?}"
+                )
+            }
+            Err(MftLazyOpenError::NoCandidates | MftLazyOpenError::Failed(_)) => {
+                anyhow::bail!("no Media Foundation encoder MFT found for {codec:?}")
             }
         }
-        anyhow::bail!("no Media Foundation encoder MFT found for {codec:?}")
     }
 
     #[derive(Clone, Copy, Debug, Default)]
@@ -1566,7 +1676,8 @@ pub(crate) mod win32 {
 
     impl MfEncoderSession {
         /// Opens and configures an encoder session with graceful 10-bit HDR PQ -> 8-bit SDR BT.709
-        /// and HEVC -> H.264 fallback.
+        /// and HEVC -> H.264 fallback using lazy tiered MFT enumeration (`SameAdapterHardware` ->
+        /// `AnyAdapterHardware` -> `Software`) and cooperative `stop_flag` cancellation.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn open(
             device: &ID3D11Device,
@@ -1582,15 +1693,28 @@ pub(crate) mod win32 {
             desktop_is_hdr: bool,
             src_is_fp16: bool,
             is_wan: bool,
+            stop_flag: Option<&AtomicBool>,
         ) -> Result<Self> {
+            let is_cancelled = || stop_flag.is_some_and(|f| f.load(Ordering::Relaxed));
+            if is_cancelled() {
+                anyhow::bail!("capture stopped before MfEncoderSession::open");
+            }
+            let open_started = Instant::now();
+            let mut yuv_ms: u64 = 0;
+            let mut enum_ms: u64 = 0;
+            let mut activate_ms: u64 = 0;
+            let mut cfg_ms: u64 = 0;
+
             let dxgi_manager = create_dxgi_device_manager(device);
             let adapter_luid = query_device_adapter_luid(device);
+            let tiers = mft_enum_tiers(adapter_luid.is_some());
             let desired_profile =
                 resolve_capture_color_profile(prefer_codec, requested_color_mode, desktop_is_hdr);
 
             let mut ten_bit_setup = None;
             if desired_profile.is_ten_bit() {
-                match GpuYuvConverter::create(
+                let yuv_t0 = Instant::now();
+                let p010_res = GpuYuvConverter::create(
                     device,
                     context,
                     src_w,
@@ -1599,52 +1723,78 @@ pub(crate) mod win32 {
                     u32::from(enc_height),
                     desired_profile,
                     src_is_fp16,
-                ) {
+                );
+                yuv_ms = yuv_ms.saturating_add(yuv_t0.elapsed().as_millis() as u64);
+                match p010_res {
                     Ok(p010_conv) => {
-                        let candidates =
-                            enumerate_video_encoder_candidates(VideoCodec::Hevc, adapter_luid);
-                        let mut last_10bit_err = None;
-                        for (act, hw_try) in candidates {
-                            let Ok(mft_try) = (unsafe { act.ActivateObject::<IMFTransform>() })
-                            else {
-                                continue;
-                            };
-                            match configure_mft(
-                                &mft_try,
-                                dxgi_manager.as_ref(),
-                                u32::from(enc_width),
-                                u32::from(enc_height),
-                                fps,
-                                bitrate_bps,
-                                VideoCodec::Hevc,
-                                desired_profile,
-                                is_wan,
-                            ) {
-                                Ok((is_async, zc)) => {
-                                    ten_bit_setup = Some((
-                                        Some(p010_conv),
-                                        mft_try,
-                                        VideoCodec::Hevc,
-                                        desired_profile,
-                                        hw_try,
-                                        is_async,
-                                        zc,
-                                    ));
-                                    break;
+                        let open_res = try_open_mft_tiers_lazy(
+                            tiers,
+                            |tier| {
+                                let t0 = Instant::now();
+                                let cands = enumerate_video_encoder_tier(
+                                    VideoCodec::Hevc,
+                                    adapter_luid,
+                                    tier,
+                                );
+                                enum_ms = enum_ms.saturating_add(t0.elapsed().as_millis() as u64);
+                                cands
+                            },
+                            |tier, act| {
+                                let act_t0 = Instant::now();
+                                let mft_try = unsafe { act.ActivateObject::<IMFTransform>() }
+                                    .map_err(anyhow::Error::from)?;
+                                activate_ms =
+                                    activate_ms.saturating_add(act_t0.elapsed().as_millis() as u64);
+                                let cfg_t0 = Instant::now();
+                                let cfg_res = configure_mft(
+                                    &mft_try,
+                                    dxgi_manager.as_ref(),
+                                    u32::from(enc_width),
+                                    u32::from(enc_height),
+                                    fps,
+                                    bitrate_bps,
+                                    VideoCodec::Hevc,
+                                    desired_profile,
+                                    is_wan,
+                                );
+                                cfg_ms = cfg_ms.saturating_add(cfg_t0.elapsed().as_millis() as u64);
+                                match cfg_res {
+                                    Ok((is_async, zc)) => {
+                                        Ok((mft_try, tier.is_hardware(), is_async, zc))
+                                    }
+                                    Err(err) => {
+                                        shutdown_mft_cleanly(&mft_try);
+                                        Err(err)
+                                    }
                                 }
-                                Err(err) => {
-                                    shutdown_mft_cleanly(&mft_try);
-                                    last_10bit_err = Some(err);
-                                }
+                            },
+                            is_cancelled,
+                        );
+                        match open_res {
+                            Ok(((mft_try, hw_try, is_async, zc), tier)) => {
+                                ten_bit_setup = Some((
+                                    Some(p010_conv),
+                                    mft_try,
+                                    VideoCodec::Hevc,
+                                    desired_profile,
+                                    hw_try,
+                                    is_async,
+                                    zc,
+                                    tier,
+                                ));
                             }
-                        }
-                        if ten_bit_setup.is_none() {
-                            if let Some(err) = last_10bit_err {
+                            Err(MftLazyOpenError::Cancelled) => {
+                                anyhow::bail!(
+                                    "capture stopped during 10-bit MfEncoderSession::open"
+                                );
+                            }
+                            Err(MftLazyOpenError::Failed(err)) => {
                                 tracing::warn!(
                                     "[vela-win-capture] 10-bit P010 HEVC ({}) MFT candidates rejected ({err:#}); falling back to 8-bit BT.709 NV12",
                                     desired_profile.label()
                                 );
-                            } else {
+                            }
+                            Err(MftLazyOpenError::NoCandidates) => {
                                 tracing::warn!(
                                     "[vela-win-capture] HEVC MFT unavailable for 10-bit P010; falling back to 8-bit BT.709 NV12"
                                 );
@@ -1659,52 +1809,64 @@ pub(crate) mod win32 {
                 }
             }
 
-            let (gpu_conv, mft, active_codec, color_profile, is_hw_encoder, is_async_mft, zc_raw) =
-                if let Some(s) = ten_bit_setup {
-                    s
-                } else {
-                    let sdr_profile = CaptureColorProfile::Sdr8Bit420Bt709;
-                    let gpu_conv = GpuYuvConverter::create(
-                        device,
-                        context,
-                        src_w,
-                        src_h,
-                        u32::from(enc_width),
-                        u32::from(enc_height),
-                        sdr_profile,
-                        src_is_fp16,
-                    )
-                    .ok();
+            let (
+                gpu_conv,
+                mft,
+                active_codec,
+                color_profile,
+                is_hw_encoder,
+                is_async_mft,
+                zc_raw,
+                selected_tier,
+            ) = if let Some(s) = ten_bit_setup {
+                s
+            } else {
+                if is_cancelled() {
+                    anyhow::bail!("capture stopped before 8-bit MfEncoderSession::open");
+                }
+                let sdr_profile = CaptureColorProfile::Sdr8Bit420Bt709;
+                let yuv_t0 = Instant::now();
+                let gpu_conv = GpuYuvConverter::create(
+                    device,
+                    context,
+                    src_w,
+                    src_h,
+                    u32::from(enc_width),
+                    u32::from(enc_height),
+                    sdr_profile,
+                    src_is_fp16,
+                )
+                .ok();
+                yuv_ms = yuv_ms.saturating_add(yuv_t0.elapsed().as_millis() as u64);
 
-                    let mut attempt_codecs = vec![prefer_codec];
-                    if prefer_codec != VideoCodec::H264 {
-                        attempt_codecs.push(VideoCodec::H264);
-                    }
-                    let mut selected = None;
-                    let mut last_err = None;
-                    'codec_loop: for codec_try in attempt_codecs {
-                        let candidates =
-                            enumerate_video_encoder_candidates(codec_try, adapter_luid);
-                        if candidates.is_empty() {
-                            last_err = Some(anyhow!(
-                                "no Media Foundation encoder MFT found for {codec_try:?}"
-                            ));
-                            continue;
-                        }
-                        let mgr_arg = if gpu_conv.is_some() {
-                            dxgi_manager.as_ref()
-                        } else {
-                            None
-                        };
-                        for (act, hw_try) in candidates {
-                            let mft_try = match unsafe { act.ActivateObject::<IMFTransform>() } {
-                                Ok(m) => m,
-                                Err(e) => {
-                                    last_err = Some(e.into());
-                                    continue;
-                                }
-                            };
-                            match configure_mft(
+                let mut attempt_codecs = vec![prefer_codec];
+                if prefer_codec != VideoCodec::H264 {
+                    attempt_codecs.push(VideoCodec::H264);
+                }
+                let mut selected = None;
+                let mut last_err = None;
+                let mgr_arg = if gpu_conv.is_some() {
+                    dxgi_manager.as_ref()
+                } else {
+                    None
+                };
+                for codec_try in attempt_codecs {
+                    let open_res = try_open_mft_tiers_lazy(
+                        tiers,
+                        |tier| {
+                            let t0 = Instant::now();
+                            let cands = enumerate_video_encoder_tier(codec_try, adapter_luid, tier);
+                            enum_ms = enum_ms.saturating_add(t0.elapsed().as_millis() as u64);
+                            cands
+                        },
+                        |tier, act| {
+                            let act_t0 = Instant::now();
+                            let mft_try = unsafe { act.ActivateObject::<IMFTransform>() }
+                                .map_err(anyhow::Error::from)?;
+                            activate_ms =
+                                activate_ms.saturating_add(act_t0.elapsed().as_millis() as u64);
+                            let cfg_t0 = Instant::now();
+                            let cfg_res = configure_mft(
                                 &mft_try,
                                 mgr_arg,
                                 u32::from(enc_width),
@@ -1714,32 +1876,73 @@ pub(crate) mod win32 {
                                 codec_try,
                                 sdr_profile,
                                 is_wan,
-                            ) {
+                            );
+                            cfg_ms = cfg_ms.saturating_add(cfg_t0.elapsed().as_millis() as u64);
+                            match cfg_res {
                                 Ok((is_async, zc)) => {
-                                    selected = Some((mft_try, codec_try, hw_try, is_async, zc));
-                                    break 'codec_loop;
+                                    Ok((mft_try, tier.is_hardware(), is_async, zc))
                                 }
                                 Err(e) => {
                                     shutdown_mft_cleanly(&mft_try);
                                     tracing::debug!(
-                                        "[vela-win-capture] candidate {codec_try:?} (hw={hw_try}) configure_mft failed ({e:#}); trying next candidate"
+                                        "[vela-win-capture] candidate {codec_try:?} (tier={tier:?}) configure_mft failed ({e:#}); trying next candidate"
                                     );
-                                    last_err = Some(e);
+                                    Err(e)
                                 }
                             }
+                        },
+                        is_cancelled,
+                    );
+                    match open_res {
+                        Ok(((mft_try, hw_try, is_async, zc), tier)) => {
+                            selected = Some((mft_try, codec_try, hw_try, is_async, zc, tier));
+                            break;
+                        }
+                        Err(MftLazyOpenError::Cancelled) => {
+                            anyhow::bail!("capture stopped during MfEncoderSession::open");
+                        }
+                        Err(MftLazyOpenError::NoCandidates) => {
+                            last_err = Some(anyhow!(
+                                "no Media Foundation encoder MFT found for {codec_try:?}"
+                            ));
+                        }
+                        Err(MftLazyOpenError::Failed(e)) => {
+                            last_err = Some(e);
                         }
                     }
-                    match selected {
-                        Some((mft_s, codec_s, hw_s, async_s, zc_s)) => {
-                            (gpu_conv, mft_s, codec_s, sdr_profile, hw_s, async_s, zc_s)
-                        }
-                        None => {
-                            return Err(last_err.unwrap_or_else(|| {
-                                anyhow!("no usable Media Foundation encoder MFT")
-                            }));
-                        }
+                }
+                match selected {
+                    Some((mft_s, codec_s, hw_s, async_s, zc_s, tier_s)) => (
+                        gpu_conv,
+                        mft_s,
+                        codec_s,
+                        sdr_profile,
+                        hw_s,
+                        async_s,
+                        zc_s,
+                        tier_s,
+                    ),
+                    None => {
+                        return Err(last_err
+                            .unwrap_or_else(|| anyhow!("no usable Media Foundation encoder MFT")));
                     }
-                };
+                }
+            };
+
+            let total_open_ms = open_started.elapsed().as_millis() as u64;
+            if total_open_ms >= 500 {
+                tracing::warn!(
+                    "[vela-win-capture] slow MfEncoderSession::open: total={}ms (yuv={}ms enum={}ms activate={}ms cfg={}ms tier={:?} codec={:?} hw={})",
+                    total_open_ms,
+                    yuv_ms,
+                    enum_ms,
+                    activate_ms,
+                    cfg_ms,
+                    selected_tier,
+                    active_codec,
+                    is_hw_encoder
+                );
+            }
 
             let event_waiter = if is_async_mft {
                 let ev_gen = mft
@@ -2185,6 +2388,7 @@ pub(crate) mod win32 {
                 hdr_desktop,
                 use_fp16,
                 false,
+                None,
             )?;
             if !encoder.dxgi_zero_copy {
                 anyhow::bail!("DXGI zero-copy rejected by MFT");
@@ -3189,5 +3393,99 @@ mod tests {
             tried_all.iter().all(|&v| v >= 120),
             "must never pass 0 (MF 1-second default) to CODECAPI_AVEncMPVGOPSize: {tried_all:?}"
         );
+    }
+
+    #[test]
+    fn exam_rc5_mft_lazy_tiered_enum_skips_software_pass_when_hw_succeeds() {
+        // Reproduces v0.9.0-rc.5 field log (2026-12-30T09:17:19Z..09:17:51Z = 31.8s and
+        // 09:21:11Z..09:21:33Z = 21.3s inside MfEncoderSession::open): eager Pass 3
+        // MFTEnumEx(sw_all) triggered Windows 11 AppX/DCOM stalls even though Pass 1 NVENC
+        // succeeded immediately!
+
+        // 1. When SameAdapterHardware succeeds, AnyAdapterHardware & Software MUST NEVER be enumerated!
+        let mut enumerated = Vec::new();
+        let res = try_open_mft_tiers_lazy(
+            mft_enum_tiers(true),
+            |tier| {
+                enumerated.push(tier);
+                match tier {
+                    MftEnumTier::SameAdapterHardware => vec![(Some(1u32), "nvenc-primary")],
+                    MftEnumTier::AnyAdapterHardware => vec![(Some(2u32), "igpu-secondary")],
+                    MftEnumTier::Software => {
+                        panic!("Software tier MUST NOT be enumerated when HW succeeds")
+                    }
+                }
+            },
+            |_tier, cand| Ok::<&str, &str>(cand),
+            || false,
+        );
+        let (picked, tier) = res.expect("Pass 1 HW should succeed");
+        assert_eq!(picked, "nvenc-primary");
+        assert_eq!(tier, MftEnumTier::SameAdapterHardware);
+        assert_eq!(enumerated, vec![MftEnumTier::SameAdapterHardware]);
+
+        // 2. When SameAdapterHardware fails (e.g. NVENC session limit), deduplicates CLSID and
+        //    falls through cleanly to AnyAdapterHardware without touching Software if Tier 2 works.
+        let mut enumerated_t2 = Vec::new();
+        let mut tried_cands = Vec::new();
+        let res2 = try_open_mft_tiers_lazy(
+            mft_enum_tiers(true),
+            |tier| {
+                enumerated_t2.push(tier);
+                match tier {
+                    MftEnumTier::SameAdapterHardware => vec![(Some(1u32), "nvenc-busy")],
+                    MftEnumTier::AnyAdapterHardware => {
+                        vec![(Some(1u32), "nvenc-dup"), (Some(2u32), "qsv-hw")]
+                    }
+                    MftEnumTier::Software => {
+                        panic!("Software tier MUST NOT be enumerated when AnyAdapter HW succeeds")
+                    }
+                }
+            },
+            |_tier, cand| {
+                tried_cands.push(cand);
+                if cand == "qsv-hw" {
+                    Ok(cand)
+                } else {
+                    Err("busy")
+                }
+            },
+            || false,
+        );
+        let (picked2, tier2) = res2.expect("Tier 2 HW should succeed");
+        assert_eq!(picked2, "qsv-hw");
+        assert_eq!(tier2, MftEnumTier::AnyAdapterHardware);
+        assert_eq!(
+            enumerated_t2,
+            vec![
+                MftEnumTier::SameAdapterHardware,
+                MftEnumTier::AnyAdapterHardware
+            ]
+        );
+        assert_eq!(
+            tried_cands,
+            vec!["nvenc-busy", "qsv-hw"],
+            "duplicate CLSID from Tier 1 must be skipped in Tier 2"
+        );
+
+        // 3. Cooperative cancellation aborts BEFORE touching later tiers or remaining candidates.
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let mut enumerated_cancel = Vec::new();
+        let res3 = try_open_mft_tiers_lazy(
+            mft_enum_tiers(true),
+            |tier| {
+                enumerated_cancel.push(tier);
+                vec![(Some(1u32), "c1"), (Some(2u32), "c2")]
+            },
+            |_tier, cand| {
+                if cand == "c1" {
+                    cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Err::<(), _>("failed")
+            },
+            || cancelled.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        assert!(matches!(res3, Err(MftLazyOpenError::Cancelled)));
+        assert_eq!(enumerated_cancel, vec![MftEnumTier::SameAdapterHardware]);
     }
 }

@@ -4,11 +4,12 @@
 //! - Dedicated MTA background editable-focus prober (`EditableFocusProber`) with a fast-path
 //!   `GetGUIThreadInfo` caret probe and a hard 80ms-bounded Windows UI Automation fallback
 //!   driving `ControlMessage::TextInputFocus` (zero blocking on the input hot path).
-//! - Focus-borrow arbitrator (`FocusArbitrator`) anchored to Win32 `GetLastInputInfo` with a
-//!   synthetic-input grace window and 10-second renewable borrow lease driving
-//!   `ControlMessage::FocusRequiredNotice`.
+//! - Focus-borrow arbitrator (`FocusArbitrator`) anchored to session-scoped Win32 Raw Input
+//!   physical HID monitoring (`hDevice != NULL`, immune to synthetic `SendInput` / OS stalls)
+//!   with a hardened `GetLastInputInfo` + in-flight-send fallback and 10-second renewable borrow
+//!   lease driving `ControlMessage::FocusRequiredNotice`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -22,8 +23,12 @@ pub const FOCUS_SETTLE_DELAY_MS: u64 = 60;
 pub const FOCUS_PROBE_TIMEOUT_MS: u64 = 80;
 /// Physical host HID activity within this window (ms) protects focus from accidental remote steals.
 pub const LOCAL_HID_PROTECT_MS: u64 = 1_500;
-/// Grace window (ms) after Vela's own synthetic `SendInput` so our own input is not mistaken for local HID.
-pub const REMOTE_INPUT_GRACE_MS: u64 = 80;
+/// Fallback grace window (ms) after Vela's own synthetic `SendInput` when Win32 Raw Input
+/// monitoring is unavailable (sized to survive `>140ms` encoder/OS stalls without false drops).
+pub const REMOTE_INPUT_GRACE_MS: u64 = 250;
+/// Minimum Manhattan raw mouse delta (`|dx| + |dy|`) from a physical HID device required to
+/// count as intentional human mouse motion (filters 1–3 count optical sensor desk vibration).
+pub const RAW_MOUSE_JITTER_MIN_COUNTS: i32 = 4;
 /// Active focus-borrow lease duration (ms) granted by explicit user confirmation and renewed on remote input.
 pub const BORROW_LEASE_MS: u64 = 10_000;
 
@@ -590,11 +595,44 @@ pub fn lift_u32_tick_to_u64(tick32: u32, now64: u64) -> u64 {
     now64.saturating_sub(elapsed)
 }
 
-/// Pure-Rust focus-arbitration decision core.
+/// Pure-Rust classifier for Win32 Raw Input (`WM_INPUT`) packets.
+///
+/// - `is_hardware_device`: `!raw.header.hDevice.is_invalid()` (`hDevice != NULL`).
+///   Windows guarantees synthetic injections (`SendInput`, `SetCursorPos`, `keybd_event`,
+///   `mouse_event`, display mode changes) carry `hDevice == NULL`, whereas real physical
+///   USB/Bluetooth/PS2 mice, touchpads, and keyboards carry a kernel device handle.
+/// - `is_keyboard`: any physical keyboard event immediately signals human activity.
+/// - Mouse events: any button/wheel flag (`mouse_button_flags != 0`), absolute touch/pen input
+///   (`mouse_is_absolute`), or relative movement with `|dx| + |dy| >= RAW_MOUSE_JITTER_MIN_COUNTS`
+///   counts as real human input (filtering 1–3 count desk micro-vibrations).
+pub fn classify_raw_input_hid_event(
+    is_hardware_device: bool,
+    is_keyboard: bool,
+    mouse_is_absolute: bool,
+    mouse_dx: i32,
+    mouse_dy: i32,
+    mouse_button_flags: u16,
+) -> bool {
+    if !is_hardware_device {
+        return false;
+    }
+    if is_keyboard {
+        return true;
+    }
+    if mouse_button_flags != 0 || mouse_is_absolute {
+        return true;
+    }
+    mouse_dx
+        .saturating_abs()
+        .saturating_add(mouse_dy.saturating_abs())
+        >= RAW_MOUSE_JITTER_MIN_COUNTS
+}
+
+/// Pure-Rust focus-arbitration decision core (fallback `GetLastInputInfo` path).
 ///
 /// - Returns `FocusDecision::Allow` when `force_borrow` is true or an active borrow lease covers `now_tick_ms`.
 /// - Returns `FocusDecision::RequireBorrow` when physical local human input occurred `< 1500ms` ago
-///   (i.e. `last_input_tick_ms` advanced past `last_remote_tick_ms + 80ms` grace window).
+///   (i.e. `last_input_tick_ms` advanced past `last_remote_tick_ms + REMOTE_INPUT_GRACE_MS`).
 /// - Otherwise returns `FocusDecision::Allow`.
 pub fn evaluate_click(
     last_input_tick_ms: u64,
@@ -622,22 +660,161 @@ pub fn evaluate_click(
     }
 }
 
+/// Active session-scoped Win32 Raw Input physical HID monitor handle.
+/// Dropping or stopping tears down the hidden message window and background thread immediately.
+struct RawInputHidMonitor {
+    #[cfg(windows)]
+    stop_flag: Arc<AtomicBool>,
+    #[cfg(windows)]
+    thread_id: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(windows)]
+    join: Option<JoinHandle<()>>,
+}
+
+impl RawInputHidMonitor {
+    fn stop(&mut self) {
+        #[cfg(windows)]
+        {
+            self.stop_flag.store(true, Ordering::SeqCst);
+            let tid = self.thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                windows_impl::post_quit_to_thread(tid);
+            }
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for RawInputHidMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// RAII guard marking an in-flight synthetic `SendInput` operation on `FocusArbitrator`.
+/// Ensures `last_remote_tick_ms` is stamped before AND after the OS syscall and prevents
+/// concurrent `GetLastInputInfo()` probes from mistaking Vela's own blocked `SendInput` for
+/// physical local HID activity.
+pub struct RemoteSendGuard<'a> {
+    arbitrator: &'a FocusArbitrator,
+}
+
+impl Drop for RemoteSendGuard<'_> {
+    fn drop(&mut self) {
+        self.arbitrator.end_remote_send();
+    }
+}
+
 #[derive(Default, Debug)]
 struct FocusArbitratorState {
     last_remote_tick_ms: u64,
     last_verified_local_hid_ms: u64,
     borrow_lease_until_ms: u64,
+    raw_hid_monitor_active: bool,
+    last_raw_hid_tick_ms: u64,
 }
 
-/// Thread-safe focus-borrow arbitrator anchored to Win32 `GetLastInputInfo` + synthetic input stamps.
+/// Thread-safe focus-borrow arbitrator anchored to session-scoped Win32 Raw Input physical HID
+/// (`hDevice != NULL`) with a hardened `GetLastInputInfo` + in-flight-send fallback.
 #[derive(Default)]
 pub struct FocusArbitrator {
     state: Mutex<FocusArbitratorState>,
+    in_flight_remote_sends: AtomicUsize,
+    raw_hid_monitor: Mutex<Option<RawInputHidMonitor>>,
+}
+
+impl Drop for FocusArbitrator {
+    fn drop(&mut self) {
+        self.stop_raw_hid_monitor();
+    }
 }
 
 impl FocusArbitrator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Marks the start of a synthetic `SendInput` operation on a worker thread.
+    pub fn begin_remote_send(&self) {
+        self.in_flight_remote_sends.fetch_add(1, Ordering::AcqRel);
+        self.record_remote_send_complete_now();
+    }
+
+    /// Marks completion of a synthetic `SendInput` operation, stamping `last_remote_tick_ms`
+    /// strictly BEFORE decrementing `in_flight_remote_sends` so concurrent readers never observe
+    /// an unguarded post-`SendInput` `GetLastInputInfo()` bump.
+    pub fn end_remote_send(&self) {
+        self.record_remote_send_complete_now();
+        let mut cur = self.in_flight_remote_sends.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.in_flight_remote_sends.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    /// Returns a panic-safe RAII guard covering a synthetic `SendInput` execution.
+    pub fn remote_send_guard(&self) -> RemoteSendGuard<'_> {
+        self.begin_remote_send();
+        RemoteSendGuard { arbitrator: self }
+    }
+
+    /// Enables or disables authoritative Raw Input physical HID mode. When activated, clears any
+    /// stale fallback `last_verified_local_hid_ms` latch.
+    pub fn set_raw_hid_monitor_active(&self, active: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            st.raw_hid_monitor_active = active;
+            if active {
+                st.last_verified_local_hid_ms = 0;
+            }
+        }
+    }
+
+    /// Returns `true` when Win32 Raw Input physical HID monitoring is live.
+    pub fn is_raw_hid_monitor_active(&self) -> bool {
+        self.state
+            .lock()
+            .map(|st| st.raw_hid_monitor_active)
+            .unwrap_or(false)
+    }
+
+    /// Records a verified physical hardware HID event (`hDevice != NULL`) at `tick_ms`.
+    pub fn record_raw_hid_activity(&self, tick_ms: u64) {
+        if let Ok(mut st) = self.state.lock() {
+            st.last_raw_hid_tick_ms = st.last_raw_hid_tick_ms.max(tick_ms);
+        }
+    }
+
+    /// Starts the session-scoped Win32 Raw Input physical HID monitor (`RIDEV_INPUTSINK`).
+    /// Idempotent across reconnects; zero threads or hooks when no session is active.
+    pub fn start_raw_hid_monitor(self: &Arc<Self>) {
+        self.stop_raw_hid_monitor();
+        #[cfg(windows)]
+        {
+            let monitor = windows_impl::start_raw_hid_monitor(Arc::clone(self));
+            if let Ok(mut guard) = self.raw_hid_monitor.lock() {
+                *guard = Some(monitor);
+            }
+        }
+    }
+
+    /// Stops the session-scoped Win32 Raw Input physical HID monitor and joins its thread cleanly.
+    pub fn stop_raw_hid_monitor(&self) {
+        let taken = self
+            .raw_hid_monitor
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        drop(taken);
+        self.set_raw_hid_monitor_active(false);
     }
 
     /// Stamps `now_tick_ms` as Vela's own synthetic remote input so `GetLastInputInfo` updates
@@ -654,18 +831,26 @@ impl FocusArbitrator {
 
     /// Samples `last_input_tick_ms` (from `GetLastInputInfo`) *before* stamping `now_tick_ms` as
     /// synthetic remote input, latching `last_verified_local_hid_ms` whenever physical local HID
-    /// occurred beyond the previous remote grace window. Prevents rapid `FastInput` pointer moves
-    /// from self-poisoning `GetLastInputInfo` and defeating `FocusRequiredNotice`.
+    /// occurred beyond the previous remote grace window.
+    ///
+    /// When Raw Input physical HID monitoring is active (`raw_hid_monitor_active == true`) or a
+    /// synthetic `SendInput` is currently executing on a worker thread (`in_flight_remote_sends > 0`),
+    /// skips the racy `GetLastInputInfo()` heuristic completely so synthetic input stalls can never
+    /// self-poison `FocusArbitrator`.
     pub fn record_remote_input_with_lii(&self, last_input_tick_ms: u64, now_tick_ms: u64) {
+        let in_flight = self.in_flight_remote_sends.load(Ordering::Acquire) > 0;
         if let Ok(mut st) = self.state.lock() {
-            let is_local_human = if st.last_remote_tick_ms == 0 {
-                last_input_tick_ms > 0
-            } else {
-                last_input_tick_ms > st.last_remote_tick_ms.saturating_add(REMOTE_INPUT_GRACE_MS)
-            };
-            if is_local_human {
-                st.last_verified_local_hid_ms =
-                    st.last_verified_local_hid_ms.max(last_input_tick_ms);
+            if !st.raw_hid_monitor_active && !in_flight {
+                let is_local_human = if st.last_remote_tick_ms == 0 {
+                    last_input_tick_ms > 0
+                } else {
+                    last_input_tick_ms
+                        > st.last_remote_tick_ms.saturating_add(REMOTE_INPUT_GRACE_MS)
+                };
+                if is_local_human {
+                    st.last_verified_local_hid_ms =
+                        st.last_verified_local_hid_ms.max(last_input_tick_ms);
+                }
             }
             st.last_remote_tick_ms = st.last_remote_tick_ms.max(now_tick_ms);
             if st.borrow_lease_until_ms > 0 && now_tick_ms < st.borrow_lease_until_ms {
@@ -679,8 +864,12 @@ impl FocusArbitrator {
         #[cfg(windows)]
         {
             let now_ms = current_tick_ms();
-            let last_input_ms = windows_impl::last_input_tick_ms(now_ms).unwrap_or(0);
-            self.record_remote_input_with_lii(last_input_ms, now_ms);
+            if self.is_raw_hid_monitor_active() {
+                self.record_remote_input(now_ms);
+            } else {
+                let last_input_ms = windows_impl::last_input_tick_ms(now_ms).unwrap_or(0);
+                self.record_remote_input_with_lii(last_input_ms, now_ms);
+            }
         }
         #[cfg(not(windows))]
         {
@@ -690,7 +879,7 @@ impl FocusArbitrator {
 
     /// Stamps `now_tick_ms` immediately AFTER a synthetic `SendInput` executes on the worker
     /// thread, advancing `last_remote_tick_ms` without re-sampling `GetLastInputInfo()` against
-    /// our own just-injected event (eliminating the `>80ms` async queue-delay false positive).
+    /// our own just-injected event (eliminating async queue-delay false positives).
     pub fn record_remote_send_complete(&self, now_tick_ms: u64) {
         self.record_remote_input(now_tick_ms);
     }
@@ -730,10 +919,22 @@ impl FocusArbitrator {
         if st.borrow_lease_until_ms > 0 && now_tick_ms < st.borrow_lease_until_ms {
             return FocusDecision::Allow;
         }
+        if st.raw_hid_monitor_active {
+            return if st.last_raw_hid_tick_ms > 0
+                && now_tick_ms.saturating_sub(st.last_raw_hid_tick_ms) < LOCAL_HID_PROTECT_MS
+            {
+                FocusDecision::RequireBorrow
+            } else {
+                FocusDecision::Allow
+            };
+        }
         if st.last_verified_local_hid_ms > 0
             && now_tick_ms.saturating_sub(st.last_verified_local_hid_ms) < LOCAL_HID_PROTECT_MS
         {
             return FocusDecision::RequireBorrow;
+        }
+        if self.in_flight_remote_sends.load(Ordering::Acquire) > 0 {
+            return FocusDecision::Allow;
         }
         evaluate_click(
             last_input_tick_ms,
@@ -744,14 +945,19 @@ impl FocusArbitrator {
         )
     }
 
-    /// Evaluates a remote click against live Win32 `GetLastInputInfo` + `GetTickCount64`.
+    /// Evaluates a remote click against live Win32 Raw Input physical HID state (when active)
+    /// or falls back to `GetLastInputInfo` + `GetTickCount64`.
     /// On non-Windows hosts returns `FocusDecision::Allow`.
     pub fn check_click(&self, force_borrow: bool) -> FocusDecision {
         #[cfg(windows)]
         {
             let now_ms = current_tick_ms();
-            let last_input_ms = windows_impl::last_input_tick_ms(now_ms).unwrap_or(0);
-            self.check_click_at(last_input_ms, now_ms, force_borrow)
+            if self.is_raw_hid_monitor_active() {
+                self.check_click_at(0, now_ms, force_borrow)
+            } else {
+                let last_input_ms = windows_impl::last_input_tick_ms(now_ms).unwrap_or(0);
+                self.check_click_at(last_input_ms, now_ms, force_borrow)
+            }
         }
         #[cfg(not(windows))]
         {
@@ -782,19 +988,25 @@ pub fn current_tick_ms() -> u64 {
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        ActiveAppInfo, EditableFocusResult, active_app_from_exe_path, classify_uia_editable,
+        ActiveAppInfo, EditableFocusResult, FocusArbitrator, RawInputHidMonitor,
+        active_app_from_exe_path, classify_raw_input_hid_event, classify_uia_editable,
         lift_u32_tick_to_u64, normalize_focus_y,
     };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{CloseHandle, HWND, POINT};
+    use windows::Win32::Foundation::{
+        CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
     };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::Accessibility::{
@@ -803,13 +1015,244 @@ mod windows_impl {
         UIA_ValuePatternId,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+    use windows::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+        RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+        RegisterRawInputDevices,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GUITHREADINFO,
+        GWLP_USERDATA, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
+        GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostThreadMessageW, RegisterClassExW,
+        SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT,
+        WNDCLASSEXW,
+    };
+    use windows::core::w;
     use windows_core::{Interface, PWSTR};
+
+    const HID_USAGE_PAGE_GENERIC: u16 = 0x0001;
+    const HID_USAGE_GENERIC_MOUSE: u16 = 0x0002;
+    const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x0006;
 
     pub fn get_tick_count_ms() -> u64 {
         unsafe { GetTickCount64() }
+    }
+
+    pub fn post_quit_to_thread(thread_id: u32) {
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    struct RawHidWndCtx {
+        arbitrator: Arc<FocusArbitrator>,
+    }
+
+    unsafe extern "system" fn raw_hid_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_INPUT {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RawHidWndCtx;
+            if !ptr.is_null() && lparam.0 != 0 {
+                let hraw = HRAWINPUT(lparam.0 as *mut std::ffi::c_void);
+                let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };
+                let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+                let read = unsafe {
+                    GetRawInputData(
+                        hraw,
+                        RID_INPUT,
+                        Some((&mut raw as *mut RAWINPUT).cast()),
+                        &mut size,
+                        std::mem::size_of::<RAWINPUTHEADER>() as u32,
+                    )
+                };
+                if read != u32::MAX && read >= std::mem::size_of::<RAWINPUTHEADER>() as u32 {
+                    let is_hw = !raw.header.hDevice.is_invalid();
+                    let is_physical = if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+                        classify_raw_input_hid_event(is_hw, true, false, 0, 0, 0)
+                    } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
+                        let mouse = unsafe { raw.data.mouse };
+                        let is_abs = (mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0) != 0;
+                        let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+                        classify_raw_input_hid_event(
+                            is_hw,
+                            false,
+                            is_abs,
+                            mouse.lLastX,
+                            mouse.lLastY,
+                            btn_flags,
+                        )
+                    } else {
+                        false
+                    };
+                    if is_physical {
+                        let ctx = unsafe { &*ptr };
+                        ctx.arbitrator.record_raw_hid_activity(get_tick_count_ms());
+                    }
+                }
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    pub fn start_raw_hid_monitor(arbitrator: Arc<FocusArbitrator>) -> RawInputHidMonitor {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let stop_bg = Arc::clone(&stop_flag);
+        let tid_bg = Arc::clone(&thread_id);
+        let join = std::thread::Builder::new()
+            .name("vela-win-raw-hid".to_string())
+            .spawn(move || {
+                run_raw_hid_monitor_thread(arbitrator, stop_bg, tid_bg);
+            })
+            .ok();
+        RawInputHidMonitor {
+            stop_flag,
+            thread_id,
+            join,
+        }
+    }
+
+    fn run_raw_hid_monitor_thread(
+        arbitrator: Arc<FocusArbitrator>,
+        stop_flag: Arc<AtomicBool>,
+        thread_id_slot: Arc<AtomicU32>,
+    ) {
+        if stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        // Attach to the live interactive input desktop when running under LocalSystem service.
+        let _ = crate::lock_screen::switch_current_thread_to_input_desktop();
+
+        let hinstance: HINSTANCE = match unsafe { GetModuleHandleW(None) } {
+            Ok(h) => h.into(),
+            Err(err) => {
+                tracing::warn!(
+                    "[vela-win-focus] Raw Input monitor GetModuleHandleW failed ({err}); falling back to GetLastInputInfo"
+                );
+                return;
+            }
+        };
+        let cls = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(raw_hid_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: w!("VelaWinRawHidMonitor"),
+            ..Default::default()
+        };
+        let _ = unsafe { RegisterClassExW(&cls) };
+
+        let hwnd = match unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("VelaWinRawHidMonitor"),
+                w!("Vela Raw HID Monitor"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(hinstance),
+                None,
+            )
+        } {
+            Ok(h) => h,
+            Err(err) => {
+                tracing::warn!(
+                    "[vela-win-focus] Raw Input monitor CreateWindowExW(HWND_MESSAGE) failed ({err}); falling back to GetLastInputInfo"
+                );
+                return;
+            }
+        };
+
+        let ctx_box = Box::new(RawHidWndCtx {
+            arbitrator: Arc::clone(&arbitrator),
+        });
+        let ctx_ptr = Box::into_raw(ctx_box);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+        }
+
+        let devices = [
+            RAWINPUTDEVICE {
+                usUsagePage: HID_USAGE_PAGE_GENERIC,
+                usUsage: HID_USAGE_GENERIC_MOUSE,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            },
+            RAWINPUTDEVICE {
+                usUsagePage: HID_USAGE_PAGE_GENERIC,
+                usUsage: HID_USAGE_GENERIC_KEYBOARD,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            },
+        ];
+        let registered = unsafe {
+            RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+        };
+        if let Err(err) = registered {
+            tracing::warn!(
+                "[vela-win-focus] RegisterRawInputDevices(RIDEV_INPUTSINK) failed ({err}); falling back to GetLastInputInfo"
+            );
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+                drop(Box::from_raw(ctx_ptr));
+            }
+            return;
+        }
+
+        // Message queue now exists on this thread; publish tid before checking stop_flag so
+        // concurrent `stop()` either posts `WM_QUIT` or is observed before `GetMessageW`.
+        thread_id_slot.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        if !stop_flag.load(Ordering::Acquire) {
+            arbitrator.set_raw_hid_monitor_active(true);
+            tracing::info!(
+                "[vela-win-focus] Raw Input physical HID monitor active (hDevice!=NULL, jitter_min={})",
+                super::RAW_MOUSE_JITTER_MIN_COUNTS
+            );
+            let mut msg = MSG::default();
+            while !stop_flag.load(Ordering::Acquire) {
+                let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                if res.0 <= 0 {
+                    break;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        arbitrator.set_raw_hid_monitor_active(false);
+        let remove_devices = [
+            RAWINPUTDEVICE {
+                usUsagePage: HID_USAGE_PAGE_GENERIC,
+                usUsage: HID_USAGE_GENERIC_MOUSE,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: HWND::default(),
+            },
+            RAWINPUTDEVICE {
+                usUsagePage: HID_USAGE_PAGE_GENERIC,
+                usUsage: HID_USAGE_GENERIC_KEYBOARD,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: HWND::default(),
+            },
+        ];
+        unsafe {
+            let _ = RegisterRawInputDevices(
+                &remove_devices,
+                std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+            );
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+            drop(Box::from_raw(ctx_ptr));
+        }
     }
 
     pub fn last_input_tick_ms(now64: u64) -> Option<u64> {
@@ -1272,31 +1715,32 @@ mod tests {
         );
 
         let arb = FocusArbitrator::new();
-        // Remote synthetic input at t=20_000: GetLastInputInfo advances to t=20_050 (within 80ms grace) -> Allow!
+        // Remote synthetic input at t=20_000: GetLastInputInfo advances within REMOTE_INPUT_GRACE_MS -> Allow!
         arb.record_remote_input(20_000);
         assert_eq!(
             arb.check_click_at(20_050, 20_100, false),
             FocusDecision::Allow
         );
         assert_eq!(
-            arb.check_click_at(20_080, 20_100, false),
+            arb.check_click_at(20_000 + REMOTE_INPUT_GRACE_MS, 20_300, false),
             FocusDecision::Allow
         );
 
-        // Human physically moves mouse at t=20_081 (past +80ms grace) -> RequireBorrow!
+        // Human physically moves mouse past +REMOTE_INPUT_GRACE_MS -> RequireBorrow!
+        let local_move_ts = 20_000 + REMOTE_INPUT_GRACE_MS + 1;
         assert_eq!(
-            arb.check_click_at(20_081, 20_200, false),
+            arb.check_click_at(local_move_ts, local_move_ts + 100, false),
             FocusDecision::RequireBorrow
         );
 
         // Force borrow bypasses immediately.
         assert_eq!(
-            arb.check_click_at(20_081, 20_200, true),
+            arb.check_click_at(local_move_ts, local_move_ts + 100, true),
             FocusDecision::Allow
         );
 
-        // Confirm borrow at t=20_300 grants a 10_000ms lease (until t=30_300).
-        arb.confirm_borrow(20_300);
+        // Confirm borrow at t=20_500 grants a 10_000ms lease (until t=30_500).
+        arb.confirm_borrow(20_500);
         assert_eq!(
             arb.check_click_at(25_000, 25_100, false),
             FocusDecision::Allow
@@ -1309,9 +1753,9 @@ mod tests {
             FocusDecision::Allow
         );
 
-        // After extended lease expires (t=39_000) and human moves at t=39_100 -> RequireBorrow again.
+        // After extended lease expires (t=39_000) and human moves at t=39_300 -> RequireBorrow again.
         assert_eq!(
-            arb.check_click_at(39_100, 39_500, false),
+            arb.check_click_at(39_300, 39_500, false),
             FocusDecision::RequireBorrow
         );
     }
@@ -1329,11 +1773,11 @@ mod tests {
         let arb = FocusArbitrator::new();
         // Remote input at t=10_000
         arb.record_remote_input_with_lii(0, 10_000);
-        // Physical human moves Windows mouse at t=10_500 (> 10_080).
+        // Physical human moves Windows mouse at t=10_500 (> 10_000 + REMOTE_INPUT_GRACE_MS).
         // 5ms later a remote FastInput arrives at t=10_505 and calls record_remote_input_with_lii
         // BEFORE stamping SendInput: it MUST latch local HID = 10_500!
         arb.record_remote_input_with_lii(10_500, 10_505);
-        // Even though SendInput subsequently bumped GetLastInputInfo to t=10_506 (within 80ms of
+        // Even though SendInput subsequently bumped GetLastInputInfo to t=10_506 (within grace of
         // last_remote_tick_ms=10_505), check_click_at MUST still return RequireBorrow during 1500ms!
         assert_eq!(
             arb.check_click_at(10_506, 10_600, false),
@@ -1351,35 +1795,131 @@ mod tests {
         let arb = FocusArbitrator::new();
         // 1. Ingress enqueues remote input at t=10_000 (initial LII=0).
         arb.record_remote_input_with_lii(0, 10_000);
-        // 2. Worker queue stalls 120ms (> REMOTE_INPUT_GRACE_MS = 80ms) before executing SendInput.
-        //    Right BEFORE SendInput at t=10_120, GetLastInputInfo is still 10_000 (no human HID).
-        arb.record_remote_input_with_lii(10_000, 10_120);
-        // 3. SendInput executes at t=10_120..10_125 and bumps GetLastInputInfo to 10_125.
-        //    Worker immediately stamps post-SendInput completion at t=10_125.
-        arb.record_remote_send_complete(10_125);
-        // 4. Subsequent remote click at t=10_135 sees LII=10_125 <= 10_125+80 -> MUST Allow!
+        // 2. Worker queue stalls 300ms (> REMOTE_INPUT_GRACE_MS) before executing SendInput.
+        //    Right BEFORE SendInput at t=10_300, GetLastInputInfo is still 10_000 (no human HID).
+        arb.record_remote_input_with_lii(10_000, 10_300);
+        // 3. SendInput executes at t=10_300..10_305 and bumps GetLastInputInfo to 10_305.
+        //    Worker immediately stamps post-SendInput completion at t=10_305.
+        arb.record_remote_send_complete(10_305);
+        // 4. Subsequent remote click at t=10_315 sees LII=10_305 <= 10_305+grace -> MUST Allow!
         assert_eq!(
-            arb.check_click_at(10_125, 10_135, false),
+            arb.check_click_at(10_305, 10_315, false),
             FocusDecision::Allow,
-            "worker post-SendInput stamp must prevent >80ms queue delay from triggering 1500ms drop"
+            "worker post-SendInput stamp must prevent queue delay from triggering 1500ms drop"
         );
 
-        // 5. Even if SendInput itself blocks 110ms (10_200 -> 10_310), post-send stamp still allows.
-        arb.record_remote_input_with_lii(10_125, 10_200);
-        arb.record_remote_send_complete(10_310);
+        // 5. Even if SendInput itself blocks 310ms (10_400 -> 10_710), post-send stamp still allows.
+        arb.record_remote_input_with_lii(10_305, 10_400);
+        arb.record_remote_send_complete(10_710);
         assert_eq!(
-            arb.check_click_at(10_310, 10_320, false),
+            arb.check_click_at(10_710, 10_720, false),
             FocusDecision::Allow
         );
 
-        // 6. Real physical human mouse movement during a >100ms queue delay (at t=10_450 while
-        //    last_remote_tick_ms=10_310) is STILL latched before SendInput at t=10_480!
-        arb.record_remote_input_with_lii(10_450, 10_480);
-        arb.record_remote_send_complete(10_485);
+        // 6. Real physical human mouse movement past grace (at t=11_050 while
+        //    last_remote_tick_ms=10_710) is STILL latched before SendInput at t=11_080!
+        arb.record_remote_input_with_lii(11_050, 11_080);
+        arb.record_remote_send_complete(11_085);
         assert_eq!(
-            arb.check_click_at(10_485, 10_500, false),
+            arb.check_click_at(11_085, 11_100, false),
             FocusDecision::RequireBorrow,
             "genuine physical HID during queue delay must still trigger RequireBorrow"
+        );
+    }
+
+    #[test]
+    fn exam_rc5_raw_input_hid_distinguishes_physical_vs_synthetic_and_desk_jitter() {
+        // Synthetic input (SendInput / SetCursorPos / ChangeDisplaySettingsExW): hDevice == NULL -> ALWAYS false!
+        assert!(!classify_raw_input_hid_event(false, true, false, 0, 0, 0));
+        assert!(!classify_raw_input_hid_event(
+            false, false, false, 120, -80, 0x01
+        ));
+        assert!(!classify_raw_input_hid_event(
+            false, false, true, 32768, 32768, 0
+        ));
+
+        // Physical mouse optical-sensor desk vibration (|dx| + |dy| < 4, no buttons, relative) -> ignored!
+        assert!(!classify_raw_input_hid_event(true, false, false, 0, 0, 0));
+        assert!(!classify_raw_input_hid_event(true, false, false, 1, -2, 0));
+        assert!(!classify_raw_input_hid_event(true, false, false, -3, 0, 0));
+
+        // Genuine physical mouse motion (>= 4 counts), button/wheel, absolute touch, or physical keyboard -> true!
+        assert!(classify_raw_input_hid_event(true, false, false, 4, 0, 0));
+        assert!(classify_raw_input_hid_event(true, false, false, -2, 2, 0));
+        assert!(classify_raw_input_hid_event(true, false, false, 0, 0, 0x01));
+        assert!(classify_raw_input_hid_event(true, false, true, 0, 0, 0));
+        assert!(classify_raw_input_hid_event(true, true, false, 0, 0, 0));
+    }
+
+    #[test]
+    fn exam_rc5_focus_drops_143ms_send_input_stall_never_self_poisons() {
+        // Reproduces v0.9.0-rc.5 live field log (2026-12-30T09:16:47Z & 09:23:29Z):
+        // Nobody touched the Windows physical mouse/keyboard, yet a 143.9ms OS/encoder stall
+        // caused SendInput to bump GetLastInputInfo >80ms after last_remote_tick_ms, poisoning
+        // FocusArbitrator for 1500ms and silently dropping 53/105 FastInput PointerDelta packets!
+
+        // Case A: Authoritative Raw Input physical HID monitor active -> completely immune to ANY
+        // GetLastInputInfo() jump (144ms, 900ms, or 5000ms) while still blocking real physical HID!
+        let arb_raw = FocusArbitrator::new();
+        arb_raw.set_raw_hid_monitor_active(true);
+        arb_raw.record_remote_input_with_lii(10_000, 10_000);
+        // Simulate 144ms and 900ms GetLastInputInfo() bumps from synthetic SendInput / VDD mode change:
+        arb_raw.record_remote_input_with_lii(10_144, 10_145);
+        assert_eq!(
+            arb_raw.check_click_at(10_144, 10_150, false),
+            FocusDecision::Allow,
+            "Raw Input mode must never false-trigger RequireBorrow on synthetic GetLastInputInfo stall"
+        );
+        arb_raw.record_remote_input_with_lii(11_050, 11_055);
+        assert_eq!(
+            arb_raw.check_click_at(11_050, 11_060, false),
+            FocusDecision::Allow
+        );
+        // Now a REAL physical human touches the Windows mouse at t=12_000 -> immediate RequireBorrow for 1500ms!
+        arb_raw.record_raw_hid_activity(12_000);
+        assert_eq!(
+            arb_raw.check_click_at(12_000, 12_200, false),
+            FocusDecision::RequireBorrow
+        );
+        assert_eq!(
+            arb_raw.check_click_at(12_000, 13_500, false),
+            FocusDecision::Allow
+        );
+
+        // Case B: Fallback GetLastInputInfo path (when Raw Input unavailable) survives 144ms stall!
+        let arb_fallback = FocusArbitrator::new();
+        arb_fallback.record_remote_input_with_lii(0, 10_000);
+        arb_fallback.record_remote_input_with_lii(10_144, 10_145);
+        assert_eq!(
+            arb_fallback.check_click_at(10_144, 10_150, false),
+            FocusDecision::Allow,
+            "Fallback path must tolerate 144ms OS/encoder stall without latching false local HID"
+        );
+    }
+
+    #[test]
+    fn exam_rc5_in_flight_remote_send_guard_prevents_concurrent_race() {
+        // Reproduces concurrent Tokio ingress probing GetLastInputInfo() while Win32InputWorker
+        // or ClipboardWorker is mid-SendInput (which stalled > REMOTE_INPUT_GRACE_MS = 250ms).
+        let arb = FocusArbitrator::new();
+        arb.record_remote_input(10_000);
+
+        {
+            let _guard = arb.remote_send_guard();
+            // SendInput stalled 400ms and bumped GetLastInputInfo to 10_400 before returning:
+            // concurrent ingress calls record_remote_input_with_lii & check_click_at mid-syscall.
+            arb.record_remote_input_with_lii(10_400, 10_405);
+            assert_eq!(
+                arb.check_click_at(10_400, 10_405, false),
+                FocusDecision::Allow,
+                "in-flight RemoteSendGuard must prevent concurrent self-poisoning during stalled SendInput"
+            );
+        }
+
+        // Guard dropped: no false local HID was latched!
+        assert_eq!(
+            arb.check_click_at(10_400, 10_450, false),
+            FocusDecision::Allow
         );
     }
 }

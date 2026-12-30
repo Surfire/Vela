@@ -1734,6 +1734,7 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn start_cursor_tracker(&self, tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {
+        self.focus_arbitrator.start_raw_hid_monitor();
         self.cursor.start_with_geometry(
             Arc::clone(&self.shared_geometry),
             Some(Arc::clone(&self.desktop_coordinator)),
@@ -1745,7 +1746,16 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn stop_cursor_tracker(&self) {
         self.cursor.stop();
+        self.focus_arbitrator.stop_raw_hid_monitor();
         self.input_worker.reset_virtual_cursor();
+    }
+
+    fn echo_suppressed_cursor_seq(&self, input_seq: u16) {
+        if input_seq != 0
+            && let Some(pt) = self.current_cursor_screen_pos()
+        {
+            self.cursor.notify_pointer_moved(Some(pt), input_seq);
+        }
     }
 
     fn workspace_profile_store(&self) -> Option<Arc<session::WorkspaceProfileStore>> {
