@@ -1,6 +1,41 @@
 import CVelaCore
 import Foundation
 
+/// Value-type header for zero-copy borrowed video frames delivered via
+/// `vela_client_set_video_split_callback` (1-copy direct into `CMBlockBuffer`).
+public struct VelaBorrowedVideoFrameHeader: Sendable, Equatable {
+    public let gopId: UInt32
+    public let frameId: UInt32
+    public let ptsUs: UInt64
+    public let width: UInt16
+    public let height: UInt16
+    public let codec: VelaVideoCodec
+    public let flags: UInt8
+
+    public var isKeyframe: Bool { (flags & 0x01) != 0 }
+    public var isDisposable: Bool { (flags & 0x02) != 0 }
+    public var isTenBit: Bool { (flags & 0x04) != 0 }
+    public var isChroma444: Bool { (flags & 0x08) != 0 }
+
+    public init(
+        gopId: UInt32,
+        frameId: UInt32,
+        ptsUs: UInt64,
+        width: UInt16,
+        height: UInt16,
+        codec: VelaVideoCodec,
+        flags: UInt8
+    ) {
+        self.gopId = gopId
+        self.frameId = frameId
+        self.ptsUs = ptsUs
+        self.width = width
+        self.height = height
+        self.codec = codec
+        self.flags = flags
+    }
+}
+
 /// Decoded binary video frame from `VELA_CLIENT_EVENT_VIDEO_FRAME`
 /// (`22-byte big-endian VideoFrameHeader + Annex-B H.264/HEVC bitstream`).
 public struct VelaDecodedVideoFrame: Sendable, Equatable {
@@ -183,6 +218,7 @@ public enum VelaClientEvent: Sendable {
     case audioFrame(VelaDecodedAudioFrame)
     case cursorUpdate(Data)
     case binaryAsset(Data)
+    case fileReceived(transferId: UInt64, path: String, sizeBytes: UInt64, sha256Hex: String)
 }
 
 /// Clean, zero-AppKit Swift 6 client wrapper over `core/vela-ffi`'s HandleTable-backed Desktop/iPadOS
@@ -202,9 +238,14 @@ public final class VelaClientBridge: @unchecked Sendable {
     private var pendingPreCommitEvents: [VelaClientEvent] = []
     private var permanentlyCancelled: Bool = false
     private let onEvent: @Sendable (VelaClientEvent) -> Void
+    private let onBorrowedVideoFrame: (@Sendable (VelaBorrowedVideoFrameHeader, UnsafeBufferPointer<UInt8>) -> Void)?
 
-    public init(onEvent: @escaping @Sendable (VelaClientEvent) -> Void) {
+    public init(
+        onEvent: @escaping @Sendable (VelaClientEvent) -> Void,
+        onBorrowedVideoFrame: (@Sendable (VelaBorrowedVideoFrameHeader, UnsafeBufferPointer<UInt8>) -> Void)? = nil
+    ) {
         self.onEvent = onEvent
+        self.onBorrowedVideoFrame = onBorrowedVideoFrame
     }
 
     deinit {
@@ -281,11 +322,21 @@ public final class VelaClientBridge: @unchecked Sendable {
             }
         }
         guard let rawHandle else {
-            handleLock.withLock {
-                isDialing = false
-                pendingPreCommitEvents.removeAll()
+            let failure: VelaClientEvent? = handleLock.withLock {
+                defer {
+                    closed = true
+                    isDialing = false
+                    pendingPreCommitEvents.removeAll()
+                }
+                guard !closed, !permanentlyCancelled else { return nil }
+                // Rust can report a dial failure synchronously before returning a nil handle.
+                for case let .disconnected(reason) in pendingPreCommitEvents {
+                    return .disconnected(reason: reason)
+                }
+                return .disconnected(reason: "")
             }
             Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+            if let failure { onEvent(failure) }
             return false
         }
         let cancelledDuringDial: Bool = handleLock.withLock {
@@ -302,6 +353,9 @@ public final class VelaClientBridge: @unchecked Sendable {
             vela_client_disconnect(rawHandle)
             Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
             return false
+        }
+        if onBorrowedVideoFrame != nil {
+            _ = vela_client_set_video_split_callback(rawHandle, velaClientVideoSplitTrampoline, boxPtr)
         }
         flushPreCommitEvents(expectedHandle: rawHandle)
         return true
@@ -415,6 +469,28 @@ public final class VelaClientBridge: @unchecked Sendable {
         }
     }
 
+    /// Configures the local staging directory where incoming client-mode file streams are written.
+    @discardableResult
+    public func setFileDownloadDir(_ directoryPath: String) -> Bool {
+        guard !directoryPath.isEmpty, let h = handleLock.withLock({ handle }) else { return false }
+        return directoryPath.withCString { vela_client_set_file_download_dir(h, $0) }
+    }
+
+    /// Explicitly authorizes an incoming `FileOffer` transfer ID and maximum byte limit
+    /// before the remote peer opens its QUIC `BIDI_STREAM_FILE_TRANSFER` stream.
+    @discardableResult
+    public func authorizeFileTransfer(transferId: UInt64, maxSizeBytes: UInt64) -> Bool {
+        guard let h = handleLock.withLock({ handle }) else { return false }
+        return vela_client_authorize_file_transfer(h, transferId, maxSizeBytes)
+    }
+
+    /// Streams a local file to the connected remote Host over QUIC `BIDI_STREAM_FILE_TRANSFER` (`0x04`).
+    @discardableResult
+    public func sendFile(transferId: UInt64, filePath: String) -> Bool {
+        guard !filePath.isEmpty, let h = handleLock.withLock({ handle }) else { return false }
+        return filePath.withCString { vela_client_send_file(h, transferId, $0) }
+    }
+
     /// Rebinds the underlying UDP socket / notifies `iroh` on Wi-Fi <-> Ethernet / 5G roaming.
     @discardableResult
     public func rebindNetwork() -> Bool {
@@ -455,6 +531,21 @@ public final class VelaClientBridge: @unchecked Sendable {
         case UInt32(VELA_CLIENT_EVENT_BINARY_ASSET):
             return .binaryAsset(data)
 
+        case UInt32(VELA_CLIENT_EVENT_FILE_RECEIVED):
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let transferId = (obj["transfer_id"] as? NSNumber)?.uint64Value,
+                  let path = obj["path"] as? String,
+                  !path.isEmpty
+            else { return nil }
+            let sizeBytes = (obj["size_bytes"] as? NSNumber)?.uint64Value ?? 0
+            let sha256Hex = (obj["sha256_hex"] as? String) ?? ""
+            return .fileReceived(
+                transferId: transferId,
+                path: path,
+                sizeBytes: sizeBytes,
+                sha256Hex: sha256Hex
+            )
+
         default:
             return nil
         }
@@ -484,8 +575,56 @@ public final class VelaClientBridge: @unchecked Sendable {
                 return nil
             }
             guard let ev = nextEvent else { break }
-            onEvent(ev)
+            if case let .videoFrame(frame) = ev, let borrowedHandler = onBorrowedVideoFrame {
+                let hdr = VelaBorrowedVideoFrameHeader(
+                    gopId: frame.gopId,
+                    frameId: frame.frameId,
+                    ptsUs: frame.ptsUs,
+                    width: frame.width,
+                    height: frame.height,
+                    codec: frame.codec,
+                    flags: frame.flags
+                )
+                frame.annexB.withUnsafeBytes { raw in
+                    let buf = raw.bindMemory(to: UInt8.self)
+                    borrowedHandler(hdr, buf)
+                }
+            } else {
+                onEvent(ev)
+            }
         }
+    }
+
+    fileprivate func dispatchBorrowedVideoFrame(
+        header: VelaBorrowedVideoFrameHeader,
+        payload: UnsafeBufferPointer<UInt8>
+    ) {
+        guard let borrowedHandler = onBorrowedVideoFrame else { return }
+        let shouldEmitNow: Bool = handleLock.withLock {
+            if closed || permanentlyCancelled {
+                return false
+            }
+            if isDialing {
+                let copy = payload.baseAddress != nil && !payload.isEmpty
+                    ? Data(bytes: payload.baseAddress!, count: payload.count)
+                    : Data()
+                let frame = VelaDecodedVideoFrame(
+                    gopId: header.gopId,
+                    frameId: header.frameId,
+                    ptsUs: header.ptsUs,
+                    width: header.width,
+                    height: header.height,
+                    codec: header.codec,
+                    flags: header.flags,
+                    annexB: copy
+                )
+                pendingPreCommitEvents.append(.videoFrame(frame))
+                return false
+            }
+            return true
+        }
+        guard shouldEmitNow else { return }
+        borrowedHandler(header, payload)
     }
 
     fileprivate func dispatchEvent(kind: UInt32, data: Data) {
@@ -549,6 +688,83 @@ private func velaClientEventTrampoline(
     guard let userdata else { return }
     let box = Unmanaged<VelaClientBridge.CallbackBox>.fromOpaque(userdata).takeUnretainedValue()
     guard let client = box.owner else { return }
+    if eventKind == UInt32(VELA_CLIENT_EVENT_VIDEO_FRAME),
+       let base = data,
+       len >= VelaDecodedVideoFrame.headerLength,
+       client.hasBorrowedVideoHandler {
+        let gopId = (UInt32(base[0]) << 24) | (UInt32(base[1]) << 16) | (UInt32(base[2]) << 8) | UInt32(base[3])
+        let frameId = (UInt32(base[4]) << 24) | (UInt32(base[5]) << 16) | (UInt32(base[6]) << 8) | UInt32(base[7])
+        var ptsUs: UInt64 = 0
+        for i in 8..<16 {
+            ptsUs = (ptsUs << 8) | UInt64(base[i])
+        }
+        let width = (UInt16(base[16]) << 8) | UInt16(base[17])
+        let height = (UInt16(base[18]) << 8) | UInt16(base[19])
+        let codec: VelaVideoCodec
+        switch base[20] {
+        case 1: codec = .h264
+        case 2: codec = .hevc
+        default: return
+        }
+        let flags = base[21]
+        let hdr = VelaBorrowedVideoFrameHeader(
+            gopId: gopId,
+            frameId: frameId,
+            ptsUs: ptsUs,
+            width: width,
+            height: height,
+            codec: codec,
+            flags: flags
+        )
+        let payloadCount = len - VelaDecodedVideoFrame.headerLength
+        let slice = payloadCount > 0
+            ? UnsafeBufferPointer(start: base.advanced(by: VelaDecodedVideoFrame.headerLength), count: payloadCount)
+            : UnsafeBufferPointer<UInt8>(start: nil, count: 0)
+        client.dispatchBorrowedVideoFrame(header: hdr, payload: slice)
+        return
+    }
     let payload = (data != nil && len > 0) ? Data(bytes: data!, count: len) : Data()
     client.dispatchEvent(kind: eventKind, data: payload)
+}
+
+private func velaClientVideoSplitTrampoline(
+    userdata: UnsafeMutableRawPointer?,
+    gopId: UInt32,
+    frameId: UInt32,
+    ptsUs: UInt64,
+    width: UInt16,
+    height: UInt16,
+    codecRaw: UInt8,
+    flags: UInt8,
+    payload: UnsafePointer<UInt8>?,
+    payloadLen: Int
+) {
+    guard let userdata else { return }
+    let box = Unmanaged<VelaClientBridge.CallbackBox>.fromOpaque(userdata).takeUnretainedValue()
+    guard let client = box.owner else { return }
+    let codec: VelaVideoCodec
+    switch codecRaw {
+    case 1: codec = .h264
+    case 2: codec = .hevc
+    default: return
+    }
+    let hdr = VelaBorrowedVideoFrameHeader(
+        gopId: gopId,
+        frameId: frameId,
+        ptsUs: ptsUs,
+        width: width,
+        height: height,
+        codec: codec,
+        flags: flags
+    )
+    let slice = (payload != nil && payloadLen > 0)
+        ? UnsafeBufferPointer(start: payload, count: payloadLen)
+        : UnsafeBufferPointer<UInt8>(start: nil, count: 0)
+    client.dispatchBorrowedVideoFrame(header: hdr, payload: slice)
+}
+
+private extension VelaClientBridge {
+    var hasBorrowedVideoHandler: Bool {
+        onBorrowedVideoFrame != nil
+    }
 }

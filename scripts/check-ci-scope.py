@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable
 from dataclasses import dataclass
+import importlib.util
 import json
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -24,6 +26,84 @@ SCOPE_KEYS: tuple[str, ...] = (
 
 _PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
 _ZERO_SHA = "0" * 40
+_VERIFIED_CI_MODULE = None
+
+
+def _load_verified_ci_module():
+    global _VERIFIED_CI_MODULE
+    if _VERIFIED_CI_MODULE is None:
+        script_path = Path(__file__).resolve().with_name("check-verified-ci.py")
+        spec = importlib.util.spec_from_file_location("vela_check_verified_ci", script_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load {script_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _VERIFIED_CI_MODULE = module
+    return _VERIFIED_CI_MODULE
+
+
+def _parse_bool(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes"}
+
+
+def apply_local_macos_attestation(
+    scope: dict[str, bool],
+    *,
+    event_name: str,
+    ref: str,
+    repo: str,
+    head_sha: str,
+    token: str,
+    repo_root: Path,
+    force_cloud_macos: bool = False,
+    api_fn=None,
+    tree_fn=None,
+) -> tuple[dict[str, bool], str | None]:
+    """Skip cloud verify-macos on PRs when an owner local macOS attestation matches HEAD^{tree}."""
+    updated = dict(scope)
+    if not updated.get("macos"):
+        return updated, None
+    if event_name != "pull_request" or ref.startswith("refs/tags/"):
+        return (
+            updated,
+            f"Keeping cloud verify-macos enabled for event={event_name!r} ref={ref or '<unset>'}.",
+        )
+    if updated.get("full_release_check"):
+        return updated, "Keeping cloud verify-macos enabled because full_release_check=true."
+    if force_cloud_macos:
+        return updated, "Keeping cloud verify-macos enabled because force-cloud-macos is set."
+    if not token or not repo or not head_sha:
+        return (
+            updated,
+            "Skipping local macOS attestation check (missing GITHUB_TOKEN, repo, or PR head SHA).",
+        )
+
+    verified_ci = _load_verified_ci_module()
+    resolve_tree = tree_fn or verified_ci.resolve_local_tree
+    try:
+        checkout_tree = resolve_tree(repo_root, "HEAD")
+    except Exception as exc:
+        return (
+            updated,
+            f"Could not resolve HEAD^{{tree}} ({exc}); keeping cloud verify-macos enabled.",
+        )
+
+    check_kwargs = {}
+    if api_fn is not None:
+        check_kwargs["api_fn"] = api_fn
+    attested, reason = verified_ci.check_local_macos_attestation(
+        repo,
+        head_sha,
+        checkout_tree,
+        token,
+        **check_kwargs,
+    )
+    if attested:
+        updated["macos"] = False
+        return updated, f"Skipping cloud verify-macos via local attestation: {reason}"
+    return updated, f"Keeping cloud verify-macos enabled: {reason}"
 
 
 @dataclass(frozen=True)
@@ -258,8 +338,14 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--event-name", default="pull_request")
     parser.add_argument("--ref", default="")
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--base-sha", default="")
     parser.add_argument("--head-sha", default="")
+    parser.add_argument(
+        "--force-cloud-macos",
+        default=os.environ.get("FORCE_CLOUD_MACOS", "false"),
+        help="Disable local macOS attestation skip when truthy (e.g. PR label 'force-cloud-macos').",
+    )
     parser.add_argument(
         "--repo-root",
         type=Path,
@@ -302,6 +388,17 @@ def main(argv: list[str]) -> int:
         detected_count = len(normalized)
         displayed_files = normalized[:30]
 
+    scope, attest_note = apply_local_macos_attestation(
+        scope,
+        event_name=args.event_name,
+        ref=args.ref,
+        repo=args.repo,
+        head_sha=args.head_sha,
+        token=os.environ.get("GITHUB_TOKEN", ""),
+        repo_root=repo_root,
+        force_cloud_macos=_parse_bool(args.force_cloud_macos),
+    )
+
     if args.github_output:
         write_github_output(Path(args.github_output), scope)
 
@@ -313,6 +410,8 @@ def main(argv: list[str]) -> int:
             print(f"  - {rel}")
         if detected_count > len(displayed_files):
             print(f"  ... ({detected_count - len(displayed_files)} more)")
+        if attest_note:
+            print(f"[vela] {attest_note}")
         flags_summary = " ".join(
             f"{key}={'true' if scope[key] else 'false'}" for key in SCOPE_KEYS
         )

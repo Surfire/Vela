@@ -13,8 +13,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use tracing_subscriber::fmt::writer::MakeWriterExt as _;
 use vela_protocol::{
-    AppIconEntry, AudioFrameHeader, CursorUpdateHeader, DisplayThumbnailEntry, FastInputOp,
-    FastInputPacket, GamepadKind, GamepadState, InputEvent, StillFormat, VideoCodec, WindowInfo,
+    AppIconEntry, CursorUpdateHeader, DisplayThumbnailEntry, FastInputOp, FastInputPacket,
+    GamepadKind, GamepadState, InputEvent, StillFormat, VideoCodec, WindowInfo,
     WindowLocationEntry, WindowThumbnailEntry,
 };
 use vela_transport::{TransportError, VelaServer};
@@ -90,6 +90,8 @@ struct CliOptions {
     uninstall_service: bool,
     complete_service_update: bool,
     cleanup_old_exe: bool,
+    trigger_update: bool,
+    trigger_update_prerelease: bool,
     session_agent: bool,
     no_vdd: bool,
     port_override: Option<u16>,
@@ -159,6 +161,10 @@ where
             opts.complete_service_update = true;
         } else if arg == "--cleanup-old-exe" {
             opts.cleanup_old_exe = true;
+        } else if arg == "--trigger-update" {
+            opts.trigger_update = true;
+        } else if arg == "--prerelease" {
+            opts.trigger_update_prerelease = true;
         } else if arg == "--session-agent" {
             opts.session_agent = true;
         } else if arg == "--no-vdd" {
@@ -327,6 +333,199 @@ fn probe_local_hid_idle_secs() -> Option<u64> {
     {
         None
     }
+}
+
+/// Returns `(path, is_live_ntfs_path)` for the current process on Windows via
+/// `QueryFullProcessImageNameW` (which reflects in-place renames to `.old` / `.old.<ts>`),
+/// falling back to `(std::env::current_exe(), false)`.
+fn current_live_process_image_path() -> Result<(PathBuf, bool)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, PROCESS_NAME_WIN32, QueryFullProcessImageNameW,
+        };
+        use windows::core::{HRESULT, PWSTR};
+
+        let mut capacity = 1024usize;
+        while capacity <= 32_768 {
+            let mut buf = vec![0u16; capacity];
+            let mut len = buf.len() as u32;
+            match unsafe {
+                QueryFullProcessImageNameW(
+                    GetCurrentProcess(),
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+            } {
+                Ok(()) if len > 0 => {
+                    let full = String::from_utf16_lossy(&buf[..len as usize]);
+                    if !full.trim().is_empty() {
+                        return Ok((PathBuf::from(full), true));
+                    }
+                    break;
+                }
+                Ok(()) => break,
+                Err(err) if err.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) => {
+                    capacity *= 2;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    Ok((
+        std::env::current_exe().context("failed to resolve current tray exe")?,
+        false,
+    ))
+}
+
+/// Interactive user-session tray self-handoff check (NEVER runs in Session 0 `VelaHostService`):
+/// detects when the running tray image has been retired (`.old` / `.old.<ts>`) OR when
+/// live `VelaHostService` metadata / target-scoped `update-status.json` (`Succeeded`) reports a
+/// strictly newer installed release, validates target reparse points + Authenticode + anti-loop
+/// guard, repoints stale per-user `HKCU\...\Run\Vela` if applicable, and returns
+/// `(canonical_exe, guard_value)`.
+fn try_handoff_interactive_tray() -> Result<Option<(PathBuf, String)>> {
+    let (current_image, current_image_is_live_ntfs_path) = current_live_process_image_path()?;
+    let service_running = service::query_service_scm_status() == health::ScmServiceStatus::Running;
+    let running_service_release: Option<(String, Option<String>)> = if service_running {
+        if let Some(marker) = config::read_service_instance_marker()
+            && marker.service_pid != 0
+            && service::is_process_alive(marker.service_pid)
+            && !marker.service_version.trim().is_empty()
+        {
+            Some((
+                marker.service_version,
+                (!marker.service_build.trim().is_empty()).then_some(marker.service_build),
+            ))
+        } else if let Some(state) = config::read_fresh_service_state(SERVICE_STATE_MAX_AGE_MS)
+            && !state.service_version.trim().is_empty()
+        {
+            Some((state.service_version, None))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let service_exe = service::staged_service_exe_path();
+    let Some(canonical_exe) = vela_win::auto_update::resolve_tray_handoff_canonical_exe(
+        &current_image,
+        &service_exe,
+        service_running,
+    ) else {
+        return Ok(None);
+    };
+    let update_status = vela_win::auto_update::read_update_status_for_tray_target(&canonical_exe);
+    let canonical_exe_exists =
+        canonical_exe.is_file() && std::fs::metadata(&canonical_exe).is_ok_and(|m| m.len() > 0);
+    let handoff_guard_env = std::env::var(vela_win::auto_update::TRAY_HANDOFF_GUARD_ENV).ok();
+    let service_release_ref = running_service_release
+        .as_ref()
+        .map(|(v, b)| (v.as_str(), b.as_deref()));
+
+    let decision = vela_win::auto_update::decide_interactive_tray_self_handoff(
+        &vela_win::auto_update::TraySelfHandoffInput {
+            current_image_path: &current_image,
+            current_image_is_live_ntfs_path,
+            canonical_exe_path: &canonical_exe,
+            canonical_exe_exists,
+            running_version: APP_VERSION,
+            running_build: Some(APP_BUILD),
+            update_status: update_status.as_ref(),
+            running_service_release: service_release_ref,
+            handoff_guard_env: handoff_guard_env.as_deref(),
+        },
+    );
+    let vela_win::auto_update::TraySelfHandoffDecision::Handoff {
+        target_exe,
+        reason,
+        guard_value,
+    } = decision
+    else {
+        return Ok(None);
+    };
+
+    config::reject_if_reparse_point(&target_exe)?;
+    if let Some(parent) = target_exe.parent() {
+        config::reject_dir_and_parent_reparse_points(parent)?;
+    }
+    if matches!(
+        vela_win::updater::verify_authenticode_signature(&target_exe)?,
+        vela_win::updater::AuthenticodeStatus::Invalid { .. }
+    ) {
+        anyhow::bail!(
+            "refusing interactive tray handoff to invalid Authenticode binary {}",
+            target_exe.display()
+        );
+    }
+
+    if service::is_safe_service_binary_path(&target_exe) {
+        let current_for_run =
+            vela_win::auto_update::canonical_exe_path_from_retired_image(&current_image)
+                .unwrap_or_else(|| current_image.clone());
+        if service::is_per_user_vela_exe_path(&current_for_run) {
+            match config::repoint_hkcu_run_if_pointing_to(&current_for_run, &target_exe) {
+                Ok(true) => info!(
+                    "Updated HKCU Run\\Vela from stale per-user path {} to {}",
+                    current_for_run.display(),
+                    target_exe.display()
+                ),
+                Ok(false) => {}
+                Err(err) => warn!("Failed to repoint HKCU Run\\Vela during tray handoff: {err:#}"),
+            }
+        }
+        let newer_ver = running_service_release
+            .as_ref()
+            .map(|(v, _)| v.as_str())
+            .or_else(|| {
+                update_status
+                    .as_ref()
+                    .filter(|s| s.phase == vela_win::auto_update::UpdateStatusPhase::Succeeded)
+                    .map(|s| s.current_version.as_str())
+            });
+        if let Some(ver) = newer_ver {
+            let _ = vela_win::auto_update::update_hkcu_uninstall_display_version(ver);
+        }
+    }
+
+    info!(
+        "Interactive tray self-handoff triggered ({reason:?}): {} -> {}",
+        current_image.display(),
+        target_exe.display()
+    );
+    Ok(Some((target_exe, guard_value)))
+}
+
+fn spawn_companion_handoff(
+    exe_path: &std::path::Path,
+    background: bool,
+    open_viewer: bool,
+    handoff_guard: Option<&str>,
+) -> Result<()> {
+    config::reject_if_reparse_point(exe_path)?;
+    let mut cmd = std::process::Command::new(exe_path);
+    if background {
+        cmd.arg("--background");
+    }
+    if open_viewer {
+        cmd.arg("--viewer");
+    }
+    cmd.arg(service::CLEANUP_OLD_EXE_FLAG);
+    if let Some(guard) = handoff_guard {
+        cmd.env(vela_win::auto_update::TRAY_HANDOFF_GUARD_ENV, guard);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP.0);
+    }
+    cmd.spawn()
+        .with_context(|| format!("failed to launch companion handoff {}", exe_path.display()))?;
+    Ok(())
 }
 
 /// Stages a verified copy of `%ProgramFiles%\Vela\vela-win.exe` into `{localappdata}\Programs\Vela\vela-win.exe.new`
@@ -1281,6 +1480,18 @@ impl HostPlatform for LiveWindowsPlatform {
         }
     }
 
+    fn wake_lock_monitor(&self) {
+        if let Ok(guard) = self.lock_monitor.lock()
+            && let Some(monitor) = guard.as_ref()
+        {
+            monitor.wake_now();
+        }
+    }
+
+    fn dismiss_lock_app_curtain_if_needed(&self) -> bool {
+        lock_screen::dismiss_lock_app_curtain_if_verified()
+    }
+
     fn capture_lock_screen_frame(&self, gop_id: u32, frame_id: u32) -> Option<EncodedStillFrame> {
         self.capture_lock_screen_frame_checked(gop_id, frame_id)
             .ok()
@@ -1312,7 +1523,7 @@ impl HostPlatform for LiveWindowsPlatform {
         display_id: Option<&str>,
         window_id: Option<u32>,
         max_width: u16,
-        _format: StillFormat,
+        format: StillFormat,
     ) -> Result<EncodedStillFrame, (String, String, bool)> {
         let bounds = if let Some(raw) = display_id
             && !raw.trim().is_empty()
@@ -1331,7 +1542,7 @@ impl HostPlatform for LiveWindowsPlatform {
         } else {
             self.resolved_monitor_bounds()
         };
-        capture_on_demand_snapshot(request_id, bounds, window_id, max_width)
+        capture_on_demand_snapshot(request_id, bounds, window_id, max_width, format)
             .map_err(|e| ("CAPTURE_FAILED".into(), e.to_string(), true))
     }
 
@@ -1490,27 +1701,31 @@ impl HostPlatform for LiveWindowsPlatform {
             ..CaptureExtras::default()
         };
         let control = CaptureControl::new(req.fps, req.bitrate_kbps, req.hide_cursor);
-        // Disable unsolicited 250ms PNG still-overlay readbacks during normal unlocked HEVC/H.264
-        // streaming (matching macOS CapturePipeline.autoStillOverlayEnabled = false): avoids
-        // synchronous D3D11_MAP_READ GPU stalls on the 120Hz capture thread and layer-flip
-        // flicker on mobile clients while keeping LockGdiPump Winlogon PNG streaming active.
-        let _ = still_tx;
+        // Plumb `still_tx` into the capture loop; still-overlay readback stays dynamically gated
+        // OFF by `control.is_still_overlay_enabled()` (default `false`) for mobile/agent/HDR
+        // sessions and activates ONLY for interactive Desktop Viewers in SDR mode via 2-phase
+        // non-blocking `D3D11_MAP_FLAG_DO_NOT_WAIT` staging readback.
         let handle = spawn_capture_loop_with_events(
             cfg,
             extras,
             Arc::clone(&control),
             video_tx,
-            None,
+            still_tx,
             target_event_tx,
         );
         Some(StartedVideoSession::new(control, Some(handle)))
     }
 
-    fn start_audio_stream(&self, tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {
+    fn start_audio_stream(
+        &self,
+        tx: vela_win::audio::AudioRingSender,
+        frame_10ms: Arc<std::sync::atomic::AtomicBool>,
+    ) {
         if self.config.read().map(|c| c.audio_enabled).unwrap_or(true) {
-            self.audio.start(move |hdr, payload| {
-                let _ = tx.try_send((hdr, payload));
-            });
+            self.audio
+                .start_with_cadence(false, frame_10ms, move |hdr, payload, is_10ms| {
+                    let _ = tx.push(hdr, payload, is_10ms);
+                });
         }
     }
 
@@ -1519,6 +1734,7 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn start_cursor_tracker(&self, tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {
+        self.focus_arbitrator.start_raw_hid_monitor();
         self.cursor.start_with_geometry(
             Arc::clone(&self.shared_geometry),
             Some(Arc::clone(&self.desktop_coordinator)),
@@ -1530,7 +1746,16 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn stop_cursor_tracker(&self) {
         self.cursor.stop();
+        self.focus_arbitrator.stop_raw_hid_monitor();
         self.input_worker.reset_virtual_cursor();
+    }
+
+    fn echo_suppressed_cursor_seq(&self, input_seq: u16) {
+        if input_seq != 0
+            && let Some(pt) = self.current_cursor_screen_pos()
+        {
+            self.cursor.notify_pointer_moved(Some(pt), input_seq);
+        }
     }
 
     fn workspace_profile_store(&self) -> Option<Arc<session::WorkspaceProfileStore>> {
@@ -1703,8 +1928,8 @@ fn wait_session_agent_with_clipboard(
         GetWindowLongPtrW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
         PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetWindowLongPtrW, TranslateMessage,
         WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_QUIT, WM_WTSSESSION_CHANGE,
-        WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOGOFF,
-        WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+        WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
+        WTS_SESSION_LOGOFF, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
     };
     use windows::core::w;
 
@@ -1712,6 +1937,7 @@ fn wait_session_agent_with_clipboard(
         host_clip_tx: broadcast::Sender<String>,
         display_change_latched: AtomicBool,
         wts_unlock_latched: AtomicBool,
+        wts_lock_latched: AtomicBool,
         wts_logon_logoff_latched: AtomicBool,
     }
 
@@ -1748,6 +1974,9 @@ fn wait_session_agent_with_clipboard(
                     }
                     if evt == WTS_SESSION_UNLOCK {
                         ctx.wts_unlock_latched.store(true, Ordering::Release);
+                    }
+                    if evt == WTS_SESSION_LOCK {
+                        ctx.wts_lock_latched.store(true, Ordering::Release);
                     }
                 }
                 LRESULT(0)
@@ -1817,6 +2046,7 @@ fn wait_session_agent_with_clipboard(
         host_clip_tx,
         display_change_latched: AtomicBool::new(false),
         wts_unlock_latched: AtomicBool::new(false),
+        wts_lock_latched: AtomicBool::new(false),
         wts_logon_logoff_latched: AtomicBool::new(false),
     });
     let ctx_ptr = (&*ctx_box as *const AgentMsgWindowCtx) as isize;
@@ -1948,11 +2178,16 @@ fn wait_session_agent_with_clipboard(
                     info!(
                         "Session agent observed WM_WTSSESSION_CHANGE (event={evt}); refreshing event DACLs"
                     );
+                    platform.wake_lock_monitor();
+                }
+                if evt == WTS_SESSION_LOCK {
+                    platform.wake_lock_monitor();
                 }
                 if evt == WTS_SESSION_UNLOCK {
                     info!(
-                        "Session agent observed WTS_SESSION_UNLOCK; refreshing geometry and retrying pending VDD leases."
+                        "Session agent observed WTS_SESSION_UNLOCK; waking lock monitor, refreshing geometry, and retrying pending VDD leases."
                     );
+                    platform.wake_lock_monitor();
                     should_refresh_geometry = true;
                     should_retry_vdd_now = true;
                 }
@@ -1972,12 +2207,17 @@ fn wait_session_agent_with_clipboard(
             .swap(false, Ordering::AcqRel)
         {
             info!("Session agent observed WM_WTSSESSION_CHANGE (logon/logoff); refreshing DACLs");
+            platform.wake_lock_monitor();
             state_refresh_notify.notify_one();
+        }
+        if ctx_box.wts_lock_latched.swap(false, Ordering::AcqRel) {
+            platform.wake_lock_monitor();
         }
         if ctx_box.wts_unlock_latched.swap(false, Ordering::AcqRel) {
             info!(
-                "Session agent observed WTS_SESSION_UNLOCK; refreshing geometry and retrying pending VDD leases."
+                "Session agent observed WTS_SESSION_UNLOCK; waking lock monitor, refreshing geometry, and retrying pending VDD leases."
             );
+            platform.wake_lock_monitor();
             should_refresh_geometry = true;
             should_retry_vdd_now = true;
         }
@@ -2241,8 +2481,26 @@ fn main() -> Result<()> {
         info!("--complete-service-update completed: {outcome:?}");
         return Ok(());
     }
+    if opts.trigger_update {
+        let channel = if opts.trigger_update_prerelease {
+            config::UpdateChannel::Prerelease
+        } else {
+            config::UpdateChannel::Stable
+        };
+        if service::signal_service_trigger_update_for_channel(channel) {
+            println!(
+                "Triggered VelaHostService silent update check (channel={}).",
+                channel.as_str()
+            );
+            return Ok(());
+        }
+        anyhow::bail!(
+            "failed to signal VelaHostService silent update event ({})",
+            service::trigger_update_event_name_for_channel(channel)
+        );
+    }
     if opts.cleanup_old_exe
-        && let Ok(cur_exe) = std::env::current_exe()
+        && let Ok((cur_exe, _)) = current_live_process_image_path()
     {
         let old_exe = vela_win::auto_update::backup_old_exe_path(&cur_exe);
         let _ = std::thread::Builder::new()
@@ -2252,6 +2510,7 @@ fn main() -> Result<()> {
                     &old_exe,
                     std::time::Duration::from_secs(8),
                 );
+                let _ = vela_win::auto_update::prune_retired_backup_executables(&cur_exe);
             });
     }
 
@@ -2349,6 +2608,31 @@ fn main() -> Result<()> {
     }
 
     let is_normal_gui = !is_service_agent && !opts.headless && !opts.service;
+
+    // Interactive tray self-handoff: if launched from a retired `.old` / `.old.*` image OR a stale
+    // per-user / Program Files binary while a strictly newer installed `vela-win.exe` is ready on
+    // disk, hand off cleanly inside the interactive user session and exit to release image locks.
+    if is_normal_gui {
+        match try_handoff_interactive_tray() {
+            Ok(Some((target_exe, guard_value))) => {
+                info!(
+                    "Interactive tray handing off on startup to canonical binary {}",
+                    target_exe.display()
+                );
+                spawn_companion_handoff(
+                    &target_exe,
+                    opts.start_hidden,
+                    opts.open_viewer,
+                    Some(&guard_value),
+                )?;
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!("Interactive tray startup handoff skipped: {err:#}");
+            }
+        }
+    }
 
     // Zero-UAC Companion cold-start sync: if `VelaHostService` already silently upgraded in the
     // background to a strictly newer `(service_version, service_build)`, self-swap this user-mode
@@ -3056,6 +3340,7 @@ mod windows_shell {
         update_check_in_flight: Arc<AtomicBool>,
         update_check_notify_ui: Arc<AtomicBool>,
         update_install_in_flight: Arc<AtomicBool>,
+        self_sync_posted: Arc<AtomicBool>,
         pending_update_result: Arc<Mutex<Option<(UpdateCheckOutcome, bool)>>>,
         pending_install_result: Arc<Mutex<Option<Result<PendingInstallOutcome, String>>>>,
         update_available_version: RefCell<Option<String>>,
@@ -3740,7 +4025,21 @@ mod windows_shell {
                 exe_dir_writable,
             );
             if route == vela_win::auto_update::UserInstallUpdateRoute::SignalSilentService {
-                if service::signal_service_trigger_update() {
+                let configured_channel = self
+                    .config
+                    .read()
+                    .map(|c| c.update_channel)
+                    .unwrap_or(config::UpdateChannel::Stable);
+                let manifest_is_prerelease = vela_win::updater::parse_semver(&manifest.version)
+                    .is_ok_and(|v| !v.pre_release.is_empty());
+                let trigger_channel = if configured_channel == config::UpdateChannel::Prerelease
+                    || manifest_is_prerelease
+                {
+                    config::UpdateChannel::Prerelease
+                } else {
+                    config::UpdateChannel::Stable
+                };
+                if service::signal_service_trigger_update_for_channel(trigger_channel) {
                     in_flight.store(false, Ordering::SeqCst);
                     self.request_companion_refresh_async();
                     self.ui_window.send_to_ui(&HostToUi::Toast {
@@ -4321,6 +4620,7 @@ mod windows_shell {
                             host_os,
                             lan_ip,
                             tailscale_ip,
+                            global_ipv6s: Vec::new(),
                             port: if port == 0 { 47890 } else { port },
                             fingerprint,
                             p2p_endpoint_id: String::new(),
@@ -4737,6 +5037,7 @@ mod windows_shell {
             update_check_in_flight: Arc::new(AtomicBool::new(false)),
             update_check_notify_ui: Arc::new(AtomicBool::new(false)),
             update_install_in_flight: Arc::new(AtomicBool::new(false)),
+            self_sync_posted: Arc::new(AtomicBool::new(false)),
             pending_update_result: Arc::new(Mutex::new(None)),
             pending_install_result: Arc::new(Mutex::new(None)),
             update_available_version: RefCell::new(None),
@@ -4783,7 +5084,9 @@ mod windows_shell {
             let refresh_bg = Arc::clone(&state.companion_refresh_notify);
             let pending_bg = Arc::clone(&state.status_changed_pending);
             let hwnd_slot_bg = Arc::clone(&state.shell_hwnd_slot);
-            let self_sync_posted = Arc::new(AtomicBool::new(false));
+            let self_sync_posted = Arc::clone(&state.self_sync_posted);
+            let viewer_slots_bg = Arc::clone(&state.active_viewer_slots);
+            let install_in_flight_bg = Arc::clone(&state.update_install_in_flight);
             rt_handle.spawn(async move {
                 let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
                     COMPANION_POLL_INTERVAL_MS,
@@ -4793,34 +5096,7 @@ mod windows_shell {
                 let eval_once = || {
                     let scm_status = service::query_service_scm_status();
                     let marker = config::read_service_instance_marker();
-
-                    // Live Companion self-sync: when VelaHostService silently upgrades to a strictly
-                    // newer release, trigger zero-UAC companion binary swap + relaunch automatically!
-                    if scm_status == health::ScmServiceStatus::Running
-                        && let Some(ref m) = marker
-                        && m.service_pid != 0
-                        && service::is_process_alive(m.service_pid)
-                        && updater::is_newer_release(
-                            &m.service_version,
-                            (!m.service_build.trim().is_empty()).then_some(m.service_build.as_str()),
-                            APP_VERSION,
-                            Some(APP_BUILD),
-                        )
-                        && !self_sync_posted.swap(true, Ordering::AcqRel)
-                    {
-                        let hwnd_raw = hwnd_slot_bg.load(Ordering::Acquire);
-                        if hwnd_raw != 0 {
-                            let target = HWND(hwnd_raw as *mut core::ffi::c_void);
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(target),
-                                    WM_VELA_COMPANION_SELF_SYNC,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        }
-                    }
+                    let service_running = scm_status == health::ScmServiceStatus::Running;
 
                     let next_silent_sup = marker.as_ref().is_some_and(|m| {
                         m.supports_silent_update
@@ -4839,6 +5115,102 @@ mod windows_shell {
                     }
 
                     let (next_health, state_opt) = companion_health(scm_status, marker.as_ref());
+
+                    // Live interactive tray self-handoff / companion sync: check BOTH retired
+                    // `.old` / `.old.<ts>` process image AND newer live service / scoped status,
+                    // deferring while outgoing Viewer sessions or an install are active.
+                    let active_viewer_count = viewer_slots_bg.lock().map(|g| g.len()).unwrap_or(0);
+                    let defer_handoff = vela_win::auto_update::should_defer_interactive_tray_handoff(
+                        active_viewer_count,
+                        install_in_flight_bg.load(Ordering::Acquire),
+                        false,
+                    );
+                    if !defer_handoff {
+                        let svc_release: Option<(String, Option<String>)> = if service_running {
+                            if let Some(ref m) = marker
+                                && m.service_pid != 0
+                                && service::is_process_alive(m.service_pid)
+                                && !m.service_version.trim().is_empty()
+                            {
+                                Some((
+                                    m.service_version.clone(),
+                                    (!m.service_build.trim().is_empty())
+                                        .then(|| m.service_build.clone()),
+                                ))
+                            } else if let Some(ref st) = state_opt
+                                && !st.service_version.trim().is_empty()
+                            {
+                                Some((st.service_version.clone(), None))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let svc_release_ref = svc_release
+                            .as_ref()
+                            .map(|(v, b)| (v.as_str(), b.as_deref()));
+                        let mut should_post_handoff = false;
+                        if let Ok((live_image, live_is_ntfs)) =
+                            super::current_live_process_image_path()
+                        {
+                            let service_exe = service::staged_service_exe_path();
+                            let handoff_guard_env =
+                                std::env::var(vela_win::auto_update::TRAY_HANDOFF_GUARD_ENV).ok();
+                            if let Some(canon) =
+                                vela_win::auto_update::resolve_tray_handoff_canonical_exe(
+                                    &live_image,
+                                    &service_exe,
+                                    service_running,
+                                )
+                            {
+                                let canon_exists = canon.is_file()
+                                    && std::fs::metadata(&canon).is_ok_and(|m| m.len() > 0);
+                                let target_upd_status =
+                                    vela_win::auto_update::read_update_status_for_tray_target(
+                                        &canon,
+                                    );
+                                if matches!(
+                                    vela_win::auto_update::decide_interactive_tray_self_handoff(
+                                        &vela_win::auto_update::TraySelfHandoffInput {
+                                            current_image_path: &live_image,
+                                            current_image_is_live_ntfs_path: live_is_ntfs,
+                                            canonical_exe_path: &canon,
+                                            canonical_exe_exists: canon_exists,
+                                            running_version: APP_VERSION,
+                                            running_build: Some(APP_BUILD),
+                                            update_status: target_upd_status.as_ref(),
+                                            running_service_release: svc_release_ref,
+                                            handoff_guard_env: handoff_guard_env.as_deref(),
+                                        },
+                                    ),
+                                    vela_win::auto_update::TraySelfHandoffDecision::Handoff { .. }
+                                ) {
+                                    should_post_handoff = true;
+                                }
+                            } else if svc_release_ref.is_some_and(|(ver, build)| {
+                                updater::is_newer_release(ver, build, APP_VERSION, Some(APP_BUILD))
+                            }) && !service::is_safe_service_binary_path(&live_image)
+                                && vela_win::auto_update::is_exe_dir_user_writable(&live_image)
+                            {
+                                should_post_handoff = true;
+                            }
+                        }
+                        if should_post_handoff {
+                            let hwnd_raw = hwnd_slot_bg.load(Ordering::Acquire);
+                            if hwnd_raw != 0 && !self_sync_posted.swap(true, Ordering::AcqRel) {
+                                let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(target),
+                                        WM_VELA_COMPANION_SELF_SYNC,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if let Ok(mut hg) = svc_health_bg.write()
                         && *hg != next_health
                     {
@@ -4900,6 +5272,9 @@ mod windows_shell {
             let upd_status_bg = Arc::clone(&state.live_update_status);
             let pending_bg = Arc::clone(&state.status_changed_pending);
             let hwnd_slot_bg = Arc::clone(&state.shell_hwnd_slot);
+            let self_sync_posted = Arc::clone(&state.self_sync_posted);
+            let viewer_slots_bg = Arc::clone(&state.active_viewer_slots);
+            let install_in_flight_bg = Arc::clone(&state.update_install_in_flight);
             rt_handle.spawn(async move {
                 let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
                     COMPANION_POLL_INTERVAL_MS,
@@ -4942,6 +5317,67 @@ mod windows_shell {
                             {
                                 *ug = next_upd;
                                 changed = true;
+                            }
+                            let active_viewer_count =
+                                viewer_slots_bg.lock().map(|g| g.len()).unwrap_or(0);
+                            let defer_handoff =
+                                vela_win::auto_update::should_defer_interactive_tray_handoff(
+                                    active_viewer_count,
+                                    install_in_flight_bg.load(Ordering::Acquire),
+                                    status_watch.borrow().connected,
+                                );
+                            if !defer_handoff
+                                && let Ok((live_image, live_is_ntfs)) =
+                                    super::current_live_process_image_path()
+                            {
+                                let service_exe = service::staged_service_exe_path();
+                                let handoff_guard_env =
+                                    std::env::var(vela_win::auto_update::TRAY_HANDOFF_GUARD_ENV).ok();
+                                if let Some(canon) =
+                                    vela_win::auto_update::resolve_tray_handoff_canonical_exe(
+                                        &live_image,
+                                        &service_exe,
+                                        false,
+                                    )
+                                {
+                                    let canon_exists = canon.is_file()
+                                        && std::fs::metadata(&canon).is_ok_and(|m| m.len() > 0);
+                                    let target_upd_status =
+                                        vela_win::auto_update::read_update_status_for_tray_target(
+                                            &canon,
+                                        );
+                                    if matches!(
+                                        vela_win::auto_update::decide_interactive_tray_self_handoff(
+                                            &vela_win::auto_update::TraySelfHandoffInput {
+                                                current_image_path: &live_image,
+                                                current_image_is_live_ntfs_path: live_is_ntfs,
+                                                canonical_exe_path: &canon,
+                                                canonical_exe_exists: canon_exists,
+                                                running_version: APP_VERSION,
+                                                running_build: Some(APP_BUILD),
+                                                update_status: target_upd_status.as_ref(),
+                                                running_service_release: None,
+                                                handoff_guard_env: handoff_guard_env.as_deref(),
+                                            },
+                                        ),
+                                        vela_win::auto_update::TraySelfHandoffDecision::Handoff { .. }
+                                    ) {
+                                        let hwnd_raw = hwnd_slot_bg.load(Ordering::Acquire);
+                                        if hwnd_raw != 0
+                                            && !self_sync_posted.swap(true, Ordering::AcqRel)
+                                        {
+                                            let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                                            unsafe {
+                                                let _ = PostMessageW(
+                                                    Some(target),
+                                                    WM_VELA_COMPANION_SELF_SYNC,
+                                                    WPARAM(0),
+                                                    LPARAM(0),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if changed {
                                 post_status_changed_coalesced(&hwnd_slot_bg, &pending_bg);
@@ -5093,14 +5529,39 @@ mod windows_shell {
                 LRESULT(0)
             }
             WM_VELA_COMPANION_SELF_SYNC => {
-                match try_self_sync_companion_to_service_binary() {
-                    Ok(Some(upgraded_exe)) => {
+                let active_viewer_count = state
+                    .active_viewer_slots
+                    .lock()
+                    .map(|g| g.len())
+                    .unwrap_or(0);
+                let install_in_flight = state.update_install_in_flight.load(Ordering::Acquire);
+                let standalone_connected =
+                    state.companion_state.is_none() && state.status_rx.borrow().connected;
+                if vela_win::auto_update::should_defer_interactive_tray_handoff(
+                    active_viewer_count,
+                    install_in_flight,
+                    standalone_connected,
+                ) {
+                    state.self_sync_posted.store(false, Ordering::Release);
+                    return LRESULT(0);
+                }
+
+                let mut quitting = false;
+                match super::try_handoff_interactive_tray() {
+                    Ok(Some((target_exe, guard_value))) => {
                         tracing::info!(
-                            "Live Companion synced to upgraded VelaHostService binary; relaunching --background --cleanup-old-exe"
+                            "Live interactive tray handing off to canonical binary {}",
+                            target_exe.display()
                         );
-                        if let Err(err) = spawn_relaunched_self(&upgraded_exe, true) {
-                            tracing::warn!("Live Companion relaunch failed: {err:#}");
+                        if let Err(err) = super::spawn_companion_handoff(
+                            &target_exe,
+                            true,
+                            false,
+                            Some(&guard_value),
+                        ) {
+                            tracing::warn!("Live interactive tray handoff failed: {err:#}");
                         } else {
+                            quitting = true;
                             unsafe {
                                 PostQuitMessage(0);
                             }
@@ -5108,8 +5569,32 @@ mod windows_shell {
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        tracing::warn!("Live Companion self-sync skipped: {err:#}");
+                        tracing::warn!("Live interactive tray handoff skipped: {err:#}");
                     }
+                }
+                if !quitting && state.companion_state.is_some() {
+                    match try_self_sync_companion_to_service_binary() {
+                        Ok(Some(upgraded_exe)) => {
+                            tracing::info!(
+                                "Live Companion synced to upgraded VelaHostService binary; relaunching --background --cleanup-old-exe"
+                            );
+                            if let Err(err) = spawn_relaunched_self(&upgraded_exe, true) {
+                                tracing::warn!("Live Companion relaunch failed: {err:#}");
+                            } else {
+                                quitting = true;
+                                unsafe {
+                                    PostQuitMessage(0);
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!("Live Companion self-sync skipped: {err:#}");
+                        }
+                    }
+                }
+                if !quitting {
+                    state.self_sync_posted.store(false, Ordering::Release);
                 }
                 LRESULT(0)
             }
@@ -5409,6 +5894,21 @@ mod tests {
             parse_cli_args(args(&["--smoke"])).unwrap(),
             CliOptions {
                 smoke: true,
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--trigger-update"])).unwrap(),
+            CliOptions {
+                trigger_update: true,
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--trigger-update", "--prerelease"])).unwrap(),
+            CliOptions {
+                trigger_update: true,
+                trigger_update_prerelease: true,
                 ..default_opts.clone()
             }
         );

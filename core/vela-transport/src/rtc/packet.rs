@@ -10,7 +10,7 @@ use vela_protocol::{
     RTC_SHARD_FLAG_RETRANSMIT, VideoFrameHeader, VideoShardHeader,
 };
 
-use super::fec::{compute_parity_shards, encode_block};
+use super::fec::{compute_parity_shards_for_burst, encode_block_into_flat};
 
 /// Deterministic byte layout for a single FEC sub-block inside a sharded video frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,15 +97,15 @@ pub fn serialize_frame_envelope(
 }
 
 /// Zero-copy deserialization of `[VideoFrameHeader (22 B) || payload]` from an owned `Bytes`
-/// buffer, returning `envelope.split_off(VideoFrameHeader::WIRE_LEN)` without copying the payload.
+/// buffer, slicing past the 22-byte header without copying the video payload.
 pub fn deserialize_frame_envelope_bytes(
-    mut envelope: Bytes,
+    envelope: Bytes,
 ) -> Result<(VideoFrameHeader, Bytes), ProtocolError> {
     if envelope.len() > RTC_MAX_FRAME_BYTES {
         return Err(ProtocolError::MessageTooLarge(envelope.len()));
     }
     let header = VideoFrameHeader::decode_body(&envelope)?;
-    let payload = envelope.split_off(VideoFrameHeader::WIRE_LEN);
+    let payload = envelope.slice(VideoFrameHeader::WIRE_LEN..);
     Ok((header, payload))
 }
 
@@ -117,6 +117,19 @@ pub fn deserialize_frame_envelope(
     }
     let header = VideoFrameHeader::decode_body(envelope)?;
     let payload = Bytes::copy_from_slice(&envelope[VideoFrameHeader::WIRE_LEN..]);
+    Ok((header, payload))
+}
+
+/// Zero-copy variant taking ownership of an assembled envelope `Vec<u8>` and slicing past the
+/// 22-byte `VideoFrameHeader` without copying the video payload.
+pub fn deserialize_frame_envelope_owned(
+    envelope: Vec<u8>,
+) -> Result<(VideoFrameHeader, Bytes), ProtocolError> {
+    if envelope.len() > RTC_MAX_FRAME_BYTES {
+        return Err(ProtocolError::MessageTooLarge(envelope.len()));
+    }
+    let header = VideoFrameHeader::decode_body(&envelope)?;
+    let payload = Bytes::from(envelope).slice(VideoFrameHeader::WIRE_LEN..);
     Ok((header, payload))
 }
 
@@ -181,14 +194,33 @@ pub fn compute_block_geometry(
 }
 
 /// Shards `[VideoFrameHeader || payload]` into interleaved FEC-protected `PreparedShard`s
-/// with every datagram guaranteed `<= 1080 B`.
+/// with every datagram guaranteed `<= 1080 B` using zero-copy slicing over a single contiguous
+/// envelope buffer plus one contiguous parity slab per FEC block.
 pub fn shard_frame_with_fec(
     header: &VideoFrameHeader,
     payload: &[u8],
     loss_rate: f64,
 ) -> Result<Vec<PreparedShard>, ProtocolError> {
-    let envelope = serialize_frame_envelope(header, payload)?;
-    let frame_len = envelope.len();
+    shard_frame_with_fec_options(header, payload, loss_rate, 1.0, None, false)
+}
+
+/// Burst-aware and ULP-capable sharder (`mean_burst_len`, optional `max_fec_ratio` congestion cap,
+/// and `ulp_duplicate_idr_shard0` which inserts a spaced duplicate of IDR block 0 shard 0 carrying
+/// `VideoFrameHeader` + VPS/SPS/PPS when FEC is active).
+pub fn shard_frame_with_fec_options(
+    header: &VideoFrameHeader,
+    payload: &[u8],
+    loss_rate: f64,
+    mean_burst_len: f64,
+    max_fec_ratio: Option<f64>,
+    ulp_duplicate_idr_shard0: bool,
+) -> Result<Vec<PreparedShard>, ProtocolError> {
+    let frame_len = VideoFrameHeader::WIRE_LEN
+        .checked_add(payload.len())
+        .ok_or(ProtocolError::MessageTooLarge(usize::MAX))?;
+    if frame_len > RTC_MAX_FRAME_BYTES {
+        return Err(ProtocolError::MessageTooLarge(frame_len));
+    }
     let block_count = compute_block_count(frame_len)?;
     let mut base_flags = 0u8;
     if header.is_keyframe() {
@@ -198,40 +230,172 @@ pub fn shard_frame_with_fec(
         base_flags |= RTC_SHARD_FLAG_DISPOSABLE;
     }
 
-    let mut per_block: Vec<Vec<PreparedShard>> = Vec::with_capacity(usize::from(block_count));
-    for block_idx in 0..block_count {
-        let geom = compute_block_geometry(frame_len, block_count, block_idx)?;
+    // Fast single-block path: allocate ONE contiguous `BytesMut` for `[header || payload || pad]`
+    // so every data shard is a zero-copy `Bytes::slice`, plus at most ONE contiguous parity slab!
+    if block_count == 1 {
+        let geom = compute_block_geometry(frame_len, 1, 0)?;
         let k = usize::from(geom.data_shards_k);
-        let r = compute_parity_shards(
+        let padded_len = k * geom.shard_size;
+        let mut env_buf = BytesMut::with_capacity(padded_len);
+        header.encode_body(&mut env_buf);
+        env_buf.extend_from_slice(payload);
+        if env_buf.len() < padded_len {
+            env_buf.resize(padded_len, 0);
+        }
+        let env_bytes = env_buf.freeze();
+
+        let r = compute_parity_shards_for_burst(
             geom.data_shards_k,
+            1,
             loss_rate,
+            mean_burst_len,
+            max_fec_ratio,
             header.is_keyframe(),
             header.is_disposable(),
         );
+        let r_usize = usize::from(r);
+        let ulp_dup = ulp_duplicate_idr_shard0 && header.is_keyframe() && r > 0;
+        let mut out = Vec::with_capacity(k + r_usize + usize::from(ulp_dup));
+
         if VideoShardHeader::WIRE_LEN + geom.shard_size > RTC_MAX_DATAGRAM_BYTES {
             return Err(ProtocolError::InvalidDatagram(
                 "video shard datagram exceeds 1080B wire cap",
             ));
         }
 
-        let mut block_shards = Vec::with_capacity(k + usize::from(r));
-        for s in 0..k {
-            let rel_start = s * geom.shard_size;
-            let rel_end = (rel_start + geom.shard_size).min(geom.byte_len);
-            let shard_payload =
-                if rel_start < geom.byte_len && (rel_end - rel_start) == geom.shard_size {
-                    let abs_start = geom.byte_offset + rel_start;
-                    envelope.slice(abs_start..abs_start + geom.shard_size)
-                } else {
-                    let mut padded = BytesMut::with_capacity(geom.shard_size);
-                    if rel_start < geom.byte_len {
-                        let abs_start = geom.byte_offset + rel_start;
-                        let abs_end = geom.byte_offset + rel_end;
-                        padded.extend_from_slice(&envelope[abs_start..abs_end]);
-                    }
-                    padded.resize(geom.shard_size, 0);
-                    padded.freeze()
+        let mut data_refs: [&[u8]; 64] = [&[]; 64];
+        for (idx, slot) in data_refs.iter_mut().enumerate().take(k) {
+            let start = idx * geom.shard_size;
+            let end = start + geom.shard_size;
+            *slot = &env_bytes[start..end];
+            let shard_hdr = VideoShardHeader {
+                flags: base_flags,
+                transport_seq: 0,
+                gop_id: header.gop_id,
+                frame_id: header.frame_id,
+                send_ts_us: 0,
+                frame_len: frame_len as u32,
+                block_idx: 0,
+                block_count: 1,
+                data_shards_k: geom.data_shards_k,
+                parity_shards_r: r,
+                shard_idx: idx as u8,
+                payload_len: geom.shard_size as u16,
+            };
+            shard_hdr.validate()?;
+            out.push(PreparedShard {
+                header: shard_hdr,
+                payload: env_bytes.slice(start..end),
+            });
+        }
+
+        if r_usize > 0 {
+            let mut parity_slab = BytesMut::zeroed(r_usize * geom.shard_size);
+            encode_block_into_flat(&data_refs[..k], r, &mut parity_slab)
+                .map_err(|_| ProtocolError::InvalidDatagram("FEC block encode failed"))?;
+            let parity_bytes = parity_slab.freeze();
+            for p_idx in 0..r_usize {
+                let start = p_idx * geom.shard_size;
+                let end = start + geom.shard_size;
+                let shard_hdr = VideoShardHeader {
+                    flags: base_flags,
+                    transport_seq: 0,
+                    gop_id: header.gop_id,
+                    frame_id: header.frame_id,
+                    send_ts_us: 0,
+                    frame_len: frame_len as u32,
+                    block_idx: 0,
+                    block_count: 1,
+                    data_shards_k: geom.data_shards_k,
+                    parity_shards_r: r,
+                    shard_idx: (k + p_idx) as u8,
+                    payload_len: geom.shard_size as u16,
                 };
+                shard_hdr.validate()?;
+                out.push(PreparedShard {
+                    header: shard_hdr,
+                    payload: parity_bytes.slice(start..end),
+                });
+            }
+        }
+
+        if ulp_dup && let Some(shard0) = out.first().cloned() {
+            out.push(shard0);
+        }
+        return Ok(out);
+    }
+
+    // Multi-block path: ONE contiguous envelope `Bytes` + at most ONE contiguous slab per block
+    // (holding optional zero-padded tail shard + all `r` parity shards).
+    let mut env_buf = BytesMut::with_capacity(frame_len);
+    header.encode_body(&mut env_buf);
+    env_buf.extend_from_slice(payload);
+    let env_bytes = env_buf.freeze();
+
+    let mut per_block: Vec<Vec<PreparedShard>> = Vec::with_capacity(usize::from(block_count));
+    let mut any_parity = false;
+    for block_idx in 0..block_count {
+        let geom = compute_block_geometry(frame_len, block_count, block_idx)?;
+        if VideoShardHeader::WIRE_LEN + geom.shard_size > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "video shard datagram exceeds 1080B wire cap",
+            ));
+        }
+        let k = usize::from(geom.data_shards_k);
+        let r = compute_parity_shards_for_burst(
+            geom.data_shards_k,
+            block_count,
+            loss_rate,
+            mean_burst_len,
+            max_fec_ratio,
+            header.is_keyframe(),
+            header.is_disposable(),
+        );
+        let r_usize = usize::from(r);
+        any_parity |= r_usize > 0;
+
+        let last_start = (k - 1) * geom.shard_size;
+        let last_avail = geom.byte_len.saturating_sub(last_start);
+        let need_tail_pad = last_avail < geom.shard_size;
+
+        let slab_shards = r_usize + usize::from(need_tail_pad);
+        let mut slab = if slab_shards > 0 {
+            BytesMut::zeroed(slab_shards * geom.shard_size)
+        } else {
+            BytesMut::new()
+        };
+        let parity_offset = if need_tail_pad {
+            let src_start = geom.byte_offset + last_start;
+            slab[..last_avail].copy_from_slice(&env_bytes[src_start..src_start + last_avail]);
+            geom.shard_size
+        } else {
+            0
+        };
+
+        if r_usize > 0 {
+            let (tail_part, parity_part) = slab.split_at_mut(parity_offset);
+            let mut data_refs: [&[u8]; 64] = [&[]; 64];
+            for (s, slot) in data_refs.iter_mut().enumerate().take(k) {
+                if s + 1 == k && need_tail_pad {
+                    *slot = tail_part;
+                } else {
+                    let abs_start = geom.byte_offset + s * geom.shard_size;
+                    *slot = &env_bytes[abs_start..abs_start + geom.shard_size];
+                }
+            }
+            encode_block_into_flat(&data_refs[..k], r, parity_part)
+                .map_err(|_| ProtocolError::InvalidDatagram("FEC block encode failed"))?;
+        }
+        let slab_bytes = slab.freeze();
+
+        let mut block_shards = Vec::with_capacity(k + r_usize);
+        for s in 0..k {
+            let shard_payload = if s + 1 == k && need_tail_pad {
+                slab_bytes.slice(..geom.shard_size)
+            } else {
+                let abs_start = geom.byte_offset + s * geom.shard_size;
+                env_bytes.slice(abs_start..abs_start + geom.shard_size)
+            };
             let shard_hdr = VideoShardHeader {
                 flags: base_flags,
                 transport_seq: 0,
@@ -244,7 +408,7 @@ pub fn shard_frame_with_fec(
                 data_shards_k: geom.data_shards_k,
                 parity_shards_r: r,
                 shard_idx: s as u8,
-                payload_len: shard_payload.len() as u16,
+                payload_len: geom.shard_size as u16,
             };
             shard_hdr.validate()?;
             block_shards.push(PreparedShard {
@@ -252,53 +416,39 @@ pub fn shard_frame_with_fec(
                 payload: shard_payload,
             });
         }
-
-        if r > 0 {
-            let data_refs: Vec<&[u8]> = block_shards.iter().map(|s| s.payload.as_ref()).collect();
-            let parity_vecs = encode_block(&data_refs, r)
-                .map_err(|_| ProtocolError::InvalidDatagram("FEC block encode failed"))?;
-            for (p_idx, data) in parity_vecs.into_iter().enumerate() {
-                if VideoShardHeader::WIRE_LEN + data.len() > RTC_MAX_DATAGRAM_BYTES {
-                    return Err(ProtocolError::InvalidDatagram(
-                        "video shard datagram exceeds 1080B wire cap",
-                    ));
-                }
-                let shard_hdr = VideoShardHeader {
-                    flags: base_flags,
-                    transport_seq: 0,
-                    gop_id: header.gop_id,
-                    frame_id: header.frame_id,
-                    send_ts_us: 0,
-                    frame_len: frame_len as u32,
-                    block_idx,
-                    block_count,
-                    data_shards_k: geom.data_shards_k,
-                    parity_shards_r: r,
-                    shard_idx: (k + p_idx) as u8,
-                    payload_len: data.len() as u16,
-                };
-                shard_hdr.validate()?;
-                block_shards.push(PreparedShard {
-                    header: shard_hdr,
-                    payload: Bytes::from(data),
-                });
-            }
+        for p in 0..r_usize {
+            let p_start = parity_offset + p * geom.shard_size;
+            let shard_hdr = VideoShardHeader {
+                flags: base_flags,
+                transport_seq: 0,
+                gop_id: header.gop_id,
+                frame_id: header.frame_id,
+                send_ts_us: 0,
+                frame_len: frame_len as u32,
+                block_idx,
+                block_count,
+                data_shards_k: geom.data_shards_k,
+                parity_shards_r: r,
+                shard_idx: (k + p) as u8,
+                payload_len: geom.shard_size as u16,
+            };
+            shard_hdr.validate()?;
+            block_shards.push(PreparedShard {
+                header: shard_hdr,
+                payload: slab_bytes.slice(p_start..p_start + geom.shard_size),
+            });
         }
         per_block.push(block_shards);
-    }
-
-    // Single-block fast path: zero extra Vec allocation or interleaving overhead.
-    if per_block.len() == 1 {
-        return Ok(per_block.pop().expect("len == 1"));
     }
 
     // Interleave across blocks without cloning so consecutive packet loss spreads evenly
     // across independent FEC sub-blocks.
     let max_len = per_block.iter().map(Vec::len).max().unwrap_or(0);
     let total_shards: usize = per_block.iter().map(Vec::len).sum();
+    let ulp_dup = ulp_duplicate_idr_shard0 && header.is_keyframe() && any_parity;
     let mut iters: Vec<std::vec::IntoIter<PreparedShard>> =
         per_block.into_iter().map(Vec::into_iter).collect();
-    let mut out = Vec::with_capacity(total_shards);
+    let mut out = Vec::with_capacity(total_shards + usize::from(ulp_dup));
     for _ in 0..max_len {
         for iter in &mut iters {
             if let Some(shard) = iter.next() {
@@ -306,13 +456,21 @@ pub fn shard_frame_with_fec(
             }
         }
     }
+
+    // ULP: insert a spaced duplicate of IDR block 0 shard 0 (VideoFrameHeader + VPS/SPS/PPS)
+    // across the IDR pacing window (strictly past the first 3 interleaved rounds).
+    if ulp_dup && let Some(shard0) = out.first().cloned() {
+        let min_pos = usize::from(block_count).saturating_mul(3).min(out.len());
+        let insert_pos = (out.len() / 2).max(min_pos);
+        out.insert(insert_pos, shard0);
+    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rtc::fec::decode_block;
+    use crate::rtc::fec::{compute_parity_shards, decode_block_bytes, encode_block};
     use vela_protocol::{
         VIDEO_FLAG_CHROMA_444, VIDEO_FLAG_DISPOSABLE, VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_TEN_BIT,
         VideoCodec,
@@ -411,7 +569,7 @@ mod tests {
         } in blocks
         {
             let k = usize::from(geom.data_shards_k);
-            let used_fec = decode_block(&mut slots, k, usize::from(r), geom.shard_size)
+            let used_fec = decode_block_bytes(&mut slots, k, usize::from(r), geom.shard_size)
                 .expect("FEC decode succeeds");
             any_fec |= used_fec;
             let mut copied = 0usize;
@@ -589,6 +747,39 @@ mod tests {
         let single_block_max = usize::from(RTC_MAX_BLOCK_DATA_SHARDS) * RTC_MAX_SHARD_PAYLOAD_BYTES;
         assert!(compute_block_geometry(single_block_max, 1, 0).is_ok());
         assert!(compute_block_geometry(single_block_max + 1, 1, 0).is_err());
+    }
+
+    #[test]
+    fn ulp_duplicates_idr_shard0_spaced_across_window_and_zero_copy_owned_roundtrip() {
+        let hdr = sample_frame_header(77, VIDEO_FLAG_KEYFRAME);
+        let payload = deterministic_payload(80_000, 0xDEAD_BEEF);
+        let shards = shard_frame_with_fec_options(&hdr, &payload, 0.02, 1.0, None, true).unwrap();
+        let shard0_positions: Vec<usize> = shards
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.header.block_idx == 0 && s.header.shard_idx == 0)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            shard0_positions.len(),
+            2,
+            "ULP must emit a spaced duplicate of IDR block 0 shard 0"
+        );
+        assert_eq!(shard0_positions[0], 0);
+        assert!(
+            shard0_positions[1] >= shards.len() / 3,
+            "duplicate IDR shard 0 must be spaced across the IDR window: {shard0_positions:?}"
+        );
+        assert_eq!(
+            shards[shard0_positions[0]].payload,
+            shards[shard0_positions[1]].payload
+        );
+
+        // Zero-copy owned envelope roundtrip matches byte-for-byte.
+        let env = serialize_frame_envelope(&hdr, &payload).unwrap();
+        let (rec_hdr, rec_pay) = deserialize_frame_envelope_owned(env.to_vec()).unwrap();
+        assert_eq!(rec_hdr, hdr);
+        assert_eq!(rec_pay.as_ref(), payload.as_slice());
     }
 
     #[test]

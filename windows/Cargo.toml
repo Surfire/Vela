@@ -2,20 +2,21 @@
 
 [package]
 name = "vela-win"
-version = "0.8.4"
+version = "0.9.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 authors = ["Surfire"]
 description = "Native Windows 10/11 Host for Vela remote desktop (QUIC Stream-per-Frame + WGC + Media Foundation + WASAPI + WebView2)"
 
 [dependencies]
+vela-client-core = { path = "../core/vela-client-core" }
 vela-domain = { path = "../core/vela-domain" }
 vela-protocol = { path = "../core/vela-protocol" }
 vela-transport = { path = "../core/vela-transport" }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1.10"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 mdns-sd = "0.13"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rusty-opus = "1.2.1"
@@ -86,8 +87,23 @@ features = [
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

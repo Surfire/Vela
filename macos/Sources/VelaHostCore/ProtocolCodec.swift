@@ -182,6 +182,14 @@ public enum VelaFastInputOp: UInt8, Sendable, Equatable {
     case scroll = 3
     case stylus = 4
     case gamepadState = 5
+    case pointerButton = 6
+    case key = 7
+}
+
+/// Bitfield flags for `FastInputPacket` when `op == .pointerButton` or `op == .key`.
+public enum VelaFastInputFlags {
+    public static let down: UInt8 = 0x01
+    public static let useCurrentPos: UInt8 = 0x02
 }
 
 /// Virtual gamepad emulation profile matching Rust `vela_protocol::GamepadKind`
@@ -293,6 +301,119 @@ public struct FastInputPacket: Sendable, Equatable {
         writeBEFloat(f3, at: 16)
         writeBEFloat(f4, at: 20)
         return Data(bytes)
+    }
+
+    /// Encodes a reliable binary `FastInputOp::PointerButton = 6` packet for persistent `0x05` delivery.
+    public static func pointerButton(
+        xNorm: Float,
+        yNorm: Float,
+        button: VelaMouseButton,
+        down: Bool,
+        useCurrentPos: Bool
+    ) -> FastInputPacket {
+        var flags: UInt8 = 0
+        if down { flags |= VelaFastInputFlags.down }
+        if useCurrentPos { flags |= VelaFastInputFlags.useCurrentPos }
+        let aux: UInt16
+        switch button {
+        case .left: aux = 0
+        case .right: aux = 1
+        case .middle: aux = 2
+        }
+        return FastInputPacket(
+            op: .pointerButton,
+            flags: flags,
+            aux: aux,
+            f0: xNorm.isFinite ? xNorm : 0,
+            f1: yNorm.isFinite ? yNorm : 0
+        )
+    }
+
+    /// Decodes a `FastInputOp::PointerButton (6)` packet into its equivalent `InputEvent::PointerButton` fields.
+    public func decodePointerButton() -> (xNorm: Double, yNorm: Double, button: VelaMouseButton, down: Bool, useCurrentPos: Bool)? {
+        guard op == .pointerButton else { return nil }
+        let button: VelaMouseButton
+        switch aux {
+        case 0: button = .left
+        case 1: button = .right
+        case 2: button = .middle
+        default: return nil
+        }
+        return (
+            xNorm: f0.isFinite ? Double(f0) : 0.0,
+            yNorm: f1.isFinite ? Double(f1) : 0.0,
+            button: button,
+            down: (flags & VelaFastInputFlags.down) != 0,
+            useCurrentPos: (flags & VelaFastInputFlags.useCurrentPos) != 0
+        )
+    }
+
+    /// Encodes a reliable binary `FastInputOp::Key = 7` packet for persistent `0x05` delivery.
+    /// Splits `modifiers: UInt32` into exact low/high `UInt16` integer floats in `(f0, f1)`.
+    public static func key(macKeycode: UInt16, modifiers: UInt32, down: Bool) -> FastInputPacket {
+        FastInputPacket(
+            op: .key,
+            flags: down ? VelaFastInputFlags.down : 0,
+            aux: macKeycode,
+            f0: Float(modifiers & 0xFFFF),
+            f1: Float((modifiers >> 16) & 0xFFFF)
+        )
+    }
+
+    /// Decodes a `FastInputOp::Key (7)` packet into its equivalent `InputEvent::Key` fields.
+    public func decodeKey() -> (macKeycode: UInt16, modifiers: UInt32, down: Bool)? {
+        guard op == .key else { return nil }
+        let lo: UInt32 = (f0.isFinite && f0 >= 0) ? UInt32(min(max(f0, 0), 65535).rounded()) : 0
+        let hi: UInt32 = (f1.isFinite && f1 >= 0) ? UInt32(min(max(f1, 0), 65535).rounded()) : 0
+        return (
+            macKeycode: aux,
+            modifiers: lo | (hi << 16),
+            down: (flags & VelaFastInputFlags.down) != 0
+        )
+    }
+}
+
+/// Compact client media pipeline telemetry (`ControlMessage::ClientMediaTelemetry`, discriminant 66).
+public struct VelaClientMediaTelemetry: Sendable, Equatable {
+    public let ndkDecoderActive: Bool
+    public let ultraLowLatencyActive: Bool
+    public let feederQueueDepth: UInt8
+    public let playoutDelayMsX10: UInt16
+    public let decodeTimeUsP95: UInt16
+    public let renderedFps: UInt8
+    public let aaudioDirectBound: Bool
+    public let aaudioExclusive: Bool
+    public let aaudioRingMsX10: UInt16
+    public let aaudioUnderruns: UInt32
+    public let pointerDeltaDgramSent: UInt32
+    public let pointerDeltaStreamSent: UInt32
+
+    public init(
+        ndkDecoderActive: Bool = false,
+        ultraLowLatencyActive: Bool = false,
+        feederQueueDepth: UInt8 = 0,
+        playoutDelayMsX10: UInt16 = 0,
+        decodeTimeUsP95: UInt16 = 0,
+        renderedFps: UInt8 = 0,
+        aaudioDirectBound: Bool = false,
+        aaudioExclusive: Bool = false,
+        aaudioRingMsX10: UInt16 = 0,
+        aaudioUnderruns: UInt32 = 0,
+        pointerDeltaDgramSent: UInt32 = 0,
+        pointerDeltaStreamSent: UInt32 = 0
+    ) {
+        self.ndkDecoderActive = ndkDecoderActive
+        self.ultraLowLatencyActive = ultraLowLatencyActive
+        self.feederQueueDepth = feederQueueDepth
+        self.playoutDelayMsX10 = playoutDelayMsX10
+        self.decodeTimeUsP95 = decodeTimeUsP95
+        self.renderedFps = renderedFps
+        self.aaudioDirectBound = aaudioDirectBound
+        self.aaudioExclusive = aaudioExclusive
+        self.aaudioRingMsX10 = aaudioRingMsX10
+        self.aaudioUnderruns = aaudioUnderruns
+        self.pointerDeltaDgramSent = pointerDeltaDgramSent
+        self.pointerDeltaStreamSent = pointerDeltaStreamSent
     }
 }
 
@@ -812,11 +933,30 @@ public enum IncomingControl: Sendable {
         secret: String,
         autoSubmit: Bool
     )
+    case clientMediaTelemetry(VelaClientMediaTelemetry)
+    case mediaCapabilitiesV2(
+        supportsUnlockedStillOverlay: Bool?,
+        colorRange: String?,
+        mediaFlags: UInt32
+    )
     case ping(tsUs: UInt64)
     case disconnect
 }
 
 public enum ProtocolCodec {
+    public static let protocolExtensionVersionV2: UInt16 = 2
+    public static let protocolExtensionVersionV3: UInt16 = 3
+    public static let protocolExtensionVersionV4: UInt16 = 4
+    public static let protocolExtensionVersionV5: UInt16 = 5
+    public static let mediaCapAudioDatagramV1: UInt32 = 1 << 0
+    public static let mediaCapInputBundleV1: UInt32 = 1 << 1
+    public static let mediaCapBinaryAssetOffloadV1: UInt32 = 1 << 2
+    public static let hostMediaCapabilitiesV2Flags: UInt32 =
+        mediaCapAudioDatagramV1 | mediaCapInputBundleV1 | mediaCapBinaryAssetOffloadV1
+    public static let binaryAssetKindAppIcon: UInt8 = 1
+    public static let binaryAssetKindWindowThumbnail: UInt8 = 2
+    public static let binaryAssetKindClipboardImage: UInt8 = 3
+    public static let binaryAssetFlagDisplayThumbnail: UInt16 = 0x0001
     public static func decodeControl(_ data: Data) -> IncomingControl? {
         guard let raw = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return nil }
         if let str = raw as? String {
@@ -1197,6 +1337,30 @@ public enum ProtocolCodec {
                 autoSubmit: autoSubmit
             )
 
+        case "ClientMediaTelemetry":
+            guard let o = val as? [String: Any] else { return nil }
+            return .clientMediaTelemetry(VelaClientMediaTelemetry(
+                ndkDecoderActive: (o["ndk_decoder_active"] as? Bool) ?? false,
+                ultraLowLatencyActive: (o["ultra_low_latency_active"] as? Bool) ?? false,
+                feederQueueDepth: clampedUInt8(o["feeder_queue_depth"]),
+                playoutDelayMsX10: clampedUInt16(o["playout_delay_ms_x10"]),
+                decodeTimeUsP95: clampedUInt16(o["decode_time_us_p95"]),
+                renderedFps: clampedUInt8(o["rendered_fps"]),
+                aaudioDirectBound: (o["aaudio_direct_bound"] as? Bool) ?? false,
+                aaudioExclusive: (o["aaudio_exclusive"] as? Bool) ?? false,
+                aaudioRingMsX10: clampedUInt16(o["aaudio_ring_ms_x10"]),
+                aaudioUnderruns: clampedUInt32(o["aaudio_underruns"]),
+                pointerDeltaDgramSent: clampedUInt32(o["pointer_delta_dgram_sent"]),
+                pointerDeltaStreamSent: clampedUInt32(o["pointer_delta_stream_sent"])
+            ))
+
+        case "MediaCapabilitiesV2":
+            guard let o = val as? [String: Any] else { return nil }
+            return .mediaCapabilitiesV2(
+                supportsUnlockedStillOverlay: o["supports_unlocked_still_overlay"] as? Bool,
+                colorRange: o["color_range"] as? String,
+                mediaFlags: clampedUInt32(o["media_flags"], default: 0)
+            )
         case "Ping":
             guard let o = val as? [String: Any] else { return nil }
             return .ping(tsUs: (o["ts_us"] as? NSNumber)?.uint64Value ?? 0)
@@ -1933,7 +2097,7 @@ public enum ProtocolCodec {
     }
 
     public static func protocolExtensionCapabilitiesJSON(
-        version: UInt16 = 2,
+        version: UInt16 = protocolExtensionVersionV5,
         supportsDesktopStateV2: Bool = true,
         supportsDisplayGeometryV2: Bool = true
     ) -> Data? {
@@ -1942,6 +2106,25 @@ public enum ProtocolCodec {
                 "version": version,
                 "supports_desktop_state_v2": supportsDesktopStateV2,
                 "supports_display_geometry_v2": supportsDisplayGeometryV2,
+            ]
+        ])
+    }
+
+    public static func clientMediaTelemetryJSON(_ telemetry: VelaClientMediaTelemetry) -> Data? {
+        encodeJSON([
+            "ClientMediaTelemetry": [
+                "ndk_decoder_active": telemetry.ndkDecoderActive,
+                "ultra_low_latency_active": telemetry.ultraLowLatencyActive,
+                "feeder_queue_depth": telemetry.feederQueueDepth,
+                "playout_delay_ms_x10": telemetry.playoutDelayMsX10,
+                "decode_time_us_p95": telemetry.decodeTimeUsP95,
+                "rendered_fps": telemetry.renderedFps,
+                "aaudio_direct_bound": telemetry.aaudioDirectBound,
+                "aaudio_exclusive": telemetry.aaudioExclusive,
+                "aaudio_ring_ms_x10": telemetry.aaudioRingMsX10,
+                "aaudio_underruns": telemetry.aaudioUnderruns,
+                "pointer_delta_dgram_sent": telemetry.pointerDeltaDgramSent,
+                "pointer_delta_stream_sent": telemetry.pointerDeltaStreamSent,
             ]
         ])
     }
@@ -1976,6 +2159,123 @@ public enum ProtocolCodec {
         ]
         body["error_code"] = errorCode ?? NSNull()
         return encodeJSON(["UnlockSessionResponse": body])
+    }
+
+    public static func mediaCapabilitiesV2JSON(
+        supportsUnlockedStillOverlay: Bool? = nil,
+        colorRange: String? = nil,
+        mediaFlags: UInt32 = 0
+    ) -> Data? {
+        var body: [String: Any] = [:]
+        if let supportsUnlockedStillOverlay {
+            body["supports_unlocked_still_overlay"] = supportsUnlockedStillOverlay
+        }
+        if let colorRange, !colorRange.isEmpty {
+            body["color_range"] = colorRange
+        }
+        if mediaFlags != 0 {
+            body["media_flags"] = mediaFlags
+        }
+        return encodeJSON(["MediaCapabilitiesV2": body])
+    }
+
+    public static func fnv1a64String(_ value: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        let prime: UInt64 = 0x0000_0100_0000_01b3
+        for b in value.utf8 {
+            hash ^= UInt64(b)
+            hash &*= prime
+        }
+        return hash
+    }
+
+    private static func appendUInt16BE(_ value: UInt16, to data: inout Data) {
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    private static func readUInt16BE(_ data: Data, at offset: Int) -> UInt16? {
+        guard offset >= 0, offset + 2 <= data.count else { return nil }
+        return (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+    }
+
+    /// Encodes an offloaded `AssetKind::AppIcon` payload: `[bundle_len: u16 BE][bundle UTF-8][raw PNG]`.
+    public static func encodeAppIconBinaryAsset(bundleId: String, rawPng: Data) -> (assetId: UInt64, payload: Data)? {
+        let idBytes = Data(bundleId.utf8)
+        guard idBytes.count <= Int(UInt16.max), !rawPng.isEmpty else { return nil }
+        var out = Data(capacity: 2 + idBytes.count + rawPng.count)
+        appendUInt16BE(UInt16(idBytes.count), to: &out)
+        out.append(idBytes)
+        out.append(rawPng)
+        return (fnv1a64String(bundleId), out)
+    }
+
+    /// Encodes an offloaded `AssetKind::WindowThumbnail` payload: `[width: u16 BE][height: u16 BE][raw bytes]`.
+    public static func encodeWindowThumbnailBinaryAsset(width: UInt16, height: UInt16, rawImage: Data) -> Data? {
+        guard !rawImage.isEmpty else { return nil }
+        var out = Data(capacity: 4 + rawImage.count)
+        appendUInt16BE(width, to: &out)
+        appendUInt16BE(height, to: &out)
+        out.append(rawImage)
+        return out
+    }
+
+    /// Encodes an offloaded display thumbnail (`AssetKind::WindowThumbnail`, `flags = 0x0001`):
+    /// `[display_id_len: u16 BE][display_id UTF-8][width: u16 BE][height: u16 BE][raw bytes]`.
+    public static func encodeDisplayThumbnailBinaryAsset(
+        displayId: String,
+        width: UInt16,
+        height: UInt16,
+        rawImage: Data
+    ) -> (assetId: UInt64, payload: Data)? {
+        let idBytes = Data(displayId.utf8)
+        guard idBytes.count <= Int(UInt16.max), !rawImage.isEmpty else { return nil }
+        var out = Data(capacity: 6 + idBytes.count + rawImage.count)
+        appendUInt16BE(UInt16(idBytes.count), to: &out)
+        out.append(idBytes)
+        appendUInt16BE(width, to: &out)
+        appendUInt16BE(height, to: &out)
+        out.append(rawImage)
+        return (fnv1a64String(displayId), out)
+    }
+
+    /// Encodes an offloaded `AssetKind::ClipboardImage` payload:
+    /// `[mime_len: u16 BE][mime UTF-8][hash_len: u16 BE][content_hash UTF-8][raw bytes]`.
+    public static func encodeClipboardImageBinaryAsset(
+        mime: String,
+        contentHash: String,
+        rawImage: Data
+    ) -> (assetId: UInt64, payload: Data)? {
+        let mimeBytes = Data(mime.utf8)
+        let hashBytes = Data(contentHash.utf8)
+        guard mimeBytes.count <= Int(UInt16.max), hashBytes.count <= Int(UInt16.max), !rawImage.isEmpty else {
+            return nil
+        }
+        var out = Data(capacity: 4 + mimeBytes.count + hashBytes.count + rawImage.count)
+        appendUInt16BE(UInt16(mimeBytes.count), to: &out)
+        out.append(mimeBytes)
+        appendUInt16BE(UInt16(hashBytes.count), to: &out)
+        out.append(hashBytes)
+        out.append(rawImage)
+        return (fnv1a64String(contentHash), out)
+    }
+
+    /// Decodes an offloaded `AssetKind::ClipboardImage` payload back into `(mime, contentHash, rawImage)`.
+    public static func decodeClipboardImageBinaryAsset(_ payload: Data) -> (mime: String, contentHash: String, rawImage: Data)? {
+        guard let mimeLen = readUInt16BE(payload, at: 0) else { return nil }
+        let mimeEnd = 2 + Int(mimeLen)
+        guard mimeEnd + 2 <= payload.count else { return nil }
+        guard let mime = String(data: payload.subdata(in: 2..<mimeEnd), encoding: .utf8) else { return nil }
+        guard let hashLen = readUInt16BE(payload, at: mimeEnd) else { return nil }
+        let hashStart = mimeEnd + 2
+        let hashEnd = hashStart + Int(hashLen)
+        guard hashEnd < payload.count else { return nil }
+        guard let contentHash = String(data: payload.subdata(in: hashStart..<hashEnd), encoding: .utf8) else {
+            return nil
+        }
+        let rawImage = payload.subdata(in: hashEnd..<payload.count)
+        guard !rawImage.isEmpty else { return nil }
+        return (mime, contentHash, rawImage)
     }
 
     public static func pong(tsUs: UInt64, rttUs: UInt32, fps: UInt8, bitrateKbps: UInt32) -> Data? {
@@ -2377,6 +2677,27 @@ public enum ProtocolCodec {
                 adaptiveEnabled: adaptiveEnabled
             )
 
+        case "HostDirectEndpoints":
+            guard let o = val as? [String: Any] else { return nil }
+            let lanIpv4 = (o["lan_ipv4"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let tailscaleIp = (o["tailscale_ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawIpv6s = (o["global_ipv6s"] as? [String]) ?? []
+            var globalIpv6s: [String] = []
+            for raw in rawIpv6s {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && !globalIpv6s.contains(clean) {
+                    globalIpv6s.append(clean)
+                    if globalIpv6s.count >= 8 { break }
+                }
+            }
+            let port = clampedUInt16(o["port"])
+            return .hostDirectEndpoints(
+                lanIpv4: lanIpv4,
+                tailscaleIp: tailscaleIp,
+                globalIpv6s: globalIpv6s,
+                port: port
+            )
+
         case "DesktopStateV2":
             guard let o = val as? [String: Any] else { return nil }
             let state = VelaDesktopStateV2(
@@ -2443,6 +2764,14 @@ public enum ProtocolCodec {
                 accepted: (o["accepted"] as? Bool) ?? false,
                 errorCode: errorCode,
                 message: o["message"] as? String ?? ""
+            )
+
+        case "MediaCapabilitiesV2":
+            guard let o = val as? [String: Any] else { return nil }
+            return .mediaCapabilitiesV2(
+                supportsUnlockedStillOverlay: o["supports_unlocked_still_overlay"] as? Bool,
+                colorRange: o["color_range"] as? String,
+                mediaFlags: clampedUInt32(o["media_flags"], default: 0)
             )
 
         default:
@@ -2522,6 +2851,12 @@ public enum VelaHostControlMessage: Sendable, Equatable {
         fecSchemes: UInt8,
         adaptiveEnabled: Bool
     )
+    case hostDirectEndpoints(
+        lanIpv4: String,
+        tailscaleIp: String,
+        globalIpv6s: [String],
+        port: UInt16
+    )
     case desktopStateV2(VelaDesktopStateV2)
     case displayGeometryV2(
         displays: [VelaDisplayGeometryEntryV2],
@@ -2538,6 +2873,11 @@ public enum VelaHostControlMessage: Sendable, Equatable {
         accepted: Bool,
         errorCode: String?,
         message: String
+    )
+    case mediaCapabilitiesV2(
+        supportsUnlockedStillOverlay: Bool?,
+        colorRange: String?,
+        mediaFlags: UInt32
     )
     case disconnect
 }

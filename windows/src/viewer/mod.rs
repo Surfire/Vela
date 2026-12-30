@@ -88,6 +88,11 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
     let min_rtt_us = Arc::new(AtomicU64::new(u64::MAX));
     let pong_count = Arc::new(AtomicU32::new(0));
     let probe_is_hdr_pq = Arc::new(AtomicBool::new(false));
+    let probe_explicit_color_range: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let probe_is_full_range = Arc::new(AtomicBool::new(
+        crate::viewer::renderer::resolve_video_color_range(None, Some(&host.host_os))
+            == crate::viewer::renderer::VideoColorRange::Full,
+    ));
 
     let connected_c = Arc::clone(&connected);
     let disc_c = Arc::clone(&disconnected_err);
@@ -101,6 +106,8 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
     let rtt_min_c = Arc::clone(&min_rtt_us);
     let pongs_c = Arc::clone(&pong_count);
     let probe_hdr_c = Arc::clone(&probe_is_hdr_pq);
+    let probe_range_c = Arc::clone(&probe_is_full_range);
+    let probe_explicit_range_c = Arc::clone(&probe_explicit_color_range);
     let requested_display = opts.display_target.clone();
     let want_audio = opts.enable_audio;
 
@@ -162,8 +169,37 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
                     ..
                 } => {
                     *os_c.lock().unwrap_or_else(|e| e.into_inner()) = host_os.clone();
+                    let explicit = probe_explicit_range_c
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let resolved = crate::viewer::renderer::resolve_video_color_range(
+                        explicit.as_deref(),
+                        Some(&host_os),
+                    );
+                    probe_range_c.store(
+                        resolved == crate::viewer::renderer::VideoColorRange::Full,
+                        Ordering::Relaxed,
+                    );
                     println!(
-                        "probe_viewer: host_caps os={host_os} audio_supported={audio_supported}"
+                        "probe_viewer: host_caps os={host_os} audio_supported={audio_supported} color_range={resolved:?}"
+                    );
+                }
+                ControlMessage::MediaCapabilitiesV2 { color_range, .. } => {
+                    *probe_explicit_range_c
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = color_range.clone();
+                    let cur_os = os_c.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let resolved = crate::viewer::renderer::resolve_video_color_range(
+                        color_range.as_deref(),
+                        Some(&cur_os),
+                    );
+                    probe_range_c.store(
+                        resolved == crate::viewer::renderer::VideoColorRange::Full,
+                        Ordering::Relaxed,
+                    );
+                    println!(
+                        "probe_viewer: media_caps_v2 raw_range={color_range:?} resolved={resolved:?}"
                     );
                 }
                 ControlMessage::HostDisplaysUpdate {
@@ -254,7 +290,7 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
             ClientSlotEvent::CursorUpdate { .. } => {
                 rx_cur_c.fetch_add(1, Ordering::Relaxed);
             }
-            ClientSlotEvent::StillFrame { .. } => {}
+            ClientSlotEvent::StillFrame { .. } | ClientSlotEvent::FileReceived { .. } => {}
         },
     );
 
@@ -265,6 +301,7 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
         let handle_kf = handle.clone();
         let stop_v = Arc::clone(&probe_stop);
         let hdr_v = Arc::clone(&probe_is_hdr_pq);
+        let range_v = Arc::clone(&probe_is_full_range);
         std::thread::spawn(move || -> (u32, u32, u64, bool, u32, u32) {
             use crate::viewer::renderer::win32::D3d11ViewerRenderer;
             use crate::viewer::video_decoder::win32::{DecodeOutcome, MfVideoDecoder};
@@ -301,14 +338,20 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
                         last_w = frame.width;
                         last_h = frame.height;
                         let is_hdr_pq = hdr_v.load(Ordering::Relaxed);
+                        let color_range = if range_v.load(Ordering::Relaxed) {
+                            crate::viewer::renderer::VideoColorRange::Full
+                        } else {
+                            crate::viewer::renderer::VideoColorRange::Limited
+                        };
                         if let Some(ref mut r) = renderer
-                            && r.present_video_texture(
+                            && r.present_video_texture_with_range(
                                 &frame.texture,
                                 frame.subresource,
                                 frame.width,
                                 frame.height,
                                 frame.is_p010,
                                 is_hdr_pq,
+                                color_range,
                             )
                             .is_ok()
                         {

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "vela-domain",
+    "vela-client-core",
     "vela-protocol",
     "vela-transport",
     "vela-rfb",
@@ -10,7 +11,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.8.4"
+version = "0.9.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 authors = ["Surfire"]
@@ -19,7 +20,10 @@ authors = ["Surfire"]
 bytes = "1.10"
 iroh = "1.6"
 postcard = { version = "1.1", features = ["alloc"] }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# 0.11.x backport of quinn-rs/quinn#2961. Return both to crates.io together
+# once a release frees stopped() registrations on local stream cancellation.
+quinn-proto = { git = "https://github.com/quinn-rs/quinn", rev = "bae3f1fa1a610ddd06306e0bf0a325c5f3754f48", default-features = false }
+quinn = { git = "https://github.com/quinn-rs/quinn", rev = "bae3f1fa1a610ddd06306e0bf0a325c5f3754f48", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -28,8 +32,39 @@ thiserror = "2.0"
 tokio = { version = "1.45", features = ["rt-multi-thread", "sync", "time", "net", "macros", "io-util"] }
 tracing = "0.1"
 
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
 opt-level = "s"
 panic = "unwind"
+
+# Auto-vectorize and unroll hot-path FEC/RFB/crypto/codec loops without bloating cold CLI code.
+[profile.release.package.vela-transport]
+opt-level = 3
+
+[profile.release.package.vela-rfb]
+opt-level = 3
+
+[profile.release.package.vela-ffi]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3

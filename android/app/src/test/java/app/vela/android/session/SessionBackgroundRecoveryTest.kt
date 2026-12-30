@@ -22,7 +22,8 @@ class SessionBackgroundRecoveryTest {
             nowMs = 20_000L,
             isConnected = false,
             lastPongAtMs = 9_000L,
-            slotGeneration = 1L
+            slotGeneration = 1L,
+            probePingTimestampUs = 20_000_000L
         )
         assertEquals(ResumeProbeDecision.NotConnected, decision)
         assertNull(tracker.backgroundedAtMs)
@@ -41,7 +42,8 @@ class SessionBackgroundRecoveryTest {
                 nowMs = 10_999L,
                 isConnected = true,
                 lastPongAtMs = 10_499L,
-                slotGeneration = 2L
+                slotGeneration = 2L,
+                probePingTimestampUs = 10_999_000L
             )
         )
         assertFalse(tracker.probeInFlight)
@@ -52,7 +54,8 @@ class SessionBackgroundRecoveryTest {
             nowMs = 21_000L,
             isConnected = true,
             lastPongAtMs = 20_500L,
-            slotGeneration = 2L
+            slotGeneration = 2L,
+            probePingTimestampUs = 21_000_000L
         )
         assertTrue(bgDecision is ResumeProbeDecision.ProbeNow)
         val probe = bgDecision as ResumeProbeDecision.ProbeNow
@@ -62,7 +65,7 @@ class SessionBackgroundRecoveryTest {
         assertEquals(2L, tracker.probeGeneration)
 
         // Pong arrives and clears in-flight state
-        tracker.onPongReceived(nowMs = 21_120L)
+        assertTrue(tracker.onPongReceived(echoedPingTimestampUs = 21_000_000L))
         assertFalse(tracker.probeInFlight)
 
         // No background, 3,999ms pong age -> HealthyNoProbe
@@ -72,7 +75,8 @@ class SessionBackgroundRecoveryTest {
                 nowMs = 30_000L,
                 isConnected = true,
                 lastPongAtMs = 26_001L,
-                slotGeneration = 2L
+                slotGeneration = 2L,
+                probePingTimestampUs = 30_000_000L
             )
         )
 
@@ -81,7 +85,8 @@ class SessionBackgroundRecoveryTest {
             nowMs = 30_000L,
             isConnected = true,
             lastPongAtMs = 26_000L,
-            slotGeneration = 2L
+            slotGeneration = 2L,
+            probePingTimestampUs = 30_000_000L
         )
         assertTrue(stalePongDecision is ResumeProbeDecision.ProbeNow)
         assertTrue((stalePongDecision as ResumeProbeDecision.ProbeNow).probeId > probe.probeId)
@@ -92,7 +97,8 @@ class SessionBackgroundRecoveryTest {
             nowMs = 40_000L,
             isConnected = true,
             lastPongAtMs = 0L,
-            slotGeneration = 3L
+            slotGeneration = 3L,
+            probePingTimestampUs = 40_000_000L
         )
         assertTrue(missingPongDecision is ResumeProbeDecision.ProbeNow)
     }
@@ -105,7 +111,8 @@ class SessionBackgroundRecoveryTest {
             nowMs = 6_000L,
             isConnected = true,
             lastPongAtMs = 1_000L,
-            slotGeneration = 4L
+            slotGeneration = 4L,
+            probePingTimestampUs = 6_000_000L
         ) as ResumeProbeDecision.ProbeNow
 
         // Wrong probeId must NOT trigger reconnect and must keep active probe in flight
@@ -126,9 +133,14 @@ class SessionBackgroundRecoveryTest {
             nowMs = 15_000L,
             isConnected = true,
             lastPongAtMs = 10_000L,
-            slotGeneration = 5L
+            slotGeneration = 5L,
+            probePingTimestampUs = 15_000_000L
         ) as ResumeProbeDecision.ProbeNow
-        tracker.onPongReceived(nowMs = 15_150L)
+        // An old heartbeat can arrive after the new foreground probe was armed.
+        assertFalse(tracker.onPongReceived(echoedPingTimestampUs = 9_000_000L))
+        assertFalse(tracker.onPongReceived(echoedPingTimestampUs = 0L))
+        assertTrue("An old heartbeat must not clear the foreground probe", tracker.probeInFlight)
+        assertTrue(tracker.onPongReceived(echoedPingTimestampUs = 15_000_000L))
         assertFalse(tracker.onProbeTimeout(probeId = p2.probeId, currentSlotGeneration = 5L))
 
         // Re-entering background cancels in-flight probe so delayed timer cannot fire in background
@@ -137,7 +149,8 @@ class SessionBackgroundRecoveryTest {
             nowMs = 25_000L,
             isConnected = true,
             lastPongAtMs = 20_000L,
-            slotGeneration = 6L
+            slotGeneration = 6L,
+            probePingTimestampUs = 25_000_000L
         ) as ResumeProbeDecision.ProbeNow
         tracker.onEnterBackground(nowMs = 25_200L)
         assertFalse(tracker.probeInFlight)
@@ -149,7 +162,8 @@ class SessionBackgroundRecoveryTest {
             nowMs = 30_000L,
             isConnected = true,
             lastPongAtMs = 0L,
-            slotGeneration = 6L
+            slotGeneration = 6L,
+            probePingTimestampUs = 30_000_000L
         ) as ResumeProbeDecision.ProbeNow
         assertTrue(p4.probeId > p3.probeId)
         assertFalse(tracker.onProbeTimeout(probeId = p3.probeId, currentSlotGeneration = 6L))
@@ -168,7 +182,8 @@ class SessionBackgroundRecoveryTest {
             nowMs = 6_000L,
             isConnected = true,
             lastPongAtMs = 1_000L,
-            slotGeneration = 4L
+            slotGeneration = 4L,
+            probePingTimestampUs = 6_000_000L
         ) as ResumeProbeDecision.ProbeNow
         assertTrue(tracker.probeInFlight)
 
@@ -579,7 +594,8 @@ class SessionBackgroundRecoveryTest {
             nowMs = 35_000L,
             isConnected = true,
             lastPongAtMs = 19_000L,
-            slotGeneration = 1L
+            slotGeneration = 1L,
+            probePingTimestampUs = 35_000_000L
         )
         assertTrue(probeDecision is ResumeProbeDecision.ProbeNow)
         val probe = probeDecision as ResumeProbeDecision.ProbeNow

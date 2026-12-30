@@ -27,9 +27,9 @@ pub struct DiscoveredHost {
 impl DiscoveredHost {
     pub fn primary_address(&self) -> String {
         if !self.lan_ip.is_empty() {
-            format!("{}:{}", self.lan_ip, self.port)
+            crate::viewer::saved_hosts::format_endpoint(&self.lan_ip, self.port)
         } else if !self.tailscale_ip.is_empty() {
-            format!("{}:{}", self.tailscale_ip, self.port)
+            crate::viewer::saved_hosts::format_endpoint(&self.tailscale_ip, self.port)
         } else {
             format!(":{}", self.port)
         }

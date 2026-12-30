@@ -5,9 +5,28 @@ require "yaml"
 class WorkflowPolicyError < StandardError; end
 
 READ = { "contents" => "read" }.freeze
+CI_SCOPE_READ = {
+  "contents" => "read",
+  "statuses" => "read"
+}.freeze
+CI_VERIFY_READ = {
+  "contents" => "read",
+  "checks" => "read",
+  "actions" => "read",
+  "pull-requests" => "read"
+}.freeze
+CI_MACOS_VERIFY_READ = CI_VERIFY_READ.merge("statuses" => "read").freeze
 JOB_GRANTS = {
+  "ci.yml" => {
+    "scope" => CI_SCOPE_READ
+  },
   "pages.yml" => { "deploy" => { "pages" => "write", "id-token" => "write" } },
-  "release.yml" => { "publish" => { "contents" => "write" } }
+  "release.yml" => {
+    "build-macos" => CI_MACOS_VERIFY_READ,
+    "build-android" => CI_VERIFY_READ,
+    "build-windows" => CI_VERIFY_READ,
+    "publish" => { "contents" => "write" }
+  }
 }.freeze
 PAGES_REPOSITORY = "github.repository == 'Surfire/Vela'"
 
@@ -35,6 +54,26 @@ end
 
 def condition(value)
   value.strip.sub(/\A\$\{\{\s*/, "").sub(/\s*\}\}\z/, "").split.join(" ")
+end
+
+def check_ci(workflow)
+  mac = workflow.fetch("jobs").fetch("verify-macos")
+  steps = mac.fetch("steps")
+  build = steps.find { |step| step["run"].to_s.include?("swift build") }
+  tests = steps.find { |step| step["run"].to_s.include?("swift test") }
+  raise WorkflowPolicyError, "Report Swift build and test stalls separately" if build.equal?(tests)
+  [["macOS job", mac, 30], ["Swift build", build, 5], ["Swift tests", tests, 5]].each do |name, config, max|
+    limit = config && config["timeout-minutes"]
+    unless limit.is_a?(Integer) && (1..max).cover?(limit)
+      raise WorkflowPolicyError, "#{name}: missing or excessive timeout (#{limit.inspect})"
+    end
+  end
+
+  concurrency = workflow.fetch("concurrency")
+  expect('ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}',
+         concurrency["group"], "CI event and ref isolation")
+  expect("github.event_name != 'workflow_dispatch'", condition(concurrency.fetch("cancel-in-progress")),
+         "Latest full main or PR run supersedes older runs")
 end
 
 def check_pages(workflow)
@@ -89,7 +128,9 @@ workflows = Dir.glob(File.join(workflow_dir, "*.{yml,yaml}")).sort.to_h do |path
   [File.basename(path), YAML.safe_load(File.read(path))]
 end
 workflows.each { |name, workflow| check_permissions(name, workflow) }
-ci_events = events(workflows.fetch("ci.yml"))
+ci = workflows.fetch("ci.yml")
+check_ci(ci)
+ci_events = events(ci)
 expect(%w[pull_request push workflow_dispatch], ci_events.keys.sort, "CI event set")
 expect({ "branches" => ["main"] }, ci_events.fetch("push"), "CI main push filter")
 expect(%w[schedule workflow_dispatch], events(workflows.fetch("soak.yml")).keys.sort, "Soak event set")
@@ -100,6 +141,19 @@ check_release(workflows.fetch("release.yml"))
 release = workflows.fetch("release.yml")
 pages = workflows.fetch("pages.yml")
 mutations = [
+  ["Unbounded macOS verification", -> {
+    jobs = ci.fetch("jobs")
+    mac = jobs.fetch("verify-macos").reject { |key, _| key == "timeout-minutes" }
+    check_ci(ci.merge("jobs" => jobs.merge("verify-macos" => mac)))
+  }],
+  ["Stale main run holds the queue", -> {
+    check_ci(ci.merge("concurrency" => ci.fetch("concurrency").merge("cancel-in-progress" => "github.event_name == 'pull_request'")))
+  }],
+  ["CI scope write permission", -> {
+    scope = ci.fetch("jobs").fetch("scope")
+    jobs = ci.fetch("jobs").merge("scope" => scope.merge("permissions" => { "contents" => "read", "statuses" => "write" }))
+    check_permissions("ci.yml", ci.merge("jobs" => jobs))
+  }],
   ["Release implicit permissions", -> { check_permissions("release.yml", release.reject { |key, _| key == "permissions" }) }],
   ["Release broad permissions", -> { check_permissions("release.yml", release.merge("permissions" => "write-all")) }],
   ["Release build elevated permissions", -> {

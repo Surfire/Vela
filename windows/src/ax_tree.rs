@@ -317,6 +317,7 @@ pub fn check_permission_tier(
             | ControlMessage::ClientCapabilities { .. }
             | ControlMessage::ProtocolExtensionCapabilities { .. }
             | ControlMessage::RtcMediaCapabilities { .. }
+            | ControlMessage::ClientMediaTelemetry { .. }
             | ControlMessage::RequestKeyframe
             | ControlMessage::Ping { .. }
             | ControlMessage::Disconnect
@@ -1497,7 +1498,29 @@ mod tests {
         let to_virtual = ControlMessage::DisplayTargetControl {
             target: "virtual".into(),
         };
+        let telemetry = ControlMessage::ClientMediaTelemetry {
+            ndk_decoder_active: true,
+            ultra_low_latency_active: true,
+            feeder_queue_depth: 1,
+            playout_delay_ms_x10: 85,
+            decode_time_us_p95: 3_200,
+            rendered_fps: 60,
+            aaudio_direct_bound: true,
+            aaudio_exclusive: true,
+            aaudio_ring_ms_x10: 120,
+            aaudio_underruns: 0,
+            pointer_delta_dgram_sent: 100,
+            pointer_delta_stream_sent: 2,
+        };
 
+        assert!(
+            check_permission_tier(ClientPermissionTier::ObserveOnly, &telemetry, "primary")
+                .is_none()
+        );
+        assert!(
+            check_permission_tier(ClientPermissionTier::VirtualOnly, &telemetry, "primary")
+                .is_none()
+        );
         assert!(
             check_permission_tier(ClientPermissionTier::ObserveOnly, &snap, "primary").is_none()
         );

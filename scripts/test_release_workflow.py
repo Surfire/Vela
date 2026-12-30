@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import platform
+import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -126,15 +130,26 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
             with self.subTest(workflow=workflow.name):
                 text = workflow.read_text(encoding="utf-8")
                 self.assertIn(
-                    "cargo test --manifest-path core/Cargo.toml --locked --workspace "
-                    "-- --skip wan_150ms_1pct_perf_gate --skip eu240_2pct_perf_gate --skip mobile_5g_60ms_spikes_perf_gate",
+                    "cargo nextest run --manifest-path core/Cargo.toml --locked --workspace --no-fail-fast "
+                    "-E 'not (test(wan_150ms_1pct_perf_gate) | test(eu240_2pct_perf_gate) | test(mobile_5g_60ms_spikes_perf_gate))'",
                     text,
                 )
                 self.assertIn(
-                    "cargo test --manifest-path core/Cargo.toml --locked -p vela-transport "
-                    "--test rtc_quic_e2e_perf_gate -- --test-threads=1",
+                    "cargo nextest run --manifest-path core/Cargo.toml --locked -p vela-transport "
+                    "--test rtc_quic_e2e_perf_gate --test-threads=1",
                     text,
                 )
+
+    def test_release_yml_shares_ci_caches_and_supports_verified_ci_skip(self) -> None:
+        text = RELEASE_YML.read_text(encoding="utf-8")
+        self.assertIn('shared-key: "macos-ffi"', text)
+        self.assertIn('shared-key: "android-ffi"', text)
+        self.assertIn('shared-key: "windows-host"', text)
+        self.assertIn("gradle/actions/setup-gradle@v4", text)
+        self.assertIn("path: macos/.build", text)
+        self.assertIn("force_full_checks:", text)
+        self.assertIn("scripts/check-verified-ci.py verify-release-ci", text)
+        self.assertIn("VELA_SKIP_GRADLE_ASSEMBLE=1", text)
 
     def test_package_macos_script_syntax_and_hdiutil_retry(self) -> None:
         proc = subprocess.run(
@@ -148,6 +163,85 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
         self.assertIn("until /usr/bin/hdiutil create ", text)
         self.assertIn("sync", text)
         self.assertIn('sleep "$dmg_delay"', text)
+
+    @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "arm64", "needs Apple Silicon macOS")
+    def test_community_package_preserves_signed_bundle_identity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vela-package-identity-test-") as tmp:
+            base = Path(tmp)
+            scripts = base / "scripts"
+            scripts.mkdir()
+            package = scripts / PACKAGE_MACOS_SH.name
+            shutil.copyfile(PACKAGE_MACOS_SH, package)
+            fixture = base / "Fixture.app"
+            binaries = fixture / "Contents" / "MacOS"
+            binaries.mkdir(parents=True)
+            for name in ("VelaHost", "vela"):
+                executable = binaries / name
+                shutil.copyfile("/usr/bin/true", executable)
+                executable.chmod(0o755)
+            plist = {
+                "CFBundleExecutable": "VelaHost",
+                "CFBundleIdentifier": "app.vela.host",
+                "CFBundlePackageType": "APPL",
+                "CFBundleShortVersionString": "0.8.5-rc.2",
+                "CFBundleVersion": "46",
+            }
+            (binaries.parent / "Info.plist").write_bytes(plistlib.dumps(plist))
+            build = scripts / "build-macos-app.sh"
+            build.write_text(
+                '#!/bin/sh\n'
+                'set -eu\n'
+                'test "$VELA_CODESIGN_IDENTITY" = -\n'
+                '/usr/bin/ditto "$FIXTURE_BUNDLE" "$VELA_BUILD_APP_DIR"\n'
+                'if [ "${VELA_SKIP_SIGN:-0}" != 1 ]; then\n'
+                '    /usr/bin/codesign --force --sign - --timestamp=none --identifier app.vela.cli "$VELA_BUILD_APP_DIR/Contents/MacOS/vela"\n'
+                '    /usr/bin/codesign --force --sign - --timestamp=none --identifier "$FIXTURE_SIGN_ID" "$VELA_BUILD_APP_DIR"\n'
+                'fi\n',
+                encoding="utf-8",
+            )
+            build.chmod(0o755)
+            notes = base / "notes.txt"
+            notes.write_text("Temporary ad-hoc identity test\n", encoding="utf-8")
+
+            for sign_id, skip_sign in (("app.fixture.wrong", "0"), ("app.vela.host", "1")):
+                with self.subTest(sign_id=sign_id):
+                    out = base / sign_id
+                    env = {
+                        "PATH": os.defpath,
+                        "TMPDIR": tmp,
+                        "VELA_ALLOW_UNSIGNED": "1",
+                        "VELA_SKIP_SIGN": skip_sign,
+                        "FIXTURE_BUNDLE": str(fixture),
+                        "FIXTURE_SIGN_ID": sign_id,
+                    }
+                    result = subprocess.run(
+                        ["/bin/sh", str(package), str(out), str(notes)],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    if sign_id != "app.vela.host":
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn("test-requirement", result.stderr)
+                        self.assertEqual(list(out.iterdir()), [])
+                        continue
+
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    restored = base / "restored"
+                    subprocess.run(
+                        ["/usr/bin/ditto", "-x", "-k", str(out / "Vela-macos-arm64.zip"), str(restored)],
+                        check=True,
+                        timeout=15,
+                    )
+                    subprocess.run(
+                        [
+                            "/usr/bin/codesign", "--verify", "--deep", "--strict", "--all-architectures",
+                            '-R=identifier "app.vela.host"', str(restored / "VelaHost.app"),
+                        ],
+                        check=True,
+                        timeout=15,
+                    )
 
 
 if __name__ == "__main__":

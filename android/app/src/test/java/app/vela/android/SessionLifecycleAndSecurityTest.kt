@@ -6,6 +6,8 @@ import app.vela.android.prefs.TargetDisplaySpec
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.session.ActiveSessionOwnership
 import app.vela.android.session.ConnectionLivenessWatchdog
+import app.vela.android.session.DesktopStateKind
+import app.vela.android.session.DesktopStateV2Payload
 import app.vela.android.session.HostDirectEndpointsPayload
 import app.vela.android.session.HostSessionSlot
 import app.vela.android.session.HostSessionSpec
@@ -21,6 +23,7 @@ import app.vela.android.session.SessionNewIntentAction
 import app.vela.android.session.VirtualDisplayOrientationSpec
 import app.vela.android.session.decideSessionNewIntentAction
 import app.vela.android.transport.ConnectionPathKind
+import app.vela.android.transport.UsbTransportMode
 import app.vela.android.transport.VelaNativeBridge
 import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
@@ -44,9 +47,28 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class SessionLifecycleAndSecurityTest {
 
-    private class CountingBridge : VelaNativeBridge {
+    internal class CountingBridge(
+        private val onConnect: (VelaNativeCallback) -> Unit = {}
+    ) : VelaNativeBridge {
+        val unlockRequests = AtomicInteger(0)
         val connectCalls = AtomicInteger(0)
         val liveHandles = AtomicInteger(0)
+        var handoffAddr: String? = null
+        val sasTransitions = mutableListOf<Boolean>()
+
+        override fun connect(
+            endpoints: Array<String>,
+            pinnedFingerprint: String,
+            p2pEndpointId: String,
+            p2pEnabled: Boolean,
+            customRelayUrl: String,
+            usbTransportMode: UsbTransportMode,
+            handoffAddr: String?,
+            callback: VelaNativeCallback
+        ): Long {
+            this.handoffAddr = handoffAddr
+            return connect(endpoints, pinnedFingerprint, p2pEndpointId, p2pEnabled, customRelayUrl, callback)
+        }
 
         override fun connect(
             endpoints: Array<String>,
@@ -58,10 +80,20 @@ class SessionLifecycleAndSecurityTest {
         ): Long {
             connectCalls.incrementAndGet()
             liveHandles.incrementAndGet()
+            onConnect(callback)
             return 42L
         }
 
-        override fun sendControlJson(handle: Long, jsonBytes: ByteArray): Boolean = true
+        override fun sendControlJson(handle: Long, jsonBytes: ByteArray): Boolean {
+            val control = org.json.JSONTokener(jsonBytes.decodeToString()).nextValue() as? org.json.JSONObject ?: return true
+            if (control.has("UnlockSessionRequest")) unlockRequests.incrementAndGet()
+            control.optJSONObject("Input")?.optJSONObject("Key")?.let {
+                if (it.optInt("mac_keycode") == 117 && it.optInt("modifiers") == 6) {
+                    sasTransitions.add(it.getBoolean("down"))
+                }
+            }
+            return true
+        }
         override fun sendFile(handle: Long, transferId: Long, filePath: String): Boolean = true
         override fun setDownloadDir(handle: Long, dirPath: String): Boolean = true
         override fun attachVideoSurface(handle: Long, surface: Surface): Boolean = true
@@ -207,6 +239,48 @@ class SessionLifecycleAndSecurityTest {
         assertTrue(slot.surfaceAttached)
         assertEquals(gen2, slot.surfaceAttachedGeneration)
         assertEquals(0, transport.detachedCount)
+    }
+
+    @Test
+    fun biometricCallbackCannotUseStaleLockedUiOnDefaultDesktop() {
+        val hub = MultiHostSessionHub<String>(
+            isSurfaceValid = { true },
+            transportFactory = { NoopTransport() to null }
+        )
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "Win", "windows"), makeActive = true)!!
+        hub.onSlotConnected(slot.hostId, "direct", "ok")
+        hub.onSlotHelloAcked(slot.hostId)
+        slot.remoteLocked = true
+        slot.protocolExtensionVersion = 2
+        slot.supportsDesktopStateV2 = true
+        val login = DesktopStateV2Payload(
+            sessionId = 2, desktopEpoch = 8, state = DesktopStateKind.LOCKED,
+            desktopName = "Winlogon", canCaptureSecureDesktop = true, canSendSas = true
+        )
+        slot.desktopStateV2 = login
+        val prompt = BiometricUnlockGate.PromptTarget(slot)
+        val other = hub.openOrGetSlot(HostSessionSpec("other", "Win", "windows"), makeActive = false)!!
+        other.desktopStateV2 = login
+        assertFalse(prompt.isCurrent(other))
+        assertTrue(prompt.isCurrent(hub.activeSlot))
+        slot.desktopStateV2 = login.copy(sessionId = 3)
+        assertFalse(prompt.isCurrent(hub.activeSlot))
+        slot.desktopStateV2 = login.copy(desktopEpoch = 9)
+        assertFalse(prompt.isCurrent(hub.activeSlot))
+        slot.desktopStateV2 = login
+        slot.connectGeneration++
+        assertFalse(prompt.isCurrent(hub.activeSlot))
+        fun canDeliver() = BiometricUnlockGate.canDeliverUnlockedCredential(
+            slot.hostId, slot, hub.activeHostId, hub.getSlot(slot.hostId),
+            isRemoteLockedUi = true, intentionalDisconnect = false, isFinishing = false, isDestroyed = false
+        )
+        assertTrue(canDeliver())
+        slot.desktopStateV2 = login.copy(desktopName = "Default")
+        val chars = charArrayOf('x')
+        assertFalse(BiometricUnlockGate.deliverOrWipe(chars, canDeliver()) { fail("late credential") })
+        assertTrue(chars.all { it == '\u0000' })
+        slot.desktopStateV2 = null
+        assertFalse(canDeliver())
     }
 
     @Test
@@ -566,6 +640,11 @@ class SessionLifecycleAndSecurityTest {
             registry.registerOutgoing(PendingOutgoingFile("host-a", 1L, "a.bin", tmpA, 1000L))
             registry.registerOutgoing(PendingOutgoingFile("host-b", 1L, "b.bin", tmpB, 2000L))
 
+            assertTrue(registry.onFileProgress("host-b", 1L, 2000, 2000, true, "") is FileProgressOutcome.NoOp)
+            registry.putAcceptedIncoming("host-a", PendingIncomingFileOffer(9L, "in.pdf", 123L))
+            assertTrue(registry.onFileProgress("host-a", 9L, 123, 123, true, "") is FileProgressOutcome.NoOp)
+            assertNotNull(registry.removeAcceptedIncoming("host-a", 9L))
+            registry.getOutgoing("host-a", 1L)!!.accepted = true
             // Cross-cutting WS1 contract: intermediate FileProgress(done=false, bytesDone>0) updates banner ONLY,
             // never removes pendingOutgoing or deletes tempFile!
             val midOutcome = registry.onFileProgress(
@@ -581,6 +660,9 @@ class SessionLifecycleAndSecurityTest {
             assertNotNull("Intermediate done=false must keep pendingOutgoing", registry.getOutgoing("host-a", 1L))
             assertTrue("Intermediate done=false must keep tempFile", tmpA.exists())
 
+            val staged = registry.onFileProgress("host-a", 1L, 1000, 1000, false, "")
+            assertTrue((staged as FileProgressOutcome.InProgress).banner.contains("未确认"))
+            assertNotNull(registry.getOutgoing("host-a", 1L))
             // Completion on host-a (even while in standby!) deletes tmpA cleanly without touching host-b
             val doneOutcome = registry.onFileProgress(
                 hostId = "host-a",
@@ -599,7 +681,8 @@ class SessionLifecycleAndSecurityTest {
 
             // Disconnect on host-b cleans up its pending outgoing tempFile + pending offer cleanly
             registry.setPendingIncomingOffer("host-b", PendingIncomingFileOffer(9L, "in.pdf", 123L))
-            registry.cleanupHost("host-b")
+            assertTrue(registry.cleanupHost("host-b"))
+            assertTrue(registry.onFileProgress("host-b", 1L, 2000, 2000, true, "") is FileProgressOutcome.NoOp)
             assertNull(registry.getOutgoing("host-b", 1L))
             assertNull(registry.getPendingIncomingOffer("host-b"))
             assertFalse("Disconnected host tempFile must be deleted", tmpB.exists())
@@ -613,6 +696,34 @@ class SessionLifecycleAndSecurityTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun sessionFileConsentDoesNotAuthorizeAnotherHostOrReconnect() {
+        val registry = MultiHostFileTransferRegistry()
+        assertFalse(registry.shouldAutoAccept("host-a", 4, globallyEnabled = false))
+        registry.allowSessionAutoAccept("host-a", 4)
+        assertTrue(registry.shouldAutoAccept("host-a", 4, globallyEnabled = false))
+        assertFalse("A standby host has no session consent", registry.shouldAutoAccept("host-b", 4, globallyEnabled = false))
+        assertFalse("A new connection has no session consent", registry.shouldAutoAccept("host-a", 5, globallyEnabled = false))
+        assertTrue(registry.shouldAutoAccept("host-b", 4, globallyEnabled = true))
+        registry.cleanupHost("host-a")
+        assertFalse(registry.shouldAutoAccept("host-a", 4, globallyEnabled = false))
+    }
+
+    @Test
+    fun staleFileDialogCannotClaimAReplacementOrAnotherHostOffer() {
+        val registry = MultiHostFileTransferRegistry()
+        val shown = PendingIncomingFileOffer(9L, "example.dat", 3L)
+        val replacement = shown.copy()
+        registry.setPendingIncomingOffer("host-a", shown)
+        registry.setPendingIncomingOffer("host-b", shown.copy())
+        assertFalse(registry.claimPendingIncomingOffer("host-b", shown))
+        registry.setPendingIncomingOffer("host-a", replacement)
+        assertFalse(registry.claimPendingIncomingOffer("host-a", shown))
+        assertTrue(registry.claimPendingIncomingOffer("host-a", replacement))
+        assertFalse(registry.claimPendingIncomingOffer("host-a", replacement))
+        assertNotNull(registry.getPendingIncomingOffer("host-b"))
     }
 
     @Test
@@ -1285,6 +1396,188 @@ class SessionLifecycleAndSecurityTest {
                 activeVpnPresent = true,
                 socketRoutableOverVpn = false
             )
+        )
+
+        // Same-interface CGNAT port churn detection vs real interface / VPN switch.
+        assertTrue(
+            NetworkRoamingPolicy.isSameInterfaceRebind(
+                previousNetworkHandle = 42L,
+                newNetworkHandle = 42L,
+                transportChanged = false,
+                vpnToggled = false
+            )
+        )
+        assertFalse(
+            NetworkRoamingPolicy.isSameInterfaceRebind(
+                previousNetworkHandle = 42L,
+                newNetworkHandle = 99L,
+                transportChanged = false,
+                vpnToggled = false
+            )
+        )
+        assertFalse(
+            NetworkRoamingPolicy.isSameInterfaceRebind(
+                previousNetworkHandle = 42L,
+                newNetworkHandle = 42L,
+                transportChanged = true,
+                vpnToggled = false
+            )
+        )
+        assertFalse(
+            NetworkRoamingPolicy.isSameInterfaceRebind(
+                previousNetworkHandle = 42L,
+                newNetworkHandle = 42L,
+                transportChanged = false,
+                vpnToggled = true
+            )
+        )
+    }
+
+    @Test
+    fun backgroundReconnectNeverSyncsGamepadsOrArmsUltraLowLatency() {
+        assertFalse(
+            "background reconnect must never sync ViGEmBus gamepads to host",
+            shouldSyncGamepadsToHost(isForeground = false)
+        )
+        assertTrue(
+            "foreground resume must sync active gamepads to host",
+            shouldSyncGamepadsToHost(isForeground = true)
+        )
+        assertFalse(
+            "background state must never arm ull=true even with virtual/hardware gamepad active",
+            shouldEnableVideoUltraLowLatency(
+                isForeground = false,
+                gamepadActive = true,
+                relativeMouseForced = true
+            )
+        )
+        assertTrue(
+            "foreground gamepad must arm ull=true",
+            shouldEnableVideoUltraLowLatency(
+                isForeground = true,
+                gamepadActive = true,
+                relativeMouseForced = false
+            )
+        )
+        assertTrue(
+            "foreground relative mouse must arm ull=true",
+            shouldEnableVideoUltraLowLatency(
+                isForeground = true,
+                gamepadActive = false,
+                relativeMouseForced = true
+            )
+        )
+        assertFalse(
+            "foreground without gamepad or relative mouse keeps ull=false",
+            shouldEnableVideoUltraLowLatency(
+                isForeground = true,
+                gamepadActive = false,
+                relativeMouseForced = false
+            )
+        )
+    }
+
+    @Test
+    fun localAudioMuteAndBackgroundWakeRecoveryEnforceForegroundAndLockBoundaries() {
+        // Background (onStop) always mutes local audio player even when user enabled audio.
+        assertTrue(
+            "backgrounded activity must mute local audio player",
+            shouldMuteLocalAudioPlayer(isActivityInBackground = true, slotAudioEnabled = true)
+        )
+        assertTrue(
+            shouldMuteLocalAudioPlayer(isActivityInBackground = true, slotAudioEnabled = false)
+        )
+        // Split-screen / PiP only runs onPause (not onStop -> isActivityInBackground = false):
+        // local audio playback remains uninterrupted when user enabled audio, muted when user muted.
+        assertFalse(
+            "foreground / split-screen with audio enabled must stay unmuted",
+            shouldMuteLocalAudioPlayer(isActivityInBackground = false, slotAudioEnabled = true)
+        )
+        assertTrue(
+            "foreground with user-muted audio must stay muted",
+            shouldMuteLocalAudioPlayer(isActivityInBackground = false, slotAudioEnabled = false)
+        )
+
+        // Surface-preserved wake recovery (onStart after screen-off >30s warm-pause grace):
+        assertTrue(
+            "resuming video from background on unlocked live stream must arm wake recovery",
+            shouldArmBackgroundResumeFrameRecovery(
+                resumedVideoFromBackground = true,
+                stillPausedByBackground = false,
+                isConnected = true,
+                helloAcked = true,
+                keepLiveStream = true,
+                isMacLocked = false
+            )
+        )
+        assertTrue(
+            "transiently failed unpause (stillPausedByBackground=true) must arm wake recovery for retry",
+            shouldArmBackgroundResumeFrameRecovery(
+                resumedVideoFromBackground = false,
+                stillPausedByBackground = true,
+                isConnected = true,
+                helloAcked = true,
+                keepLiveStream = true,
+                isMacLocked = false
+            )
+        )
+        assertFalse(
+            "normal foreground start without prior background pause does not arm resume recovery",
+            shouldArmBackgroundResumeFrameRecovery(
+                resumedVideoFromBackground = false,
+                stillPausedByBackground = false,
+                isConnected = true,
+                helloAcked = true,
+                keepLiveStream = true,
+                isMacLocked = false
+            )
+        )
+        assertFalse(
+            "lock-screen / RFB session must not arm live-video resume watchdog",
+            shouldArmBackgroundResumeFrameRecovery(
+                resumedVideoFromBackground = true,
+                stillPausedByBackground = false,
+                isConnected = true,
+                helloAcked = true,
+                keepLiveStream = false,
+                isMacLocked = false
+            )
+        )
+        assertFalse(
+            "macOS locked session must not arm live-video resume watchdog",
+            shouldArmBackgroundResumeFrameRecovery(
+                resumedVideoFromBackground = true,
+                stillPausedByBackground = false,
+                isConnected = true,
+                helloAcked = true,
+                keepLiveStream = true,
+                isMacLocked = true
+            )
+        )
+
+        // Preserved-Surface NDK wake must seed telemetry baseline from pre-resume stats[0] so
+        // stale pre-background decoded frames never clear awaitingSurfaceResumeFrame prematurely.
+        val seededBaseline = resolveNdkTelemetryInitialDecodedCount(
+            armResumeRecovery = true,
+            preResumeDecodedCount = 1_500L
+        )
+        assertEquals(1_500L, seededBaseline)
+        assertEquals(
+            0L,
+            resolveNdkTelemetryInitialDecodedCount(
+                armResumeRecovery = false,
+                preResumeDecodedCount = 1_500L
+            )
+        )
+        val staleStats = longArrayOf(1_500L, 12L, 40L, 0L, 2600L, 1200L, 0L, 999_000L)
+        assertNull(
+            "pre-background decoded frame count must NOT trigger onActiveHostFrameRendered",
+            app.vela.android.session.ndkRenderedGopStartNs(staleStats, seededBaseline)
+        )
+        val freshPostResumeStats = longArrayOf(1_501L, 13L, 1L, 0L, 2600L, 1200L, 0L, 1_234_567L)
+        assertEquals(
+            1_234_567L,
+            app.vela.android.session.ndkRenderedGopStartNs(freshPostResumeStats, seededBaseline)
         )
     }
 }

@@ -40,16 +40,19 @@ public struct EncodedVideoCallback: Sendable {
     public var onVideoBorrowed: BorrowedVideoHandler? { onVideoBuffer }
     public let onStill: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void
     public let onAudio: EncodedAudioHandler?
+    public let onAudioPcm: PcmAudioHandler?
 
     public init(
         onVideo: @escaping EncodedVideoHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
-        onAudio: EncodedAudioHandler? = nil
+        onAudio: EncodedAudioHandler? = nil,
+        onAudioPcm: PcmAudioHandler? = nil
     ) {
         self.onVideo = onVideo
         self.onVideoBuffer = nil
         self.onStill = onStill
         self.onAudio = onAudio
+        self.onAudioPcm = onAudioPcm
     }
 
     /// Direct single-copy video callback receiving a borrowed Annex-B byte view held under
@@ -58,20 +61,23 @@ public struct EncodedVideoCallback: Sendable {
     public init(
         onVideoBuffer: @escaping EncodedVideoBufferHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
-        onAudio: EncodedAudioHandler? = nil
+        onAudio: EncodedAudioHandler? = nil,
+        onAudioPcm: PcmAudioHandler? = nil
     ) {
         self.onVideo = nil
         self.onVideoBuffer = onVideoBuffer
         self.onStill = onStill
         self.onAudio = onAudio
+        self.onAudioPcm = onAudioPcm
     }
 
     public init(
         onVideoBorrowed: @escaping BorrowedVideoHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
-        onAudio: EncodedAudioHandler? = nil
+        onAudio: EncodedAudioHandler? = nil,
+        onAudioPcm: PcmAudioHandler? = nil
     ) {
-        self.init(onVideoBuffer: onVideoBorrowed, onStill: onStill, onAudio: onAudio)
+        self.init(onVideoBuffer: onVideoBorrowed, onStill: onStill, onAudio: onAudio, onAudioPcm: onAudioPcm)
     }
 }
 
@@ -340,13 +346,266 @@ public struct AdaptiveEncoderRateGovernor: Sendable, Equatable {
     }
 }
 
+/// BPP-aware in-place Dynamic Resolution & Frame-Rate Scaling advice.
+public struct VelaBppDrsAdvice: Sendable, Equatable {
+    public let targetFps: Int
+    public let maxLongEdge: Int
+    public let width: UInt16
+    public let height: UInt16
+    public let bppMillibits: UInt32
+}
+
+/// MIT Axiomatic BPP-aware Dynamic Resolution Scaling (DRS) controller for macOS Host:
+/// - Targets `>= 0.035 BPP` (`35` millibits/px) on active motion.
+/// Priority policy for BPP-driven dynamic resolution/FPS scaling (1:1 parity with Rust `BppDrsPriority`).
+public enum VelaBppDrsPriority: Sendable, Equatable {
+    /// Desktop/productivity default: step FPS (`base -> 60 -> 30`) before reducing spatial resolution.
+    case sharpness
+    /// Gaming/motion parity: preserve 60fps across spatial rungs (`base -> 1920 -> 1600 -> 1280`)
+    /// with 4s single-jump downscale and 15s / 52 mBPP upscale deadband before dropping to 30fps.
+    case smoothMotion
+}
+
+/// - Steps FPS (`base -> 60 -> 30`) strictly BEFORE spatial scale (`base -> 1920 -> 1600 -> 1280`)
+///   in `.sharpness` mode, or preserves 60fps across spatial rungs in `.smoothMotion` mode.
+/// - Fast downscale hysteresis (`2.5s` sharpness / `4.0s` smoothMotion), conservative upscale hysteresis
+///   (`12.0s` sharpness / `15.0s` + `52 mBPP` smoothMotion).
+/// - NEVER downscales spatial resolution when `isStaticText == true` so static desktop text stays native-crisp.
+public struct VelaBppDrsController: Sendable, Equatable {
+    public static let targetBppMillibits: UInt32 = 35
+    public static let smoothMotionUpscaleMinBppMillibits: UInt32 = 52
+    public static let lanBypassThresholdKbps: UInt32 = 25_000
+    public static let downscaleHysteresisNs: UInt64 = 2_500_000_000
+    public static let smoothMotionDownscaleHysteresisNs: UInt64 = 4_000_000_000
+    public static let upscaleHysteresisNs: UInt64 = 12_000_000_000
+    public static let smoothMotionUpscaleHysteresisNs: UInt64 = 15_000_000_000
+    public static let spatialLongEdgeRungs: [Int] = [1920, 1600, 1280]
+    public static let fpsRungs: [Int] = [60, 30]
+
+    public private(set) var baseWidth: Int
+    public private(set) var baseHeight: Int
+    public private(set) var baseFps: Int
+    public private(set) var priority: VelaBppDrsPriority
+
+    private var currentFps: Int
+    private var currentMaxLongEdge: Int
+    private var pendingDirection: Int = 0 // -1 downscale, +1 upscale, 0 none
+    private var pendingSinceNs: UInt64 = 0
+
+    public init(baseWidth: Int, baseHeight: Int, baseFps: Int, priority: VelaBppDrsPriority = .sharpness) {
+        self.baseWidth = max(16, baseWidth)
+        self.baseHeight = max(16, baseHeight)
+        self.baseFps = max(30, min(120, baseFps))
+        self.priority = priority
+        self.currentFps = self.baseFps
+        self.currentMaxLongEdge = max(self.baseWidth, self.baseHeight)
+    }
+
+    public mutating func setPriority(_ newPriority: VelaBppDrsPriority) {
+        guard newPriority != priority else { return }
+        priority = newPriority
+        pendingDirection = 0
+        pendingSinceNs = 0
+    }
+
+    public mutating func setBaseGeometry(width: Int, height: Int, fps: Int) {
+        let clampedW = max(16, width)
+        let clampedH = max(16, height)
+        let clampedFps = max(30, min(120, fps))
+        self.baseWidth = clampedW
+        self.baseHeight = clampedH
+        self.baseFps = clampedFps
+        self.currentFps = clampedFps
+        self.currentMaxLongEdge = max(clampedW, clampedH)
+        self.pendingDirection = 0
+        self.pendingSinceNs = 0
+    }
+
+    public func scaledDimensions(forMaxLongEdge maxLongEdge: Int) -> (width: UInt16, height: UInt16) {
+        let baseLong = max(baseWidth, baseHeight)
+        let cappedLong = min(baseLong, max(16, maxLongEdge))
+        if cappedLong >= baseLong {
+            return (UInt16(clamping: baseWidth), UInt16(clamping: baseHeight))
+        }
+        let scale = Double(cappedLong) / Double(baseLong)
+        let w = max(16, Int((Double(baseWidth) * scale).rounded()) & ~1)
+        let h = max(16, Int((Double(baseHeight) * scale).rounded()) & ~1)
+        return (UInt16(clamping: w), UInt16(clamping: h))
+    }
+
+    public static func computeBppMillibits(bitrateKbps: UInt32, width: Int, height: Int, fps: Int) -> UInt32 {
+        let pixelsPerSec = Double(max(1, width)) * Double(max(1, height)) * Double(max(1, fps))
+        let bitsPerSec = Double(bitrateKbps) * 1000.0
+        let millibits = (bitsPerSec / pixelsPerSec) * 1000.0
+        return UInt32(min(Double(UInt32.max), max(0.0, millibits.rounded())))
+    }
+
+    private func orderedRungs(isStaticText: Bool) -> [(fps: Int, maxLongEdge: Int)] {
+        let baseLong = max(baseWidth, baseHeight)
+        var spatialCandidates: [Int] = [baseLong]
+        if !isStaticText {
+            for r in Self.spatialLongEdgeRungs where r < baseLong && !spatialCandidates.contains(r) {
+                spatialCandidates.append(r)
+            }
+        }
+        switch priority {
+        case .sharpness:
+            var fpsCandidates: [Int] = [baseFps]
+            for r in Self.fpsRungs where r < baseFps && !fpsCandidates.contains(r) {
+                fpsCandidates.append(r)
+            }
+            var rungs: [(fps: Int, maxLongEdge: Int)] = []
+            for fps in fpsCandidates {
+                rungs.append((fps, baseLong))
+            }
+            let lowestFps = fpsCandidates.last ?? 30
+            for edge in spatialCandidates.dropFirst() {
+                rungs.append((lowestFps, edge))
+            }
+            return rungs
+        case .smoothMotion:
+            let smoothFps = max(30, min(60, baseFps))
+            var rungs: [(fps: Int, maxLongEdge: Int)] = [(baseFps, baseLong)]
+            if smoothFps < baseFps {
+                rungs.append((smoothFps, baseLong))
+            }
+            for edge in spatialCandidates.dropFirst() {
+                rungs.append((smoothFps, edge))
+            }
+            if smoothFps > 30 {
+                let lowestEdge = spatialCandidates.last ?? baseLong
+                rungs.append((30, lowestEdge))
+            }
+            return rungs
+        }
+    }
+
+    private func desiredStep(bitrateKbps: UInt32, isStaticText: Bool) -> (fps: Int, maxLongEdge: Int) {
+        let baseLong = max(baseWidth, baseHeight)
+        if bitrateKbps >= Self.lanBypassThresholdKbps {
+            return (baseFps, baseLong)
+        }
+        let rungs = orderedRungs(isStaticText: isStaticText)
+        for rung in rungs {
+            let dims = scaledDimensions(forMaxLongEdge: rung.maxLongEdge)
+            let bpp = Self.computeBppMillibits(
+                bitrateKbps: bitrateKbps,
+                width: Int(dims.width),
+                height: Int(dims.height),
+                fps: rung.fps
+            )
+            if bpp >= Self.targetBppMillibits {
+                return rung
+            }
+        }
+        return rungs.last ?? (30, baseLong)
+    }
+
+    public mutating func update(bitrateKbps: UInt32, isStaticText: Bool, nowNs: UInt64) -> VelaBppDrsAdvice {
+        let baseLong = max(baseWidth, baseHeight)
+        let desired = desiredStep(bitrateKbps: bitrateKbps, isStaticText: isStaticText)
+        let downscaleHoldNs = (priority == .smoothMotion)
+            ? Self.smoothMotionDownscaleHysteresisNs
+            : Self.downscaleHysteresisNs
+        let upscaleHoldNs = (priority == .smoothMotion)
+            ? Self.smoothMotionUpscaleHysteresisNs
+            : Self.upscaleHysteresisNs
+
+        let isDownscale: Bool
+        let isUpscale: Bool
+        switch priority {
+        case .sharpness:
+            isDownscale = (desired.maxLongEdge < currentMaxLongEdge)
+                || (desired.maxLongEdge == currentMaxLongEdge && desired.fps < currentFps)
+            isUpscale = (desired.maxLongEdge > currentMaxLongEdge)
+                || (desired.maxLongEdge == currentMaxLongEdge && desired.fps > currentFps)
+        case .smoothMotion:
+            let rungs = orderedRungs(isStaticText: false)
+            let curIdx = rungs.firstIndex(where: { $0.fps == currentFps && $0.maxLongEdge == currentMaxLongEdge }) ?? 0
+            let desIdx = rungs.firstIndex(where: { $0.fps == desired.fps && $0.maxLongEdge == desired.maxLongEdge }) ?? curIdx
+            isDownscale = !isStaticText && desIdx > curIdx
+            if desIdx < curIdx {
+                // SmoothMotion requires >= 52 mBPP deadband at the next higher rung before upscaling.
+                let nextHigher = rungs[curIdx - 1]
+                let higherDims = scaledDimensions(forMaxLongEdge: nextHigher.maxLongEdge)
+                let higherBpp = Self.computeBppMillibits(
+                    bitrateKbps: bitrateKbps,
+                    width: Int(higherDims.width),
+                    height: Int(higherDims.height),
+                    fps: nextHigher.fps
+                )
+                isUpscale = (bitrateKbps >= Self.lanBypassThresholdKbps)
+                    || (higherBpp >= Self.smoothMotionUpscaleMinBppMillibits)
+            } else {
+                isUpscale = false
+            }
+        }
+
+        if isDownscale {
+            if pendingDirection != -1 {
+                pendingDirection = -1
+                pendingSinceNs = nowNs
+            } else if nowNs >= pendingSinceNs && (nowNs - pendingSinceNs) >= downscaleHoldNs {
+                currentFps = desired.fps
+                currentMaxLongEdge = isStaticText ? baseLong : desired.maxLongEdge
+                pendingDirection = 0
+                pendingSinceNs = 0
+            }
+        } else if isUpscale {
+            if pendingDirection != 1 {
+                pendingDirection = 1
+                pendingSinceNs = nowNs
+            } else if nowNs >= pendingSinceNs && (nowNs - pendingSinceNs) >= upscaleHoldNs {
+                if priority == .smoothMotion && bitrateKbps < Self.lanBypassThresholdKbps {
+                    let rungs = orderedRungs(isStaticText: false)
+                    if let curIdx = rungs.firstIndex(where: { $0.fps == currentFps && $0.maxLongEdge == currentMaxLongEdge }), curIdx > 0 {
+                        let stepUp = rungs[curIdx - 1]
+                        currentFps = stepUp.fps
+                        currentMaxLongEdge = stepUp.maxLongEdge
+                    } else {
+                        currentFps = desired.fps
+                        currentMaxLongEdge = desired.maxLongEdge
+                    }
+                } else {
+                    currentFps = desired.fps
+                    currentMaxLongEdge = desired.maxLongEdge
+                }
+                pendingDirection = 0
+                pendingSinceNs = 0
+            }
+        } else {
+            pendingDirection = 0
+            pendingSinceNs = 0
+        }
+
+        if isStaticText && currentMaxLongEdge < baseLong && bitrateKbps >= Self.lanBypassThresholdKbps {
+            currentMaxLongEdge = baseLong
+        }
+
+        let dims = scaledDimensions(forMaxLongEdge: currentMaxLongEdge)
+        let bpp = Self.computeBppMillibits(
+            bitrateKbps: bitrateKbps,
+            width: Int(dims.width),
+            height: Int(dims.height),
+            fps: currentFps
+        )
+        return VelaBppDrsAdvice(
+            targetFps: currentFps,
+            maxLongEdge: currentMaxLongEdge,
+            width: dims.width,
+            height: dims.height,
+            bppMillibits: bpp
+        )
+    }
+}
+
 /// Captures a target display via ScreenCaptureKit and encodes motion frames with VideoToolbox
 /// (HEVC/H.264 8-bit 4:2:0 sRGB/BT.709, or HEVC Main10 / 4:4:4 Display P3 wide-gamut).
 public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public nonisolated(unsafe) static let preferredColorSpaceName: CFString = CGColorSpace.sRGB
     public nonisolated(unsafe) static let wideGamutColorSpaceName: CFString = CGColorSpace.displayP3
     public static let initialBitrateKbps: UInt32 = 20_000
-    public static let minBitrateKbps: UInt32 = 2_000
+    public static let minBitrateKbps: UInt32 = 800
     public static let maxBitrateKbps: UInt32 = 25_000
     public static let maxHighRefreshBitrateKbps: UInt32 = 50_000
     public static let maxFrameDelayCount: Int = 0
@@ -369,12 +628,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public static let videoFlagTenBit: UInt8 = 0x04
     public static let videoFlagChroma444: UInt8 = 0x08
 
-    /// Clamps requested ABR bitrate into the standard macOS encoder range (`2_000...25_000` kbps).
+    /// Clamps requested ABR bitrate into the standard macOS encoder range (`800...25_000` kbps).
     public static func clampBitrateKbps(_ kbps: UInt32) -> UInt32 {
         clampBitrateKbps(kbps, maxKbps: maxBitrateKbps)
     }
 
-    /// Clamps requested ABR bitrate into `2_000...maxKbps` kbps.
+    /// Clamps requested ABR bitrate into `800...maxKbps` kbps.
     public static func clampBitrateKbps(_ kbps: UInt32, maxKbps: UInt32) -> UInt32 {
         let upper = max(minBitrateKbps, maxKbps)
         return max(minBitrateKbps, min(upper, kbps))
@@ -389,36 +648,36 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     public static let wanEncoderHeadroomThresholdKbps: UInt32 = 18_000
-    public static let wanEncoderHeadroomMultiplier: Double = 0.85
+    public static let wanEncoderHeadroomMultiplier: Double = 1.0
     public static let postScrollSettleGapNs: UInt64 = 80_000_000
-    public static let postScrollSettleBurstMultiplier: Double = 1.65
+    public static let postScrollSettleFrameBurstMultiplier: Double = 2.0
+    public static let postScrollSettleMaxWireDrainSeconds: Double = 0.12
 
     /// Computes closed-loop VideoToolbox `(averageBitrateKbps, dataRateLimits)`:
-    /// - `>= 18 Mbps` (LAN / high-bandwidth): zero-tax passthrough.
-    /// - `< 18 Mbps` active motion: `0.85x` headroom so FEC + pacer never blow narrow 5G/WAN policers.
-    /// - `< 18 Mbps` post-scroll settle (`>= 80ms` quiet gap): full `1.00x` with `1.65x` 0.5s burst
-    ///   so macOS SCStream's native settle frame converges text cleanly with zero `replayd` calls.
+    /// - `UnifiedRateController` already accounts for FEC/pacer overhead on WAN links, so active
+    ///   motion passes `effectiveBitrateKbps` straight through (`1.0x`, no redundant `0.85x` cut).
+    /// - `< 18 Mbps` post-scroll settle (`>= 80ms` quiet gap): caps the settle burst window to
+    ///   `min(2.0 * frame_budget, 0.12s * bitrate)` (`<= 120ms` wire drain) so text converges
+    ///   cleanly without slamming `FramePacer` with an 825ms backlog spike.
     public static func encoderBitrateProfile(
         forEffectiveBitrateKbps kbps: UInt32,
-        isPostScrollSettle: Bool
+        isPostScrollSettle: Bool,
+        targetFps: Int = 60
     ) -> (averageBitrateKbps: UInt32, dataRateLimits: [NSNumber]) {
         let clamped = max(AdaptiveEncoderRateGovernor.minEffectiveBitrateKbps, kbps)
         if clamped >= wanEncoderHeadroomThresholdKbps {
             return (clamped, dataRateLimits(forEffectiveBitrateKbps: clamped))
         }
         if isPostScrollSettle {
-            let windowSec = dataRateLimitWindowSeconds
-            let bytesPerWindow = max(
-                1,
-                Int((Double(clamped) * 1000.0 / 8.0 * postScrollSettleBurstMultiplier * windowSec).rounded())
-            )
+            let safeFps = Double(max(AdaptiveEncoderRateGovernor.minGovernedFps, min(120, targetFps)))
+            let bytesPerSec = Double(clamped) * 1000.0 / 8.0
+            let twoFrameBudget = (bytesPerSec / safeFps) * postScrollSettleFrameBurstMultiplier
+            let maxDrainBudget = bytesPerSec * postScrollSettleMaxWireDrainSeconds
+            let bytesPerWindow = max(1, Int(min(twoFrameBudget, maxDrainBudget).rounded()))
+            let windowSec = min(postScrollSettleMaxWireDrainSeconds, 1.0 / safeFps)
             return (clamped, [NSNumber(value: bytesPerWindow), NSNumber(value: windowSec)])
         }
-        let motionKbps = max(
-            AdaptiveEncoderRateGovernor.minEffectiveBitrateKbps,
-            UInt32((Double(clamped) * wanEncoderHeadroomMultiplier).rounded())
-        )
-        return (motionKbps, dataRateLimits(forEffectiveBitrateKbps: motionKbps))
+        return (clamped, dataRateLimits(forEffectiveBitrateKbps: clamped))
     }
 
     /// Computes VideoToolbox `DataRateLimits` for a governor-scaled effective bitrate (allowing
@@ -449,6 +708,25 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             return false
         }
         return sinceLastEncodedNs < pacerBackpressureMaxSkipIntervalNs
+    }
+
+    /// FPS-adaptive ingress backpressure gate (parity with Windows `should_skip_capture_ingress_for_pacer_for_fps`):
+    /// uses `38ms` threshold at 60+ fps and `75ms` at 30 fps so a single normal 2 Mbps WAN frame
+    /// draining in `40–60ms` never triggers self-inflicted frame skipping, while capping consecutive
+    /// skips at `67ms` (`>= 15 fps` floor instead of `8.3 fps`).
+    public static func shouldSkipIngressForPacerBackpressure(
+        queueDelayMs: UInt32,
+        forceKey: Bool,
+        sinceLastEncodedNs: UInt64,
+        targetFps: Int
+    ) -> Bool {
+        let clampedFps = UInt32(max(15, min(120, targetFps)))
+        let thresholdMs = max(pacerBackpressureSkipThresholdMs, 2_250 / clampedFps)
+        guard !forceKey, queueDelayMs > thresholdMs else {
+            return false
+        }
+        let maxSkipMs = UInt64(max(67, min(120, 2_000 / clampedFps)))
+        return sinceLastEncodedNs < (maxSkipMs * 1_000_000)
     }
 
     /// Resolves the ScreenCaptureKit color space for the active codec & color mode.
@@ -483,6 +761,43 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         case .chroma444: return videoFlagChroma444
         case .sdr8Bit420, .auto: return 0x00
         }
+    }
+
+    /// Classifies VideoToolbox encoded sample-buffer attachments into `(isKeyframe, isDisposable, wireFlags)`.
+    /// STRICT Red Line: NEVER marks a keyframe or reference P-frame disposable — emits
+    /// `videoFlagDisposable (0x02)` ONLY when `NotSync == true` AND
+    /// `kCMSampleAttachmentKey_IsDependedOnByOthers` is explicitly present and `false`.
+    public static func classifySampleBufferFlags(
+        attachments: [[CFString: Any]]?,
+        colorMode: VelaVideoColorMode,
+        codec: VelaVideoCodec
+    ) -> (isKeyframe: Bool, isDisposable: Bool, flags: UInt8) {
+        guard let first = attachments?.first else {
+            let flags = videoFlagKeyframe | videoColorFlags(for: colorMode, codec: codec)
+            return (true, false, flags)
+        }
+        let notSync = (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+        let dependsOnOthers = (first[kCMSampleAttachmentKey_DependsOnOthers] as? Bool) ?? false
+        let isKeyframe = !notSync && !dependsOnOthers
+        let isDependedOnByOthers = first[kCMSampleAttachmentKey_IsDependedOnByOthers] as? Bool
+        let isDisposable = !isKeyframe && notSync && (isDependedOnByOthers == false)
+        var flags = videoColorFlags(for: colorMode, codec: codec)
+        if isKeyframe {
+            flags |= videoFlagKeyframe
+        }
+        if isDisposable {
+            flags |= videoFlagDisposable
+        }
+        return (isKeyframe, isDisposable, flags)
+    }
+
+    /// Returns desired temporal base-layer FPS for VideoToolbox on constrained WAN (`< 18 Mbps`),
+    /// or `0` on clean high-bandwidth LAN/USB links (zero LAN tax).
+    public static func temporalBaseLayerFps(forEffectiveBitrateKbps kbps: UInt32, targetFps: Int) -> Int {
+        guard kbps < wanEncoderHeadroomThresholdKbps else { return 0 }
+        let clamped = max(15, min(120, targetFps))
+        guard clamped >= 30 else { return 0 }
+        return max(15, clamped / 2)
     }
 
     fileprivate final class EncoderCallbackBox: @unchecked Sendable {
@@ -531,6 +846,61 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     private static let excludedHudWindowGroupsLock = OSAllocatedUnfairLock<[String: Set<CGWindowID>]>(initialState: [:])
 
+    private struct CachedDisplayFilterEntry: @unchecked Sendable {
+        let filter: SCContentFilter
+        let sourceWidth: Int
+        let sourceHeight: Int
+        let cachedAtNs: UInt64
+        let excludedHudIDs: Set<CGWindowID>
+    }
+
+    private struct WeakPipelineEntry: @unchecked Sendable {
+        weak var pipeline: CapturePipeline?
+    }
+
+    private static let displayFilterCacheTTLNs: UInt64 = 30_000_000_000 // 30s soft TTL
+    private static let cachedDisplayFiltersLock = OSAllocatedUnfairLock<[CGDirectDisplayID: CachedDisplayFilterEntry]>(initialState: [:])
+    private static let activePipelinesLock = OSAllocatedUnfairLock<[WeakPipelineEntry]>(initialState: [])
+    private struct SendableCIContextBox: @unchecked Sendable {
+        let value = CIContext(options: [.useSoftwareRenderer: false])
+    }
+    private static let sharedCIContextBox = SendableCIContextBox()
+    private static var sharedCIContext: CIContext { sharedCIContextBox.value }
+    private static let warmSnapshotMinCopyIntervalNs: UInt64 = 250_000_000 // 4Hz max lightweight copy
+    private static let warmSnapshotMaxAgeNs: UInt64 = 2_000_000_000 // 2s warm reuse window for on-demand snapshots
+
+    private static let registerDisplayReconfigCallbackOnce: Void = {
+        CGDisplayRegisterReconfigurationCallback({ _, flags, _ in
+            if !flags.contains(.beginConfigurationFlag) {
+                CapturePipeline.invalidateDisplayFilterCache()
+            }
+        }, nil)
+    }()
+
+    /// Invalidates all cached `SCContentFilter` entries (invoked automatically on display
+    /// reconfiguration and HUD exclusion updates).
+    public static func invalidateDisplayFilterCache() {
+        cachedDisplayFiltersLock.withLock { $0.removeAll() }
+    }
+
+    internal static var cachedDisplayFilterCountForTesting: Int {
+        cachedDisplayFiltersLock.withLock { $0.count }
+    }
+
+    private static func registerActivePipeline(_ pipeline: CapturePipeline) {
+        _ = registerDisplayReconfigCallbackOnce
+        activePipelinesLock.withLock { list in
+            list.removeAll { $0.pipeline == nil || $0.pipeline === pipeline }
+            list.append(WeakPipelineEntry(pipeline: pipeline))
+        }
+    }
+
+    private static func unregisterActivePipeline(_ pipeline: CapturePipeline) {
+        activePipelinesLock.withLock { list in
+            list.removeAll { $0.pipeline == nil || $0.pipeline === pipeline }
+        }
+    }
+
     /// Registers or clears Vela Live HUD / Guide / Pointer window IDs for belt-and-braces
     /// ScreenCaptureKit exclusion (paired with `NSPanel.sharingType = .none`).
     public static func setExcludedHudWindowIDs(_ ids: Set<CGWindowID>, forGroup group: String) {
@@ -541,6 +911,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 groups[group] = ids
             }
         }
+        invalidateDisplayFilterCache()
     }
 
     public static func allExcludedHudWindowIDs() -> Set<CGWindowID> {
@@ -588,13 +959,21 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var codec: VelaVideoCodec = .hevc
     private var width: UInt16 = 1260
     private var height: UInt16 = 2800
+    private var baseCaptureWidth: UInt16 = 1260
+    private var baseCaptureHeight: UInt16 = 2800
+    private var baseCaptureFps: Int = 60
+    private var drsTargetFps: Int = 120
+    private var bppDrsController = VelaBppDrsController(baseWidth: 1260, baseHeight: 2800, baseFps: 60)
+    private var drsReconfigInFlight: Bool = false
     private var bitrateKbps: UInt32 = CapturePipeline.initialBitrateKbps
+    private var drsMediaBudgetKbps: UInt32? = nil
     private var explicitMaxBitrateKbps: UInt32 = CapturePipeline.maxBitrateKbps
     private var cachedAbrTarget: (kbps: UInt32, fps: Int)?
     private var targetFps: Int = 60
     private var rateGovernor = AdaptiveEncoderRateGovernor()
     private var appliedEncoderBitrateKbps: UInt32 = CapturePipeline.initialBitrateKbps
     private var appliedPostScrollSettle: Bool = false
+    private var appliedTemporalBaseLayerFps: Int = 0
     private var loggedDataRateLimitsRejection: Bool = false
     private var lastLoggedGovernorStateGoverning: Bool = false
     private var activeColorModeStorage: VelaVideoColorMode = .sdr8Bit420
@@ -602,6 +981,16 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var audioEnabled: Bool = true
     private var stillOverlayEnabledStorage: Bool = CapturePipeline.autoStillOverlayEnabled
     private var encoderRecoveryInFlight: Bool = false
+
+    // Lightweight private IOSurface-backed latest-frame snapshot (copied <= 4Hz so SCStream's
+    // buffer pool is NEVER starved; reused for instant static fallback IDRs & warm snapshots).
+    private var warmSnapshotPixelBuffer: CVPixelBuffer?
+    private var warmSnapshotDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
+    private var warmSnapshotWidth: UInt16 = 0
+    private var warmSnapshotHeight: UInt16 = 0
+    private var warmSnapshotLifecycleGen: UInt64 = 0
+    private var warmSnapshotCapturedAtNs: UInt64 = 0
+    private var warmSnapshotIncludesCursor: Bool = false
 
     /// Wait before synthesizing a static-screen IDR keyframe via `SCScreenshotManager` when
     /// `SCStream` emits no frames (e.g. idle desktop immediately after Android resumes from background).
@@ -667,10 +1056,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         stateLock.withLock { targetFps }
     }
 
-    /// Returns the governor-adjusted effective capture FPS (`15...currentTargetFps`).
+    private func effectiveCaptureTargetFpsLocked() -> Int {
+        max(15, min(120, min(targetFps, drsTargetFps)))
+    }
+
+    /// Returns the governor-adjusted & BPP-DRS-adjusted effective capture FPS (`15...currentTargetFps`).
     public var currentEffectiveFps: Int {
         stateLock.withLock {
-            rateGovernor.effectiveFps(forTargetFps: targetFps, targetBitrateKbps: bitrateKbps)
+            rateGovernor.effectiveFps(forTargetFps: effectiveCaptureTargetFpsLocked(), targetBitrateKbps: bitrateKbps)
         }
     }
 
@@ -710,6 +1103,10 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public func setWarmPaused(_ paused: Bool) {
         warmPausedLock.withLock { $0 = paused }
         if paused {
+            stateLock.withLock {
+                warmSnapshotPixelBuffer = nil
+                warmSnapshotCapturedAtNs = 0
+            }
             captureQueue.async { [weak self] in
                 self?.idleStillWorkItem?.cancel()
                 self?.idleStillWorkItem = nil
@@ -729,6 +1126,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             cachedAbrTarget = nil
             bitrateKbps = Self.initialBitrateKbps
             targetFps = 60
+            drsTargetFps = baseCaptureFps
             rateGovernor.reset()
             appliedEncoderBitrateKbps = Self.initialBitrateKbps
             appliedPostScrollSettle = false
@@ -837,14 +1235,16 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public init(callbacks: EncodedVideoCallback, telemetry: SessionTelemetry? = nil) {
         self.callbacks = callbacks
         self.telemetry = telemetry
-        let audioCallback = callbacks.onAudio
-        self.audioEncoder = AudioCaptureEncoder { seq, ptsUs, sampleRate, channels, codec, data in
-            audioCallback?(seq, ptsUs, sampleRate, channels, codec, data)
+        let audioPcmCallback = callbacks.onAudioPcm
+        self.audioEncoder = AudioCaptureEncoder { ptsUs, sampleRate, channels, pcmF32, numFrames in
+            audioPcmCallback?(ptsUs, sampleRate, channels, pcmF32, numFrames)
         }
         super.init()
+        Self.registerActivePipeline(self)
     }
 
     deinit {
+        Self.unregisterActivePipeline(self)
         idleStillWorkItem?.cancel()
         idleStillTask?.cancel()
         encoderConfigLock.lock()
@@ -909,6 +1309,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             activeFilter = nil
             activeDisplayID = kCGNullDirectDisplay
             switchingInFlight = false
+            drsReconfigInFlight = false
+            warmSnapshotPixelBuffer = nil
+            warmSnapshotDisplayID = kCGNullDirectDisplay
+            warmSnapshotWidth = 0
+            warmSnapshotHeight = 0
+            warmSnapshotCapturedAtNs = 0
             motionGeneration &+= 1
             keyframeFallbackGeneration &+= 1
             encoderRecoveryInFlight = false
@@ -1272,6 +1678,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                             self.codec = codec
                             self.width = width
                             self.height = height
+                            self.baseCaptureWidth = width
+                            self.baseCaptureHeight = height
+                            self.baseCaptureFps = clampedFps
+                            self.drsTargetFps = clampedFps
+                            self.bppDrsController.setBaseGeometry(width: Int(width), height: Int(height), fps: clampedFps)
+                            self.drsReconfigInFlight = false
+                            self.warmSnapshotPixelBuffer = nil
+                            self.warmSnapshotCapturedAtNs = 0
                             self.targetFps = resolvedAbr.targetFps
                             self.hideCursorStorage = hideCursor
                             self.activeColorModeStorage = resolvedMode
@@ -1318,6 +1732,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     self.codec = codec
                     self.width = width
                     self.height = height
+                    self.baseCaptureWidth = width
+                    self.baseCaptureHeight = height
+                    self.baseCaptureFps = clampedFps
+                    self.drsTargetFps = clampedFps
+                    self.bppDrsController.setBaseGeometry(width: Int(width), height: Int(height), fps: clampedFps)
+                    self.drsReconfigInFlight = false
+                    self.warmSnapshotPixelBuffer = nil
+                    self.warmSnapshotCapturedAtNs = 0
                     self.bitrateKbps = resolvedAbr.bitrateKbps
                     self.targetFps = resolvedAbr.targetFps
                     self.hideCursorStorage = hideCursor
@@ -1453,6 +1875,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     self.codec = codec
                     self.width = width
                     self.height = height
+                    self.baseCaptureWidth = width
+                    self.baseCaptureHeight = height
+                    self.baseCaptureFps = clampedFps
+                    self.drsTargetFps = clampedFps
+                    self.bppDrsController.setBaseGeometry(width: Int(width), height: Int(height), fps: clampedFps)
+                    self.drsReconfigInFlight = false
+                    self.warmSnapshotPixelBuffer = nil
+                    self.warmSnapshotCapturedAtNs = 0
                     let resolvedAbr = self.resolvedStartupAbrTargetLocked(requestedFps: clampedFps)
                     self.bitrateKbps = resolvedAbr.bitrateKbps
                     self.targetFps = resolvedAbr.targetFps
@@ -1632,6 +2062,131 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return pixelBuffer
     }
 
+    /// Lightweight plane-by-plane copy into a private IOSurface-backed `CVPixelBuffer` so
+    /// `CapturePipeline` keeps a warm latest frame without ever retaining SCStream's pool buffers.
+    internal static func copyPixelBufferToPrivateIOSurface(
+        _ source: CVPixelBuffer,
+        reusing existing: CVPixelBuffer?
+    ) -> CVPixelBuffer? {
+        let w = CVPixelBufferGetWidth(source)
+        let h = CVPixelBufferGetHeight(source)
+        let fmt = CVPixelBufferGetPixelFormatType(source)
+        guard w >= 16, h >= 16 else { return nil }
+
+        let dst: CVPixelBuffer
+        if let existing,
+           CVPixelBufferGetWidth(existing) == w,
+           CVPixelBufferGetHeight(existing) == h,
+           CVPixelBufferGetPixelFormatType(existing) == fmt {
+            dst = existing
+        } else {
+            var created: CVPixelBuffer?
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+                kCVPixelBufferMetalCompatibilityKey: kCFBooleanTrue as Any,
+            ]
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                w,
+                h,
+                fmt,
+                attrs as CFDictionary,
+                &created
+            )
+            guard status == kCVReturnSuccess, let pb = created else { return nil }
+            dst = pb
+        }
+
+        guard CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(dst, []) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(dst, []) }
+
+        let planeCount = CVPixelBufferGetPlaneCount(source)
+        if planeCount == 0 {
+            guard let srcBase = CVPixelBufferGetBaseAddress(source),
+                  let dstBase = CVPixelBufferGetBaseAddress(dst) else { return nil }
+            let srcStride = CVPixelBufferGetBytesPerRow(source)
+            let dstStride = CVPixelBufferGetBytesPerRow(dst)
+            let copyBytes = min(srcStride, dstStride)
+            for row in 0..<h {
+                memcpy(dstBase.advanced(by: row * dstStride), srcBase.advanced(by: row * srcStride), copyBytes)
+            }
+        } else {
+            guard planeCount == CVPixelBufferGetPlaneCount(dst) else { return nil }
+            for plane in 0..<planeCount {
+                guard let srcBase = CVPixelBufferGetBaseAddressOfPlane(source, plane),
+                      let dstBase = CVPixelBufferGetBaseAddressOfPlane(dst, plane) else { return nil }
+                let planeH = min(CVPixelBufferGetHeightOfPlane(source, plane), CVPixelBufferGetHeightOfPlane(dst, plane))
+                let srcStride = CVPixelBufferGetBytesPerRowOfPlane(source, plane)
+                let dstStride = CVPixelBufferGetBytesPerRowOfPlane(dst, plane)
+                let copyBytes = min(srcStride, dstStride)
+                for row in 0..<planeH {
+                    memcpy(dstBase.advanced(by: row * dstStride), srcBase.advanced(by: row * srcStride), copyBytes)
+                }
+            }
+        }
+        return dst
+    }
+
+    /// Renders a scaled `CGImage` from this pipeline's warm private `IOSurface` if active and fresh.
+    internal func warmSnapshotCGImage(
+        forDisplayID displayID: CGDirectDisplayID,
+        maxWidth: UInt16,
+        maxPixels: Int?,
+        includeCursor: Bool
+    ) -> CGImage? {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let pbSnap: (pb: CVPixelBuffer, w: Int, h: Int)? = stateLock.withLock {
+            guard !isWarmPaused,
+                  stream != nil,
+                  !switchingInFlight,
+                  warmSnapshotDisplayID == displayID,
+                  warmSnapshotIncludesCursor == includeCursor,
+                  let pb = warmSnapshotPixelBuffer,
+                  nowNs >= warmSnapshotCapturedAtNs,
+                  (nowNs - warmSnapshotCapturedAtNs) <= Self.warmSnapshotMaxAgeNs
+            else { return nil }
+            return (pb, Int(warmSnapshotWidth), Int(warmSnapshotHeight))
+        }
+        guard let pbSnap else { return nil }
+        let dims = Self.computeSnapshotDimensions(
+            sourceWidth: pbSnap.w,
+            sourceHeight: pbSnap.h,
+            maxWidth: maxWidth,
+            maxPixels: maxPixels
+        )
+        var ciImage = CIImage(cvPixelBuffer: pbSnap.pb)
+        let scaleX = CGFloat(dims.width) / max(1.0, ciImage.extent.width)
+        let scaleY = CGFloat(dims.height) / max(1.0, ciImage.extent.height)
+        if abs(scaleX - 1.0) > 0.005 || abs(scaleY - 1.0) > 0.005 {
+            ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+        }
+        return Self.sharedCIContext.createCGImage(ciImage, from: CGRect(x: 0, y: 0, width: dims.width, height: dims.height))
+    }
+
+    private static func findWarmSnapshotCGImage(
+        displayID: CGDirectDisplayID,
+        maxWidth: UInt16,
+        maxPixels: Int?,
+        includeCursor: Bool
+    ) -> CGImage? {
+        let pipelines: [CapturePipeline] = activePipelinesLock.withLock { list in
+            list.compactMap(\.pipeline)
+        }
+        for p in pipelines {
+            if let img = p.warmSnapshotCGImage(
+                forDisplayID: displayID,
+                maxWidth: maxWidth,
+                maxPixels: maxPixels,
+                includeCursor: includeCursor
+            ) {
+                return img
+            }
+        }
+        return nil
+    }
+
     public func requestKeyframe() {
         let reqGen: UInt64 = stateLock.withLock {
             forceNextKeyframe = true
@@ -1646,6 +2201,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 guard let self else { return }
                 self.syntheticKeyframeWorkItem = nil
                 let nowNs = DispatchTime.now().uptimeNanoseconds
+                var warmPbCandidate: CVPixelBuffer? = nil
                 let snap: (filter: SCContentFilter, width: UInt16, height: UInt16, codec: VelaVideoCodec, colorMode: VelaVideoColorMode, hideCursor: Bool, lifecycleGen: UInt64, governedFps: Int)? = self.stateLock.withLock {
                     guard self.keyframeFallbackGeneration == reqGen,
                           Self.shouldEmitStaticKeyframeFallback(
@@ -1660,11 +2216,51 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                           !self.switchingInFlight
                     else { return nil }
                     self.lastSyntheticKeyframeNs = nowNs
-                    let activeFps = max(15, min(120, self.targetFps))
+                    let activeFps = self.effectiveCaptureTargetFpsLocked()
                     let governed = self.rateGovernor.effectiveFps(forTargetFps: activeFps, targetBitrateKbps: self.bitrateKbps)
+                    if self.warmSnapshotLifecycleGen == self.lifecycleGeneration
+                        && self.warmSnapshotDisplayID == self.activeDisplayID
+                        && self.warmSnapshotWidth == self.width
+                        && self.warmSnapshotHeight == self.height {
+                        warmPbCandidate = self.warmSnapshotPixelBuffer
+                    }
                     return (filter, self.width, self.height, self.codec, self.activeColorModeStorage, self.hideCursorStorage, self.lifecycleGeneration, governed)
                 }
                 guard let snap else { return }
+                // Fast path: re-encode directly from our warm private IOSurface with zero cold SCScreenshotManager stream!
+                if let warmPb = warmPbCandidate {
+                    let encodeNowNs = DispatchTime.now().uptimeNanoseconds
+                    let session: VTCompressionSession? = self.stateLock.withLock {
+                        guard !self.isWarmPaused,
+                              self.lifecycleGeneration == snap.lifecycleGen,
+                              self.keyframeFallbackGeneration == reqGen,
+                              self.forceNextKeyframe,
+                              !self.switchingInFlight,
+                              let s = self.compressionSession
+                        else { return nil }
+                        self.forceNextKeyframe = false
+                        self.lastEncodedFrameNs = encodeNowNs
+                        return s
+                    }
+                    if let session {
+                        let pts = CMTime(seconds: Double(encodeNowNs) / 1_000_000_000.0, preferredTimescale: 1_000_000)
+                        let duration = CMTime(value: 1, timescale: CMTimeScale(max(15, snap.governedFps)))
+                        let frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
+                        let status = VTCompressionSessionEncodeFrame(
+                            session,
+                            imageBuffer: warmPb,
+                            presentationTimeStamp: pts,
+                            duration: duration,
+                            frameProperties: frameProps,
+                            sourceFrameRefcon: nil,
+                            infoFlagsOut: nil
+                        )
+                        if status == noErr {
+                            VelaDiagnosticLog.log("capture", "Emitted warm-IOSurface fallback IDR \(snap.width)x\(snap.height)")
+                            return
+                        }
+                    }
+                }
                 self.syntheticKeyframeTask?.cancel()
                 let task = Task.detached(priority: .userInitiated) { [weak self] in
                     let cfg = SCStreamConfiguration()
@@ -1726,7 +2322,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     @discardableResult
-    public func updateBitrate(kbps: UInt32, fps: UInt8) -> Bool {
+    public func updateBitrate(
+        kbps: UInt32,
+        fps: UInt8,
+        wireBudgetKbps: UInt32? = nil,
+        audioBitrateKbps: UInt32 = 0
+    ) -> Bool {
         let clampedFps = Int(max(15, min(120, fps)))
         let nowNs = DispatchTime.now().uptimeNanoseconds
         stateLock.lock()
@@ -1737,6 +2338,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let bitrateChanged = (clampedKbps != self.bitrateKbps)
         let fpsChanged = (clampedFps != self.targetFps)
         self.bitrateKbps = clampedKbps
+        if let wire = wireBudgetKbps, wire > 0 {
+            let mediaBudget = wire > audioBitrateKbps ? (wire - audioBitrateKbps) : Self.minBitrateKbps
+            self.drsMediaBudgetKbps = Self.clampBitrateKbps(mediaBudget, maxKbps: effectiveMaxKbps)
+        } else {
+            self.drsMediaBudgetKbps = nil
+        }
         self.targetFps = clampedFps
         self.cachedAbrTarget = (kbps: clampedKbps, fps: clampedFps)
         let decision = self.rateGovernor.onTargetChanged(
@@ -1753,6 +2360,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         } else {
             settleForApply = self.appliedPostScrollSettle
         }
+        let effectiveFps = min(decision.effectiveFps, self.drsTargetFps)
         let session = self.compressionSession
         stateLock.unlock()
 
@@ -1763,11 +2371,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 applyEncoderBitrateProperties(
                     to: session,
                     effectiveBitrateKbps: decision.effectiveBitrateKbps,
-                    isPostScrollSettle: settleForApply
+                    isPostScrollSettle: settleForApply,
+                    targetFps: effectiveFps
                 )
             }
             if fpsChanged {
-                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: decision.effectiveFps as CFNumber)
+                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: effectiveFps as CFNumber)
             }
         }
         return bitrateChanged || fpsChanged
@@ -1776,16 +2385,39 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private func applyEncoderBitrateProperties(
         to session: VTCompressionSession,
         effectiveBitrateKbps: UInt32,
-        isPostScrollSettle: Bool = false
+        isPostScrollSettle: Bool = false,
+        targetFps: Int? = nil
     ) {
+        let resolvedFps = targetFps ?? stateLock.withLock { self.effectiveCaptureTargetFpsLocked() }
         let profile = Self.encoderBitrateProfile(
             forEffectiveBitrateKbps: effectiveBitrateKbps,
-            isPostScrollSettle: isPostScrollSettle
+            isPostScrollSettle: isPostScrollSettle,
+            targetFps: resolvedFps
         )
         let bps = Int(profile.averageBitrateKbps) * 1000
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
         let limits = profile.dataRateLimits
         let limitStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+        let desiredBaseLayerFps = Self.temporalBaseLayerFps(
+            forEffectiveBitrateKbps: effectiveBitrateKbps,
+            targetFps: resolvedFps
+        )
+        let shouldUpdateTemporal: Bool = stateLock.withLock {
+            if self.appliedTemporalBaseLayerFps == desiredBaseLayerFps {
+                return false
+            }
+            self.appliedTemporalBaseLayerFps = desiredBaseLayerFps
+            return true
+        }
+        if shouldUpdateTemporal {
+            // Configure temporal scalability on constrained WAN (< 18 Mbps) so VideoToolbox marks
+            // enhancement frames `IsDependedOnByOthers == false` (real `videoFlagDisposable`).
+            _ = VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_BaseLayerFrameRate,
+                value: desiredBaseLayerFps as CFNumber
+            )
+        }
         if limitStatus != noErr {
             let shouldLog: Bool = stateLock.withLock {
                 if self.loggedDataRateLimitsRejection { return false }
@@ -1921,14 +2553,15 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             let eff = rateGovernor.effectiveBitrateKbps(forTargetBitrateKbps: bitrateKbps)
             appliedEncoderBitrateKbps = eff
             appliedPostScrollSettle = false
-            return (rateGovernor.effectiveFps(forTargetFps: targetFps, targetBitrateKbps: bitrateKbps), eff)
+            appliedTemporalBaseLayerFps = -1
+            return (rateGovernor.effectiveFps(forTargetFps: effectiveCaptureTargetFpsLocked(), targetBitrateKbps: bitrateKbps), eff)
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        // Force strictly closed-GOP IDR keyframes (prevent Apple Silicon HEVC from emitting Open-GOP
+        // Request closed-GOP IDR keyframes (prevent Apple Silicon HEVC from emitting Open-GOP
         // CRA frames whose pictures can reference across GOP resets and cause brief visual artifacts
         // on Tailscale/WAN recovery — Issue #16).
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
+        let gopStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: Self.maxFrameDelayCount as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
@@ -1965,6 +2598,17 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             throw NSError(domain: "VelaCapture", code: Int(prepStatus), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionPrepareToEncodeFrames failed for \(codec.rawValue)/\(colorMode.rawValue): \(prepStatus)"])
         }
 
+        // Check the prepared encoder once, after profile selection. Some encoders
+        // reject the option or cannot report it. Do not claim a closed GOP in either case.
+        var actual: Unmanaged<CFTypeRef>?
+        let readStatus = VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP,
+                                               allocator: nil, valueOut: &actual)
+        let reported = actual?.takeRetainedValue() as? Bool
+        let isOpen = readStatus == noErr ? reported : nil
+        let level = gopStatus == noErr && isOpen == false ? "INFO" : "WARN"
+        let openGop = isOpen.map { String($0) } ?? "unknown"
+        VelaDiagnosticLog.log("capture", level: level,
+                              "VideoToolbox GOP codec=\(codec.rawValue) size=\(width)x\(height) set=\(gopStatus) read=\(readStatus) open=\(openGop)")
         return (session, boxPtr)
     }
 
@@ -2232,7 +2876,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             dimensionMismatchTracker.reset()
         }
         let forceKey = forceNextKeyframe
-        let activeFps = max(15, min(120, targetFps))
+        let activeFps = effectiveCaptureTargetFpsLocked()
         let governedFps = rateGovernor.effectiveFps(forTargetFps: activeFps, targetBitrateKbps: bitrateKbps)
         if !forceKey && lastEncodedFrameNs > 0 && governedFps < 120 {
             // Honor ABR targetFps and closed-loop rate governor pacing directly at capture ingress
@@ -2250,7 +2894,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         if Self.shouldSkipIngressForPacerBackpressure(
             queueDelayMs: observedPacerQueueDelayMs,
             forceKey: forceKey,
-            sinceLastEncodedNs: sinceLastEncodedNs
+            sinceLastEncodedNs: sinceLastEncodedNs,
+            targetFps: governedFps
         ) {
             stateLock.unlock()
             telemetry?.recordDroppedFrame()
@@ -2264,6 +2909,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let desiredSettle = appliedEncoderBitrateKbps < Self.wanEncoderHeadroomThresholdKbps
             && sinceLastEncodedNs != UInt64.max
             && sinceLastEncodedNs >= Self.postScrollSettleGapNs
+        let settleTargetFps = effectiveCaptureTargetFpsLocked()
         let settleUpdateBitrateKbps: UInt32?
         if desiredSettle != appliedPostScrollSettle {
             appliedPostScrollSettle = desiredSettle
@@ -2277,7 +2923,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             applyEncoderBitrateProperties(
                 to: session,
                 effectiveBitrateKbps: settleKbps,
-                isPostScrollSettle: desiredSettle
+                isPostScrollSettle: desiredSettle,
+                targetFps: settleTargetFps
             )
         }
 
@@ -2316,6 +2963,31 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             telemetry?.recordDroppedFrame()
             recoverCompressionSession(reason: "VTCompressionSessionEncodeFrame", status: encodeStatus)
             return
+        }
+
+        // Update our lightweight private IOSurface snapshot at <= 4Hz (or on forced keyframes) so
+        // static fallback IDRs & on-demand snapshots never spawn cold SCScreenshotManager streams,
+        // while immediately releasing SCStream's own pool CVPixelBuffer upon return.
+        let warmCopyPlan: (shouldCopy: Bool, existing: CVPixelBuffer?, displayID: CGDirectDisplayID, w: UInt16, h: UInt16, gen: UInt64, includeCursor: Bool) = stateLock.withLock {
+            let needCopy = forceKey
+                || warmSnapshotPixelBuffer == nil
+                || warmSnapshotLifecycleGen != lifecycleGeneration
+                || (nowNs >= warmSnapshotCapturedAtNs && (nowNs - warmSnapshotCapturedAtNs) >= Self.warmSnapshotMinCopyIntervalNs)
+            return (needCopy, warmSnapshotPixelBuffer, activeDisplayID, width, height, lifecycleGeneration, !hideCursorStorage)
+        }
+        if warmCopyPlan.shouldCopy,
+           let copied = Self.copyPixelBufferToPrivateIOSurface(pixelBuffer, reusing: warmCopyPlan.existing) {
+            stateLock.withLock {
+                if self.lifecycleGeneration == warmCopyPlan.gen && !self.isWarmPaused {
+                    self.warmSnapshotPixelBuffer = copied
+                    self.warmSnapshotDisplayID = warmCopyPlan.displayID
+                    self.warmSnapshotWidth = warmCopyPlan.w
+                    self.warmSnapshotHeight = warmCopyPlan.h
+                    self.warmSnapshotLifecycleGen = warmCopyPlan.gen
+                    self.warmSnapshotCapturedAtNs = nowNs
+                    self.warmSnapshotIncludesCursor = warmCopyPlan.includeCursor
+                }
+            }
         }
 
         // Never retain SCStream's IOSurface/CVPixelBuffer across an idle timer (keeps SCStream's
@@ -2467,17 +3139,25 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
     }
 
-    /// Strictly on-demand high-resolution snapshot capture via `SCScreenshotManager.captureImage`.
-    /// Works with zero persistent `SCStream` / VideoToolbox encoder footprint even while live video is paused.
-    public static func captureOnDemandSnapshot(
-        displayID: CGDirectDisplayID?,
-        windowId: UInt32?,
-        maxWidth: UInt16,
-        format: VelaStillFormat
-    ) async -> Result<(width: UInt16, height: UInt16, formatWire: UInt8, data: Data), VelaAgentErrorPayload> {
+    /// Resolves a cached `SCContentFilter` for `displayID` (automatically invalidated on display
+    /// reconfiguration and HUD exclusion changes), falling back to `SCShareableContent` on miss.
+    private static func resolveCachedDisplayFilter(
+        displayID: CGDirectDisplayID,
+        onScreenWindowsOnly: Bool
+    ) async -> Result<(filter: SCContentFilter, srcWidth: Int, srcHeight: Int), VelaAgentErrorPayload> {
+        _ = registerDisplayReconfigCallbackOnce
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let hudSig = allExcludedHudWindowIDs()
+        if let cached = cachedDisplayFiltersLock.withLock({ $0[displayID] }),
+           cached.excludedHudIDs == hudSig,
+           nowNs >= cached.cachedAtNs,
+           (nowNs - cached.cachedAtNs) <= displayFilterCacheTTLNs {
+            return .success((cached.filter, cached.sourceWidth, cached.sourceHeight))
+        }
+
         let content: SCShareableContent
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: onScreenWindowsOnly)
         } catch {
             let nsErr = error as NSError
             let desc = nsErr.localizedDescription.lowercased()
@@ -2495,11 +3175,62 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             ))
         }
 
+        guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
+            return .failure(VelaAgentErrorPayload(
+                code: "TARGET_NOT_FOUND",
+                message: "Display \(displayID) not found in SCShareableContent",
+                retryable: true
+            ))
+        }
+        let filter = SCContentFilter(display: scDisplay, excludingWindows: Self.excludedHudWindows(from: content.windows))
+        let mode = CGDisplayCopyDisplayMode(displayID)
+        let srcW = max(16, mode?.pixelWidth ?? scDisplay.width)
+        let srcH = max(16, mode?.pixelHeight ?? scDisplay.height)
+        cachedDisplayFiltersLock.withLock { cache in
+            cache[displayID] = CachedDisplayFilterEntry(
+                filter: filter,
+                sourceWidth: srcW,
+                sourceHeight: srcH,
+                cachedAtNs: nowNs,
+                excludedHudIDs: hudSig
+            )
+        }
+        return .success((filter, srcW, srcH))
+    }
+
+    /// Strictly on-demand high-resolution snapshot capture.
+    /// Uses the warm latest-frame IOSurface when a live stream is active for the requested display,
+    /// otherwise reuses the cached `SCContentFilter` with `SCScreenshotManager.captureImage`.
+    public static func captureOnDemandSnapshot(
+        displayID: CGDirectDisplayID?,
+        windowId: UInt32?,
+        maxWidth: UInt16,
+        format: VelaStillFormat
+    ) async -> Result<(width: UInt16, height: UInt16, formatWire: UInt8, data: Data), VelaAgentErrorPayload> {
         let filter: SCContentFilter
         let srcW: Int
         let srcH: Int
 
         if let wid = windowId {
+            let content: SCShareableContent
+            do {
+                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            } catch {
+                let nsErr = error as NSError
+                let desc = nsErr.localizedDescription.lowercased()
+                if nsErr.code == -3801 || desc.contains("declined") || desc.contains("permission") || desc.contains("tcc") {
+                    return .failure(VelaAgentErrorPayload(
+                        code: "PERMISSION_DENIED",
+                        message: "Grant Screen Recording permission to Vela Host in System Settings",
+                        retryable: false
+                    ))
+                }
+                return .failure(VelaAgentErrorPayload(
+                    code: "CAPTURE_FAILED",
+                    message: "SCShareableContent failed: \(error.localizedDescription)",
+                    retryable: true
+                ))
+            }
             guard let scWin = content.windows.first(where: { $0.windowID == wid }) else {
                 return .failure(VelaAgentErrorPayload(
                     code: "TARGET_NOT_FOUND",
@@ -2512,17 +3243,27 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             srcH = max(16, Int((scWin.frame.height * 2.0).rounded()))
         } else {
             let targetDisplayID = displayID ?? CGMainDisplayID()
-            guard let scDisplay = content.displays.first(where: { $0.displayID == targetDisplayID }) else {
-                return .failure(VelaAgentErrorPayload(
-                    code: "TARGET_NOT_FOUND",
-                    message: "Display \(targetDisplayID) not found in SCShareableContent",
-                    retryable: true
+            if let warmImg = findWarmSnapshotCGImage(
+                displayID: targetDisplayID,
+                maxWidth: maxWidth,
+                maxPixels: nil,
+                includeCursor: false
+            ), let encoded = encodeSnapshotImage(warmImg, format: format) {
+                return .success((
+                    width: UInt16(clamping: warmImg.width),
+                    height: UInt16(clamping: warmImg.height),
+                    formatWire: encoded.formatWire,
+                    data: encoded.data
                 ))
             }
-            filter = SCContentFilter(display: scDisplay, excludingWindows: Self.excludedHudWindows(from: content.windows))
-            let mode = CGDisplayCopyDisplayMode(targetDisplayID)
-            srcW = max(16, mode?.pixelWidth ?? scDisplay.width)
-            srcH = max(16, mode?.pixelHeight ?? scDisplay.height)
+            switch await resolveCachedDisplayFilter(displayID: targetDisplayID, onScreenWindowsOnly: false) {
+            case let .failure(err):
+                return .failure(err)
+            case let .success(resolved):
+                filter = resolved.filter
+                srcW = resolved.srcWidth
+                srcH = resolved.srcHeight
+            }
         }
 
         let dims = computeSnapshotDimensions(sourceWidth: srcW, sourceHeight: srcH, maxWidth: maxWidth)
@@ -2549,6 +3290,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 data: encoded.data
             ))
         } catch {
+            if windowId == nil {
+                invalidateDisplayFilterCache()
+            }
             let nsErr = error as NSError
             let desc = nsErr.localizedDescription.lowercased()
             if nsErr.code == -3801 || desc.contains("declined") || desc.contains("permission") || desc.contains("tcc") {
@@ -2567,7 +3311,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     /// Ultra-fast in-memory `CGImage` display capture (`<35ms`, zero disk I/O,
-    /// excludes protected Vela HUD / Guide / Pointer windows via `excludedHudWindows`).
+    /// reuses warm latest-frame IOSurface when active or cached `SCContentFilter` otherwise).
     public static func captureDisplayImageInMemory(
         displayID: CGDirectDisplayID,
         maxWidth: UInt16 = 1024,
@@ -2575,41 +3319,26 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         includeCursor: Bool = true
     ) async -> Result<(image: CGImage, elapsedMs: Int), VelaAgentErrorPayload> {
         let t0 = DispatchTime.now().uptimeNanoseconds
-        let content: SCShareableContent
-        do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        } catch {
-            let nsErr = error as NSError
-            let desc = nsErr.localizedDescription.lowercased()
-            if nsErr.code == -3801 || desc.contains("declined") || desc.contains("permission") || desc.contains("tcc") {
-                return .failure(VelaAgentErrorPayload(
-                    code: "PERMISSION_DENIED",
-                    message: "Grant Screen Recording permission to Vela Host in System Settings",
-                    retryable: false
-                ))
-            }
-            return .failure(VelaAgentErrorPayload(
-                code: "CAPTURE_FAILED",
-                message: "SCShareableContent failed: \(error.localizedDescription)",
-                retryable: true
-            ))
+        if let warmImg = findWarmSnapshotCGImage(
+            displayID: displayID,
+            maxWidth: maxWidth,
+            maxPixels: maxPixels,
+            includeCursor: includeCursor
+        ) {
+            let elapsedMs = max(0, Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000))
+            return .success((image: warmImg, elapsedMs: elapsedMs))
+        }
+        let resolved: (filter: SCContentFilter, srcWidth: Int, srcHeight: Int)
+        switch await resolveCachedDisplayFilter(displayID: displayID, onScreenWindowsOnly: true) {
+        case let .failure(err):
+            return .failure(err)
+        case let .success(v):
+            resolved = v
         }
 
-        guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
-            return .failure(VelaAgentErrorPayload(
-                code: "TARGET_NOT_FOUND",
-                message: "Display \(displayID) not found in SCShareableContent",
-                retryable: true
-            ))
-        }
-
-        let filter = SCContentFilter(display: scDisplay, excludingWindows: Self.excludedHudWindows(from: content.windows))
-        let mode = CGDisplayCopyDisplayMode(displayID)
-        let srcW = max(16, mode?.pixelWidth ?? scDisplay.width)
-        let srcH = max(16, mode?.pixelHeight ?? scDisplay.height)
         let dims = computeSnapshotDimensions(
-            sourceWidth: srcW,
-            sourceHeight: srcH,
+            sourceWidth: resolved.srcWidth,
+            sourceHeight: resolved.srcHeight,
             maxWidth: maxWidth,
             maxPixels: maxPixels
         )
@@ -2622,10 +3351,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         cfg.capturesAudio = false
 
         do {
-            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: resolved.filter, configuration: cfg)
             let elapsedMs = max(0, Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000))
             return .success((image: cgImage, elapsedMs: elapsedMs))
         } catch {
+            invalidateDisplayFilterCache()
             let nsErr = error as NSError
             let desc = nsErr.localizedDescription.lowercased()
             if nsErr.code == -3801 || desc.contains("declined") || desc.contains("permission") || desc.contains("tcc") {
@@ -2917,18 +3647,199 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return payloadCount
     }
 
+    /// Evaluates one BPP DRS step under `stateLock`, updating `drsTargetFps` independently of ABR's
+    /// `targetFps` so FPS-only steps take effect immediately and spatial downscale/upscale cycles
+    /// restore full ABR FPS cleanly without permanently locking FPS to 30.
+    internal func evaluateBppDrsStepLocked(
+        actualEncodedKbps: UInt32,
+        nowNs: UInt64
+    ) -> (
+        spatialResize: (w: UInt16, h: UInt16, drsFps: Int, effectiveFps: Int)?,
+        fpsOnlyUpdate: (effectiveFps: Int, effectiveBitrateKbps: UInt32)?
+    ) {
+        // Use true link pixel media budget (`wire_budget - audio`) when reported by `vela-ffi`,
+        // falling back to commanded `bitrateKbps` so `enc_gain_ewma` compensation never triggers
+        // false DRS spatial downscales on healthy WAN links.
+        let effectiveDrsBudgetKbps = drsMediaBudgetKbps ?? bitrateKbps
+        let isStaticText = actualEncodedKbps < max(800, effectiveDrsBudgetKbps / 4)
+        let advice = bppDrsController.update(
+            bitrateKbps: effectiveDrsBudgetKbps,
+            isStaticText: isStaticText,
+            nowNs: nowNs
+        )
+        let clampedDrsFps = max(15, min(120, advice.targetFps))
+        if advice.width != self.width || advice.height != self.height {
+            drsReconfigInFlight = true
+            let effectiveFps = max(15, min(120, min(self.targetFps, clampedDrsFps)))
+            return (
+                spatialResize: (advice.width, advice.height, clampedDrsFps, effectiveFps),
+                fpsOnlyUpdate: nil
+            )
+        }
+        if clampedDrsFps != self.drsTargetFps {
+            self.drsTargetFps = clampedDrsFps
+            let effectiveFps = effectiveCaptureTargetFpsLocked()
+            return (
+                spatialResize: nil,
+                fpsOnlyUpdate: (effectiveFps: effectiveFps, effectiveBitrateKbps: appliedEncoderBitrateKbps)
+            )
+        }
+        return (nil, nil)
+    }
+
+    /// Test helper exercising `CapturePipeline`'s real BPP DRS state transitions (FPS-only steps,
+    /// spatial downscale, and full FPS recovery on upscale) without requiring a live `SCStream`.
+    internal func configureBaseGeometryForDrsTesting(width: UInt16, height: UInt16, fps: Int, bitrateKbps: UInt32) {
+        stateLock.withLock {
+            let clamped = max(30, min(120, fps))
+            self.width = width
+            self.height = height
+            self.baseCaptureWidth = width
+            self.baseCaptureHeight = height
+            self.baseCaptureFps = clamped
+            self.targetFps = clamped
+            self.drsTargetFps = clamped
+            self.bitrateKbps = bitrateKbps
+            self.drsMediaBudgetKbps = nil
+            self.appliedEncoderBitrateKbps = bitrateKbps
+            self.drsReconfigInFlight = false
+            self.bppDrsController.setBaseGeometry(width: Int(width), height: Int(height), fps: clamped)
+        }
+    }
+
+    internal func stepBppDrsForTesting(
+        bitrateKbps: UInt32,
+        actualEncodedKbps: UInt32,
+        nowNs: UInt64
+    ) -> (width: UInt16, height: UInt16, abrTargetFps: Int, drsTargetFps: Int, effectiveFps: Int, didSpatialResize: Bool, didFpsOnlyUpdate: Bool) {
+        stateLock.withLock {
+            self.bitrateKbps = bitrateKbps
+            self.appliedEncoderBitrateKbps = bitrateKbps
+            let res = evaluateBppDrsStepLocked(actualEncodedKbps: actualEncodedKbps, nowNs: nowNs)
+            if let resize = res.spatialResize {
+                // Mirror `applyInPlaceDrsResizeAsync` completion: updates width/height and drsTargetFps,
+                // NEVER overwriting ABR's `self.targetFps`!
+                self.width = resize.w
+                self.height = resize.h
+                self.drsTargetFps = resize.drsFps
+                self.drsReconfigInFlight = false
+            }
+            return (
+                width: self.width,
+                height: self.height,
+                abrTargetFps: self.targetFps,
+                drsTargetFps: self.drsTargetFps,
+                effectiveFps: effectiveCaptureTargetFpsLocked(),
+                didSpatialResize: res.spatialResize != nil,
+                didFpsOnlyUpdate: res.fpsOnlyUpdate != nil
+            )
+        }
+    }
+
+    private func applyDrsFpsOnlyAsync(effectiveFps: Int, effectiveBitrateKbps: UInt32, expectedGen: UInt64) {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            let targetSession: VTCompressionSession? = self.stateLock.withLock {
+                guard self.lifecycleGeneration == expectedGen,
+                      self.compressionSessionGeneration == expectedGen,
+                      let session = self.compressionSession else {
+                    return nil
+                }
+                return session
+            }
+            guard let session = targetSession else { return }
+            self.applyEncoderBitrateProperties(
+                to: session,
+                effectiveBitrateKbps: effectiveBitrateKbps,
+                isPostScrollSettle: false,
+                targetFps: effectiveFps
+            )
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: effectiveFps as CFNumber)
+        }
+    }
+
+    /// Applies an in-place BPP DRS resolution & frame-rate resize via `SCStream.updateConfiguration`
+    /// and `VTCompressionSession` resize WITHOUT tearing down `CGVirtualDisplay` or stopping `SCStream`.
+    private func applyInPlaceDrsResizeAsync(
+        newWidth: UInt16,
+        newHeight: UInt16,
+        drsFps: Int,
+        effectiveFps: Int,
+        expectedGen: UInt64
+    ) {
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.withLock { self.drsReconfigInFlight = false }
+            }
+            let snap: (stream: SCStream, codec: VelaVideoCodec, colorMode: VelaVideoColorMode, hideCursor: Bool)? = self.stateLock.withLock {
+                guard self.lifecycleGeneration == expectedGen,
+                      !self.switchingInFlight,
+                      !self.isWarmPaused,
+                      let s = self.stream
+                else { return nil }
+                return (s, self.codec, self.activeColorModeStorage, self.hideCursorStorage)
+            }
+            guard let snap else { return }
+
+            do {
+                guard let resolvedMode = try self.configureEncoder(
+                    width: Int32(newWidth),
+                    height: Int32(newHeight),
+                    codec: snap.codec,
+                    colorMode: snap.colorMode,
+                    expectedGen: expectedGen
+                ) else { return }
+                guard self.isGenerationCurrent(expectedGen) else { return }
+
+                let config = self.buildStreamConfiguration(
+                    width: newWidth,
+                    height: newHeight,
+                    clampedFps: max(30, min(120, effectiveFps)),
+                    resolvedMode: resolvedMode,
+                    codec: snap.codec,
+                    hideCursor: snap.hideCursor
+                )
+                try await snap.stream.updateConfiguration(config)
+                guard self.isGenerationCurrent(expectedGen) else { return }
+
+                let appliedEffectiveFps: Int = self.stateLock.withLock {
+                    guard self.lifecycleGeneration == expectedGen else { return effectiveFps }
+                    self.width = newWidth
+                    self.height = newHeight
+                    // Never clobber ABR's `self.targetFps`: track BPP DRS FPS independently.
+                    self.drsTargetFps = max(15, min(120, drsFps))
+                    self.activeColorModeStorage = resolvedMode
+                    self.gopId &+= 1
+                    self.frameId = 0
+                    self.forceNextKeyframe = true
+                    self.dimensionMismatchTracker.reset()
+                    self.warmSnapshotPixelBuffer = nil
+                    self.warmSnapshotCapturedAtNs = 0
+                    return self.effectiveCaptureTargetFpsLocked()
+                }
+                if let session = self.stateLock.withLock({ self.compressionSession }) {
+                    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: appliedEffectiveFps as CFNumber)
+                }
+                VelaDiagnosticLog.log("capture", "In-place BPP DRS resized capture to \(newWidth)x\(newHeight)@\(appliedEffectiveFps)Hz (drsFps=\(drsFps))")
+            } catch {
+                VelaDiagnosticLog.log("capture", level: "WARN", "In-place BPP DRS resize to \(newWidth)x\(newHeight) failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
     internal func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, sourceFrameRefcon: UnsafeMutableRawPointer?) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer)
         else { return }
 
-        let isKeyframe: Bool = {
-            guard let arr = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
-                  let first = arr.first else { return true }
-            let notSync = (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
-            let dependsOnOthers = (first[kCMSampleAttachmentKey_DependsOnOthers] as? Bool) ?? false
-            return !notSync && !dependsOnOthers
-        }()
+        let rawAttachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]]
+        let preClassify = Self.classifySampleBufferFlags(
+            attachments: rawAttachments,
+            colorMode: .sdr8Bit420,
+            codec: .hevc
+        )
+        let isKeyframe = preClassify.isKeyframe
 
         stateLock.lock()
         var shouldLogFirstKeyframe = false
@@ -2957,7 +3868,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let ptsUs = UInt64(max(0, CMTimeGetSeconds(pts) * 1_000_000.0))
-        let flags: UInt8 = (isKeyframe ? Self.videoFlagKeyframe : 0x00) | Self.videoColorFlags(for: curColorMode, codec: curCodec)
+        let classified = Self.classifySampleBufferFlags(
+            attachments: rawAttachments,
+            colorMode: curColorMode,
+            codec: curCodec
+        )
+        let flags: UInt8 = classified.flags
 
         var paramSets: [UnsafeBufferPointer<UInt8>] = []
         // Prepend VPS/SPS/PPS in Annex-B format on every keyframe so MediaCodec can recover immediately.
@@ -3002,18 +3918,49 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         )
 
         let nowNs = DispatchTime.now().uptimeNanoseconds
-        let governorResult: (decision: AdaptiveEncoderRateGovernor.Decision, targetKbps: UInt32, targetFps: Int, gen: UInt64, logTransition: Bool) = stateLock.withLock {
+        let governorResult: (
+            decision: AdaptiveEncoderRateGovernor.Decision,
+            targetKbps: UInt32,
+            targetFps: Int,
+            gen: UInt64,
+            logTransition: Bool,
+            drsResize: (w: UInt16, h: UInt16, drsFps: Int, effectiveFps: Int)?,
+            drsFpsOnly: (effectiveFps: Int, effectiveBitrateKbps: UInt32)?
+        ) = stateLock.withLock {
+            let effTargetFps = effectiveCaptureTargetFpsLocked()
             let d = rateGovernor.recordEncodedFrame(
                 byteCount: payloadCount,
                 nowNs: nowNs,
                 targetBitrateKbps: bitrateKbps,
-                targetFps: targetFps
+                targetFps: effTargetFps
             )
             let toggled = (d.isGoverning != lastLoggedGovernorStateGoverning)
             if toggled {
                 lastLoggedGovernorStateGoverning = d.isGoverning
             }
-            return (d, bitrateKbps, targetFps, lifecycleGeneration, toggled)
+            var pendingResize: (w: UInt16, h: UInt16, drsFps: Int, effectiveFps: Int)? = nil
+            var pendingFpsOnly: (effectiveFps: Int, effectiveBitrateKbps: UInt32)? = nil
+            if stream != nil && !switchingInFlight && !drsReconfigInFlight {
+                let drsStep = evaluateBppDrsStepLocked(actualEncodedKbps: d.actualEncodedKbps, nowNs: nowNs)
+                pendingResize = drsStep.spatialResize
+                pendingFpsOnly = drsStep.fpsOnlyUpdate
+            }
+            return (d, bitrateKbps, effectiveCaptureTargetFpsLocked(), lifecycleGeneration, toggled, pendingResize, pendingFpsOnly)
+        }
+        if let resize = governorResult.drsResize {
+            applyInPlaceDrsResizeAsync(
+                newWidth: resize.w,
+                newHeight: resize.h,
+                drsFps: resize.drsFps,
+                effectiveFps: resize.effectiveFps,
+                expectedGen: governorResult.gen
+            )
+        } else if let fpsOnly = governorResult.drsFpsOnly {
+            applyDrsFpsOnlyAsync(
+                effectiveFps: fpsOnly.effectiveFps,
+                effectiveBitrateKbps: fpsOnly.effectiveBitrateKbps,
+                expectedGen: governorResult.gen
+            )
         }
         if governorResult.decision.shouldApplyEncoderRate {
             applyGovernorDecisionAsync(

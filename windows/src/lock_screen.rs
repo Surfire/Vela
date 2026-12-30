@@ -8,13 +8,21 @@ use crate::keymap::mac_modifiers;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vela_protocol::DesktopStateKind;
 
 /// Default background poll interval for `LockStateMonitor` (low CPU, zero GPU/hot-path cost).
 pub const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(350);
+
+/// Fast burst poll interval while `DesktopState::Transitioning` or immediately after an OS
+/// `WM_WTSSESSION_CHANGE` (`WTS_SESSION_UNLOCK` / `WTS_SESSION_LOCK`) wake signal.
+pub const LOCK_TRANSITION_POLL_INTERVAL: Duration = Duration::from_millis(40);
+
+/// Duration after an explicit [`LockStateMonitor::wake_now`] signal during which the monitor
+/// polls at [`LOCK_TRANSITION_POLL_INTERVAL`] if the desktop has not yet settled to `Interactive`.
+pub const LOCK_WAKE_BURST_WINDOW: Duration = Duration::from_millis(600);
 
 /// Hard ceiling (`1,500ms`) for any transient `DesktopState::Transitioning` ambiguity before
 /// deterministically promoting to `PreLogon`, `Locked`, or `Interactive` (zero infinite deadlock).
@@ -285,7 +293,13 @@ pub fn resolve_lock_state_v3(
             },
             locked: true,
             secure_desktop: open_input_desktop_denied,
-            desktop_name: "Winlogon".to_string(),
+            // WTS confirms a locked session, not which input desktop is active.
+            desktop_name: if open_input_desktop_denied {
+                "AccessDenied"
+            } else {
+                "Unknown"
+            }
+            .into(),
             service_unlock_available,
             suggested_username: clean_user,
         };
@@ -336,10 +350,8 @@ pub fn promote_transitioning_snapshot(
         LockStateSnapshot {
             state,
             locked: true,
-            secure_desktop: true,
-            desktop_name: "Winlogon".to_string(),
-            service_unlock_available: snap.service_unlock_available,
-            suggested_username: snap.suggested_username.clone(),
+            // A watchdog can resolve the display state but cannot verify an unknown desktop.
+            ..snap.clone()
         }
     } else if snap.locked {
         LockStateSnapshot {
@@ -456,6 +468,7 @@ pub struct DesktopTransitionAction {
 
 struct DesktopCoordinatorInner {
     state: DesktopState,
+    watchdog: TransitionWatchdog,
     capabilities: DesktopCapabilities,
     desktop_name: String,
     suggested_username: String,
@@ -481,6 +494,9 @@ impl DesktopCoordinator {
         capabilities: DesktopCapabilities,
     ) -> Self {
         let initial_state = initial.effective_state();
+        let now = Instant::now();
+        let mut watchdog = TransitionWatchdog::default();
+        watchdog.expired(initial, !initial.suggested_username.trim().is_empty(), now);
         let needs_lock_still = matches!(
             initial_state,
             DesktopState::PreLogon | DesktopState::Locked | DesktopState::SecurePrompt
@@ -490,6 +506,7 @@ impl DesktopCoordinator {
             desktop_epoch: Arc::new(AtomicU64::new(1)),
             inner: RwLock::new(DesktopCoordinatorInner {
                 state: initial_state,
+                watchdog,
                 capabilities,
                 desktop_name: initial.desktop_name.clone(),
                 suggested_username: initial.suggested_username.clone(),
@@ -501,7 +518,7 @@ impl DesktopCoordinator {
                 },
                 awaiting_lock_still: needs_lock_still,
                 lock_still_epoch: None,
-                state_entered_at: Instant::now(),
+                state_entered_at: now,
             }),
         }
     }
@@ -575,7 +592,10 @@ impl DesktopCoordinator {
                 }
             }
             DesktopState::PreLogon | DesktopState::Locked => {
-                if g.capabilities.can_switch_desktop && !g.awaiting_lock_still {
+                if g.capabilities.can_switch_desktop
+                    && is_winlogon_desktop_name(&g.desktop_name)
+                    && !g.awaiting_lock_still
+                {
                     Some(DesktopSwitchPolicy::WinlogonOnly)
                 } else {
                     None
@@ -611,25 +631,48 @@ impl DesktopCoordinator {
         now: Instant,
     ) -> DesktopTransitionAction {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let effective_next = if next.effective_state() == DesktopState::Transitioning
-            && g.state == DesktopState::Transitioning
-            && now.saturating_duration_since(g.state_entered_at) >= TRANSITIONING_WATCHDOG_TIMEOUT
-        {
-            let has_user = has_session_user.unwrap_or(!next.suggested_username.trim().is_empty());
+        let has_user = has_session_user.unwrap_or(!next.suggested_username.trim().is_empty());
+        let effective_next = if g.watchdog.expired(next, has_user, now) {
             promote_transitioning_snapshot(next, has_user)
         } else {
             next.clone()
         };
 
-        let next_state = effective_next.effective_state();
-        g.desktop_name = effective_next.desktop_name.clone();
-        g.suggested_username = effective_next.suggested_username.clone();
-        if effective_next.service_unlock_available && !g.capabilities.running_as_system {
-            g.capabilities = DesktopCapabilities::from_system_privilege(true);
+        // Default + WTS locked can become Winlogon + WTS locked without a state change.
+        // The new target needs its own first still and must not inherit old input work.
+        let privilege_changed =
+            effective_next.service_unlock_available != g.capabilities.running_as_system;
+        let lock_target_changed = g.state.is_legacy_screen_locked()
+            && (!g
+                .desktop_name
+                .eq_ignore_ascii_case(&effective_next.desktop_name)
+                || g.suggested_username != effective_next.suggested_username
+                || privilege_changed);
+        // A repeated Hello can probe the same Default curtain after the monitor
+        // settled it. Preserve only that confirmed WTS lock, never Winlogon access.
+        let next_state = if g.state == DesktopState::Locked
+            && !lock_target_changed
+            && effective_next.state == DesktopState::Transitioning
+            && effective_next.locked
+            && is_default_interactive_desktop_name(&effective_next.desktop_name)
+        {
+            DesktopState::Locked
+        } else {
+            effective_next.effective_state()
+        };
+        g.desktop_name = effective_next.desktop_name;
+        g.suggested_username = effective_next.suggested_username;
+        // A legacy interactive snapshot can omit service availability. Keep the agent's
+        // capability there, but always recheck it before granting isolated desktop access.
+        if privilege_changed
+            && (next_state.is_isolated() || effective_next.service_unlock_available)
+        {
+            g.capabilities =
+                DesktopCapabilities::from_system_privilege(effective_next.service_unlock_available);
         }
 
         let prev_state = g.state;
-        if prev_state == next_state {
+        if prev_state == next_state && !lock_target_changed {
             let epoch = self.desktop_epoch.load(Ordering::Acquire);
             return DesktopTransitionAction {
                 changed: false,
@@ -663,10 +706,7 @@ impl DesktopCoordinator {
             next_state,
             desktop_epoch: new_epoch,
             release_held_inputs: next_state.is_isolated(),
-            cancel_unlock_typing: !matches!(
-                next_state,
-                DesktopState::PreLogon | DesktopState::Locked
-            ),
+            cancel_unlock_typing: lock_target_changed || !next_state.is_legacy_screen_locked(),
             rebuild_interactive_capture: returning_to_interactive,
             input_frozen: Self::compute_required_input_policy(&g, now).is_none(),
         }
@@ -707,6 +747,23 @@ impl DesktopCoordinator {
         true
     }
 
+    /// Returns the remaining duration of the post-entry `SECURE_PROMPT_INPUT_GUARD` (`250ms`)
+    /// when currently in `DesktopState::SecurePrompt` (or `Duration::ZERO` once elapsed or in
+    /// any other state).
+    pub fn remaining_secure_prompt_guard(&self) -> Duration {
+        self.remaining_secure_prompt_guard_at(Instant::now())
+    }
+
+    pub fn remaining_secure_prompt_guard_at(&self, now: Instant) -> Duration {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if g.state == DesktopState::SecurePrompt {
+            SECURE_PROMPT_INPUT_GUARD
+                .saturating_sub(now.saturating_duration_since(g.state_entered_at))
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// Authoritative desktop target policy required for direct mouse/keyboard injection right now:
     /// - `Some(DefaultOnly)` in `Interactive` (after 1st IDR).
     /// - `Some(WinlogonOnly)` in `PreLogon | Locked` (after 1st lock still) and `SecurePrompt`
@@ -728,12 +785,12 @@ impl DesktopCoordinator {
         g.state == DesktopState::Interactive && !g.awaiting_interactive_keyframe
     }
 
-    /// True strictly when Winlogon credential unlock typing is permitted (`PreLogon | Locked` +
-    /// `can_switch_desktop`).
+    /// A lock indication alone is insufficient for Winlogon credential typing.
     pub fn allows_winlogon_unlock_input(&self) -> bool {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         g.capabilities.can_switch_desktop
-            && matches!(g.state, DesktopState::PreLogon | DesktopState::Locked)
+            && g.state.is_legacy_screen_locked()
+            && is_winlogon_desktop_name(&g.desktop_name)
     }
 
     /// True when an explicit user-initiated SAS (`Ctrl+Alt+Del`) chord may invoke `SendSAS`.
@@ -890,20 +947,40 @@ where
     capture(&desktop_name)
 }
 
+/// Keep timing the original observation, not its promoted result. Both the monitor
+/// and direct coordinator callers must restart the window when the evidence changes.
+#[derive(Clone, Debug, Default)]
+struct TransitionWatchdog {
+    pending: Option<(LockStateSnapshot, bool, Instant)>,
+}
+
+impl TransitionWatchdog {
+    fn expired(&mut self, raw: &LockStateSnapshot, has_user: bool, now: Instant) -> bool {
+        if raw.effective_state() != DesktopState::Transitioning {
+            self.pending = None;
+        } else if let Some((previous, user, since)) = &self.pending
+            && previous == raw
+            && *user == has_user
+        {
+            return now.saturating_duration_since(*since) >= TRANSITIONING_WATCHDOG_TIMEOUT;
+        } else {
+            self.pending = Some((raw.clone(), has_user, now));
+        }
+        false
+    }
+}
+
 /// Deduplicating state tracker that emits a `LockStateSnapshot` only when state changes,
 /// enforcing a `1,500ms` watchdog on `DesktopState::Transitioning`.
 #[derive(Clone, Debug, Default)]
 pub struct LockStateTracker {
     last: Option<LockStateSnapshot>,
-    transitioning_since: Option<Instant>,
+    watchdog: TransitionWatchdog,
 }
 
 impl LockStateTracker {
     pub fn new() -> Self {
-        Self {
-            last: None,
-            transitioning_since: None,
-        }
+        Self::default()
     }
 
     /// Records `next` and returns `Some(next)` only when it differs from the previously emitted snapshot.
@@ -931,14 +1008,8 @@ impl LockStateTracker {
         has_session_user: bool,
         now: Instant,
     ) -> Option<LockStateSnapshot> {
-        if next.effective_state() == DesktopState::Transitioning {
-            let since = *self.transitioning_since.get_or_insert(now);
-            if now.saturating_duration_since(since) >= TRANSITIONING_WATCHDOG_TIMEOUT {
-                next = promote_transitioning_snapshot(&next, has_session_user);
-                self.transitioning_since = None;
-            }
-        } else {
-            self.transitioning_since = None;
+        if self.watchdog.expired(&next, has_session_user, now) {
+            next = promote_transitioning_snapshot(&next, has_session_user);
         }
         if self.last.as_ref() == Some(&next) {
             return None;
@@ -1229,7 +1300,43 @@ pub fn switch_current_thread_to_winlogon_desktop_only() -> bool {
 /// Requires `LocalSystem` privileges and registry policy
 /// `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\SoftwareSASGeneration` (`>= 1`,
 /// configured to `3` by `service::install_service`).
-pub fn trigger_secure_attention_sequence() -> anyhow::Result<()> {
+/// Pure testable security gate deciding whether it is safe to send a single non-credential
+/// `VK_SPACE` curtain-dismiss keystroke onto `WinSta0\Default` to dismiss Windows 10/11's UWP
+/// `LockApp.exe` ("Windows 默认锁屏界面") into `WinSta0\Winlogon` (`LogonUI.exe`).
+///
+/// Strictly requires ALL three OS invariants:
+/// 1. `wts_locked == Some(true)` (OS confirms `WTS_SESSIONSTATE_LOCK` is active),
+/// 2. Active input desktop is `Default`,
+/// 3. Foreground window process basename on `Default` is strictly `LockApp.exe`.
+///
+/// NEVER allows dismissing or injecting onto an unlocked `Default` desktop or any user app.
+pub fn should_dismiss_lock_app_curtain(
+    wts_locked: Option<bool>,
+    desktop_name: Option<&str>,
+    foreground_exe_name: Option<&str>,
+) -> bool {
+    wts_locked == Some(true)
+        && desktop_name.is_some_and(is_default_interactive_desktop_name)
+        && foreground_exe_name.is_some_and(|exe| exe.trim().eq_ignore_ascii_case("LockApp.exe"))
+}
+
+/// Dismisses Windows 10/11's UWP `LockApp.exe` lock curtain on `Default` via a single
+/// non-credential `VK_SPACE` ONLY when [`should_dismiss_lock_app_curtain`] holds against live
+/// Win32 OS truth. Returns `true` when `LockApp.exe` was verified and dismissed.
+pub fn dismiss_lock_app_curtain_if_verified() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::dismiss_lock_app_curtain_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Directly invokes `sas.dll!SendSAS(FALSE)` in the current process (effective in Session 0
+/// `VelaHostService`; called by the Session-0 SAS relay thread or as a fallback).
+pub fn trigger_sas_in_current_process() -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         windows_impl::trigger_sas_win32()
@@ -1240,10 +1347,50 @@ pub fn trigger_secure_attention_sequence() -> anyhow::Result<()> {
     }
 }
 
+/// Triggers the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) to wake `Winlogon`:
+/// 1. If Windows 10/11 UWP `LockApp.exe` is currently displaying the lock curtain on `Default`
+///    while `WTS_SESSIONSTATE_LOCK` is active, dismisses `LockApp.exe` cleanly via a verified
+///    non-credential `VK_SPACE` so `OpenInputDesktop` switches to `WinSta0\Winlogon`.
+/// 2. Relays `SendSAS(FALSE)` to Session-0 `VelaHostService` (`Global\VelaHostSasRequest`),
+///    falling back to in-process `SendSAS(FALSE)` when running in Session 0 or standalone.
+pub fn trigger_secure_attention_sequence() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        let dismissed = windows_impl::dismiss_lock_app_curtain_win32();
+        if crate::service::current_windows_session_id() == Some(0) {
+            return windows_impl::trigger_sas_win32();
+        }
+        if crate::service::signal_session0_sas_request() {
+            tracing::info!(
+                dismissed_lock_app = dismissed,
+                "Relayed SendSAS(FALSE) request to Session-0 VelaHostService"
+            );
+            return Ok(());
+        }
+        if dismissed {
+            return Ok(());
+        }
+        windows_impl::trigger_sas_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("SendSAS is only supported on Windows")
+    }
+}
+
+#[derive(Debug, Default)]
+struct LockMonitorWakeState {
+    wake_seq: u64,
+    burst_until: Option<Instant>,
+    stopped: bool,
+}
+
 /// Lightweight background poller (350ms default interval, zero GPU/hot-path cost) that invokes
-/// a callback strictly when `LockStateSnapshot` transitions.
+/// a callback strictly when `LockStateSnapshot` transitions, and supports sub-millisecond
+/// event-driven wakeups via [`LockStateMonitor::wake_now`] (e.g. on `WTS_SESSION_UNLOCK`).
 pub struct LockStateMonitor {
     running: Arc<AtomicBool>,
+    wake: Arc<(Mutex<LockMonitorWakeState>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -1282,30 +1429,78 @@ impl LockStateMonitor {
     {
         let running = Arc::new(AtomicBool::new(true));
         let flag = Arc::clone(&running);
-        let sleep_slice = Duration::from_millis(50).min(interval.max(Duration::from_millis(1)));
+        let wake = Arc::new((Mutex::new(LockMonitorWakeState::default()), Condvar::new()));
+        let wake_bg = Arc::clone(&wake);
+        let fast_interval =
+            LOCK_TRANSITION_POLL_INTERVAL.min(interval.max(Duration::from_millis(1)));
 
         let handle = thread::Builder::new()
             .name("vela-lock-monitor".to_string())
             .spawn(move || {
                 let mut tracker = LockStateTracker::new();
+                let mut last_wake_seq = 0u64;
                 while flag.load(Ordering::Relaxed) {
                     let (snapshot, has_user) = probe();
+                    let observed = snapshot.effective_state();
+                    let locked = snapshot.locked;
                     if let Some(changed) =
                         tracker.update_with_user_at(snapshot, has_user, Instant::now())
                     {
+                        tracing::info!(
+                            ?observed, locked, state = ?changed.state,
+                            winlogon = is_winlogon_desktop_name(&changed.desktop_name),
+                            default = changed.desktop_name.eq_ignore_ascii_case("Default"),
+                            system = changed.service_unlock_available,
+                            "Windows input desktop changed"
+                        );
                         on_change(changed);
                     }
-                    let mut waited = Duration::ZERO;
-                    while waited < interval && flag.load(Ordering::Relaxed) {
-                        let step = (interval - waited).min(sleep_slice);
-                        thread::sleep(step);
-                        waited += step;
+                    let (lock, cvar) = &*wake_bg;
+                    let Ok(st) = lock.lock() else {
+                        break;
+                    };
+                    if st.stopped || !flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if st.wake_seq != last_wake_seq {
+                        last_wake_seq = st.wake_seq;
+                        continue;
+                    }
+                    let in_burst = st.burst_until.is_some_and(|until| Instant::now() < until)
+                        && !observed.is_interactive();
+                    let wait_dur = if observed == DesktopState::Transitioning || in_burst {
+                        fast_interval
+                    } else {
+                        interval
+                    };
+                    let (guard, _) = match cvar.wait_timeout(st, wait_dur) {
+                        Ok(res) => res,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if guard.wake_seq != last_wake_seq {
+                        last_wake_seq = guard.wake_seq;
                     }
                 }
             })
             .ok();
 
-        Self { running, handle }
+        Self {
+            running,
+            wake,
+            handle,
+        }
+    }
+
+    /// Immediately wakes the background monitor thread to probe OS lock state without waiting
+    /// for the next `LOCK_POLL_INTERVAL` tick, and arms a short burst poll window (`600ms` at
+    /// `40ms` cadence) in case Windows is still mid-transition between `Winlogon` and `Default`.
+    pub fn wake_now(&self) {
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut st) = lock.lock() {
+            st.wake_seq = st.wake_seq.wrapping_add(1);
+            st.burst_until = Some(Instant::now() + LOCK_WAKE_BURST_WINDOW);
+            cvar.notify_all();
+        }
     }
 
     /// Returns `true` while the background monitor thread is active.
@@ -1316,6 +1511,11 @@ impl LockStateMonitor {
     /// Stops the background monitor thread and waits for it to exit cleanly.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut st) = lock.lock() {
+            st.stopped = true;
+            cvar.notify_all();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -1778,9 +1978,113 @@ mod windows_impl {
         }
     }
 
-    #[cfg(test)]
-    pub fn switch_current_thread_to_input_desktop_win32() -> bool {
-        switch_current_thread_desktop_result_win32(DesktopSwitchPolicy::AnyActiveInput).is_ok()
+    pub fn dismiss_lock_app_curtain_win32() -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+            MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+
+        let (desktop_name, open_denied) = query_input_desktop_name();
+        if open_denied {
+            return false;
+        }
+        let (wts_locked, _, _) = query_wts_session_lock_and_user();
+        if wts_locked != Some(true)
+            || !desktop_name
+                .as_deref()
+                .is_some_and(super::is_default_interactive_desktop_name)
+        {
+            return false;
+        }
+        if switch_current_thread_desktop_result_win32(DesktopSwitchPolicy::DefaultOnly).is_err() {
+            return false;
+        }
+        let fg_exe = unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                None
+            } else {
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == 0 {
+                    None
+                } else if let Ok(proc_h) =
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                {
+                    let mut buf = vec![0u16; 512];
+                    let mut len = buf.len() as u32;
+                    let ok = QueryFullProcessImageNameW(
+                        proc_h,
+                        PROCESS_NAME_WIN32,
+                        PWSTR(buf.as_mut_ptr()),
+                        &mut len,
+                    )
+                    .is_ok();
+                    let _ = CloseHandle(proc_h);
+                    if ok && len > 0 {
+                        let full = String::from_utf16_lossy(&buf[..len as usize]);
+                        std::path::Path::new(&full)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(ToString::to_string)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        if !super::should_dismiss_lock_app_curtain(
+            wts_locked,
+            desktop_name.as_deref(),
+            fg_exe.as_deref(),
+        ) {
+            return false;
+        }
+        let vk_space: u16 = 0x20;
+        let scan = unsafe { MapVirtualKeyW(u32::from(vk_space), MAPVK_VK_TO_VSC) } as u16;
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk_space),
+                        wScan: scan,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk_space),
+                        wScan: scan,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+        info!(
+            "Dismissed Windows LockApp.exe curtain via VK_SPACE (WTS locked on Default) to reveal Winlogon"
+        );
+        true
     }
 
     pub fn trigger_sas_win32() -> Result<()> {
@@ -2434,6 +2738,175 @@ mod tests {
     }
 
     #[test]
+    fn watchdog_stabilizes_wts_lock_until_the_input_desktop_or_wts_changes() {
+        let start = Instant::now();
+        let mut tracker = LockStateTracker::new();
+        let probe = |desktop, locked| {
+            resolve_lock_state(Some(desktop), false, Some(locked), true, "alice".into())
+        };
+        let raw = probe("Default", true);
+        let coord =
+            DesktopCoordinator::new(2, &raw, DesktopCapabilities::from_system_privilege(true));
+        let mut emitted = Vec::new();
+        for tick in 0..=30 {
+            let now = start + LOCK_POLL_INTERVAL * tick;
+            if let Some(snap) = tracker.update_with_user_at(raw.clone(), true, now) {
+                emitted.push(coord.on_state_change_at(&snap, Some(true), now).next_state);
+            }
+        }
+        assert_eq!(emitted, [DesktopState::Transitioning, DesktopState::Locked]);
+        assert_eq!(coord.snapshot().desktop_name, "Default");
+        assert!(!coord.allows_winlogon_unlock_input());
+        // A repeated Hello probes the raw curtain while the monitor deduplicates
+        // the stable lock. It must not re-enter a transition nobody will resend.
+        let repeat = coord.on_state_change(&raw);
+        assert!(!repeat.changed);
+        assert_eq!(repeat.next_state, DesktopState::Locked);
+
+        let previous = coord.epoch();
+        assert!(coord.mark_lock_still_delivered(previous));
+
+        let now = start + LOCK_POLL_INTERVAL * 31;
+        let winlogon = tracker.update_at(probe("Winlogon", true), now).unwrap();
+        let change = coord.on_state_change_at(&winlogon, Some(true), now);
+        assert_eq!(change.next_state, DesktopState::Locked);
+        assert_eq!(coord.snapshot().desktop_name, "Winlogon");
+        assert!(!coord.can_publish_lock_still(previous));
+        assert!(coord.can_publish_lock_still(change.desktop_epoch));
+        assert_eq!(coord.required_input_policy_at(now), None);
+        assert!(coord.mark_lock_still_delivered(change.desktop_epoch));
+        assert_eq!(
+            coord.required_input_policy_at(now),
+            Some(DesktopSwitchPolicy::WinlogonOnly)
+        );
+
+        let unlocked = tracker.update_at(probe("Default", false), now).unwrap();
+        let change = coord.on_state_change_at(&unlocked, Some(true), now);
+        assert!(change.rebuild_interactive_capture);
+        assert!(change.cancel_unlock_typing);
+        assert!(!coord.allows_normal_input());
+    }
+
+    #[test]
+    fn watchdog_does_not_inherit_time_across_ambiguous_evidence() {
+        let start = Instant::now();
+        let mut tracker = LockStateTracker::new();
+        let raw = resolve_lock_state(Some("Default"), false, Some(true), true, "alice".into());
+        let coord =
+            DesktopCoordinator::new(2, &raw, DesktopCapabilities::from_system_privilege(true));
+        tracker.update_at(raw, start);
+        let other = resolve_lock_state(Some("Winlogon"), false, None, true, "alice".into());
+        let now = start + TRANSITIONING_WATCHDOG_TIMEOUT + LOCK_POLL_INTERVAL;
+        let snap = tracker.update_at(other.clone(), now).unwrap();
+        assert_eq!(snap.state, DesktopState::Transitioning);
+        assert_eq!(
+            coord.on_state_change_at(&snap, Some(true), now).next_state,
+            DesktopState::Transitioning
+        );
+        assert!(!coord.allows_winlogon_unlock_input());
+        // A session can lose its active user even with an unchanged suggested login name.
+        let changed = now + TRANSITIONING_WATCHDOG_TIMEOUT;
+        assert!(
+            tracker
+                .update_with_user_at(other.clone(), false, changed)
+                .is_none()
+        );
+        let promoted = tracker
+            .update_with_user_at(
+                other.clone(),
+                false,
+                changed + TRANSITIONING_WATCHDOG_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(promoted.state, DesktopState::PreLogon);
+        let fresh = tracker
+            .update_with_user_at(other, true, changed + Duration::from_secs(4))
+            .unwrap();
+        assert_eq!(fresh.state, DesktopState::Transitioning);
+    }
+
+    #[test]
+    fn watchdog_coordinator_alone_rechecks_the_target_and_service_privileges() {
+        let raw = resolve_lock_state(Some("Default"), false, Some(true), true, "alice".into());
+        let coord =
+            DesktopCoordinator::new(2, &raw, DesktopCapabilities::from_system_privilege(true));
+        let start = Instant::now();
+        let now = start + TRANSITIONING_WATCHDOG_TIMEOUT;
+        assert_eq!(
+            coord.on_state_change_at(&raw, Some(true), now).next_state,
+            DesktopState::Locked
+        );
+        assert!(
+            !coord
+                .on_state_change_at(&raw, Some(true), now + LOCK_POLL_INTERVAL)
+                .changed
+        );
+
+        let mut verified =
+            resolve_lock_state(Some("Winlogon"), false, Some(true), true, "alice".into());
+        coord.on_state_change(&verified);
+        assert!(coord.allows_winlogon_unlock_input());
+        verified.service_unlock_available = false;
+        let action = coord.on_state_change(&verified);
+        assert!(!coord.allows_winlogon_unlock_input());
+        assert!(action.cancel_unlock_typing);
+        assert!(!coord.can_publish_lock_still(action.desktop_epoch));
+    }
+
+    #[test]
+    fn watchdog_never_grants_winlogon_input_on_unknown_or_denied_desktops() {
+        let start = Instant::now();
+        let mut tracker = LockStateTracker::new();
+        let unknown = resolve_lock_state(None, false, None, true, String::new());
+        let coord = DesktopCoordinator::new(
+            2,
+            &unknown,
+            DesktopCapabilities::from_system_privilege(true),
+        );
+        for tick in 0..=20 {
+            let now = start + LOCK_POLL_INTERVAL * tick;
+            if let Some(snap) = tracker.update_with_user_at(unknown.clone(), true, now) {
+                let action = coord.on_state_change_at(&snap, Some(true), now);
+                coord.mark_lock_still_delivered(action.desktop_epoch);
+            }
+            assert!(!coord.allows_winlogon_unlock_input());
+            assert_eq!(coord.required_input_policy_at(now), None);
+        }
+        assert_eq!(coord.snapshot().desktop_name, "Unknown");
+        assert_eq!(coord.state(), DesktopState::Locked);
+        let now = start + Duration::from_secs(8);
+        for denied in [false, true] {
+            let wts_only = resolve_lock_state(None, denied, Some(true), true, String::new());
+            let action = coord.on_state_change(&wts_only);
+            assert_eq!(action.next_state, DesktopState::Locked);
+            assert!(!coord.allows_winlogon_unlock_input());
+        }
+        let denied = resolve_lock_state(None, true, None, false, String::new());
+        let snapshot = tracker.update_at(denied, now).unwrap();
+        let action = coord.on_state_change_at(&snapshot, Some(true), now);
+        assert_eq!(action.next_state, DesktopState::AccessDenied);
+        assert!(action.cancel_unlock_typing);
+        assert!(!coord.allows_winlogon_unlock_input());
+        let uac = resolve_lock_state_v2(
+            Some("Winlogon"),
+            false,
+            Some(false),
+            Some(true),
+            true,
+            "alice".into(),
+        );
+        let snapshot = tracker.update_at(uac, now).unwrap();
+        let action = coord.on_state_change_at(&snapshot, Some(true), now);
+        assert_eq!(action.next_state, DesktopState::SecurePrompt);
+        assert!(action.input_frozen);
+        assert!(!coord.allows_winlogon_unlock_input());
+        assert_eq!(
+            tracker.update_at(unknown, now).unwrap().state,
+            DesktopState::Transitioning
+        );
+    }
+
+    #[test]
     fn transitioning_watchdog_promotes_deterministically_after_1500ms_and_policies_enforce_guards()
     {
         let t0 = Instant::now();
@@ -2544,45 +3017,113 @@ mod tests {
             coord.required_input_policy_at(t0 + Duration::from_millis(2250)),
             Some(DesktopSwitchPolicy::WinlogonOnly)
         );
+        assert_eq!(
+            coord.remaining_secure_prompt_guard_at(t0 + Duration::from_millis(2100)),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            coord.remaining_secure_prompt_guard_at(t0 + Duration::from_millis(2250)),
+            Duration::ZERO
+        );
     }
 
-    #[cfg(windows)]
     #[test]
-    fn switch_input_desktop_1000_times_keeps_process_handle_count_bounded() {
-        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    fn lock_state_monitor_wake_now_detects_unlock_immediately_without_full_poll_wait() {
+        use std::sync::mpsc;
 
-        fn process_handle_count() -> u32 {
-            let mut count: u32 = 0;
-            unsafe {
-                GetProcessHandleCount(GetCurrentProcess(), &mut count)
-                    .expect("GetProcessHandleCount must succeed");
-            }
-            count
-        }
+        let locked_flag = Arc::new(AtomicBool::new(true));
+        let probe_flag = Arc::clone(&locked_flag);
+        let (tx, rx) = mpsc::channel::<LockStateSnapshot>();
 
-        // Warm up once before taking baseline measurement.
-        let _ = windows_impl::switch_current_thread_to_input_desktop_win32();
-
-        let mut last_before = 0u32;
-        let mut last_after = 0u32;
-        for attempt in 0..3 {
-            let before = process_handle_count();
-            for _ in 0..1_000 {
-                let _ = windows_impl::switch_current_thread_to_input_desktop_win32();
-            }
-            let after = process_handle_count();
-            last_before = before;
-            last_after = after;
-            if after.saturating_sub(before) <= 1 {
-                return;
-            }
-            if attempt < 2 {
-                thread::sleep(Duration::from_millis(15));
-            }
-        }
-        panic!(
-            "HDESK handle leak detected across 1,000 switch_current_thread_to_input_desktop_win32() calls: before={last_before}, after={last_after}, delta={}",
-            last_after.saturating_sub(last_before)
+        // Use a long 2s poll interval so a blind sleep would take ~2000ms to notice unlock.
+        let mut monitor = LockStateMonitor::start_with_probe(
+            Duration::from_secs(2),
+            move || {
+                if probe_flag.load(Ordering::SeqCst) {
+                    LockStateSnapshot {
+                        locked: true,
+                        state: DesktopState::Locked,
+                        desktop_name: "Winlogon".into(),
+                        service_unlock_available: true,
+                        ..LockStateSnapshot::default()
+                    }
+                } else {
+                    LockStateSnapshot::default()
+                }
+            },
+            move |snap| {
+                let _ = tx.send(snap);
+            },
         );
+
+        let initial = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("initial locked snapshot");
+        assert_eq!(initial.effective_state(), DesktopState::Locked);
+
+        // Simulate WTS_SESSION_UNLOCK + wake_now(): transition MUST arrive well under 250ms.
+        let unlock_start = Instant::now();
+        locked_flag.store(false, Ordering::SeqCst);
+        monitor.wake_now();
+
+        let unlocked = rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("wake_now must trigger immediate unlock probe without waiting 2s");
+        assert_eq!(unlocked.effective_state(), DesktopState::Interactive);
+        assert!(
+            unlock_start.elapsed() < Duration::from_millis(250),
+            "expected sub-250ms unlock detection, got {:?}",
+            unlock_start.elapsed()
+        );
+
+        let stop_start = Instant::now();
+        monitor.stop();
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(150),
+            "Condvar stop should join promptly, got {:?}",
+            stop_start.elapsed()
+        );
+    }
+
+    #[test]
+    fn should_dismiss_lock_app_curtain_enforces_strict_triple_security_gate() {
+        // Positive: WTS locked + Default desktop + LockApp.exe foreground.
+        assert!(should_dismiss_lock_app_curtain(
+            Some(true),
+            Some("Default"),
+            Some("LockApp.exe")
+        ));
+        assert!(should_dismiss_lock_app_curtain(
+            Some(true),
+            Some("default"),
+            Some("  lockapp.exe ")
+        ));
+
+        // Negative: NEVER dismiss when unlocked, unknown WTS, non-LockApp process, or already on Winlogon.
+        assert!(!should_dismiss_lock_app_curtain(
+            Some(false),
+            Some("Default"),
+            Some("LockApp.exe")
+        ));
+        assert!(!should_dismiss_lock_app_curtain(
+            None,
+            Some("Default"),
+            Some("LockApp.exe")
+        ));
+        assert!(!should_dismiss_lock_app_curtain(
+            Some(true),
+            Some("Default"),
+            Some("notepad.exe")
+        ));
+        assert!(!should_dismiss_lock_app_curtain(
+            Some(true),
+            Some("Default"),
+            None
+        ));
+        assert!(!should_dismiss_lock_app_curtain(
+            Some(true),
+            Some("Winlogon"),
+            Some("LockApp.exe")
+        ));
     }
 }

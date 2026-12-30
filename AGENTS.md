@@ -50,6 +50,7 @@ cargo fmt --manifest-path core/Cargo.toml --all --check
 cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
 cargo test --manifest-path core/Cargo.toml --locked --workspace -- --skip wan_150ms_1pct_perf_gate --skip eu240_2pct_perf_gate --skip mobile_5g_60ms_spikes_perf_gate
 cargo test --manifest-path core/Cargo.toml --locked -p vela-transport --test rtc_quic_e2e_perf_gate -- --test-threads=1
+cargo test --manifest-path core/Cargo.toml --locked --workspace --doc
 ```
 
 ### Windows Host (`windows/`)
@@ -65,7 +66,7 @@ cargo build --manifest-path windows/Cargo.toml --locked
 
 ```sh
 ./scripts/build-rust-macos.sh
-(cd macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors)
+(cd macos && swift build --build-tests -Xswiftc -warnings-as-errors && swift test --skip-build)
 ```
 
 ### Android Client (`android/`)
@@ -82,11 +83,12 @@ cargo clippy --manifest-path core/Cargo.toml -p vela-ffi --locked --target aarch
 diff -u core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
 cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
 sh -n .githooks/pre-commit scripts/install-hooks.sh scripts/package-macos-release.sh
-bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh scripts/e2e-android-adb.sh scripts/e2e-windows-remote-smoke.sh
+bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/local-verify-macos.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh scripts/e2e-android-adb.sh scripts/e2e-windows-remote-smoke.sh
 scripts/e2e-android-adb.sh --self-test
 scripts/e2e-windows-remote-smoke.sh --self-test
 python3 -B -m py_compile scripts/*.py benchmarks/vela-bench/*.py
 python3 -B scripts/check-ci-scope.py --self-test
+python3 -B scripts/check-verified-ci.py --self-test
 python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
 ruby scripts/test-workflow-policy.rb
 python3 -B -m unittest discover -s benchmarks/vela-bench -p 'test_*.py' -v
@@ -101,6 +103,19 @@ python3 -B scripts/collect-baseline.py --self-test
 python3 -B scripts/verify-artifact-metadata.py --self-test
 scripts/privacy-scan.sh
 ```
+
+## macOS Local-First CI Verification
+
+On Apple Silicon macOS, run local verification and attest the PR head commit when pushing or opening PRs so routine PRs skip GitHub Actions macOS queue wait automatically while preserving Linux/Windows/Android checks:
+
+```sh
+scripts/local-verify-macos.sh --attest --push  # run full local macOS suite, push non-main branch, and post vela/local-macos-verified
+scripts/local-verify-macos.sh --attest         # attest an already-pushed clean HEAD
+scripts/local-verify-macos.sh --release        # optional release-profile local verification
+```
+
+- Trust boundary: CI skips `verify-macos` ONLY on `pull_request` events when the newest `vela/local-macos-verified` Commit Status is `state=success`, authored by the repository owner (`creator.type == "User"`), and its `tree=<40-hex>` matches `git rev-parse HEAD^{tree}` (fails closed on stale PR base, non-owner/fork status, or API errors).
+- Escape hatches: pushes to `main`, PRs with `full_release_check=true`, and PRs labeled `force-cloud-macos` always run cloud `verify-macos`.
 
 ## Workflow & Release Verification
 

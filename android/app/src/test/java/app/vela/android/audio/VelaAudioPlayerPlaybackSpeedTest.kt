@@ -310,20 +310,32 @@ class VelaAudioPlayerPlaybackSpeedTest {
     }
 
     @Test
-    fun audioTrackBufferSizingCapsA2dpInflationAndComputes40msStartThresholdAndRouteReconfig() {
-        // Bluetooth A2DP HAL minBuf (~321ms @ 24kHz mono = 15,424 B) MUST NOT be doubled to 30,848 B (642.7ms)!
+    fun audioTrackBufferSizingTightensDesktopTo30Ms80MsAnd15MsStartThresholdWhileKeepingSpeechSafe() {
+        // 1. Live 24kHz mono speech preserves safe 80ms floor / 160ms cap without doubling huge BT A2DP minBuf.
         val a2dpMinBuf = 15_424
         val a2dpBuf = VelaAudioPlayer.computeLowLatencyBufferSize(a2dpMinBuf, sampleRate = 24_000, channels = 1)
         assertEquals("Huge A2DP minBuf must not be doubled", a2dpMinBuf, a2dpBuf)
 
         // Low-latency speaker minBuf (2,400 B = 50ms @ 24kHz mono) doubles cleanly to 4,800 B (100ms).
-        val speakerBuf = VelaAudioPlayer.computeLowLatencyBufferSize(2_400, sampleRate = 24_000, channels = 1)
-        assertEquals(4_800, speakerBuf)
+        val speakerSpeechBuf = VelaAudioPlayer.computeLowLatencyBufferSize(2_400, sampleRate = 24_000, channels = 1)
+        assertEquals(4_800, speakerSpeechBuf)
 
-        // Start threshold must be capped to ~40ms (960 frames @ 24kHz) even on huge 15,424-frame buffers!
-        assertEquals(960, VelaAudioPlayer.computeStartThresholdFrames(bufferSizeInFrames = 15_424, sampleRate = 24_000))
-        assertEquals(1_920, VelaAudioPlayer.computeStartThresholdFrames(bufferSizeInFrames = 7_688, sampleRate = 48_000))
-        assertEquals(480, VelaAudioPlayer.computeStartThresholdFrames(bufferSizeInFrames = 480, sampleRate = 24_000))
+        // 2. Desktop 48kHz stereo tightened to 30ms floor (5,760 B) and 80ms cap (15,360 B)!
+        val tinyDesktopBuf = VelaAudioPlayer.computeLowLatencyBufferSize(1_920, sampleRate = 48_000, channels = 2)
+        assertEquals("Desktop AudioTrack floor must be 30ms (5,760 B @ 48kHz stereo)", 5_760, tinyDesktopBuf)
+        val largeDesktopBuf = VelaAudioPlayer.computeLowLatencyBufferSize(11_520, sampleRate = 48_000, channels = 2)
+        assertEquals("Desktop AudioTrack cap must be 80ms (15,360 B @ 48kHz stereo)", 15_360, largeDesktopBuf)
+        val desktopA2dpMinBuf = 30_720
+        assertEquals(
+            "Desktop A2DP minBuf >= 80ms must not be doubled",
+            desktopA2dpMinBuf,
+            VelaAudioPlayer.computeLowLatencyBufferSize(desktopA2dpMinBuf, sampleRate = 48_000, channels = 2)
+        )
+
+        // 3. Start threshold tightened to 15ms (360 frames @ 24kHz, 720 frames @ 48kHz)!
+        assertEquals(360, VelaAudioPlayer.computeStartThresholdFrames(bufferSizeInFrames = 15_424, sampleRate = 24_000))
+        assertEquals(720, VelaAudioPlayer.computeStartThresholdFrames(bufferSizeInFrames = 7_688, sampleRate = 48_000))
+        assertEquals(240, VelaAudioPlayer.computeStartThresholdFrames(bufferSizeInFrames = 240, sampleRate = 24_000))
 
         // Route switch (BT A2DP 15,424B -> Speaker 4,800B) triggers clean AudioTrack reconfiguration.
         assertTrue(VelaAudioPlayer.shouldReconfigureForRouteBuffer(15_424, 4_800))
@@ -390,16 +402,16 @@ class VelaAudioPlayerPlaybackSpeedTest {
     }
 
     @Test
-    fun aaudioPcmSinkRetriesTransientFullRingAndTracksPersistentDropsWithoutTeardown() {
+    fun aaudioPcmSinkDropsImmediatelyOnFullRingWithoutSleepingOrTeardown() {
         val writeAttempts = AtomicInteger(0)
-        var failForever = false
+        var ringFull = true
         val sleepCalls = AtomicInteger(0)
 
         val bridge = object : NativeAudioBridge {
             override fun open(sampleRate: Int, channels: Int): Long = 900L
             override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int {
-                val attempt = writeAttempts.incrementAndGet()
-                return if (failForever || attempt <= 2) 0 else count
+                writeAttempts.incrementAndGet()
+                return if (ringFull) 0 else count
             }
 
             override fun setMuted(handle: Long, muted: Boolean) {}
@@ -412,21 +424,19 @@ class VelaAudioPlayerPlaybackSpeedTest {
         )
         assertTrue(sink.configure(48_000, 2))
 
-        // Transient full ring: returns 0 twice, succeeds on 3rd try with zero drops
+        // Full ring: drops immediately on first attempt with ZERO Thread.sleep blocking and NO stream teardown!
         val pcm = ByteArray(64) { 0x05 }
         assertTrue(sink.writePcm(pcm, pcm.size))
-        assertEquals(3, writeAttempts.get())
-        assertEquals(2, sleepCalls.get())
-        assertEquals(0L, sink.fullRingDrops)
+        assertEquals(1, writeAttempts.get())
+        assertEquals(0, sleepCalls.get())
+        assertEquals(1L, sink.fullRingDrops)
         assertTrue(sink.isUsingNativeAaudio)
 
-        // Persistent full ring: exhausts MAX_FULL_RING_RETRIES and counts drop without tearing down native stream
-        failForever = true
-        writeAttempts.set(0)
-        sleepCalls.set(0)
+        // Subsequent write once ring frees succeeds immediately on the same native AAudio handle
+        ringFull = false
         assertTrue(sink.writePcm(pcm, pcm.size))
-        assertEquals(AaudioPcmSink.MAX_FULL_RING_RETRIES + 1, writeAttempts.get())
-        assertEquals(AaudioPcmSink.MAX_FULL_RING_RETRIES, sleepCalls.get())
+        assertEquals(2, writeAttempts.get())
+        assertEquals(0, sleepCalls.get())
         assertEquals(1L, sink.fullRingDrops)
         assertTrue(sink.isUsingNativeAaudio)
         sink.release()
