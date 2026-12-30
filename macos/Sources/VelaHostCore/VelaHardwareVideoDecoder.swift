@@ -89,10 +89,13 @@ public final class VelaHardwareVideoDecoder {
     private var reusableVclRanges: [Range<Int>] = []
 
     // Strict IPPP GOP continuity state.
+    private static let maxTrackedSkippedDisposableIds: Int = 256
     private var hasDecodedFrame: Bool = false
     private var awaitingKeyframe: Bool = true
     private var lastDecodedGopId: UInt32 = 0
     private var lastDecodedFrameId: UInt32 = 0
+    private var skippedDisposableGopId: UInt32 = 0
+    private var skippedDisposableFrames: Set<UInt32> = []
 
     // Telemetry counters.
     public private(set) var decodedFrameCount: UInt64 = 0
@@ -118,6 +121,35 @@ public final class VelaHardwareVideoDecoder {
         awaitingKeyframe = true
         lastDecodedGopId = 0
         lastDecodedFrameId = 0
+        skippedDisposableGopId = 0
+        skippedDisposableFrames.removeAll(keepingCapacity: true)
+    }
+
+    /// Records a confirmed skipped disposable (non-reference) frame ID from transport or local
+    /// backpressure so the IPPP continuity guard accepts the resulting `frameId` jump cleanly
+    /// without falsely triggering `.needsKeyframe`.
+    public func recordSkippedDisposable(gopId: UInt32, frameId: UInt32) {
+        if hasDecodedFrame && gopId != lastDecodedGopId && gopId < lastDecodedGopId {
+            return
+        }
+        if skippedDisposableGopId != gopId {
+            skippedDisposableGopId = gopId
+            skippedDisposableFrames.removeAll(keepingCapacity: true)
+        }
+        if skippedDisposableFrames.count >= Self.maxTrackedSkippedDisposableIds {
+            if hasDecodedFrame && lastDecodedGopId == gopId {
+                skippedDisposableFrames = skippedDisposableFrames.filter { $0 > lastDecodedFrameId }
+            }
+            if skippedDisposableFrames.count >= Self.maxTrackedSkippedDisposableIds,
+               let minId = skippedDisposableFrames.min() {
+                skippedDisposableFrames.remove(minId)
+            }
+        }
+        skippedDisposableFrames.insert(frameId)
+    }
+
+    internal var debugSkippedDisposableCountForTesting: Int {
+        skippedDisposableFrames.count
     }
 
     /// Decodes a single `VelaDecodedVideoFrame` synchronously on the caller's dedicated video queue.
@@ -173,13 +205,27 @@ public final class VelaHardwareVideoDecoder {
                 return .ignored
             }
             if delta != 1 {
-                continuityGapCount &+= 1
-                awaitingKeyframe = true
-                hasDecodedFrame = false
-                Self.logger.warning(
-                    "Reference frame gap detected: gop=\(header.gopId) prev=\(self.lastDecodedFrameId) got=\(header.frameId) missing=\(delta &- 1)"
+                let allSkippedDisposable = isConfirmedSkippedDisposableGap(
+                    gopId: header.gopId,
+                    fromFrameId: lastDecodedFrameId,
+                    toFrameId: header.frameId,
+                    delta: delta
                 )
-                return .needsKeyframe(reason: "frame-gap-\(delta &- 1)")
+                if allSkippedDisposable {
+                    pruneConsumedSkippedDisposables(
+                        gopId: header.gopId,
+                        fromFrameId: lastDecodedFrameId,
+                        toFrameId: header.frameId
+                    )
+                } else {
+                    continuityGapCount &+= 1
+                    awaitingKeyframe = true
+                    hasDecodedFrame = false
+                    Self.logger.warning(
+                        "Reference frame gap detected: gop=\(header.gopId) prev=\(self.lastDecodedFrameId) got=\(header.frameId) missing=\(delta &- 1)"
+                    )
+                    return .needsKeyframe(reason: "frame-gap-\(delta &- 1)")
+                }
             }
         }
 
@@ -422,9 +468,48 @@ public final class VelaHardwareVideoDecoder {
         decodedFrameCount &+= 1
         hasDecodedFrame = true
         awaitingKeyframe = false
+        if header.gopId != lastDecodedGopId && skippedDisposableGopId != header.gopId {
+            skippedDisposableGopId = header.gopId
+            skippedDisposableFrames.removeAll(keepingCapacity: true)
+        }
         lastDecodedGopId = header.gopId
         lastDecodedFrameId = header.frameId
         return .decoded(pixelBuffer, isTenBit: header.isTenBit)
+    }
+
+    private func isConfirmedSkippedDisposableGap(
+        gopId: UInt32,
+        fromFrameId: UInt32,
+        toFrameId: UInt32,
+        delta: UInt32
+    ) -> Bool {
+        guard delta > 1,
+              delta <= UInt32(Self.maxTrackedSkippedDisposableIds + 1),
+              skippedDisposableGopId == gopId,
+              !skippedDisposableFrames.isEmpty else {
+            return false
+        }
+        var missing = fromFrameId &+ 1
+        while missing != toFrameId {
+            if !skippedDisposableFrames.contains(missing) {
+                return false
+            }
+            missing &+= 1
+        }
+        return true
+    }
+
+    private func pruneConsumedSkippedDisposables(
+        gopId: UInt32,
+        fromFrameId: UInt32,
+        toFrameId: UInt32
+    ) {
+        guard skippedDisposableGopId == gopId else { return }
+        var missing = fromFrameId &+ 1
+        while missing != toFrameId {
+            skippedDisposableFrames.remove(missing)
+            missing &+= 1
+        }
     }
 
     // MARK: - Private Session Setup

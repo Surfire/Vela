@@ -228,6 +228,7 @@ public final class HostSessionController: @unchecked Sendable {
     private var lastLoggedAbrPath: String = ""
     private var lastLoggedAbrKbps: UInt32 = 0
     private var lastLoggedAbrFps: UInt8 = 0
+    private let lastTransportRttUsLock = OSAllocatedUnfairLock(initialState: UInt32(0))
     private var lastVideoSendErrWarnUptime: TimeInterval = 0
     private let audioRoutingLock = NSLock()
     private var desktopAudioRequestedByClient: Bool = true
@@ -1625,60 +1626,65 @@ public final class HostSessionController: @unchecked Sendable {
         case UInt32(VELA_EVENT_ABR_UPDATE):
             fastControlQueue.async { [weak self] in
                 guard let self else { return }
-                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let kbps = (obj["target_bitrate_kbps"] as? NSNumber)?.uint32Value,
-                   let fps = (obj["target_fps"] as? NSNumber)?.uint8Value {
-                    let wireBudgetKbps = (obj["wire_budget_kbps"] as? NSNumber)?.uint32Value
-                    let audioBitrateKbps = (obj["audio_bitrate_kbps"] as? NSNumber)?.uint32Value ?? 0
-                    let changed = self.capturePipeline?.updateBitrate(
-                        kbps: kbps,
-                        fps: fps,
-                        wireBudgetKbps: wireBudgetKbps,
-                        audioBitrateKbps: audioBitrateKbps
-                    ) ?? false
-                    let mode = (obj["mode"] as? String) ?? "stream"
-                    let path = (obj["path"] as? String) ?? ""
-                    let rttMs = (obj["rtt_ms"] as? NSNumber)?.doubleValue ?? 0.0
-                    let modeChanged = (mode != self.lastLoggedAbrMode)
-                    let pathChanged = (!path.isEmpty && path != self.lastLoggedAbrPath)
-                    if modeChanged || pathChanged || (changed && (abs(Int(kbps) - Int(self.lastLoggedAbrKbps)) >= 2_000 || fps != self.lastLoggedAbrFps)) {
-                        self.lastLoggedAbrMode = mode
-                        if !path.isEmpty {
-                            self.lastLoggedAbrPath = path
-                        }
-                        self.lastLoggedAbrKbps = kbps
-                        self.lastLoggedAbrFps = fps
-                        let cwndKib = ((obj["cwnd_bytes"] as? NSNumber)?.uint64Value ?? 0) / 1024
-                        let sendKbps = (obj["actual_send_kbps"] as? NSNumber)?.uint32Value ?? 0
-                        let lostDelta = (obj["lost_delta"] as? NSNumber)?.uint64Value ?? 0
-                        let sentDelta = (obj["sent_delta"] as? NSNumber)?.uint64Value ?? 0
-                        let congDelta = (obj["cong_delta"] as? NSNumber)?.uint64Value ?? 0
-                        let encActualKbps = self.capturePipeline?.currentActualEncodedBitrateKbps ?? 0
-                        let encEffKbps = self.capturePipeline?.currentEffectiveBitrateKbps ?? kbps
-                        var extras: [String] = []
-                        if !path.isEmpty {
-                            extras.append("path=\(path)")
-                        }
-                        if let reason = obj["reason"] as? String, !reason.isEmpty {
-                            extras.append("reason=\(reason)")
-                        }
-                        if let rtcLossPct = (obj["rtc_loss_pct"] as? NSNumber)?.doubleValue {
-                            let rtcAcked = (obj["rtc_acked_kbps"] as? NSNumber)?.uint32Value ?? 0
-                            let rtcFec = (obj["rtc_fec_pct"] as? NSNumber)?.uint32Value ?? 0
-                            let rtcRtx = (obj["rtc_rtx"] as? NSNumber)?.uint64Value ?? 0
-                            let rtcPli = (obj["rtc_pli"] as? NSNumber)?.uint64Value ?? 0
-                            let rtcLocked = (obj["rtc_locked"] as? NSNumber)?.boolValue ?? false
-                            let wireStr = wireBudgetKbps.map { " wire=\($0)k" } ?? ""
-                            let gainStr = (obj["enc_gain_ewma"] as? NSNumber).map { String(format: " gain=%.2fx", $0.doubleValue) } ?? ""
-                            extras.append(
-                                "rtc(loss=\(String(format: "%.2f", rtcLossPct))% acked=\(rtcAcked)k fec=\(rtcFec)% rtx=\(rtcRtx) pli=\(rtcPli) locked=\(rtcLocked)\(wireStr)\(gainStr))"
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let rttMs = (obj["rtt_ms"] as? NSNumber)?.doubleValue, rttMs.isFinite, rttMs > 0 {
+                        let rttUs = UInt32(clamping: Int64((rttMs * 1_000.0).rounded()))
+                        self.lastTransportRttUsLock.withLock { $0 = rttUs }
+                    }
+                    if let kbps = (obj["target_bitrate_kbps"] as? NSNumber)?.uint32Value,
+                       let fps = (obj["target_fps"] as? NSNumber)?.uint8Value {
+                        let wireBudgetKbps = (obj["wire_budget_kbps"] as? NSNumber)?.uint32Value
+                        let audioBitrateKbps = (obj["audio_bitrate_kbps"] as? NSNumber)?.uint32Value ?? 0
+                        let changed = self.capturePipeline?.updateBitrate(
+                            kbps: kbps,
+                            fps: fps,
+                            wireBudgetKbps: wireBudgetKbps,
+                            audioBitrateKbps: audioBitrateKbps
+                        ) ?? false
+                        let mode = (obj["mode"] as? String) ?? "stream"
+                        let path = (obj["path"] as? String) ?? ""
+                        let rttMs = (obj["rtt_ms"] as? NSNumber)?.doubleValue ?? 0.0
+                        let modeChanged = (mode != self.lastLoggedAbrMode)
+                        let pathChanged = (!path.isEmpty && path != self.lastLoggedAbrPath)
+                        if modeChanged || pathChanged || (changed && (abs(Int(kbps) - Int(self.lastLoggedAbrKbps)) >= 2_000 || fps != self.lastLoggedAbrFps)) {
+                            self.lastLoggedAbrMode = mode
+                            if !path.isEmpty {
+                                self.lastLoggedAbrPath = path
+                            }
+                            self.lastLoggedAbrKbps = kbps
+                            self.lastLoggedAbrFps = fps
+                            let cwndKib = ((obj["cwnd_bytes"] as? NSNumber)?.uint64Value ?? 0) / 1024
+                            let sendKbps = (obj["actual_send_kbps"] as? NSNumber)?.uint32Value ?? 0
+                            let lostDelta = (obj["lost_delta"] as? NSNumber)?.uint64Value ?? 0
+                            let sentDelta = (obj["sent_delta"] as? NSNumber)?.uint64Value ?? 0
+                            let congDelta = (obj["cong_delta"] as? NSNumber)?.uint64Value ?? 0
+                            let encActualKbps = self.capturePipeline?.currentActualEncodedBitrateKbps ?? 0
+                            let encEffKbps = self.capturePipeline?.currentEffectiveBitrateKbps ?? kbps
+                            var extras: [String] = []
+                            if !path.isEmpty {
+                                extras.append("path=\(path)")
+                            }
+                            if let reason = obj["reason"] as? String, !reason.isEmpty {
+                                extras.append("reason=\(reason)")
+                            }
+                            if let rtcLossPct = (obj["rtc_loss_pct"] as? NSNumber)?.doubleValue {
+                                let rtcAcked = (obj["rtc_acked_kbps"] as? NSNumber)?.uint32Value ?? 0
+                                let rtcFec = (obj["rtc_fec_pct"] as? NSNumber)?.uint32Value ?? 0
+                                let rtcRtx = (obj["rtc_rtx"] as? NSNumber)?.uint64Value ?? 0
+                                let rtcPli = (obj["rtc_pli"] as? NSNumber)?.uint64Value ?? 0
+                                let rtcLocked = (obj["rtc_locked"] as? NSNumber)?.boolValue ?? false
+                                let wireStr = wireBudgetKbps.map { " wire=\($0)k" } ?? ""
+                                let gainStr = (obj["enc_gain_ewma"] as? NSNumber).map { String(format: " gain=%.2fx", $0.doubleValue) } ?? ""
+                                extras.append(
+                                    "rtc(loss=\(String(format: "%.2f", rtcLossPct))% acked=\(rtcAcked)k fec=\(rtcFec)% rtx=\(rtcRtx) pli=\(rtcPli) locked=\(rtcLocked)\(wireStr)\(gainStr))"
+                                )
+                            }
+                            let extraSuffix = extras.isEmpty ? "" : " " + extras.joined(separator: " ")
+                            VelaDiagnosticLog.log(
+                                "abr",
+                                "mode=\(mode) target=\(kbps)kbps eff=\(encEffKbps)k encActualKbps=\(encActualKbps)k \(fps)fps rtt=\(String(format: "%.1f", rttMs))ms send=\(sendKbps)k cwnd=\(cwndKib)K loss=\(lostDelta)/\(sentDelta) cong=\(congDelta)\(extraSuffix)"
                             )
                         }
-                        let extraSuffix = extras.isEmpty ? "" : " " + extras.joined(separator: " ")
-                        VelaDiagnosticLog.log(
-                            "abr",
-                            "mode=\(mode) target=\(kbps)kbps eff=\(encEffKbps)k encActualKbps=\(encActualKbps)k \(fps)fps rtt=\(String(format: "%.1f", rttMs))ms send=\(sendKbps)k cwnd=\(cwndKib)K loss=\(lostDelta)/\(sentDelta) cong=\(congDelta)\(extraSuffix)"
-                        )
                     }
                 }
             }
@@ -1696,7 +1702,8 @@ public final class HostSessionController: @unchecked Sendable {
                         respondedNs: DispatchTime.now().uptimeNanoseconds
                     )
                     self.telemetry.recordPingProcessing(durationUs: procUs)
-                    if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: procUs, fps: currentFps, bitrateKbps: currentKbps) {
+                    let transportRttUs = self.lastTransportRttUsLock.withLock { $0 }
+                    if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: transportRttUs, fps: currentFps, bitrateKbps: currentKbps) {
                         self.sendControl(pong)
                     }
                 }
@@ -1733,12 +1740,14 @@ public final class HostSessionController: @unchecked Sendable {
         }
 
         if kind == UInt32(VELA_EVENT_CLIENT_CONNECTED) {
+            lastTransportRttUsLock.withLock { $0 = 0 }
             emergencyStopStateLock.withLock { state in
                 state.remoteSessionActive = true
                 state.inputBlocked = false
                 state.isAgentSessionActive = false
             }
         } else if kind == UInt32(VELA_EVENT_CLIENT_DISCONNECTED) {
+            lastTransportRttUsLock.withLock { $0 = 0 }
             emergencyStopStateLock.withLock { state in
                 state.remoteSessionActive = false
                 state.isAgentSessionActive = false
@@ -3570,11 +3579,13 @@ public final class HostSessionController: @unchecked Sendable {
         case let .ping(tsUs):
             let currentKbps = capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps
             let currentFps = UInt8(clamping: capturePipeline?.currentTargetFps ?? Int(targetRefreshHz))
-            if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: 1, fps: currentFps, bitrateKbps: currentKbps) {
+            let transportRttUs = lastTransportRttUsLock.withLock { $0 }
+            if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: transportRttUs, fps: currentFps, bitrateKbps: currentKbps) {
                 sendControl(pong)
             }
 
         case .disconnect:
+            self.lastTransportRttUsLock.withLock { $0 = 0 }
             self.explicitDisconnectReceived = true
             self.clientFormFactor = ""
             self.lastObservedDisplayId = nil
@@ -6348,6 +6359,7 @@ public final class HostSessionController: @unchecked Sendable {
 
     internal func testHandleFfiEventSync(kind: UInt32, data: Data = Data()) {
         handleFfiEvent(kind: kind, data: data)
+        fastControlQueue.sync {}
         textInjectQueue.sync {}
         inputFastQueue.sync {}
         workQueue.sync {}

@@ -36,15 +36,17 @@ typedef struct VelaUpdaterWatchdogHandle VelaUpdaterWatchdogHandle;
 /// - CURSOR_UPDATE: 30-byte big-endian `CursorUpdateHeader` body + optional PNG bytes
 /// - BINARY_ASSET: 15-byte big-endian `AssetFrameHeader` body + raw asset bytes
 /// - FILE_RECEIVED: UTF-8 JSON `{"transfer_id":...,"path":"...","size_bytes":...,"sha256_hex":"..."}`
-#define VELA_CLIENT_EVENT_CONNECTED     1
-#define VELA_CLIENT_EVENT_DISCONNECTED  2
-#define VELA_CLIENT_EVENT_CONTROL_JSON  3
-#define VELA_CLIENT_EVENT_VIDEO_FRAME   4
-#define VELA_CLIENT_EVENT_STILL_FRAME   5
-#define VELA_CLIENT_EVENT_AUDIO_FRAME   6
-#define VELA_CLIENT_EVENT_CURSOR_UPDATE 7
-#define VELA_CLIENT_EVENT_BINARY_ASSET  8
-#define VELA_CLIENT_EVENT_FILE_RECEIVED 9
+/// - DISPOSABLE_SKIPPED: packed big-endian pairs of `(gop_id: uint32_t BE, frame_id: uint32_t BE)` (`N * 8` bytes)
+#define VELA_CLIENT_EVENT_CONNECTED          1
+#define VELA_CLIENT_EVENT_DISCONNECTED       2
+#define VELA_CLIENT_EVENT_CONTROL_JSON       3
+#define VELA_CLIENT_EVENT_VIDEO_FRAME        4
+#define VELA_CLIENT_EVENT_STILL_FRAME        5
+#define VELA_CLIENT_EVENT_AUDIO_FRAME        6
+#define VELA_CLIENT_EVENT_CURSOR_UPDATE      7
+#define VELA_CLIENT_EVENT_BINARY_ASSET       8
+#define VELA_CLIENT_EVENT_FILE_RECEIVED      9
+#define VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED 10
 
 /// Event kinds pushed from Rust `vela-rfb` Apple Screen Sharing (RFB 3.8/3.889) client.
 /// - CONNECTED: `width`/`height` framebuffer size; `data`/`data_len` optional UTF-8 server name

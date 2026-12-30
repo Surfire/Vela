@@ -321,8 +321,13 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                     self.remoteResolutionText = res
                 }
             }
-            self.liveFps = stats.fps
-            self.connectedSlots = self.sessionPool.orderedSlots
+            if self.liveFps != stats.fps {
+                self.liveFps = stats.fps
+            }
+            let updatedSlots = self.sessionPool.orderedSlots
+            if self.connectedSlots != updatedSlots {
+                self.connectedSlots = updatedSlots
+            }
         }
         videoPipeline.onRequestKeyframe = { [weak self] in
             guard let req = ProtocolCodec.requestKeyframeJSON() else { return }
@@ -351,26 +356,32 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     private func wireCanvasInputs() {
         canvasView.onPointerMove = { [weak self] x, y, seq in
+            self?.videoPipeline.recordUserInput()
             _ = self?.activeBridge?.sendFastInputEx(op: .pointerMove, flags: 0, aux: seq, f0: x, f1: y)
         }
         canvasView.onPointerDelta = { [weak self] dx, dy, seq in
+            self?.videoPipeline.recordUserInput()
             _ = self?.activeBridge?.sendFastInputEx(op: .pointerDelta, flags: 0, aux: seq, f0: dx, f1: dy)
         }
         canvasView.onRawMouseStateChanged = { [weak self] enabled in
             self?.isRawMouseModeEnabled = enabled
         }
         canvasView.onMouseButton = { [weak self] x, y, btn, down in
+            self?.videoPipeline.recordUserInput()
             guard let data = ProtocolCodec.pointerButton(xNorm: x, yNorm: y, button: btn, down: down) else { return }
             _ = self?.activeBridge?.sendControlJSON(data)
         }
         canvasView.onScroll = { [weak self] x, y, dx, dy, phaseFlag in
+            self?.videoPipeline.recordUserInput()
             _ = self?.activeBridge?.sendFastInput(op: .scroll, flags: phaseFlag, a: x, b: y, c: dx, d: dy)
         }
         canvasView.onPinchZoom = { [weak self] delta, x, y in
+            self?.videoPipeline.recordUserInput()
             guard let data = ProtocolCodec.pinchZoom(scaleDelta: delta, xNorm: x, yNorm: y) else { return }
             _ = self?.activeBridge?.sendControlJSON(data)
         }
         canvasView.onKeyEvent = { [weak self] keycode, mods, down in
+            self?.videoPipeline.recordUserInput()
             guard let data = ProtocolCodec.keyInput(macKeycode: keycode, modifiers: mods, down: down) else { return }
             _ = self?.activeBridge?.sendControlJSON(data)
         }
@@ -713,6 +724,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 case let .videoFrame(frame):
                     guard self.sessionPool.isEpochActive(epoch) else { return }
                     self.videoPipeline.enqueueVideoFrame(frame)
+                case let .disposableFramesSkipped(skipped):
+                    guard self.sessionPool.isEpochActive(epoch) else { return }
+                    self.videoPipeline.recordSkippedDisposableFrames(skipped)
                 case let .stillFrame(still):
                     guard self.sessionPool.isEpochActive(epoch) else { return }
                     self.videoPipeline.enqueueStillFrame(still)
@@ -1629,7 +1643,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 actualSha256: sha256Hex
             )
 
-        case .videoFrame, .stillFrame, .audioFrame, .cursorUpdate, .binaryAsset:
+        case .videoFrame, .stillFrame, .audioFrame, .cursorUpdate, .binaryAsset, .disposableFramesSkipped:
             break
         }
     }
@@ -1802,17 +1816,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             maybeAutoCorrectOversizedDpi(slotId: slotId, width: width, height: height, scale: scale)
 
         case let .pong(tsUs, rttUs, _, bitrateKbps):
-            // Prefer QUIC's smoothed transport RTT (`rttUs`) over single-packet wall-clock
-            // `nowUs - tsUs` so transient main-actor/control-loop stalls do not skew auto-Hz.
+            // Prefer client wall-clock `(nowUs - tsUs) / 1_000` whenever `tsUs` is valid (< 10s),
+            // matching Android and staying immune to legacy hosts that reported `procUs` or `1`
+            // in `Pong.rtt_us`; fall back to `rttUs` only when `tsUs == 0`.
             let nowUs = UInt64(Date().timeIntervalSince1970 * 1_000_000)
-            let measuredRtt: Int?
-            if rttUs > 0 {
-                measuredRtt = max(1, Int(rttUs / 1_000))
-            } else if tsUs > 0 && nowUs >= tsUs && (nowUs - tsUs) < 10_000_000 {
-                measuredRtt = max(1, Int((nowUs - tsUs) / 1_000))
-            } else {
-                measuredRtt = nil
-            }
+            let measuredRtt = VelaViewerSessionPool.computeMeasuredPongRttMs(
+                tsUs: tsUs,
+                rttUs: rttUs,
+                nowUs: nowUs
+            )
             let screenMaxHz = currentMacScreenMaxHz()
             guard let outcome = sessionPool.recordPong(
                 epoch: epoch,
@@ -2098,6 +2110,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
         if gamepadBridge == nil {
             let bridgeBox = activeGamepadBridgeBox
+            let pipeline = videoPipeline
             let gp = MacGamepadSessionBridge(callbacks: .init(
                 onDeviceConnected: { [weak self] slot, device in
                     Task { @MainActor [weak self] in
@@ -2113,6 +2126,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 },
                 onSnapshot: { emitted in
                     // Sub-millisecond direct fast-path dispatch off MainActor.
+                    pipeline.recordUserInput()
                     _ = bridgeBox.bridge?.sendGamepadState(emitted.snapshot, reliableEdge: emitted.reliableEdge)
                 },
                 onSummaryChanged: { [weak self] summary in
