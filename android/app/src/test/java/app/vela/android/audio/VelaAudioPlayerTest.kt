@@ -1350,4 +1350,97 @@ class VelaAudioPlayerTest {
         assertEquals(false, muteCalls.last())
         player.release()
     }
+
+    @Test
+    fun exam_rc7_direct_aaudio_mute_reset_and_speed_switch_work_with_null_worker_and_prepareDirectAaudioHandle() {
+        val muteCalls = CopyOnWriteArrayList<Boolean>()
+        val flushCalls = CopyOnWriteArrayList<Long>()
+        val closedHandles = CopyOnWriteArrayList<Long>()
+        val handleClosedLatch = CountDownLatch(1)
+        val fallbackSpeeds = CopyOnWriteArrayList<Float>()
+        val bindingEvents = CopyOnWriteArrayList<Long>()
+        val capturedUnblockTasks = CopyOnWriteArrayList<Runnable>()
+
+        val bridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long = 701L
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = count
+            override fun setMuted(handle: Long, muted: Boolean) {
+                muteCalls.add(muted)
+            }
+            override fun flush(handle: Long) {
+                flushCalls.add(handle)
+            }
+            override fun close(handle: Long) {
+                closedHandles.add(handle)
+                handleClosedLatch.countDown()
+            }
+        }
+        val fakeFallback = object : AudioPcmSink {
+            override fun configure(sampleRate: Int, channels: Int): Boolean = true
+            override fun ensurePlaying(): Boolean = true
+            override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean = true
+            override fun setPlaybackSpeed(rate: Float) {
+                fallbackSpeeds.add(rate)
+            }
+            override fun pauseAndFlush() {}
+            override fun release() {}
+        }
+
+        val sink = AaudioPcmSink(bridge = bridge, fallbackSink = fakeFallback, sleepMs = {})
+        assertTrue(sink.configure(48_000, 2))
+        assertFalse("SessionActivity binds via prepareDirectAaudioHandle, not attachDirectClient", sink.isDirectAudioAttached)
+
+        val player = VelaAudioPlayer(
+            initialMuted = false,
+            pcmSink = sink,
+            unblockExecutor = { task -> capturedUnblockTasks.add(task) }
+        )
+        player.setDirectAaudioHandleListener { handle -> bindingEvents.add(handle) }
+        try {
+            // Bind via prepareDirectAaudioHandle() with workerThread == null (direct Rust path).
+            assertEquals(701L, player.prepareDirectAaudioHandle())
+
+            // (1) setMuted(true) must immediately mute native AAudio AND notify direct-sink unbind (0L).
+            muteCalls.clear()
+            bindingEvents.clear()
+            player.setMuted(true)
+            assertEquals("Direct AAudio must mute immediately even when isDirectAudioAttached=false", listOf(true), muteCalls)
+            assertEquals("setMuted(true) must notify direct AAudio listener with 0L to unbind Rust", listOf(0L), bindingEvents)
+
+            // Unmuting flushes stale audio, unmutes native AAudio, and notifies direct handle ready again.
+            flushCalls.clear()
+            bindingEvents.clear()
+            player.setMuted(false)
+            assertEquals(listOf(701L), flushCalls)
+            assertEquals(false, muteCalls.last())
+            assertEquals(listOf(701L), bindingEvents)
+
+            // (2) resetStream() with workerThread == null & inBlockingWrite == false must dispatch
+            //     off-thread flush via unblockExecutor (never blocking caller) and leave unmuted handle ready.
+            flushCalls.clear()
+            muteCalls.clear()
+            capturedUnblockTasks.clear()
+            player.resetStream()
+            assertTrue("resetStream() must stay lock-free on caller thread", flushCalls.isEmpty())
+            assertEquals("resetStream() must schedule direct native flush on unblockExecutor", 1, capturedUnblockTasks.size)
+            capturedUnblockTasks.first().run()
+            assertEquals("Unblock task must flush native AAudio ring", listOf(701L), flushCalls)
+            assertEquals("Unmuted direct AAudio must be re-enabled after resetStream flush", false, muteCalls.last())
+
+            // (3) setPlaybackSpeed(1.25f) must immediately notify direct-sink unbind (0L) and wake
+            //     the audio worker off the caller thread to close native AAudio & set fallback speed.
+            bindingEvents.clear()
+            player.setPlaybackSpeed(1.25f)
+            assertTrue("setPlaybackSpeed(!=1.0f) must notify listener with 0L immediately", bindingEvents.firstOrNull() == 0L)
+            assertTrue(
+                "Audio worker must wake off caller thread and close native AAudio for variable speed",
+                handleClosedLatch.await(2, TimeUnit.SECONDS)
+            )
+            assertTrue(closedHandles.contains(701L))
+            assertTrue(fallbackSpeeds.contains(1.25f))
+            assertEquals(0L, player.currentDirectAaudioHandle())
+        } finally {
+            player.release()
+        }
+    }
 }

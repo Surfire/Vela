@@ -325,7 +325,7 @@ internal class AaudioPcmSink(
     /**
      * Propagates mute/unmute directly to the live Rust AAudio handle (single `AtomicBool` store).
      */
-    internal fun setDirectMuted(muted: Boolean) {
+    override fun setDirectMuted(muted: Boolean) {
         synchronized(nativeStateLock) {
             nativeMuted = muted
             val handle = nativeHandle
