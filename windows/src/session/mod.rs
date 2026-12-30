@@ -2322,7 +2322,23 @@ fn clamped_latest_abr_bitrate_kbps(latest_abr: &Mutex<AbrAction>) -> u32 {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .target_bitrate_kbps
-        .max(2_000)
+        .max(800)
+}
+
+/// Resolves the active capture/MFT FPS for video pipeline restarts from the latest ABR target
+/// (clamped within `[30, abr_max_fps]`) instead of blindly booting MFT at `abr_max_fps` (`120`),
+/// preventing `MF_MT_FRAME_RATE=120` vs `60fps` capture clock-rate mismatches on WAN rotation.
+fn resolve_active_abr_fps(latest_abr: &Mutex<AbrAction>, abr_max_fps: u8) -> u8 {
+    let cap = abr_max_fps.clamp(30, 120);
+    let abr_fps = latest_abr
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .target_fps;
+    if abr_fps >= 15 {
+        abr_fps.clamp(30, cap)
+    } else {
+        cap
+    }
 }
 
 /// Runs the QUIC accept loop for `server`, serving one active Android client session at a time.
@@ -3414,7 +3430,7 @@ async fn handle_session_with_endpoints(
                                     width: new_w,
                                     height: new_h,
                                     fps: cur_action.target_fps.min(session.abr_caps().1).max(30),
-                                    bitrate_kbps: cur_action.target_bitrate_kbps.max(2_000),
+                                    bitrate_kbps: cur_action.target_bitrate_kbps.max(800),
                                     codec: current_codec,
                                     hide_cursor: client_cursor_enabled,
                                     color_mode: effective_color,
@@ -3776,7 +3792,7 @@ async fn handle_session_with_endpoints(
                                         let req = VideoSessionRequest {
                                             width: current_enc_width,
                                             height: current_enc_height,
-                                            fps: abr_max_fps,
+                                            fps: resolve_active_abr_fps(&latest_abr, abr_max_fps),
                                             bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                             codec: current_codec,
                                             hide_cursor: client_cursor_enabled,
@@ -4633,7 +4649,7 @@ async fn handle_session_with_endpoints(
                             width: enc_w,
                             height: enc_h,
                             fps: auth_action.target_fps.min(abr_max_fps).max(30),
-                            bitrate_kbps: auth_action.target_bitrate_kbps.max(2_000),
+                            bitrate_kbps: auth_action.target_bitrate_kbps.max(800),
                             codec: prefer_codec,
                             hide_cursor: client_cursor_enabled,
                             color_mode: effective_color,
@@ -5210,7 +5226,7 @@ async fn handle_session_with_endpoints(
                             let req = VideoSessionRequest {
                                 width: current_enc_width,
                                 height: current_enc_height,
-                                fps: abr_max_fps,
+                                fps: resolve_active_abr_fps(&latest_abr, abr_max_fps),
                                 bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                 codec: current_codec,
                                 hide_cursor: client_cursor_enabled,
@@ -6076,7 +6092,7 @@ async fn handle_session_with_endpoints(
                                     let req = VideoSessionRequest {
                                         width: enc_w,
                                         height: enc_h,
-                                        fps: abr_max_fps,
+                                        fps: resolve_active_abr_fps(&latest_abr, abr_max_fps),
                                         bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                         codec: current_codec,
                                         hide_cursor: client_cursor_enabled,
@@ -6251,7 +6267,7 @@ async fn handle_session_with_endpoints(
                             let req = VideoSessionRequest {
                                 width: enc_w,
                                 height: enc_h,
-                                fps: abr_max_fps,
+                                fps: resolve_active_abr_fps(&latest_abr, abr_max_fps),
                                 bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                                 codec: current_codec,
                                 hide_cursor: client_cursor_enabled,
@@ -6534,7 +6550,7 @@ async fn handle_session_with_endpoints(
                         let req = VideoSessionRequest {
                             width: current_enc_width,
                             height: current_enc_height,
-                            fps: abr_max_fps,
+                            fps: resolve_active_abr_fps(&latest_abr, abr_max_fps),
                             bitrate_kbps: clamped_latest_abr_bitrate_kbps(&latest_abr),
                             codec: current_codec,
                             hide_cursor: client_cursor_enabled,
@@ -6588,7 +6604,7 @@ async fn handle_session_with_endpoints(
                         keyframe_req_dedup.reset();
                         video_paused_flag.store(false, Ordering::Release);
                         let action = *latest_abr.lock().unwrap_or_else(|e| e.into_inner());
-                        let resume_kbps = action.target_bitrate_kbps.max(2_000);
+                        let resume_kbps = action.target_bitrate_kbps.max(800);
                         status.bitrate_kbps = resume_kbps;
                         status_tx.send_modify(|s| {
                             s.bitrate_kbps = resume_kbps;
@@ -6608,6 +6624,7 @@ async fn handle_session_with_endpoints(
                             }
                             if desktop_coordinator.state().is_interactive() {
                                 let abr_max_fps = session.abr_caps().1;
+                                let resume_fps = resolve_active_abr_fps(&latest_abr, abr_max_fps);
                                 if let Some(ctrl) = video_handles.control() {
                                     let effective_color = effective_video_color_mode(
                                         current_color_mode,
@@ -6625,7 +6642,7 @@ async fn handle_session_with_endpoints(
                                             && is_desktop_client_flag.load(Ordering::Acquire)
                                             && !profile.is_hdr_pq(),
                                     );
-                                    ctrl.set_target_fps(abr_max_fps);
+                                    ctrl.set_target_fps(resume_fps);
                                     ctrl.set_target_bitrate_kbps(resume_kbps);
                                     ctrl.set_hide_cursor(client_cursor_enabled);
                                     ctrl.request_keyframe();
@@ -6645,7 +6662,7 @@ async fn handle_session_with_endpoints(
                                     let req = VideoSessionRequest {
                                         width: current_enc_width,
                                         height: current_enc_height,
-                                        fps: abr_max_fps,
+                                        fps: resume_fps,
                                         bitrate_kbps: resume_kbps,
                                         codec: current_codec,
                                         hide_cursor: client_cursor_enabled,
@@ -15124,13 +15141,24 @@ mod tests {
             target_bitrate_kbps: 750,
             target_fps: 60,
         });
-        assert_eq!(clamped_latest_abr_bitrate_kbps(&low), 2_000);
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&low), 800);
+
+        let wan_low = Mutex::new(AbrAction {
+            target_bitrate_kbps: 1_200,
+            target_fps: 60,
+        });
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&wan_low), 1_200);
 
         let high = Mutex::new(AbrAction {
             target_bitrate_kbps: 14_500,
             target_fps: 120,
         });
         assert_eq!(clamped_latest_abr_bitrate_kbps(&high), 14_500);
+
+        // SetOrientation / pipeline restarts must preserve active WAN 60fps instead of booting MFT at 120fps.
+        assert_eq!(resolve_active_abr_fps(&wan_low, 120), 60);
+        assert_eq!(resolve_active_abr_fps(&high, 120), 120);
+        assert_eq!(resolve_active_abr_fps(&high, 60), 60);
 
         let poisoned = Arc::new(Mutex::new(AbrAction {
             target_bitrate_kbps: 1_200,
@@ -15143,7 +15171,7 @@ mod tests {
         })
         .join();
         assert!(poisoned.is_poisoned());
-        assert_eq!(clamped_latest_abr_bitrate_kbps(&poisoned), 2_000);
+        assert_eq!(clamped_latest_abr_bitrate_kbps(&poisoned), 1_200);
     }
 
     #[tokio::test]

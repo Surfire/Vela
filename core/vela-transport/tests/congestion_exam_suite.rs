@@ -218,6 +218,12 @@ struct ExamConfig {
     enable_resolution_ladder: bool,
     /// Use unified `BppDrsController` instead of legacy aggressive 3s-cooldown ladder.
     use_bpp_drs_ladder: bool,
+    /// Optional real game/source FPS cap below `max_fps` (e.g. 60fps game on 120Hz VDD).
+    source_fps_cap: Option<u8>,
+    /// Realistic hardware MFT VBV actuator lag (ms) + 250ms `[abr]` polling delay (`0` = instant).
+    encoder_vbv_lag_ms: u64,
+    /// Simulated host encoder floor clamp in kbps (`0` = unclamped; e.g. `800` for unified floor).
+    encoder_floor_kbps: u32,
     channel_phases: Vec<ChannelPhase>,
     scene_phases: Vec<ScenePhase>,
 }
@@ -245,6 +251,9 @@ impl Default for ExamConfig {
             gamepad_ull: true,
             enable_resolution_ladder: false,
             use_bpp_drs_ladder: false,
+            source_fps_cap: None,
+            encoder_vbv_lag_ms: 0,
+            encoder_floor_kbps: 0,
             channel_phases: vec![ChannelPhase::clean(0.0, 4_500_000.0, 20 * 1080, 35.0)],
             scene_phases: vec![ScenePhase {
                 start_sec: 0.0,
@@ -352,7 +361,8 @@ impl AudioRingSim {
         if let (Some(prev_arr), Some(prev_pts)) = (self.last_arrival_ms, self.last_pts_ms) {
             let exp = (pts_ms - prev_pts).clamp(1.0, 100.0);
             let act = (now_ms - prev_arr).max(0.0);
-            if act >= 1.0 {
+            let min_burst_sample_ms = (exp * 0.5).max(4.0);
+            if act >= min_burst_sample_ms {
                 self.last_nonzero_gap_ms = self.last_nonzero_gap_ms * 0.85 + act.min(40.0) * 0.15;
                 self.burst_cadence_ms = self.last_nonzero_gap_ms;
             }
@@ -510,6 +520,7 @@ struct ExamReport {
     max_target_kbps: u32,
     final_target_kbps: u32,
     final_target_fps: u8,
+    max_steady_target_jump_pct: f64,
     resolution_restarts: u64,
     playout_stutter_events: u64,
     max_playout_delay_ms: u32,
@@ -693,6 +704,10 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
     let mut max_wire_budget_kbps = 0u32;
     let mut min_target_kbps = u32::MAX;
     let mut max_target_kbps = 0u32;
+    let mut prev_steady_target_kbps: Option<(u32, u32)> = None;
+    let mut max_steady_target_jump_pct = 0.0f64;
+    let mut enc_effective_kbps = f64::from(cfg.initial_kbps.max(cfg.encoder_floor_kbps));
+    let mut enc_last_update_at = t0;
     let mut timeline: Vec<PhaseSnapshot> = Vec::new();
     let mut next_snapshot_sec = 1.0f64;
 
@@ -762,6 +777,26 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
                 max_wire_budget_kbps = max_wire_budget_kbps.max(wire_budget);
                 min_target_kbps = min_target_kbps.min(tel.target_bitrate_kbps);
                 max_target_kbps = max_target_kbps.max(tel.target_bitrate_kbps);
+                if !ch.blackout
+                    && scene != SceneKind::StaticIdle
+                    && tel.active_loss_rate() <= 0.01
+                    && t_sec >= cfg.warmup_secs + 4.0
+                {
+                    if let Some((prev_wire, prev_t)) = prev_steady_target_kbps
+                        && prev_t > 0
+                        && prev_wire == wire_budget
+                    {
+                        let jump = (tel.target_bitrate_kbps.abs_diff(prev_t) as f64
+                            / f64::from(prev_t))
+                            * 100.0;
+                        if jump > max_steady_target_jump_pct {
+                            max_steady_target_jump_pct = jump;
+                        }
+                    }
+                    prev_steady_target_kbps = Some((wire_budget, tel.target_bitrate_kbps));
+                } else {
+                    prev_steady_target_kbps = None;
+                }
                 if tel.active_loss_rate() > 0.025 && !ch.blackout && scene != SceneKind::StaticIdle
                 {
                     fec_loss_ticks += 1;
@@ -858,7 +893,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
                 last_pli_seen = tel.pli_received;
                 force_next_idr = true;
             }
-            let effective_fps = if cfg.enable_resolution_ladder && cfg.use_bpp_drs_ladder {
+            let abr_effective_fps = if cfg.enable_resolution_ladder && cfg.use_bpp_drs_ladder {
                 bpp_drs
                     .current_advice(tel.target_bitrate_kbps)
                     .target_fps
@@ -866,6 +901,22 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
             } else {
                 u32::from(tel.target_fps.max(15))
             };
+            let effective_fps = cfg.source_fps_cap.map_or(abr_effective_fps, |cap| {
+                abr_effective_fps.min(u32::from(cap))
+            });
+            let cmd_clamped_kbps = f64::from(tel.target_bitrate_kbps.max(cfg.encoder_floor_kbps));
+            if cfg.encoder_vbv_lag_ms > 0 {
+                let dt_ms = now
+                    .saturating_duration_since(enc_last_update_at)
+                    .as_secs_f64()
+                    * 1000.0;
+                enc_last_update_at = now;
+                let alpha = 1.0 - (-dt_ms / (cfg.encoder_vbv_lag_ms as f64)).exp();
+                enc_effective_kbps += (cmd_clamped_kbps - enc_effective_kbps) * alpha;
+            } else {
+                enc_effective_kbps = cmd_clamped_kbps;
+                enc_last_update_at = now;
+            }
             let paused = capture_paused_until.is_some_and(|u| now < u);
             if !paused {
                 let is_idr = force_next_idr || frames_in_gop >= cfg.gop_frames;
@@ -912,8 +963,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
                                 1.0
                             };
                             let vbv_ripple = rng.next_range(0.88, 1.16);
-                            let base_frame_bytes = ((f64::from(tel.target_bitrate_kbps) * 1000.0
-                                / 8.0)
+                            let base_frame_bytes = ((enc_effective_kbps * 1000.0 / 8.0)
                                 / f64::from(effective_fps.max(1)))
                                 * cfg.encoder_overshoot
                                 * burst_mult
@@ -1232,6 +1282,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
         max_target_kbps,
         final_target_kbps: tel.target_bitrate_kbps,
         final_target_fps: tel.target_fps,
+        max_steady_target_jump_pct,
         resolution_restarts: if cfg.use_bpp_drs_ladder {
             bpp_restarts
         } else {
@@ -2868,5 +2919,123 @@ min_cwnd={}KiB target={}k/{}fps fec={}% max_udp={max_udp}B",
         min_steady_cwnd >= 24 * 1024,
         "E14 real QUIC cwnd collapsed into starvation: {} KiB < 24 KiB",
         min_steady_cwnd / 1024
+    );
+}
+
+// ---------------------------------------------------------------------------
+// E20: Exact live v0.9.0-rc.3 failure reproduction (2026-12-30 08:36 CST)
+// 6.8 Mbps zero-buffer hard policer (~4.3 KB bucket, flat 24ms RTT),
+// 60fps game on 120Hz VDD (`max_fps=120`, `source_fps_cap=60`),
+// 250ms NVENC VBV lag + 1.35x overshoot + 800 kbps host floor + 20ms WASAPI audio.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exam_e20_live_rc3_6_8mbps_zero_buffer_policer_60fps_game_on_120hz_vdd_85s() {
+    let report = run_closed_loop_exam(&ExamConfig {
+        name: "E20_live_rc3_6_8M_zero_buf_120vdd_60game",
+        seed: 0x5645_2020,
+        total_secs: 85.0,
+        warmup_secs: 4.0,
+        base_width: 2600,
+        base_height: 1200,
+        max_fps: 120,
+        initial_kbps: 5_000,
+        max_kbps: 50_000,
+        encoder_overshoot: 1.35,
+        gop_frames: 1800,
+        audio_kbps: 128,
+        audio_burst_period_ms: 20,
+        gamepad_ull: true,
+        enable_resolution_ladder: true,
+        use_bpp_drs_ladder: true,
+        source_fps_cap: Some(60),
+        encoder_vbv_lag_ms: 250,
+        encoder_floor_kbps: 800,
+        channel_phases: vec![ChannelPhase {
+            start_sec: 0.0,
+            bottleneck_bps: 6_800_000.0,
+            queue_cap_bytes: 4 * RTC_MAX_DATAGRAM_BYTES,
+            base_rtt_ms: 24.0,
+            jitter_one_way_ms: 1.5,
+            radio_spike_interval_ms: None,
+            radio_spike_ms: 0.0,
+            wireless_loss_rate: 0.0,
+            wireless_mean_burst: 1.0,
+            reverse_loss_rate: 0.0,
+            blackout: false,
+        }],
+        scene_phases: vec![
+            ScenePhase {
+                start_sec: 0.0,
+                kind: SceneKind::ActiveMotion,
+            },
+            ScenePhase {
+                start_sec: 25.0,
+                kind: SceneKind::HighMotionBurst,
+            },
+            ScenePhase {
+                start_sec: 32.0,
+                kind: SceneKind::ActiveMotion,
+            },
+            ScenePhase {
+                start_sec: 55.0,
+                kind: SceneKind::HighMotionBurst,
+            },
+            ScenePhase {
+                start_sec: 62.0,
+                kind: SceneKind::ActiveMotion,
+            },
+        ],
+        ..ExamConfig::default()
+    });
+    report.print_summary();
+    eprintln!(
+        "[EXAM:E20_extra] min_wire={}k max_wire={}k max_steady_jump={:.1}% p95_playout={:.1}ms max_playout={}ms",
+        report.min_wire_budget_kbps,
+        report.max_wire_budget_kbps,
+        report.max_steady_target_jump_pct,
+        report.p95_playout_delay_ms,
+        report.max_playout_delay_ms,
+    );
+
+    assert!(
+        report.min_wire_budget_kbps >= 4_500,
+        "E20 zero-buffer policer triple-cut collapsed wire_budget to {} kbps (< 4500)",
+        report.min_wire_budget_kbps
+    );
+    assert!(
+        report.pli_measured <= 1,
+        "E20 zero-buffer policer suffered repeated PLI freezes: pli={}",
+        report.pli_measured
+    );
+    assert!(
+        report.active_delivered_fps >= 54.0,
+        "E20 active FPS dropped to {:.1} (< 54.0)",
+        report.active_delivered_fps
+    );
+    assert!(
+        report.capture_ingress_skip_pct < 3.0,
+        "E20 capture ingress skips {:.1}% >= 3.0%",
+        report.capture_ingress_skip_pct
+    );
+    assert!(
+        report.max_steady_target_jump_pct < 16.0,
+        "E20 steady Cruise target oscillated {:.1}%/tick (>= 16.0%)",
+        report.max_steady_target_jump_pct
+    );
+    assert!(
+        report.resolution_restarts <= 1,
+        "E20 suffered repeated DRS resolution restarts: {}",
+        report.resolution_restarts
+    );
+    assert!(
+        report.p95_playout_delay_ms <= 10.0,
+        "E20 ULL playout p95 pegged at {:.1}ms (> 10.0ms ratchet bug)",
+        report.p95_playout_delay_ms
+    );
+    assert_eq!(
+        report.audio_underruns, 0,
+        "E20 audio underruns {} > 0",
+        report.audio_underruns
     );
 }

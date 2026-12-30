@@ -1080,7 +1080,10 @@ impl NativeAudioPipeline {
         if self.has_timing && pts_us > self.last_pts_us {
             let expected_delta_ms = ((pts_us - self.last_pts_us) as f32 / 1000.0).clamp(1.0, 100.0);
             let actual_delta_ms = now_ms.saturating_sub(self.last_arrival_ms) as f32;
-            if actual_delta_ms >= 1.0 {
+            // Ignore intra-burst sub-4ms spacing (e.g. two 10ms WASAPI frames crossing a 1ms
+            // integer clock tick) so 20ms host bursts never collapse `burst_cadence_ms` below 15ms.
+            let min_burst_sample_ms = (expected_delta_ms * 0.5).max(4.0);
+            if actual_delta_ms >= min_burst_sample_ms {
                 self.burst_cadence_ms =
                     self.burst_cadence_ms * 0.85 + actual_delta_ms.min(40.0) * 0.15;
             }
@@ -2296,5 +2299,39 @@ mod tests {
         let mut live_out = vec![0i16; 384];
         assert!(state.render_callback_buffer(&mut live_out));
         assert!(live_out.iter().all(|&s| s == 12_000));
+    }
+
+    #[test]
+    fn aaudio_20ms_wasapi_dual_10ms_packets_across_1ms_clock_tick_keep_burst_floor_and_zero_underruns()
+     {
+        let shared = Arc::new(AaudioSharedState::with_preroll(2, 48_000));
+        let mut pipe = NativeAudioPipeline::new(shared.clone(), 48_000, 2);
+
+        // Simulate 60 Windows WASAPI 20ms bursts (2x10ms frames per burst) where the 2nd packet
+        // crosses a 1ms integer clock boundary (`actual_delta_ms == 1`, then `19ms` to next burst).
+        let mut now_ms = 1_000u64;
+        let mut pts_us = 0u64;
+        for _ in 0..60 {
+            pipe.observe_arrival_and_adapt(pts_us, now_ms, false);
+            pts_us += 10_000;
+            now_ms += 1;
+            pipe.observe_arrival_and_adapt(pts_us, now_ms, false);
+            pts_us += 10_000;
+            now_ms += 19;
+        }
+
+        assert!(
+            pipe.burst_cadence_ms >= 17.5,
+            "1ms intra-burst clock tick collapsed burst_cadence_ms to {:.2}ms (< 17.5ms)",
+            pipe.burst_cadence_ms
+        );
+        let target_ms = vela_transport::playout_pacer::compute_adaptive_audio_target_ms(
+            pipe.ewma_jitter_ms(),
+            pipe.burst_cadence_ms,
+        );
+        assert!(
+            target_ms >= 28,
+            "20ms WASAPI dual-10ms stream dropped adaptive target watermark to {target_ms}ms (< 28ms)"
+        );
     }
 }

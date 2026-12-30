@@ -1577,8 +1577,20 @@ impl VelaSession {
         let quic_loss = self.sample_quic_loss_rate(now);
         let (rtc_tx_loss, rtc_tx_burst) = {
             let sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            let tel = sender.telemetry();
+            let proactive_wan_probe_red = if !is_client_uplink
+                && tel.mode == rtc::VideoTransportMode::VelaRtc
+                && self.conn.rtt() >= Duration::from_millis(15)
+                && matches!(
+                    sender.gcc().phase(),
+                    rtc::gcc::BbrPhase::Startup | rtc::gcc::BbrPhase::ProbeUp
+                ) {
+                0.005
+            } else {
+                0.0
+            };
             (
-                sender.telemetry().observed_loss_rate,
+                tel.observed_loss_rate.max(proactive_wan_probe_red),
                 sender.burst_mean_len(),
             )
         };

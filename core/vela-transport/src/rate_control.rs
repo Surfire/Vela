@@ -891,13 +891,47 @@ impl UnifiedRateController {
         rtx_kbps: u32,
         enc_gain_ewma: f64,
     ) -> AbrAction {
-        let gcc_action = self.gcc.on_feedback_with_rates_and_send_epoch(
+        self.on_rtc_feedback_with_conservation_and_causal_loss(
+            feedback,
+            now,
+            rtt,
+            send_kbps,
+            effective_acked_kbps,
+            last_acked_packet_sent_at,
+            fec_ratio,
+            observed_loss_rate,
+            rtx_kbps,
+            enc_gain_ewma,
+            None,
+        )
+    }
+
+    /// Strict Layer-2 byte-conservation partitioner with causal sender-side post-cut loss override
+    /// and unified `800 kbps` host encoder floor (matching Windows `CaptureControl`, macOS
+    /// `CapturePipeline`, and `FramePacer`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_rtc_feedback_with_conservation_and_causal_loss(
+        &mut self,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+        send_kbps: u32,
+        effective_acked_kbps: Option<u32>,
+        last_acked_packet_sent_at: Option<Instant>,
+        fec_ratio: f64,
+        observed_loss_rate: f64,
+        rtx_kbps: u32,
+        enc_gain_ewma: f64,
+        causal_loss_override: Option<f64>,
+    ) -> AbrAction {
+        let gcc_action = self.gcc.on_feedback_with_causal_loss(
             feedback,
             now,
             rtt,
             Some(send_kbps),
             effective_acked_kbps,
             last_acked_packet_sent_at,
+            causal_loss_override,
         );
         let wire_budget_kbps = f64::from(gcc_action.target_bitrate_kbps);
         let audio_reserve = f64::from(self.audio_bitrate_kbps);
@@ -905,18 +939,24 @@ impl UnifiedRateController {
         let safe_enc_gain = enc_gain_ewma.clamp(1.0, 2.25);
         let fec = fec_ratio.clamp(0.0, 0.50);
         // Header/framing overhead (~4.5% for 48B shard header + QUIC datagram over ~1032B payload)
-        // plus small 4% VBV ripple cushion ONLY when encoder/FEC byte conservation is active.
+        // plus small VBV ripple cushion ONLY when encoder/FEC byte conservation is active.
         let conservation_active = safe_enc_gain > 1.03 || fec > 0.0 || rtx_kbps > 0;
-        let pacer_wire = (wire_budget_kbps - audio_reserve - rtx_reserve).max(600.0);
+        let pacer_wire = (wire_budget_kbps - audio_reserve - rtx_reserve).max(800.0);
         let media_kbps = if conservation_active {
             // Keep actual wire output (`video * enc_gain * (1 + fec + 0.045) + rtx + audio`)
-            // cleanly below FramePacer's drain rate (`vbv_margin = 0.90` in Cruise/Drain so VBV
+            // cleanly below FramePacer's drain rate (`vbv_margin = 0.91` in Cruise so VBV
             // ripples never trigger capture ingress skips; `0.99` in ProbeUp so bandwidth
             // breakthroughs genuinely fill the 500ms acked window!).
             let vbv_margin = match self.gcc.phase() {
                 BbrPhase::ProbeUp => 0.99,
                 BbrPhase::Drain => 0.88,
-                BbrPhase::Cruise => 0.91,
+                BbrPhase::Cruise => {
+                    if safe_enc_gain > 1.03 || fec > 0.0 {
+                        0.91
+                    } else {
+                        0.97
+                    }
+                }
                 BbrPhase::Startup => {
                     if observed_loss_rate > 0.015 || safe_enc_gain > 1.15 {
                         0.93
@@ -927,7 +967,7 @@ impl UnifiedRateController {
             };
             let video_budget = (pacer_wire * vbv_margin) / (1.0 + fec + 0.045);
             let cmd = (video_budget / safe_enc_gain).round();
-            cmd.clamp(600.0, f64::from(self.stream.max_kbps())) as u32
+            cmd.clamp(800.0, f64::from(self.stream.max_kbps())) as u32
         } else if audio_reserve > 0.0 {
             (wire_budget_kbps - audio_reserve)
                 .round()
@@ -936,7 +976,7 @@ impl UnifiedRateController {
             gcc_action.target_bitrate_kbps
         };
         let min_floor = if conservation_active {
-            600
+            800
         } else {
             ABR_MIN_KBPS
         };

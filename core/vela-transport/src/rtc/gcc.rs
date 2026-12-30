@@ -50,6 +50,10 @@ pub const GCC_MIN_BACKOFF_COOLDOWN: Duration = Duration::from_millis(150);
 pub const GCC_MIN_RAMP_INTERVAL: Duration = Duration::from_millis(200);
 /// WebRTC standard acknowledged-bitrate upper bound multiplier (`1.5x`).
 pub const GCC_ACKED_BITRATE_UPPER_MULTIPLIER: f64 = 1.5;
+/// WAN Startup acknowledged-bitrate upper bound multiplier (`1.50x`, WebRTC standard) so
+/// clean 5G/WAN links ramp freely past 12 Mbps while causal post-cut loss + monotonic ProbeUp
+/// lock constrained policers cleanly on first contact.
+pub const GCC_WAN_STARTUP_ACKED_UPPER_MULTIPLIER: f64 = 1.50;
 
 /// Sustained standing-queue RTT inflation (`>= 20ms` for `>= 100ms`) on LAN links triggering
 /// backoff to drain deep-buffer queues where pure slope (`d(delay)/dt`) flattens at high queue.
@@ -176,6 +180,7 @@ pub struct GccController {
     probe_baseline_ceiling_kbps: u32,
     probe_baseline_acked_kbps: u32,
     probe_peak_acked_kbps: u32,
+    consecutive_probe_breakthroughs: u8,
     pacing_gain: f64,
     last_backoff_at: Option<Instant>,
     last_real_congestion_backoff_at: Option<Instant>,
@@ -234,6 +239,7 @@ impl GccController {
             probe_baseline_ceiling_kbps: 0,
             probe_baseline_acked_kbps: 0,
             probe_peak_acked_kbps: 0,
+            consecutive_probe_breakthroughs: 0,
             pacing_gain: 1.20,
             last_backoff_at: None,
             last_real_congestion_backoff_at: None,
@@ -253,6 +259,10 @@ impl GccController {
 
     pub fn proven_ceiling_kbps(&self) -> Option<u32> {
         self.ceiling_kbps
+    }
+
+    pub fn last_backoff_at(&self) -> Option<Instant> {
+        self.last_backoff_at
     }
 
     pub fn pacing_gain(&self) -> f64 {
@@ -345,6 +355,7 @@ impl GccController {
         self.probe_baseline_ceiling_kbps = 0;
         self.probe_baseline_acked_kbps = 0;
         self.probe_peak_acked_kbps = 0;
+        self.consecutive_probe_breakthroughs = 0;
         self.last_backoff_at = None;
         self.last_real_congestion_backoff_at = None;
         self.last_increase_at = Some(now);
@@ -397,6 +408,7 @@ impl GccController {
         self.probe_baseline_ceiling_kbps = 0;
         self.probe_baseline_acked_kbps = 0;
         self.probe_peak_acked_kbps = 0;
+        self.consecutive_probe_breakthroughs = 0;
         self.pacing_gain = 1.15;
         self.last_backoff_at = None;
         self.last_real_congestion_backoff_at = None;
@@ -462,7 +474,33 @@ impl GccController {
         acked_receive_kbps: Option<u32>,
         last_acked_packet_sent_at: Option<Instant>,
     ) -> AbrAction {
-        let loss_rate = feedback.loss_rate().clamp(0.0, 1.0);
+        self.on_feedback_with_causal_loss(
+            feedback,
+            now,
+            rtt,
+            actual_send_kbps,
+            acked_receive_kbps,
+            last_acked_packet_sent_at,
+            None,
+        )
+    }
+
+    /// Feedback entrypoint supporting causal sender-side post-cut interval loss (`causal_loss_override`),
+    /// decoupling congestion-control decisions from receiver `LossTracker`'s 1.0s/512-packet FEC window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_feedback_with_causal_loss(
+        &mut self,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+        actual_send_kbps: Option<u32>,
+        acked_receive_kbps: Option<u32>,
+        last_acked_packet_sent_at: Option<Instant>,
+        causal_loss_override: Option<f64>,
+    ) -> AbrAction {
+        let loss_rate = causal_loss_override
+            .unwrap_or_else(|| feedback.loss_rate())
+            .clamp(0.0, 1.0);
         self.observed_loss_rate = loss_rate;
         let active_acked_kbps = acked_receive_kbps.filter(|&k| k > 0);
         self.last_acked_receive_kbps = active_acked_kbps;
@@ -489,9 +527,10 @@ impl GccController {
         } else {
             (self.baseline_rtt_ms * 0.35).max(GCC_STANDING_QUEUE_HOLD_MS)
         };
-        // Account for natural wireless/5G RTT jitter (`min_rtt` tracks bottom jitter tail!) so
-        // 0-queue ±12ms 5G jitter never freezes Startup while 0-jitter DERP stays tight at 14ms.
-        let standing_queue_hold_ms = base_hold_ms.max(self.rtt_jitter_ewma_ms * 1.8);
+        // Account for natural wireless/5G RTT jitter (`min_rtt` tracks the bottom jitter tail,
+        // so peak-to-min spans ~2.8x EWMA jitter) so 0-queue 5G jitter never freezes Startup
+        // while 0-jitter DERP (`rtt_jitter_ewma_ms ~ 0`) stays tight at `base_hold_ms`!
+        let standing_queue_hold_ms = base_hold_ms.max(self.rtt_jitter_ewma_ms * 2.8);
         let standing_queue_hold_dur = if zero_loss_wan {
             Duration::from_millis(
                 ((self.baseline_rtt_ms - 50.0).max(0.0) * 6.0
@@ -657,6 +696,7 @@ impl GccController {
         self.probe_baseline_ceiling_kbps = 0;
         self.probe_baseline_acked_kbps = 0;
         self.probe_peak_acked_kbps = 0;
+        self.consecutive_probe_breakthroughs = 0;
         self.pacing_gain = 1.20;
         self.last_backoff_at = None;
         self.last_real_congestion_backoff_at = None;
@@ -1003,16 +1043,29 @@ impl GccController {
         //      loss > 8% (`GCC_SEVERE_LOSS_THRESHOLD`). Uncongested 1-3% wireless loss
         //      (`acked >= 0.85 * send`, flat delay) is NOT classified as congestion — 0-RTT FEC
         //      heals it without collapsing rate!
-        let delay_congested = self.usage == BandwidthUsage::Overusing
-            || (!in_handover_dwell
-                && sustained_standing_queue
-                && self.usage != BandwidthUsage::Underusing);
         let delivery_deficit = !in_burst_warmup
             && actual_send_kbps.is_some_and(|send| {
                 send >= 400
                     && acked_receive_kbps
                         .is_some_and(|acked| u64::from(acked) * 100 < u64::from(send) * 85)
             });
+        // Ignore phantom zero-loss, low-queue, zero-deficit TWCC `Overusing` ripples in `Cruise`
+        // (e.g. a single 25 KB VBV frame serializing in ~13ms at 15 Mbps with 0% loss and 100%
+        // delivery) so `Cruise` NEVER ratchets `ceiling_kbps` downward by -3%/s or masks a
+        // subsequent step-function handover! Genuine deep-buffer queues still trip
+        // `sustained_standing_queue` or exceed `max(hold, 25ms)` / show `delivery_deficit`.
+        let cruise_queue_guard_ms = standing_queue_hold_ms.max(25.0);
+        let phantom_zero_queue_overuse = self.phase == BbrPhase::Cruise
+            && self.usage == BandwidthUsage::Overusing
+            && !sustained_standing_queue
+            && loss_rate <= 0.0055
+            && !delivery_deficit
+            && standing_queue_ms < cruise_queue_guard_ms;
+        let delay_congested = (!phantom_zero_queue_overuse
+            && self.usage == BandwidthUsage::Overusing)
+            || (!in_handover_dwell
+                && sustained_standing_queue
+                && self.usage != BandwidthUsage::Underusing);
         // Track whether severe loss (> 8%) is genuinely sustained (`>= max(250ms, rtt)`) vs a
         // single-tick wireless burst or post-blackout window tail.
         let sustained_severe_loss = if loss_rate > GCC_SEVERE_LOSS_THRESHOLD {
@@ -1153,6 +1206,7 @@ impl GccController {
                             self.probe_interval =
                                 (self.probe_interval.saturating_mul(2)).min(BBR_PROBE_INTERVAL_MAX);
                         }
+                        self.consecutive_probe_breakthroughs = 0;
                         self.ceiling_kbps = Some(new_ceiling);
                         self.last_acked_anchor_cut_at = Some(now);
                         // On zero-loss deep-buffer standing queues (> 60ms, e.g. 512 KiB DERP),
@@ -1290,9 +1344,20 @@ impl GccController {
                 if probe_hit_wall {
                     self.phase = BbrPhase::Drain;
                     self.pacing_gain = 0.85;
-                    let drain_target = ((f64::from(self.probe_baseline_ceiling_kbps))
-                        * BBR_DRAIN_FACTOR)
-                        .round() as u32;
+                    self.consecutive_probe_breakthroughs = 0;
+                    // Retain a genuinely higher receiver-proven delivery rate only when the
+                    // initial ceiling was significantly under-estimated (`proven_peak > baseline`),
+                    // discounted to `0.94 * peak` so an already-accurate ceiling NEVER creeps into
+                    // a zero-buffer policer wall.
+                    let proven_peak =
+                        ((f64::from(self.probe_peak_acked_kbps)) * 0.94).round() as u32;
+                    let refined_ceiling = self
+                        .probe_baseline_ceiling_kbps
+                        .max(proven_peak.min(self.current_kbps))
+                        .clamp(self.min_kbps, self.max_kbps);
+                    self.ceiling_kbps = Some(refined_ceiling);
+                    let drain_target =
+                        ((f64::from(refined_ceiling)) * BBR_DRAIN_FACTOR).round() as u32;
                     self.current_kbps = drain_target.clamp(self.min_kbps, self.max_kbps);
                     self.probe_interval =
                         (self.probe_interval.saturating_mul(2)).min(BBR_PROBE_INTERVAL_MAX);
@@ -1313,17 +1378,49 @@ impl GccController {
                         && loss_rate <= 0.02
                         && standing_queue_ms < standing_queue_hold_ms;
                     if delivered_more {
-                        // Bandwidth genuinely expanded (e.g. step-up 3.5M -> 20M or cross-traffic exit)!
-                        self.ceiling_kbps = None;
+                        // Advance proven ceiling monotonically instead of wiping `ceiling_kbps=None`
+                        // back into unshielded `Startup`: chains bounded, FEC-shielded ProbeUp
+                        // steps so finite policers lock gently without 11 Mbps/120fps blowouts,
+                        // while genuine 3.5M -> 20M+ expansions still climb rapidly in ~3s.
+                        let next_ceiling = self
+                            .probe_peak_acked_kbps
+                            .max(((f64::from(baseline_ref)) * 1.12).round() as u32)
+                            .clamp(self.min_kbps, self.max_kbps);
+                        self.consecutive_probe_breakthroughs =
+                            self.consecutive_probe_breakthroughs.saturating_add(1);
                         self.probe_interval = BBR_PROBE_INTERVAL_INITIAL;
-                        self.phase = BbrPhase::Startup;
-                        self.in_startup = true;
-                        self.pacing_gain = 1.16;
-                        self.phase_until = None;
-                        self.next_probe_at = None;
-                        self.last_increase_at = Some(now);
+                        if next_ceiling >= 25_000 || self.consecutive_probe_breakthroughs >= 4 {
+                            self.ceiling_kbps = None;
+                            self.consecutive_probe_breakthroughs = 0;
+                            self.phase = BbrPhase::Startup;
+                            self.in_startup = true;
+                            self.pacing_gain = 1.14;
+                            self.phase_until = None;
+                            self.next_probe_at = None;
+                            self.last_increase_at = Some(now);
+                        } else {
+                            self.ceiling_kbps = Some(next_ceiling);
+                            self.probe_baseline_ceiling_kbps = next_ceiling;
+                            self.probe_baseline_acked_kbps = next_ceiling;
+                            self.probe_peak_acked_kbps = 0;
+                            let step_factor = if self.consecutive_probe_breakthroughs >= 2 {
+                                1.28
+                            } else {
+                                1.18
+                            };
+                            let next_probe =
+                                ((f64::from(next_ceiling)) * step_factor).round() as u32;
+                            self.current_kbps = next_probe.clamp(self.min_kbps, self.max_kbps);
+                            self.pacing_gain = 1.10;
+                            let probe_dur = rtt
+                                .saturating_mul(3)
+                                .clamp(Duration::from_millis(600), Duration::from_millis(1_000));
+                            self.phase_until = Some(now + probe_dur);
+                            self.last_increase_at = Some(now);
+                        }
                     } else {
                         // Ceiling still holds (or app didn't saturate probe): return to Cruise.
+                        self.consecutive_probe_breakthroughs = 0;
                         self.phase = BbrPhase::Cruise;
                         self.pacing_gain = 1.00;
                         let cruise = ((f64::from(self.probe_baseline_ceiling_kbps))
@@ -1368,11 +1465,22 @@ impl GccController {
                     self.post_warmup_hold_pending = false;
                 }
 
-                if self.usage == BandwidthUsage::Underusing
-                    || standing_queue_ms >= standing_queue_hold_ms
-                    || loss_rate > 0.045
-                {
+                // `Underusing` in WebRTC GCC means "a previously built queue is draining". On
+                // zero-queue 5G links with periodic radio scheduling spikes (where no backoff or
+                // standing queue ever occurred), negative trendline slope is purely the falling
+                // edge of a 50ms radio jitter spike and must NOT permanently freeze Startup!
+                let real_queue_draining = self.usage == BandwidthUsage::Underusing
+                    && (standing_queue_ms >= 5.0 || self.is_recently_backed_off(now));
+                let startup_queue_hold = standing_queue_ms >= standing_queue_hold_ms
+                    && (self.trendline_slope > 0.0
+                        || self.rtt_jitter_ewma_ms < 4.0
+                        || standing_queue_ms >= standing_queue_hold_ms * 1.6);
+                if real_queue_draining || loss_rate > 0.045 {
                     self.last_increase_at = Some(now);
+                    self.update_fps_for_bitrate(loss_rate);
+                    return;
+                }
+                if startup_queue_hold {
                     self.update_fps_for_bitrate(loss_rate);
                     return;
                 }
@@ -1388,17 +1496,26 @@ impl GccController {
                 }
                 self.last_increase_at = Some(now);
 
+                let is_wan_startup = self.baseline_rtt_ms >= crate::abr::ABR_APP_LIMITED_MIN_RTT_MS
+                    && self.current_kbps >= 4_500;
+                let upper_mult = if is_wan_startup {
+                    GCC_WAN_STARTUP_ACKED_UPPER_MULTIPLIER
+                } else {
+                    GCC_ACKED_BITRATE_UPPER_MULTIPLIER
+                };
                 let acked_cap = acked_receive_kbps
                     .map(|a| a.max(btl_bw.unwrap_or(a)))
                     .filter(|&bw| bw >= 500)
                     .map(|bw| {
-                        (((f64::from(bw)) * GCC_ACKED_BITRATE_UPPER_MULTIPLIER).round() as u32)
+                        (((f64::from(bw)) * upper_mult).round() as u32)
                             .clamp(self.min_kbps, self.max_kbps)
                     });
                 let ramp_cap = acked_cap.map_or(self.max_kbps, |c| self.max_kbps.min(c));
 
                 if self.current_kbps < ramp_cap {
-                    let mult = if self.current_kbps >= 10_000 {
+                    let mult = if is_wan_startup {
+                        1.15
+                    } else if self.current_kbps >= 10_000 {
                         1.14
                     } else {
                         1.18
@@ -1422,9 +1539,12 @@ impl GccController {
     /// `3.2/4.8 Mbps` 30fps deadlock. Drops to `30fps` only under extreme starvation (`<= 1.5 Mbps`).
     fn update_fps_for_bitrate(&mut self, loss_rate: f64) {
         let cap_60 = ABR_DEFAULT_MAX_FPS.min(self.max_fps);
+        let wan_confirmed_high_bw = self.baseline_rtt_ms < crate::abr::ABR_APP_LIMITED_MIN_RTT_MS
+            || self.last_acked_receive_kbps.is_some_and(|a| a >= 9_500)
+            || (self.last_acked_receive_kbps.is_none() && self.ceiling_kbps.is_none());
         if self.current_kbps <= 1_500 {
             self.current_fps = ABR_MIN_FPS;
-        } else if self.current_kbps >= 10_000 && loss_rate <= 0.005 {
+        } else if self.current_kbps >= 10_000 && loss_rate <= 0.005 && wan_confirmed_high_bw {
             self.current_fps = self.max_fps;
         } else {
             self.current_fps = cap_60;
