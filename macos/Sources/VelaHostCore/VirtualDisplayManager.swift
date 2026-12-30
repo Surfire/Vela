@@ -88,7 +88,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     /// Computes even-aligned logical dimensions clamped cleanly for Phone, Foldable, and 11"-13" Tablet
-    /// readability & HEVC macroblock alignment (8pt logical = 16px physical @2x).
+    /// readability & exact 1:1 native panel matching (2pt logical = 4px physical @2x, 2px @1x).
     public static func computeLogicalDims(physWidth: UInt16, physHeight: UInt16, scale: UInt8) -> (long: UInt32, short: UInt32, scale: UInt8) {
         let s: UInt32 = scale >= 2 ? 2 : 1
         let rawLong = max(UInt32(physWidth), UInt32(physHeight))
@@ -96,9 +96,9 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         // Support phones (640x360+) through foldables and 11"-13" tablets (up to 1920x1200 @2x = 3840x2400).
         let clampedLong = min(max(rawLong / s, 640), 1920)
         let clampedShort = min(max(rawShort / s, 360), 1200)
-        // Round to multiples of 8 logical pts (= 16 physical px at @2x) for optimal VideoToolbox macroblocks.
-        let alignedLong = (clampedLong / 8) * 8
-        let alignedShort = (clampedShort / 8) * 8
+        // Align to even logical points so exact resolutions like 2800x1260 @2x (1400x630pt) match 1:1.
+        let alignedLong = (clampedLong / 2) * 2
+        let alignedShort = (clampedShort / 2) * 2
         return (alignedLong, alignedShort, UInt8(s))
     }
 

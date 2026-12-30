@@ -137,6 +137,90 @@ class InputCoalescerTest {
     }
 
     @Test
+    fun primitiveSinkImmediateFastPathFlushesScrollAndStylusWithZeroChoreographerWait() {
+        var nowMs = 1_000L
+        val log = mutableListOf<String>()
+        val primSink = object : PrimitiveInputSink {
+            override fun onPointerMove(xNorm: Float, yNorm: Float, inputSeq: Int) {
+                log.add("move:$xNorm,$yNorm,$inputSeq")
+            }
+
+            override fun onPointerDelta(dx: Float, dy: Float, inputSeq: Int, rawRelative: Boolean) {
+                log.add("delta:$dx,$dy,$inputSeq,$rawRelative")
+            }
+
+            override fun onScroll(xNorm: Float, yNorm: Float, dx: Float, dy: Float, phase: String) {
+                log.add("scroll:$dx,$dy,$phase")
+            }
+
+            override fun onStylus(
+                xNorm: Float,
+                yNorm: Float,
+                pressure: Float,
+                tiltX: Float,
+                tiltY: Float,
+                flags: Int,
+                inputSeq: Int
+            ) {
+                log.add("stylus:$xNorm,$yNorm,$pressure,$flags,$inputSeq")
+            }
+        }
+
+        val dispatcher = VsyncInputDispatcher(
+            primitiveSink = primSink,
+            immediateIntervalMs = 4L,
+            uptimeMsProvider = { nowMs }
+        )
+
+        // Zero delta must be ignored cleanly without touching sink or lastFlushMs
+        dispatcher.enqueuePointerDelta(0f, 0f, inputSeq = 1)
+        assertTrue(log.isEmpty())
+
+        // Scroll "Changed" flushes immediately with 0ms Choreographer wait when interval elapsed
+        dispatcher.enqueueScroll(0.5f, 0.5f, 3f, -12f, "Changed")
+        assertEquals(listOf("scroll:3.0,-12.0,Changed"), log)
+
+        // Stylus continuous move (immediate = false) also flushes immediately once >= 4ms elapsed!
+        nowMs += 4L
+        dispatcher.enqueueStylus(
+            xNorm = 0.25f,
+            yNorm = 0.75f,
+            pressure = 0.6f,
+            tiltX = 0.1f,
+            tiltY = -0.2f,
+            flags = StylusTiltConverter.FLAG_CONTACT,
+            immediate = false,
+            inputSeq = 7
+        )
+        assertEquals(2, log.size)
+        assertEquals("stylus:0.25,0.75,0.6,${StylusTiltConverter.FLAG_CONTACT},7", log[1])
+
+        // PointerMove & PointerDelta immediate fast path invoke primitive sink directly
+        nowMs += 8L
+        dispatcher.enqueuePointerMove(0.8f, 0.2f, inputSeq = 8)
+        nowMs += 8L
+        dispatcher.enqueuePointerDelta(4f, -2f, inputSeq = 9, rawRelative = true)
+        assertEquals("move:0.8,0.2,8", log[2])
+        assertEquals("delta:4.0,-2.0,9,true", log[3])
+
+        // InputCoalescer.flushPrimitive preserves flag transitions and resets accumulators
+        val coalescer = InputCoalescer()
+        log.clear()
+        coalescer.enqueueStylus(0.1f, 0.1f, 0.2f, 0f, 0f, StylusTiltConverter.FLAG_CONTACT, inputSeq = 10)
+        coalescer.enqueueStylus(0.2f, 0.2f, 0.5f, 0f, 0f, StylusTiltConverter.FLAG_CONTACT, inputSeq = 11)
+        coalescer.enqueueStylus(0.2f, 0.2f, 0f, 0f, 0f, 0, inputSeq = 12)
+        coalescer.flushPrimitive(primSink)
+        assertEquals(
+            listOf(
+                "stylus:0.2,0.2,0.5,${StylusTiltConverter.FLAG_CONTACT},11",
+                "stylus:0.2,0.2,0.0,0,12"
+            ),
+            log
+        )
+        assertFalse(coalescer.hasPending)
+    }
+
+    @Test
     fun flushTimeSeqProviderAllocatesContiguousMonotonicSeqsWithZeroGapsAcrossCoalescedDeltas() {
         var nextSeq = 0
         val seqProvider = {

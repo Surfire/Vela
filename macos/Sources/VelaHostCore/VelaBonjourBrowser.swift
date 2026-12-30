@@ -30,8 +30,8 @@ public struct VelaDiscoveredHost: Identifiable, Sendable, Equatable {
     }
 
     public var primaryAddress: String {
-        if !lanIp.isEmpty { return "\(lanIp):\(port)" }
-        if !tailscaleIp.isEmpty { return "\(tailscaleIp):\(port)" }
+        if !lanIp.isEmpty { return VelaSavedHost.formatEndpoint(host: lanIp, defaultPort: port) }
+        if !tailscaleIp.isEmpty { return VelaSavedHost.formatEndpoint(host: tailscaleIp, defaultPort: port) }
         return ""
     }
 }

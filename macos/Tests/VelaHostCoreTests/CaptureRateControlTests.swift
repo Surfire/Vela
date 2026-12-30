@@ -297,5 +297,13 @@ final class CaptureRateControlTests: XCTestCase {
         XCTAssertTrue(CapturePipeline.shouldSkipIngressForPacerBackpressure(queueDelayMs: 45, forceKey: false, sinceLastEncodedNs: 33_000_000))
         XCTAssertFalse(CapturePipeline.shouldSkipIngressForPacerBackpressure(queueDelayMs: 120, forceKey: true, sinceLastEncodedNs: 16_000_000))
         XCTAssertFalse(CapturePipeline.shouldSkipIngressForPacerBackpressure(queueDelayMs: 80, forceKey: false, sinceLastEncodedNs: 120_000_000))
+
+        // FPS-adaptive overload: 30fps tolerates a 60ms single-frame drain at 2 Mbps (threshold=75ms)
+        // and enforces a 67ms (>= 15 fps) max skip floor instead of collapsing to 8.3 fps.
+        XCTAssertFalse(CapturePipeline.shouldSkipIngressForPacerBackpressure(queueDelayMs: 60, forceKey: false, sinceLastEncodedNs: 33_000_000, targetFps: 30))
+        XCTAssertTrue(CapturePipeline.shouldSkipIngressForPacerBackpressure(queueDelayMs: 80, forceKey: false, sinceLastEncodedNs: 33_000_000, targetFps: 30))
+        XCTAssertFalse(CapturePipeline.shouldSkipIngressForPacerBackpressure(queueDelayMs: 80, forceKey: false, sinceLastEncodedNs: 67_000_000, targetFps: 30))
+        XCTAssertTrue(CapturePipeline.shouldSkipIngressForPacerBackpressure(queueDelayMs: 45, forceKey: false, sinceLastEncodedNs: 16_000_000, targetFps: 60))
+        XCTAssertFalse(CapturePipeline.shouldSkipIngressForPacerBackpressure(queueDelayMs: 45, forceKey: false, sinceLastEncodedNs: 67_000_000, targetFps: 60))
     }
 }

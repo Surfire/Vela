@@ -37,10 +37,13 @@ public struct MacDesktopSystemSnapshot: Sendable, Equatable {
 /// Live OS boundary reader for macOS session lock, console ownership, Carbon secure event input,
 /// and on-screen SecurityAgent / CoreAuthUI authorization prompts.
 public enum MacDesktopSystemProbe {
+    /// Actual modal credential/authorization agents (`SecurityAgent`, `CoreAuthUI`).
+    /// Deliberately excludes `universalAccessAuthWarn`, which is a normal-layer (`layer=0`)
+    /// informational TCC sheet that can linger behind windows or after re-signing and would
+    /// otherwise trap remote sessions in `.securePrompt` ("UAC 安全输入模式") indefinitely.
     public static let securityPromptOwnerNames: Set<String> = [
         "SecurityAgent",
         "CoreAuthUI",
-        "universalAccessAuthWarn",
     ]
 
     /// Parses `CGSessionCopyCurrentDictionary()` safely, handling both `Bool` and `NSNumber`

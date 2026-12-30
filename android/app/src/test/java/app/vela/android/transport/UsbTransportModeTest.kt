@@ -255,6 +255,7 @@ class UsbTransportModeTest {
         val recordedModes = ArrayList<Int>()
         val recordedEndpoints = ArrayList<List<String>>()
         val recordedP2p = ArrayList<Boolean>()
+        val recordedHandoffs = ArrayList<String?>()
 
         val bridge = object : VelaNativeBridge {
             override fun connect(
@@ -271,6 +272,7 @@ class UsbTransportModeTest {
                 p2pEnabled,
                 customRelayUrl,
                 UsbTransportMode.AUTO,
+                null,
                 callback
             )
 
@@ -281,8 +283,10 @@ class UsbTransportModeTest {
                 p2pEnabled: Boolean,
                 customRelayUrl: String,
                 usbTransportMode: UsbTransportMode,
+                handoffAddr: String?,
                 callback: VelaNativeCallback
             ): Long {
+                recordedHandoffs.add(handoffAddr)
                 recordedModes.add(usbTransportMode.jniCode)
                 recordedEndpoints.add(endpoints.toList())
                 recordedP2p.add(p2pEnabled)
@@ -375,10 +379,13 @@ class UsbTransportModeTest {
                 p2pEnabled = true,
                 customRelayUrl = "",
                 callback = noopCallback,
-                usbTransportMode = UsbTransportMode.WIRELESS_FIRST
+                usbTransportMode = UsbTransportMode.WIRELESS_FIRST,
+                handoffAddr = "192.168.1.5:47890"
             )
         )
         client.disconnect()
+
+        assertEquals(listOf(null, null, "192.168.1.5:47890"), recordedHandoffs)
 
         assertEquals(listOf(0, 1, 2), recordedModes)
         assertEquals(

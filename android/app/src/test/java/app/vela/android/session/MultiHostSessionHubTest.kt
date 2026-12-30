@@ -17,6 +17,10 @@ class MultiHostSessionHubTest {
         val events: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
         var attachedSurface: String? = null
         var disconnected = false
+        var failVideoUnpause = false
+        var failAudioEnable = false
+        var onSendVideoStreamControl: ((Boolean) -> Unit)? = null
+        var onSendAudioControl: ((Boolean) -> Unit)? = null
 
         override fun attachVideoSurface(surface: String): Boolean {
             attachedSurface = surface
@@ -30,7 +34,13 @@ class MultiHostSessionHubTest {
         }
 
         override fun sendVideoStreamControl(paused: Boolean): Boolean {
+            if (!paused && failVideoUnpause) {
+                return false
+            }
             events.add("video_paused:$paused")
+            val hook = onSendVideoStreamControl
+            onSendVideoStreamControl = null
+            hook?.invoke(paused)
             return true
         }
 
@@ -51,7 +61,13 @@ class MultiHostSessionHubTest {
         }
 
         override fun sendAudioControl(enabled: Boolean): Boolean {
+            if (enabled && failAudioEnable) {
+                return false
+            }
             events.add("audio:$enabled")
+            val hook = onSendAudioControl
+            onSendAudioControl = null
+            hook?.invoke(enabled)
             return true
         }
 
@@ -110,6 +126,34 @@ class MultiHostSessionHubTest {
     }
 
     @Test
+    fun reconnectAcceptsFirstWindowsLockStillEvenAfterLateOldConnectionVideo() {
+        val (hub, _) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "PC", "windows"), makeActive = true)!!
+        slot.connectGeneration++
+        val old = slot.connection.stillFrameGuard
+        old.onVideoFrame(gopId = 8, frameId = 90, width = 1920, height = 1080)
+        old.onCodecReleased()
+        old.onStillCleared()
+        assertNull(slot.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+        val other = hub.openOrGetSlot(HostSessionSpec("other", "Other", "windows"), makeActive = false)!!
+        other.connectGeneration = slot.connectGeneration
+        hub.switchToHost("other")
+        assertNotNull(hub.activeSlot!!.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+        hub.switchToHost("win")
+        assertNull(hub.activeSlot!!.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+
+        val pending = old.snapshotIfAccepted(8, 91, 1920, 1080)!!
+        assertTrue(old.isGenerationCurrent(pending, slot.connection.stillFrameGuard))
+
+        slot.connectGeneration++
+        assertFalse(old.isGenerationCurrent(pending, slot.connection.stillFrameGuard))
+        // A callback that passed the slot gate before reconnect can finish after it.
+        old.onVideoFrame(gopId = 9, frameId = 91, width = 1920, height = 1080)
+        assertNotNull(slot.connection.stillFrameGuard.snapshotIfAccepted(1, 1, 1920, 1080))
+        assertNotNull(slot.connection.stillFrameGuard.snapshotIfAccepted(1, 2, 1280, 720))
+    }
+
+    @Test
     fun windowsUnlockTimeoutIsAOneShotHandoffOnlyOnTheSendingConnection() {
         val (hub, _) = createHub()
         val slot = hub.openOrGetSlot(HostSessionSpec("win", "PC", "windows"), makeActive = true)!!
@@ -130,6 +174,16 @@ class MultiHostSessionHubTest {
         slot.desktopStateV2 = DesktopStateV2Payload(state = DesktopStateKind.LOCKED)
         slot.onUnlockSubmission(true, 100L)
         assertEquals(standard, slot.consumeDisconnectKind("closed", 101L))
+        for (reason in listOf(
+            "control closed: closed by peer: session handoff (code 503)",
+            "control closed: closed by peer: maintenance (code 503)",
+            "control closed: closed by peer: session handoff failed (code 0)",
+            "control closed: closed by peer: unexpected server shutdown (code 0)",
+            "cancelled", "closed locally", "peer disconnected"
+        )) {
+            slot.onUnlockSubmission(true, 100L)
+            assertEquals(reason, standard, slot.consumeDisconnectKind(reason, 101L))
+        }
         slot.onUnlockSubmission(true, 100L)
         slot.clearUnlockHandoff() // Explicit unlock rejection.
         assertEquals(standard, slot.consumeDisconnectKind(timeout, 101L))
@@ -1057,6 +1111,510 @@ class MultiHostSessionHubTest {
         val macSummary = afterDisconnect.first { it.hostId == "mac-1" }
         assertEquals(HostSlotStatus.DISCONNECTED, macSummary.status)
         assertTrue(macSummary.displays.isEmpty())
+    }
+
+    @Test
+    fun inboundTrafficLivenessRefreshKeepsLockScreenAliveAndRejectsStaleGeneration() {
+        val (hub, _) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win-1", "Windows PC", "windows"), makeActive = true)!!
+        slot.connectGeneration = 2
+        hub.onSlotConnected("win-1", "100.64.0.10:47890", "已连接", currentSurface = null)
+        hub.onSlotHelloAcked("win-1", connectGeneration = 2)
+
+        val startedAtMs = 10_000L
+        // Stale generation-1 traffic must NEVER refresh generation-2 liveness.
+        assertFalse(slot.recordInboundTraffic(generation = 1, nowMs = 15_000L))
+        assertEquals(0L, slot.lastInboundTrafficAtMs)
+
+        // Active-generation StillFrame / Cursor / Audio traffic keeps watchdog HEALTHY past 9.5s even with zero Pongs.
+        assertTrue(slot.recordInboundTraffic(generation = 2, nowMs = 14_000L))
+        assertTrue(slot.recordInboundTraffic(generation = 2, nowMs = 18_000L))
+        assertEquals(18_000L, slot.lastInboundTrafficAtMs)
+        // Out-of-order older timestamp never regresses lastInboundTrafficAtMs.
+        assertTrue(slot.recordInboundTraffic(generation = 2, nowMs = 16_000L))
+        assertEquals(18_000L, slot.lastInboundTrafficAtMs)
+
+        val lastAliveAt21s = maxOf(slot.lastPongAtMs, slot.lastInboundTrafficAtMs, startedAtMs)
+        assertEquals(
+            LivenessCheckResult.HEALTHY,
+            ConnectionLivenessWatchdog.evaluate(
+                nowMs = 21_000L,
+                lastAliveAtMs = lastAliveAt21s,
+                isConnected = slot.isConnected,
+                isForeground = true
+            )
+        )
+
+        // Intentional disconnect rejects liveness updates; prolonged silence still triggers DEAD_RECONNECT.
+        slot.intentionalDisconnect = true
+        assertFalse(slot.recordInboundTraffic(generation = 2, nowMs = 27_000L))
+        slot.intentionalDisconnect = false
+        assertEquals(
+            LivenessCheckResult.DEAD_RECONNECT,
+            ConnectionLivenessWatchdog.evaluate(
+                nowMs = 28_000L,
+                lastAliveAtMs = maxOf(slot.lastPongAtMs, slot.lastInboundTrafficAtMs, startedAtMs),
+                isConnected = slot.isConnected,
+                isForeground = true
+            )
+        )
+    }
+
+    @Test
+    fun activityBackgroundPausesActiveHostVideoAndResumesWithKeyframeOnForeground() {
+        val (hub, transports) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "Windows PC", "windows"), makeActive = true)!!
+        hub.onSlotConnected("win", "192.168.1.10:47890", "Direct", currentSurface = "surf-1", attachSurfaceIfActive = true)
+        hub.onSlotHelloAcked("win", currentSurface = "surf-1", attachSurfaceIfActive = true)
+        hub.onHostDisplaysUpdate("win", v06Displays(activeId = "virtual"))
+        val tr = transports["win"]!!
+        tr.events.clear()
+
+        // Entering background (onStop) pauses active v0.6 host video stream.
+        assertTrue(hub.setActivityInBackground(true))
+        assertTrue(hub.isActivityInBackground)
+        assertTrue(slot.videoPausedByBackground)
+        assertFalse(slot.videoPausedByStandby)
+        assertEquals(listOf("video_paused:true"), tr.events)
+
+        // Repeated background call is idempotent (no duplicate control packet).
+        tr.events.clear()
+        assertFalse(hub.setActivityInBackground(true))
+        assertTrue(tr.events.isEmpty())
+
+        // Returning to foreground (onStart) resumes video stream and requests a fresh keyframe.
+        assertTrue(hub.setActivityInBackground(false))
+        assertFalse(hub.isActivityInBackground)
+        assertFalse(slot.videoPausedByBackground)
+        assertEquals(listOf("video_paused:false", "keyframe"), tr.events)
+    }
+
+    @Test
+    fun backgroundReconnectNeverAttachesSurfaceAndImmediatelyPausesVideoOnceV06Known() {
+        val (hub, transports) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "Windows PC", "windows"), makeActive = true)!!
+        hub.setActivityInBackground(true)
+
+        // Reconnect completes while Activity is still stopped / screen-off.
+        val attachedOnConnect = hub.onSlotConnected(
+            hostId = "win",
+            remoteAddr = "10.0.0.5:47890",
+            connectedLabel = "5G",
+            currentSurface = "surf-bg",
+            attachSurfaceIfActive = true
+        )
+        assertFalse("background reconnect must never pre-attach surface", attachedOnConnect)
+        val tr = transports["win"]!!
+        assertNull(tr.attachedSurface)
+
+        val ack = hub.onSlotHelloAcked(
+            hostId = "win",
+            currentSurface = "surf-bg",
+            attachSurfaceIfActive = true
+        )!!
+        assertFalse("background HelloAck must never attach surface", ack.attachedNdkSurface)
+        assertNull(tr.attachedSurface)
+        // Before HostDisplaysUpdate advertises v0.6 capability, VideoStreamControl is not yet sent.
+        assertFalse(slot.videoPausedByBackground)
+
+        // As soon as HostDisplaysUpdate confirms v0.6 capability, hub pauses active video in background!
+        hub.onHostDisplaysUpdate("win", v06Displays(activeId = "virtual"))
+        assertTrue(slot.videoPausedByBackground)
+        assertTrue(
+            "background reconnect must send VideoStreamControl(paused=true) upon v0.6 HostDisplaysUpdate",
+            tr.events.contains("video_paused:true")
+        )
+
+        // When user later wakes screen (onStart), hub cleanly resumes video + requests keyframe.
+        tr.events.clear()
+        assertTrue(hub.setActivityInBackground(false))
+        assertFalse(slot.videoPausedByBackground)
+        assertEquals(listOf("video_paused:false", "keyframe"), tr.events)
+    }
+
+    @Test
+    fun backgroundPauseRemainsOrthogonalToMultiHostWarmStandby() {
+        val (hub, transports) = createHub()
+        val win = hub.openOrGetSlot(HostSessionSpec("win", "PC", "windows"), makeActive = true)!!
+        val mac = hub.openOrGetSlot(HostSessionSpec("mac", "Mac", "macos"), makeActive = false)!!
+
+        hub.onSlotConnected("win", "10.0.0.1:47890", "Direct", currentSurface = "s1")
+        hub.onSlotHelloAcked("win")
+        hub.onHostDisplaysUpdate("win", v06Displays())
+
+        hub.onSlotConnected("mac", "10.0.0.2:47890", "Direct")
+        hub.onSlotHelloAcked("mac")
+        hub.onHostDisplaysUpdate("mac", v06Displays())
+        assertTrue(mac.videoPausedByStandby)
+        assertFalse(mac.videoPausedByBackground)
+
+        // Backgrounding pauses only the active host without touching standby host state.
+        transports["mac"]!!.events.clear()
+        assertTrue(hub.setActivityInBackground(true))
+        assertTrue(win.videoPausedByBackground)
+        assertFalse(win.videoPausedByStandby)
+        assertTrue(mac.videoPausedByStandby)
+        assertTrue(transports["mac"]!!.events.isEmpty())
+
+        // Returning to foreground resumes only active host; standby host remains paused!
+        assertTrue(hub.setActivityInBackground(false))
+        assertFalse(win.videoPausedByBackground)
+        assertTrue(mac.videoPausedByStandby)
+        assertTrue(transports["mac"]!!.events.isEmpty())
+    }
+
+    @Test
+    fun attachSurfaceToActiveRefusesWhileActivityInBackgroundAndReattachesBeforeResume() {
+        val (hub, transports) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "PC", "windows"), makeActive = true)!!
+        hub.setActivityInBackground(true)
+
+        hub.onSlotConnected("win", "10.0.0.5:47890", "5G", currentSurface = null, attachSurfaceIfActive = false)
+        hub.onSlotHelloAcked("win", currentSurface = null, attachSurfaceIfActive = false)
+        hub.onHostDisplaysUpdate("win", v06Displays(activeId = "virtual"))
+        val tr = transports["win"]!!
+        assertTrue(slot.videoPausedByBackground)
+
+        // Direct attachSurfaceToActive MUST refuse while in background.
+        assertFalse(
+            "attachSurfaceToActive must refuse while Activity is in background",
+            hub.attachSurfaceToActive("surf-still-valid")
+        )
+        assertNull(tr.attachedSurface)
+        assertFalse(slot.surfaceAttached)
+
+        // Returning to foreground invokes beforeResumeVideo (binding surface) strictly BEFORE
+        // sending VideoStreamControl(paused=false) + RequestKeyframe!
+        tr.events.clear()
+        val resumed = hub.setActivityInBackground(false) {
+            assertTrue(hub.attachSurfaceToActive("surf-still-valid"))
+        }
+        assertTrue(resumed)
+        assertEquals("surf-still-valid", tr.attachedSurface)
+        assertTrue(slot.surfaceAttached)
+        assertFalse(slot.videoPausedByBackground)
+        assertEquals(
+            listOf("attach:surf-still-valid", "video_paused:false", "keyframe"),
+            tr.events
+        )
+    }
+
+    @Test
+    fun failedForegroundUnpausePreservesVideoPausedByBackgroundForRetry() {
+        val (hub, transports) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "PC", "windows"), makeActive = true)!!
+        hub.onSlotConnected("win", "10.0.0.5:47890", "5G", currentSurface = "s1")
+        hub.onSlotHelloAcked("win")
+        hub.onHostDisplaysUpdate("win", v06Displays())
+        assertTrue(hub.setActivityInBackground(true))
+        assertTrue(slot.videoPausedByBackground)
+
+        // Transient send failure on foreground resume MUST preserve videoPausedByBackground=true
+        // so retryWaitingForFrame() knows the host is still paused!
+        val tr = transports["win"]!!
+        tr.failVideoUnpause = true
+        assertFalse(hub.setActivityInBackground(false))
+        assertFalse(hub.isActivityInBackground)
+        assertTrue(
+            "failed VideoStreamControl(paused=false) must preserve videoPausedByBackground=true",
+            slot.videoPausedByBackground
+        )
+
+        // Once transport recovers, subsequent foreground retry succeeds and clears flag.
+        tr.failVideoUnpause = false
+        assertTrue(hub.setActivityInBackground(false))
+        assertFalse(slot.videoPausedByBackground)
+    }
+
+    @Test
+    fun activityBackgroundMutesActiveHostAudioAndRestoresOnForegroundPreservingUserPreference() {
+        val (hub, transports) = createHub()
+        val slot = hub.openOrGetSlot(
+            HostSessionSpec("win", "Windows PC", "windows"),
+            initialAudioEnabled = true,
+            makeActive = true
+        )!!
+        hub.onSlotConnected("win", "10.0.0.5:47890", "5G", currentSurface = "s1")
+        hub.onSlotHelloAcked("win")
+        hub.onHostCapabilities("win", "windows", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
+        hub.onHostDisplaysUpdate("win", v06Displays())
+        val tr = transports["win"]!!
+        tr.events.clear()
+
+        // Entering background (onStop) pauses BOTH video and host audio while keeping user's audioEnabled=true.
+        assertTrue(hub.setActivityInBackground(true))
+        assertTrue(slot.videoPausedByBackground)
+        assertTrue(slot.audioMutedByBackground)
+        assertTrue("user preference slot.audioEnabled must remain true", slot.audioEnabled)
+        assertEquals(listOf("video_paused:true", "audio:false"), tr.events)
+
+        // Repeated onStop is idempotent (no duplicate video/audio control packets).
+        tr.events.clear()
+        assertFalse(hub.setActivityInBackground(true))
+        assertTrue(tr.events.isEmpty())
+
+        // Transient sendAudioControl(true) failure on foreground wake preserves audioMutedByBackground=true.
+        tr.failAudioEnable = true
+        assertTrue(hub.setActivityInBackground(false))
+        assertFalse(slot.videoPausedByBackground)
+        assertTrue("failed AudioControl(true) must preserve audioMutedByBackground=true", slot.audioMutedByBackground)
+        assertEquals(listOf("video_paused:false", "keyframe"), tr.events)
+
+        // Subsequent foreground retry once transport recovers restores host audio cleanly.
+        tr.events.clear()
+        tr.failAudioEnable = false
+        assertFalse(hub.setActivityInBackground(false))
+        assertFalse(slot.audioMutedByBackground)
+        assertEquals(listOf("audio:true"), tr.events)
+
+        // When user explicitly mutes audio, background -> foreground MUST preserve user-muted state!
+        tr.events.clear()
+        assertTrue(hub.setActiveAudioEnabled(false))
+        assertFalse(slot.audioEnabled)
+        assertFalse(slot.audioMutedByBackground)
+        assertEquals(listOf("audio:false"), tr.events)
+
+        tr.events.clear()
+        assertTrue(hub.setActivityInBackground(true))
+        assertFalse("user-muted host must not set audioMutedByBackground", slot.audioMutedByBackground)
+        assertEquals(listOf("video_paused:true"), tr.events)
+
+        tr.events.clear()
+        assertTrue(hub.setActivityInBackground(false))
+        assertFalse(slot.audioEnabled)
+        assertFalse(slot.audioMutedByBackground)
+        assertEquals(listOf("video_paused:false", "keyframe"), tr.events)
+    }
+
+    @Test
+    fun backgroundReconnectSuppressesHostAudioInBothCapabilityOrdersAndRestoresOnWake() {
+        // Order 1: HelloAck -> HostCapabilities while stopped in background.
+        val (hub1, transports1) = createHub()
+        val slot1 = hub1.openOrGetSlot(
+            HostSessionSpec("win-1", "Windows PC", "windows"),
+            initialAudioEnabled = true,
+            makeActive = true
+        )!!
+        hub1.setActivityInBackground(true)
+        hub1.onSlotConnected("win-1", "10.0.0.5:47890", "5G")
+        hub1.onSlotHelloAcked("win-1")
+        hub1.onHostCapabilities("win-1", "windows", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
+        val tr1 = transports1["win-1"]!!
+        assertFalse("background reconnect must NEVER emit AudioControl(true)", tr1.events.contains("audio:true"))
+        assertTrue("background reconnect must emit AudioControl(false)", tr1.events.contains("audio:false"))
+        assertTrue(slot1.audioMutedByBackground)
+        assertTrue(slot1.audioEnabled)
+
+        tr1.events.clear()
+        hub1.setActivityInBackground(false)
+        assertFalse(slot1.audioMutedByBackground)
+        assertEquals(listOf("audio:true"), tr1.events)
+
+        // Order 2: HostCapabilities -> HelloAck while stopped in background.
+        val (hub2, transports2) = createHub()
+        val slot2 = hub2.openOrGetSlot(
+            HostSessionSpec("win-2", "Windows PC 2", "windows"),
+            initialAudioEnabled = true,
+            makeActive = true
+        )!!
+        hub2.setActivityInBackground(true)
+        hub2.onSlotConnected("win-2", "10.0.0.6:47890", "5G")
+        hub2.onHostCapabilities("win-2", "windows", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
+        val tr2 = transports2["win-2"]!!
+        assertTrue("must not send AudioControl before HelloAck", tr2.events.isEmpty())
+        hub2.onSlotHelloAcked("win-2")
+        assertFalse("background HelloAck must NEVER emit AudioControl(true)", tr2.events.contains("audio:true"))
+        assertEquals(listOf("audio:false"), tr2.events)
+        assertTrue(slot2.audioMutedByBackground)
+
+        tr2.events.clear()
+        hub2.setActivityInBackground(false)
+        assertFalse(slot2.audioMutedByBackground)
+        assertEquals(listOf("audio:true"), tr2.events)
+
+        // User-muted slot reconnecting in background must stay muted on foreground wake.
+        val (hub3, transports3) = createHub()
+        val slot3 = hub3.openOrGetSlot(
+            HostSessionSpec("win-3", "Windows PC 3", "windows"),
+            initialAudioEnabled = false,
+            makeActive = true
+        )!!
+        hub3.setActivityInBackground(true)
+        hub3.onSlotConnected("win-3", "10.0.0.7:47890", "5G")
+        hub3.onSlotHelloAcked("win-3")
+        hub3.onHostCapabilities("win-3", "windows", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
+        val tr3 = transports3["win-3"]!!
+        assertEquals(listOf("audio:false"), tr3.events)
+        assertFalse(slot3.audioMutedByBackground)
+
+        tr3.events.clear()
+        hub3.setActivityInBackground(false)
+        assertFalse("user-muted slot must NEVER emit AudioControl(true) on wake", tr3.events.contains("audio:true"))
+    }
+
+    @Test
+    fun switchToHostHonorsUnpauseFailureAndSuppressesAudioWhenSwitchingInBackground() {
+        val (hub, transports) = createHub()
+        val win = hub.openOrGetSlot(HostSessionSpec("win", "PC", "windows"), initialAudioEnabled = true, makeActive = true)!!
+        val mac = hub.openOrGetSlot(HostSessionSpec("mac", "Mac", "macos"), initialAudioEnabled = true, makeActive = false)!!
+
+        hub.onSlotConnected("win", "10.0.0.1:47890", "Direct", currentSurface = "s1")
+        hub.onSlotHelloAcked("win")
+        hub.onHostCapabilities("win", "windows", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
+        hub.onHostDisplaysUpdate("win", v06Displays())
+
+        hub.onSlotConnected("mac", "10.0.0.2:47890", "Direct")
+        hub.onSlotHelloAcked("mac")
+        hub.onHostCapabilities("mac", "macos", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
+        hub.onHostDisplaysUpdate("mac", v06Displays())
+        assertTrue(mac.videoPausedByStandby)
+
+        // 1. Failed sendVideoStreamControl(paused=false) during foreground switchToHost MUST preserve
+        //    videoPausedByStandby=true and return resumedFromPausedStandby=false (Anti-Regression Law 1).
+        val macTr = transports["mac"]!!
+        macTr.events.clear()
+        macTr.failVideoUnpause = true
+        val failedSwitch = hub.switchToHost("mac", currentSurface = "s1")!!
+        assertTrue(failedSwitch.switched)
+        assertFalse("failed unpause must report resumedFromPausedStandby=false", failedSwitch.resumedFromPausedStandby)
+        assertTrue("failed unpause must keep videoPausedByStandby=true for retry", mac.videoPausedByStandby)
+        assertFalse("failed unpause must not emit spurious keyframe before unpause succeeds", macTr.events.contains("keyframe"))
+
+        // 2. Entering background while `mac` still had a failed-unpause standby flag transfers
+        //    pause ownership to `videoPausedByBackground` (no duplicate pause packet) and mutes
+        //    `mac` audio; switching hosts in background keeps both video paused and audio muted.
+        macTr.failVideoUnpause = false
+        macTr.events.clear()
+        assertFalse(
+            "mac video was already paused on wire; no duplicate VideoStreamControl(true) should be emitted",
+            hub.setActivityInBackground(true)
+        )
+        assertTrue(mac.videoPausedByBackground)
+        assertFalse(mac.videoPausedByStandby)
+        assertTrue(mac.audioMutedByBackground)
+        assertEquals(listOf("audio:false"), macTr.events)
+
+        val winTr = transports["win"]!!
+        winTr.events.clear()
+        val bgSwitch = hub.switchToHost("win", currentSurface = "s1")!!
+        assertTrue(bgSwitch.switched)
+        assertFalse("background switch must never attach surface", bgSwitch.attachedNdkSurface)
+        assertFalse("background switch must never resume standby video", bgSwitch.resumedFromPausedStandby)
+        assertTrue(win.videoPausedByBackground)
+        assertFalse(win.videoPausedByStandby)
+        assertTrue(win.audioMutedByBackground)
+        assertFalse("background switch must never send VideoStreamControl(paused=false)", winTr.events.contains("video_paused:false"))
+        assertFalse("background switch must never send AudioControl(true)", winTr.events.contains("audio:true"))
+        assertTrue(winTr.events.contains("audio:false"))
+
+        // 3. Returning to foreground restores BOTH video and audio on the newly active host.
+        winTr.events.clear()
+        assertTrue(hub.setActivityInBackground(false))
+        assertFalse(win.videoPausedByBackground)
+        assertFalse(win.audioMutedByBackground)
+        assertEquals(listOf("video_paused:false", "keyframe", "audio:true"), winTr.events)
+    }
+
+    @Test
+    fun backgroundReconnectRacingForegroundReconcilesVideoAndAudioWithoutPermanentStall() {
+        val (hub, transports) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "Windows PC", "windows"), makeActive = true)!!
+        hub.setActivityInBackground(true)
+
+        hub.onSlotConnected("win", "10.0.0.5:47890", "5G", currentSurface = "s1", attachSurfaceIfActive = true)
+        hub.onSlotHelloAcked("win", currentSurface = "s1", attachSurfaceIfActive = true)
+        val tr = transports["win"]!!
+        tr.events.clear()
+
+        // Race #1: Network thread calls onHostDisplaysUpdate while activityInBackground==true and
+        // puts VideoStreamControl(paused=true) on the wire; concurrently UI thread runs onStart()
+        // -> setActivityInBackground(false) BEFORE sendVideoStreamControl returns.
+        // Without TOCTOU reconciliation, host stays paused forever while videoPausedByBackground=false!
+        tr.onSendVideoStreamControl = { paused ->
+            if (paused) {
+                hub.setActivityInBackground(false)
+            }
+        }
+        hub.onHostDisplaysUpdate("win", v06Displays())
+        assertFalse("hub must now be foreground", hub.isActivityInBackground)
+        assertFalse("videoPausedByBackground must be cleared after compensating resume", slot.videoPausedByBackground)
+        assertEquals(
+            "must immediately emit compensating unpause + keyframe after foreground won the race",
+            listOf("video_paused:true", "video_paused:false", "keyframe"),
+            tr.events
+        )
+
+        // Race #2: Re-enter background, then simulate onHostCapabilities sending AudioControl(false)
+        // racing with foreground return setActivityInBackground(false).
+        hub.setActivityInBackground(true)
+        tr.events.clear()
+        tr.onSendAudioControl = { enabled ->
+            if (!enabled) {
+                hub.setActivityInBackground(false)
+            }
+        }
+        hub.onHostCapabilities("win", "windows", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
+        assertFalse(hub.isActivityInBackground)
+        assertFalse("audioMutedByBackground must be cleared after compensating audio:true", slot.audioMutedByBackground)
+        assertTrue(
+            "compensating audio:true must follow the raced audio:false",
+            tr.events.indexOf("audio:false") >= 0 &&
+                tr.events.lastIndexOf("audio:true") > tr.events.indexOf("audio:false")
+        )
+    }
+
+    @Test
+    fun retryActiveForegroundMediaResumeRecoversFailedVideoAndAudioAndRespectsUserMute() {
+        val (hub, transports) = createHub()
+        val slot = hub.openOrGetSlot(HostSessionSpec("win", "Windows PC", "windows"), makeActive = true)!!
+        hub.onSlotConnected("win", "10.0.0.5:47890", "5G", currentSurface = "s1", attachSurfaceIfActive = true)
+        hub.onSlotHelloAcked("win", currentSurface = "s1", attachSurfaceIfActive = true)
+        hub.onHostCapabilities("win", "windows", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
+        hub.onHostDisplaysUpdate("win", v06Displays())
+        val tr = transports["win"]!!
+
+        // Enter background -> pauses video + mutes host audio.
+        assertTrue(hub.setActivityInBackground(true))
+        assertTrue(slot.videoPausedByBackground)
+        assertTrue(slot.audioMutedByBackground)
+
+        // Return to foreground while BOTH unpause and audio enable transiently fail.
+        tr.events.clear()
+        tr.failVideoUnpause = true
+        tr.failAudioEnable = true
+        assertFalse(hub.setActivityInBackground(false))
+        assertTrue("failed video unpause preserves flag", slot.videoPausedByBackground)
+        assertTrue("failed audio restore preserves flag", slot.audioMutedByBackground)
+        assertTrue(tr.events.isEmpty())
+
+        // Wrong hostId / generation is ignored safely.
+        tr.failVideoUnpause = false
+        tr.failAudioEnable = false
+        assertFalse(hub.retryActiveForegroundMediaResume(hostId = "other"))
+        assertFalse(hub.retryActiveForegroundMediaResume(hostId = "win", generation = slot.connectGeneration + 1))
+        assertTrue(slot.videoPausedByBackground)
+        assertTrue(slot.audioMutedByBackground)
+
+        // Matching retry atomically restores BOTH video and audio under hubLock.
+        assertTrue(hub.retryActiveForegroundMediaResume(hostId = "win", generation = slot.connectGeneration))
+        assertFalse(slot.videoPausedByBackground)
+        assertFalse(slot.audioMutedByBackground)
+        assertEquals(listOf("video_paused:false", "audio:true"), tr.events)
+
+        // Enabling audio while backgrounded after prior user-mute transfers ownership cleanly so
+        // foreground return enables host audio.
+        assertTrue(hub.setActiveAudioEnabled(false))
+        assertFalse(slot.audioEnabled)
+        hub.setActivityInBackground(true)
+        tr.events.clear()
+        assertTrue(hub.setActiveAudioEnabled(true))
+        assertTrue(slot.audioEnabled)
+        assertTrue("must record background mute ownership while stopped", slot.audioMutedByBackground)
+        assertFalse("must never emit audio:true while backgrounded", tr.events.contains("audio:true"))
+        tr.events.clear()
+        hub.setActivityInBackground(false)
+        assertFalse(slot.audioMutedByBackground)
+        assertTrue("foreground return must restore host audio", tr.events.contains("audio:true"))
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

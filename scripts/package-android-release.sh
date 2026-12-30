@@ -32,16 +32,20 @@ APK_SIGNED_GRADLE="$APK_RELEASE_DIR/app-release.apk"
 APK_UNSIGNED_GRADLE="$APK_RELEASE_DIR/app-release-unsigned.apk"
 TARGET_APK="$WORK/Vela-android-arm64.apk"
 
-# Remove any stale release APKs from previous runs so they can never be packaged by mistake.
-rm -f "$APK_RELEASE_DIR"/*.apk
+if [ "${VELA_SKIP_GRADLE_ASSEMBLE:-0}" = "1" ]; then
+    echo "[vela] Reusing pre-assembled Android release APK (VELA_SKIP_GRADLE_ASSEMBLE=1)..."
+else
+    # Remove any stale release APKs from previous runs so they can never be packaged by mistake.
+    rm -f "$APK_RELEASE_DIR"/*.apk
 
-echo "[vela] Building Android release APK..."
-(
-    cd "$ROOT/android"
-    VELA_VERSION_NAME="${VELA_VERSION:-${VELA_VERSION_NAME:-}}" \
-    VELA_VERSION_CODE="${VELA_VERSION_CODE:-}" \
-    ./gradlew :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
-)
+    echo "[vela] Building Android release APK..."
+    (
+        cd "$ROOT/android"
+        VELA_VERSION_NAME="${VELA_VERSION:-${VELA_VERSION_NAME:-}}" \
+        VELA_VERSION_CODE="${VELA_VERSION_CODE:-}" \
+        ./gradlew :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
+    )
+fi
 
 find_apksigner() {
     if command -v apksigner >/dev/null 2>&1; then

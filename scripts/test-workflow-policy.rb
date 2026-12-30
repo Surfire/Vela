@@ -5,9 +5,20 @@ require "yaml"
 class WorkflowPolicyError < StandardError; end
 
 READ = { "contents" => "read" }.freeze
+CI_VERIFY_READ = {
+  "contents" => "read",
+  "checks" => "read",
+  "actions" => "read",
+  "pull-requests" => "read"
+}.freeze
 JOB_GRANTS = {
   "pages.yml" => { "deploy" => { "pages" => "write", "id-token" => "write" } },
-  "release.yml" => { "publish" => { "contents" => "write", "id-token" => "write", "attestations" => "write" } }
+  "release.yml" => {
+    "build-macos" => CI_VERIFY_READ,
+    "build-android" => CI_VERIFY_READ,
+    "build-windows" => CI_VERIFY_READ,
+    "publish" => { "contents" => "write", "id-token" => "write", "attestations" => "write" }
+  }
 }.freeze
 PAGES_REPOSITORY = "github.repository == 'Surfire/Vela'"
 

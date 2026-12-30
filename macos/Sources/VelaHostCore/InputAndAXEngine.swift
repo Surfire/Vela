@@ -352,7 +352,25 @@ public final class InputAndAXEngine: @unchecked Sendable {
         stateLock.withLock { _syntheticEventSourceGeneration }
     }
     private let hidIdleProvider: @Sendable () -> TimeInterval
+    private let cacheHidIdleReads: Bool
     internal var hidIdleProviderOverrideForTest: (@Sendable () -> TimeInterval)?
+    /// 5ms monotonic-clock TTL cache for kernel `CGEventSource.secondsSinceLastEventType(.hidSystemState, ...)`
+    /// sampled strictly across explicit `physicalHidEventTypes` (never `kCGAnyInputEventType`).
+    public static let hidIdleCacheTtlSec: TimeInterval = 0.005
+    private var cachedHidIdleValue: TimeInterval = 0
+    private var cachedHidIdleUptime: TimeInterval = -1
+
+    /// 50ms monotonic-clock TTL cache for `CGWindowListCopyWindowInfo` hit-tests.
+    public static let windowListCacheTtlSec: TimeInterval = 0.050
+    private var cachedWindowList: [[String: Any]]?
+    private var cachedWindowListUptime: TimeInterval = -1
+    internal var windowListProviderForTest: (@Sendable () -> [[String: Any]]?)?
+
+    /// Process-lifetime `PID -> bundleId` cache invalidated on `NSWorkspace` launch/terminate notifications.
+    private var pidBundleIdCache: [pid_t: String] = [:]
+    private static let maxPidBundleIdCacheEntries = 256
+    private var workspaceObserverTokens: [NSObjectProtocol] = []
+    internal var bundleIdLookupForTest: (@Sendable (pid_t) -> String)?
     internal var semanticPressOverrideForTest: (@Sendable (_ point: CGPoint) -> Bool)?
     internal var spaceSwitcherOverrideForTest: (@Sendable (_ direction: Int8, _ displayID: CGDirectDisplayID?, _ displayBounds: CGRect?) -> Bool)?
     internal var syntheticEventInterceptorForTest: (@Sendable (PostedSyntheticEvent) -> Void)?
@@ -577,27 +595,113 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     public init(hidIdleProvider: (@Sendable () -> TimeInterval)? = nil) {
         self.hidIdleProvider = hidIdleProvider ?? Self.localPhysicalHidIdleSeconds
+        self.cacheHidIdleReads = (hidIdleProvider == nil)
         self.textInjectionDeps = nil
+        installWorkspacePidCacheObservers()
     }
 
     internal init(
         hidIdleProvider: (@Sendable () -> TimeInterval)? = nil,
-        textInjectionDeps: TextInjectionDependencies
+        cacheHidIdleReads: Bool? = nil,
+        textInjectionDeps: TextInjectionDependencies? = nil
     ) {
         self.hidIdleProvider = hidIdleProvider ?? Self.localPhysicalHidIdleSeconds
+        self.cacheHidIdleReads = cacheHidIdleReads ?? (hidIdleProvider == nil)
         self.textInjectionDeps = textInjectionDeps
+        installWorkspacePidCacheObservers()
     }
 
-    /// Computes the minimum idle time in seconds across all physical Mac HID event types.
-    public static func localPhysicalHidIdleSeconds() -> TimeInterval {
+    deinit {
+        let tokens = stateLock.withLock { () -> [NSObjectProtocol] in
+            let copy = workspaceObserverTokens
+            workspaceObserverTokens.removeAll()
+            return copy
+        }
+        let nc = NSWorkspace.shared.notificationCenter
+        for token in tokens {
+            nc.removeObserver(token)
+        }
+    }
+
+    private func installWorkspacePidCacheObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let names: [NSNotification.Name] = [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification,
+        ]
+        var tokens: [NSObjectProtocol] = []
+        for name in names {
+            let tok = nc.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                guard let self else { return }
+                let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                self.invalidateCachedPid(pid)
+            }
+            tokens.append(tok)
+        }
+        stateLock.withLock {
+            workspaceObserverTokens = tokens
+        }
+    }
+
+    internal func invalidateCachedPid(_ pid: pid_t?) {
+        stateLock.withLock {
+            if let pid, pid > 0 {
+                pidBundleIdCache.removeValue(forKey: pid)
+                pidElectronCache.removeValue(forKey: pid)
+            } else {
+                pidBundleIdCache.removeAll(keepingCapacity: true)
+            }
+            cachedWindowList = nil
+            cachedWindowListUptime = -1
+        }
+    }
+
+    internal func cachedBundleId(forPid pid: pid_t) -> String {
+        guard pid > 0 else { return "" }
+        let (cached, testLookup): (String?, (@Sendable (pid_t) -> String)?) = stateLock.withLock {
+            (pidBundleIdCache[pid], bundleIdLookupForTest)
+        }
+        if let cached {
+            return cached
+        }
+        let resolved = testLookup?(pid) ?? (NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
+        stateLock.withLock {
+            if pidBundleIdCache.count >= Self.maxPidBundleIdCacheEntries {
+                pidBundleIdCache.removeAll(keepingCapacity: true)
+            }
+            pidBundleIdCache[pid] = resolved
+        }
+        return resolved
+    }
+
+    /// Computes the minimum physical HID idle duration strictly across `physicalHidEventTypes`.
+    ///
+    /// **Hard kernel invariant**: NEVER query `kCGAnyInputEventType` (`UInt32.max`) or `.null` (`0`)
+    /// on `.hidSystemState`. Live macOS WindowServer probes proved `kCGAnyInputEventType` resets to
+    /// `0s` on Vela's own `.privateState`/`.cgSessionEventTap` synthetic input (while the 8 explicit
+    /// `physicalHidEventTypes` remain untouched), causing false local-HID detection and tearing down
+    /// paused Loopback RFB Curtain Mode (which makes macOS immediately re-lock the screen).
+    public static func minimumPhysicalHidIdleSeconds(
+        sampler: (CGEventType) -> TimeInterval
+    ) -> TimeInterval {
         var minIdle: TimeInterval = .greatestFiniteMagnitude
         for eventType in physicalHidEventTypes {
-            let idle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: eventType)
-            if idle < minIdle {
+            let idle = sampler(eventType)
+            if idle >= 0 && idle < minIdle {
                 minIdle = idle
             }
         }
         return minIdle
+    }
+
+    /// Computes kernel physical Mac HID idle time strictly across the 8 explicit
+    /// `physicalHidEventTypes` on `.hidSystemState` (ignoring Vela's `.privateState` synthetic
+    /// events per AGENTS.md Red Line #1). Hot-path calls are amortized by the 5ms TTL cache in
+    /// `currentPhysicalHidIdleSeconds()`.
+    public static func localPhysicalHidIdleSeconds() -> TimeInterval {
+        minimumPhysicalHidIdleSeconds { eventType in
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: eventType)
+        }
     }
 
     /// Pure threshold evaluation helper for HID idle samples.
@@ -606,9 +710,31 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return minIdle < thresholdSec
     }
 
-    /// Returns current physical HID idle time in seconds (using test override when installed).
+    /// Returns current physical HID idle time in seconds (using test override when installed, or
+    /// 5ms monotonic-clock cache over explicit `.hidSystemState` `physicalHidEventTypes` queries).
     public func currentPhysicalHidIdleSeconds() -> TimeInterval {
-        hidIdleProviderOverrideForTest?() ?? hidIdleProvider()
+        if let override = hidIdleProviderOverrideForTest {
+            return override()
+        }
+        guard cacheHidIdleReads else {
+            return hidIdleProvider()
+        }
+        let now = currentUptime()
+        let hit: TimeInterval? = stateLock.withLock {
+            if cachedHidIdleUptime >= 0 && now >= cachedHidIdleUptime && (now - cachedHidIdleUptime) < Self.hidIdleCacheTtlSec {
+                return cachedHidIdleValue
+            }
+            return nil
+        }
+        if let hit {
+            return hit
+        }
+        let sampled = hidIdleProvider()
+        stateLock.withLock {
+            cachedHidIdleValue = sampled
+            cachedHidIdleUptime = now
+        }
+        return sampled
     }
 
     /// Pure detector returning `true` when new physical Mac HID input occurred *after* `actionStartUptime`.
@@ -981,8 +1107,18 @@ public final class InputAndAXEngine: @unchecked Sendable {
     public func movePointerDelta(dx: Double, dy: Double, displayBounds: CGRect) -> CGPoint? {
         // Never drift `virtualCursorPos` while Mac physical HID is active and suppressing CGEvent moves.
         guard !isMacPhysicalHidActive() else { return nil }
-        let liveLoc = currentLiveCursorLocation()
         let nowUptime = currentUptime()
+        let needsLiveQuery: Bool = stateLock.withLock {
+            let elapsed: TimeInterval? = (lastSyntheticCursorWriteUptime > 0 && nowUptime >= lastSyntheticCursorWriteUptime)
+                ? (nowUptime - lastSyntheticCursorWriteUptime)
+                : nil
+            let syntheticFresh = displayBounds.contains(virtualCursorPos)
+                && elapsed != nil
+                && elapsed! >= 0
+                && elapsed! < Self.syntheticCursorGraceSec
+            return !syntheticFresh
+        }
+        let liveLoc = needsLiveQuery ? currentLiveCursorLocation() : nil
         stateLock.lock()
         let elapsedSinceSynthetic: TimeInterval? = (lastSyntheticCursorWriteUptime > 0 && nowUptime >= lastSyntheticCursorWriteUptime)
             ? (nowUptime - lastSyntheticCursorWriteUptime)
@@ -1058,19 +1194,39 @@ public final class InputAndAXEngine: @unchecked Sendable {
         onAsyncSemanticResult: (@Sendable (_ succeeded: Bool) -> Void)? = nil
     ) -> PointerButtonDispatchResult {
         let pt: CGPoint
+        var usedCachedFastPt = false
+        var preClickLiveCursor: CGPoint?
         if useCurrentPos {
-            let liveLoc = currentLiveCursorLocation()
             let nowUptime = currentUptime()
-            pt = stateLock.withLock {
-                let elapsedSinceSynthetic: TimeInterval? = (lastSyntheticCursorWriteUptime > 0 && nowUptime >= lastSyntheticCursorWriteUptime)
+            let cachedFastPt: CGPoint? = stateLock.withLock {
+                let elapsed: TimeInterval? = (lastSyntheticCursorWriteUptime > 0 && nowUptime >= lastSyntheticCursorWriteUptime)
                     ? (nowUptime - lastSyntheticCursorWriteUptime)
                     : nil
-                return Self.resolveEffectiveCursorPoint(
-                    cachedVirtualPos: virtualCursorPos,
-                    liveSystemCursor: liveLoc,
-                    displayBounds: displayBounds,
-                    elapsedSinceSyntheticWriteSec: elapsedSinceSynthetic
-                )
+                if displayBounds.contains(virtualCursorPos),
+                   let elapsed,
+                   elapsed >= 0,
+                   elapsed < Self.syntheticCursorGraceSec {
+                    return virtualCursorPos
+                }
+                return nil
+            }
+            if let cachedFastPt {
+                pt = cachedFastPt
+                usedCachedFastPt = true
+            } else {
+                let liveLoc = currentLiveCursorLocation()
+                preClickLiveCursor = liveLoc
+                pt = stateLock.withLock {
+                    let elapsedSinceSynthetic: TimeInterval? = (lastSyntheticCursorWriteUptime > 0 && nowUptime >= lastSyntheticCursorWriteUptime)
+                        ? (nowUptime - lastSyntheticCursorWriteUptime)
+                        : nil
+                    return Self.resolveEffectiveCursorPoint(
+                        cachedVirtualPos: virtualCursorPos,
+                        liveSystemCursor: liveLoc,
+                        displayBounds: displayBounds,
+                        elapsedSinceSyntheticWriteSec: elapsedSinceSynthetic
+                    )
+                }
             }
         } else {
             pt = mapNormalized(xNorm, yNorm, in: displayBounds)
@@ -1173,7 +1329,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
             let needsWarp: Bool
             if !useCurrentPos {
                 needsWarp = true
-            } else if let liveLoc = currentLiveCursorLocation() {
+            } else if usedCachedFastPt {
+                needsWarp = false
+            } else if let liveLoc = preClickLiveCursor ?? currentLiveCursorLocation() {
                 needsWarp = hypot(liveLoc.x - pt.x, liveLoc.y - pt.y) > 2.0
             } else {
                 needsWarp = true
@@ -2171,7 +2329,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
                         AXUIElementSetMessagingTimeout(el, 0.08)
                         focusedEl = el
                         if focusedPid > 0 {
-                            focusedBundleId = NSRunningApplication(processIdentifier: focusedPid)?.bundleIdentifier ?? ""
+                            focusedBundleId = cachedBundleId(forPid: focusedPid)
                         }
                     }
                 }
@@ -2796,17 +2954,49 @@ public final class InputAndAXEngine: @unchecked Sendable {
         findWindowOwner(at: pt, in: windowList, bundleIdForPid: bundleIdForPid)?.pid
     }
 
-    private func hitTestWindowOwner(at pt: CGPoint) -> (pid: pid_t, bounds: CGRect)? {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+    private func cachedOnScreenWindowList() -> [[String: Any]]? {
+        let now = currentUptime()
+        let (cached, testProvider): ([[String: Any]]?, (@Sendable () -> [[String: Any]]?)?) = stateLock.withLock {
+            let list: [[String: Any]]?
+            if let existing = cachedWindowList,
+               cachedWindowListUptime >= 0,
+               now >= cachedWindowListUptime,
+               (now - cachedWindowListUptime) < Self.windowListCacheTtlSec {
+                list = existing
+            } else {
+                list = nil
+            }
+            return (list, windowListProviderForTest)
+        }
+        if let cached {
+            return cached
+        }
+        let fetched: [[String: Any]]?
+        if let testProvider {
+            fetched = testProvider()
+        } else {
+            fetched = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        }
+        if let fetched {
+            stateLock.withLock {
+                cachedWindowList = fetched
+                cachedWindowListUptime = now
+            }
+        }
+        return fetched
+    }
+
+    internal func hitTestWindowOwner(at pt: CGPoint) -> (pid: pid_t, bounds: CGRect)? {
+        guard let list = cachedOnScreenWindowList() else {
             return nil
         }
-        var pidBundleCache: [pid_t: String] = [:]
-        return Self.findWindowOwner(at: pt, in: list) { pid in
-            if let cached = pidBundleCache[pid] { return cached }
-            let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
-            pidBundleCache[pid] = bid
-            return bid
+        guard let owner = Self.findWindowOwner(at: pt, in: list, bundleIdForPid: { self.cachedBundleId(forPid: $0) }) else {
+            return nil
         }
+        if Self.shouldSkipSelfProcessAX(targetPid: owner.pid) {
+            return nil
+        }
+        return owner
     }
 
     /// Pure testable hit-test returning the owning PID of the topmost visible on-screen window
@@ -2840,16 +3030,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return nil
     }
 
-    private func windowOwnerPidAtPoint(_ pt: CGPoint) -> pid_t? {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+    internal func windowOwnerPidAtPoint(_ pt: CGPoint) -> pid_t? {
+        guard let list = cachedOnScreenWindowList() else {
             return nil
         }
-        var pidBundleCache: [pid_t: String] = [:]
         return Self.topmostWindowOwnerPid(at: pt, in: list) { pid in
-            if let cached = pidBundleCache[pid] { return cached }
-            let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
-            pidBundleCache[pid] = bid
-            return bid
+            self.cachedBundleId(forPid: pid)
         }
     }
 
@@ -3946,22 +4132,40 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return (outData as Data).base64EncodedString()
     }
 
-    public func pullWindowToVirtualDisplay(windowId: UInt32, virtualBounds: CGRect) {
+    public func pullWindowToVirtualDisplay(
+        windowId: UInt32,
+        virtualBounds: CGRect,
+        targetDisplayId: String = "virtual"
+    ) {
         guard AXIsProcessTrusted() else { return }
         axQueue.async {
-            self.pullWindowOnAxQueue(windowId: windowId, virtualBounds: virtualBounds, forceRefit: false)
+            self.pullWindowOnAxQueue(
+                windowId: windowId,
+                virtualBounds: virtualBounds,
+                forceRefit: false,
+                targetDisplayId: targetDisplayId
+            )
         }
     }
 
-    public func focusWindow(windowId: UInt32, virtualBounds: CGRect) {
+    public func focusWindow(
+        windowId: UInt32,
+        virtualBounds: CGRect,
+        targetDisplayId: String = "virtual"
+    ) {
         guard AXIsProcessTrusted() else { return }
         axQueue.async {
             guard let info = self.windowInfoSnapshot(windowId: windowId) else { return }
             guard !Self.shouldSkipSelfProcessAX(targetPid: info.pid) else { return }
-            let isInsideVirtual = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
+            let isInsideTarget = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
 
-            if !isInsideVirtual {
-                self.pullWindowOnAxQueue(windowId: windowId, virtualBounds: virtualBounds, forceRefit: false)
+            if !isInsideTarget {
+                self.pullWindowOnAxQueue(
+                    windowId: windowId,
+                    virtualBounds: virtualBounds,
+                    forceRefit: false,
+                    targetDisplayId: targetDisplayId
+                )
                 return
             }
 
@@ -4161,6 +4365,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
             guard b.width > 1 && b.height > 1 else { return nil }
             if hasValidVirtual && b == vBounds { return nil }
             return b
+        }
+        if physical.isEmpty && mainBounds.width > 1 && mainBounds.height > 1 {
+            return ([mainBounds], mainBounds)
         }
         let primary = (mainBounds.width > 1 && mainBounds.height > 1 && !(hasValidVirtual && mainBounds == vBounds))
             ? mainBounds
@@ -4578,7 +4785,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// `AXSize` is written immediately or overflows the target display's visible height.
     /// Uses `WindowPlacementLedger` + per-window generation tokens so repeated or mid-return pulls
     /// preserve the exact physical-display anchor and avoid redundant jitter when already fitted.
-    internal func pullWindowOnAxQueue(windowId: UInt32, virtualBounds: CGRect, forceRefit: Bool) {
+    internal func pullWindowOnAxQueue(
+        windowId: UInt32,
+        virtualBounds: CGRect,
+        forceRefit: Bool,
+        targetDisplayId: String = "virtual"
+    ) {
         guard let info = windowInfoSnapshot(windowId: windowId) else { return }
         guard !Self.shouldSkipSelfProcessAX(targetPid: info.pid) else {
             VelaDiagnosticLog.log("window", level: "WARN", "Skipping pull/refit for self-process windowId=\(windowId) pid=\(info.pid)")
@@ -4587,9 +4799,24 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard let axWin = findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame),
               !Self.isSelfProcessAXElement(axWin) else { return }
 
+        var minRef: CFTypeRef?
+        let isMinimized = (AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success)
+            && ((minRef as? Bool) == true)
+        var fsRef: CFTypeRef?
+        let isFullScreen = (AXUIElementCopyAttributeValue(axWin, "AXFullScreen" as CFString, &fsRef) == .success)
+            && ((fsRef as? Bool) == true)
+
+        // Physical display same-monitor fast path: if already visible on the active physical
+        // display, raise & focus cleanly without shrinking/centering or recording a fake move.
+        if targetDisplayId != "virtual" && !forceRefit && !isMinimized && !isFullScreen &&
+            Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds) {
+            bringWindowToFront(pid: info.pid, axWin: axWin, checkMinimized: false)
+            return
+        }
+
         let phys = Self.activePhysicalDisplayBounds(excludingVirtualBounds: virtualBounds)
         let descriptors = Self.enumerateDisplayDescriptors(virtualDisplayID: nil, screenNames: [:])
-        let currentDisplayId = Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds)
+        let currentDisplayId = (targetDisplayId == "virtual" && Self.isWindowFrameOnDisplay(info.frame, displayBounds: virtualBounds))
             ? "virtual"
             : (Self.resolveDisplayDescriptor(forWindowFrame: info.frame, displays: descriptors)?.displayId ?? "primary")
         stateLock.lock()
@@ -4601,7 +4828,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             physicalDisplayBounds: phys.all,
             primaryDisplayBounds: phys.primary,
             originalDisplayId: currentDisplayId,
-            targetDisplayId: "virtual"
+            targetDisplayId: targetDisplayId
         )
         stateLock.unlock()
 
@@ -4610,13 +4837,6 @@ public final class InputAndAXEngine: @unchecked Sendable {
         case let .proceed(_, wasPulled):
             alreadyPulled = wasPulled
         }
-
-        var minRef: CFTypeRef?
-        let isMinimized = (AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success)
-            && ((minRef as? Bool) == true)
-        var fsRef: CFTypeRef?
-        let isFullScreen = (AXUIElementCopyAttributeValue(axWin, "AXFullScreen" as CFString, &fsRef) == .success)
-            && ((fsRef as? Bool) == true)
 
         let topInset: CGFloat = 34
         let targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + topInset)

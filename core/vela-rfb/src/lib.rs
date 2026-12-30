@@ -28,7 +28,14 @@ const MAX_FB_DIMENSION: usize = 16384;
 const MAX_FB_PIXELS: usize = 128_000_000;
 const MAX_COMPRESSED_RECT_BYTES: usize = 64 * 1024 * 1024;
 const ZLIB_SCRATCH_BYTES: usize = 64 * 1024;
+const ZLIB_OUT_SCRATCH_BYTES: usize = 64 * 1024;
 const DRAIN_CHUNK_BYTES: usize = 4096;
+const RFB_CADENCE_MIN_MS: u64 = 20;
+const RFB_CADENCE_MAX_MS: u64 = 60;
+const RFB_CADENCE_STEP_MS: u64 = 10;
+const RFB_CADENCE_SLOW_UPDATE_THRESHOLD: Duration = Duration::from_millis(120);
+const ALPHA_MASK_U32: u32 = u32::from_ne_bytes([0, 0, 0, 0xFF]);
+const ALPHA_MASK_U64: u64 = u64::from_ne_bytes([0, 0, 0, 0xFF, 0, 0, 0, 0xFF]);
 
 fn valid_fb_dimensions(w: usize, h: usize) -> bool {
     w > 0
@@ -85,7 +92,7 @@ pub enum RfbEvent {
     Frame {
         width: u16,
         height: u16,
-        rgba: Vec<u8>,
+        rgba: Arc<Vec<u8>>,
     },
     Error(String),
     Disconnected(String),
@@ -139,18 +146,27 @@ pub struct RfbClientHandle {
     cmd_tx: mpsc::UnboundedSender<RfbCommand>,
     closed: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    input_active: Arc<AtomicBool>,
+    input_notify: Arc<tokio::sync::Notify>,
     close_guard: Arc<CloseOnDrop>,
 }
 
 impl RfbClientHandle {
+    fn mark_input_active(&self) {
+        self.input_active.store(true, Ordering::Release);
+        self.input_notify.notify_one();
+    }
+
     pub fn send_key(&self, keysym: u32, down: bool) {
         if !self.closed.load(Ordering::Relaxed) {
+            self.mark_input_active();
             let _ = self.cmd_tx.send(RfbCommand::Key { keysym, down });
         }
     }
 
     pub fn send_pointer(&self, x_norm: f32, y_norm: f32, button_mask: u8) {
         if !self.closed.load(Ordering::Relaxed) {
+            self.mark_input_active();
             let _ = self.cmd_tx.send(RfbCommand::Pointer {
                 x_norm,
                 y_norm,
@@ -162,6 +178,7 @@ impl RfbClientHandle {
     pub fn type_unlock_password(&self, password: String) {
         let password = Zeroizing::new(password);
         if !self.closed.load(Ordering::Relaxed) && !password.is_empty() {
+            self.mark_input_active();
             let _ = self
                 .cmd_tx
                 .send(RfbCommand::TypeUnlockPassword { password });
@@ -177,6 +194,9 @@ impl RfbClientHandle {
         }
         let prev = self.paused.swap(paused, Ordering::SeqCst);
         if prev != paused {
+            if !paused {
+                self.mark_input_active();
+            }
             let _ = self.cmd_tx.send(RfbCommand::SetPaused(paused));
         }
     }
@@ -669,6 +689,8 @@ where
     let closed = Arc::new(AtomicBool::new(false));
     let close_notify = Arc::new(tokio::sync::Notify::new());
     let paused = Arc::new(AtomicBool::new(false));
+    let input_active = Arc::new(AtomicBool::new(false));
+    let input_notify = Arc::new(tokio::sync::Notify::new());
     let first_frame_seen = Arc::new(AtomicBool::new(false));
     let first_frame_notify = Arc::new(tokio::sync::Notify::new());
     let close_guard = Arc::new(CloseOnDrop {
@@ -680,6 +702,8 @@ where
         cmd_tx: cmd_tx.clone(),
         closed: closed.clone(),
         paused: paused.clone(),
+        input_active: input_active.clone(),
+        input_notify: input_notify.clone(),
         close_guard,
     };
 
@@ -1068,6 +1092,8 @@ where
     let reader_closed = closed.clone();
     let reader_close_notify = close_notify;
     let reader_paused = paused.clone();
+    let reader_input_active = input_active;
+    let reader_input_notify = input_notify;
     let reader_cmd_tx = cmd_tx;
     let reader_first_frame_seen = first_frame_seen;
     let reader_first_frame_notify = first_frame_notify;
@@ -1075,13 +1101,17 @@ where
         let mut fb_w = init_w as usize;
         let mut fb_h = init_h as usize;
         let (mut out_w, mut out_h) = scaled_output_dims(fb_w, fb_h, MAX_OUTPUT_DIMENSION);
+        let mut x_lut = build_x_src_lut(out_w, fb_w);
         // Keep the framebuffer strictly at bounded preview dimensions (<= 1280px max side, <= 6.5 MiB)
-        // and stream-decode multi-monitor 4K/5K/6K Raw/Zlib rects row-by-row with a single fixed
-        // 64 KiB Zlib scratch buffer instead of allocating 64-240 MiB buffers on Android.
-        let mut fb = vec![0u8; out_w.saturating_mul(out_h).saturating_mul(4)];
+        // inside a copy-on-write `Arc<Vec<u8>>` (zero 4-6.5 MiB per-frame clone when synchronous
+        // callbacks drop their `Arc` before returning) and stream-decode multi-monitor 4K/5K/6K
+        // Raw/Zlib rects via a fixed 64 KiB input scratch + bounded 64 KiB multi-row inflate scratch.
+        let mut fb = Arc::new(vec![0u8; out_w.saturating_mul(out_h).saturating_mul(4)]);
         let mut row_buf: Vec<u8> = Vec::new();
         let mut z_scratch = vec![0u8; ZLIB_SCRATCH_BYTES];
         let mut zlib = Decompress::new(true);
+        let mut cadence = AdaptiveRequestCadence::new();
+        let mut last_req_at = tokio::time::Instant::now();
 
         loop {
             let msg_type = {
@@ -1176,12 +1206,16 @@ where
                                 fb_h = rh;
                                 (out_w, out_h) =
                                     scaled_output_dims(fb_w, fb_h, MAX_OUTPUT_DIMENSION);
-                                fb.clear();
-                                fb.resize(out_w * out_h * 4, 0);
+                                x_lut = build_x_src_lut(out_w, fb_w);
+                                let fb_mut = Arc::make_mut(&mut fb);
+                                fb_mut.clear();
+                                fb_mut.resize(out_w * out_h * 4, 0);
                                 fb_dims.store(
                                     ((fb_w as u32) << 16) | (fb_h as u32),
                                     Ordering::Relaxed,
                                 );
+                                cadence.reset_active();
+                                last_req_at = tokio::time::Instant::now();
                                 let _ = reader_cmd_tx
                                     .send(RfbCommand::RequestUpdate { incremental: false });
                             }
@@ -1197,6 +1231,7 @@ where
                                         break;
                                     };
                                     row_buf.resize(row_bytes, 0);
+                                    let fb_mut = Arc::make_mut(&mut fb);
                                     let ox_start = (rx * out_w).div_ceil(fb_w).min(out_w);
                                     let ox_end = ((rx + rw) * out_w).div_ceil(fb_w).min(out_w);
                                     let mut oy = (ry * out_h).div_ceil(fb_h).min(out_h);
@@ -1208,8 +1243,8 @@ where
                                         let src_y = ry + row;
                                         while oy < out_h && (oy * fb_h) / out_h == src_y {
                                             blit_scaled_row(
-                                                &mut fb, out_w, fb_w, oy, rx, rw, ox_start, ox_end,
-                                                &row_buf,
+                                                fb_mut, out_w, fb_w, oy, rx, rw, ox_start, ox_end,
+                                                &x_lut, &row_buf,
                                             );
                                             oy += 1;
                                         }
@@ -1243,9 +1278,10 @@ where
                                     break;
                                 }
                                 if rw > 0 && rh > 0 {
+                                    let fb_mut = Arc::make_mut(&mut fb);
                                     if fb_w == out_w && fb_h == out_h {
                                         copy_rect(
-                                            &mut fb, out_w, out_h, src_x, src_y, rx, ry, rw, rh,
+                                            fb_mut, out_w, out_h, src_x, src_y, rx, ry, rw, rh,
                                         );
                                     } else {
                                         let ox_src = (src_x * out_w) / fb_w;
@@ -1261,7 +1297,7 @@ where
                                             .max(1)
                                             .min(out_h.saturating_sub(oy_src.max(oy_dst)));
                                         copy_rect(
-                                            &mut fb, out_w, out_h, ox_src, oy_src, ox_dst, oy_dst,
+                                            fb_mut, out_w, out_h, ox_src, oy_src, ox_dst, oy_dst,
                                             ow, oh,
                                         );
                                     }
@@ -1270,7 +1306,7 @@ where
                             }
                             6 => {
                                 // Zlib compressed Raw 32bpp RGBA — stream-inflate in fixed 64 KiB
-                                // compressed chunks directly into row-by-row scaled preview buffer
+                                // compressed chunks into a batched 64 KiB multi-row scratch buffer
                                 // (never allocates `vec![0u8; zlen]` upfront).
                                 let zlen = match reader.read_u32().await {
                                     Ok(v) => v as usize,
@@ -1287,12 +1323,13 @@ where
                                     fatal = Some("Zlib rect exceeds cap".into());
                                     break;
                                 }
+                                let fb_mut = Arc::make_mut(&mut fb);
                                 match stream_inflate_rect_into_scaled_fb(
                                     &mut reader,
                                     zlen,
                                     &mut zlib,
                                     &mut z_scratch,
-                                    &mut fb,
+                                    fb_mut,
                                     fb_w,
                                     fb_h,
                                     out_w,
@@ -1301,6 +1338,7 @@ where
                                     ry,
                                     rw,
                                     rh,
+                                    &x_lut,
                                     &mut row_buf,
                                 )
                                 .await
@@ -1344,21 +1382,30 @@ where
                         cb(RfbEvent::Frame {
                             width: out_w as u16,
                             height: out_h as u16,
-                            rgba: fb.clone(),
+                            rgba: Arc::clone(&fb),
                         });
                     }
 
                     if !reader_paused.load(Ordering::Relaxed) {
-                        if sleep_or_closed(
-                            Duration::from_millis(60),
+                        let had_input = reader_input_active.swap(false, Ordering::AcqRel);
+                        let wait_elapsed = last_req_at.elapsed();
+                        let delay = cadence.on_update(had_pixels, had_input, wait_elapsed);
+                        if sleep_cadence_or_closed(
+                            delay,
                             &reader_closed,
                             &reader_close_notify,
+                            &reader_input_active,
+                            &reader_input_notify,
                         )
                         .await
                         {
                             break;
                         }
+                        if reader_input_active.load(Ordering::Acquire) {
+                            cadence.reset_active();
+                        }
                         if !reader_paused.load(Ordering::Relaxed) {
+                            last_req_at = tokio::time::Instant::now();
                             let _ =
                                 reader_cmd_tx.send(RfbCommand::RequestUpdate { incremental: true });
                         }
@@ -1483,6 +1530,89 @@ async fn sleep_or_closed(
     }
 }
 
+/// Adaptive RFB `FramebufferUpdateRequest` cadence controller:
+/// - Runs at 50 Hz (`20ms`) whenever interactive input or brisk pixel updates flow.
+/// - Steps smoothly (`20 -> 30 -> 40 -> 50 -> 60ms`) when the remote screen is idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdaptiveRequestCadence {
+    current_ms: u64,
+}
+
+impl AdaptiveRequestCadence {
+    fn new() -> Self {
+        Self {
+            current_ms: RFB_CADENCE_MIN_MS,
+        }
+    }
+
+    fn current_delay(&self) -> Duration {
+        Duration::from_millis(self.current_ms)
+    }
+
+    fn on_update(&mut self, had_pixels: bool, had_input: bool, wait_elapsed: Duration) -> Duration {
+        if had_input || (had_pixels && wait_elapsed < RFB_CADENCE_SLOW_UPDATE_THRESHOLD) {
+            self.current_ms = RFB_CADENCE_MIN_MS;
+        } else {
+            self.current_ms = (self.current_ms + RFB_CADENCE_STEP_MS).min(RFB_CADENCE_MAX_MS);
+        }
+        self.current_delay()
+    }
+
+    fn reset_active(&mut self) {
+        self.current_ms = RFB_CADENCE_MIN_MS;
+    }
+}
+
+/// Sleeps for `delay` while breaking immediately on `close_notify`, and when idling above
+/// `RFB_CADENCE_MIN_MS`, wakes early on fresh user input after honoring the 20ms minimum floor.
+async fn sleep_cadence_or_closed(
+    delay: Duration,
+    closed: &AtomicBool,
+    close_notify: &tokio::sync::Notify,
+    input_active: &AtomicBool,
+    input_notify: &tokio::sync::Notify,
+) -> bool {
+    let min_floor = Duration::from_millis(RFB_CADENCE_MIN_MS);
+    if delay <= min_floor {
+        return sleep_or_closed(delay, closed, close_notify).await;
+    }
+    if sleep_or_closed(min_floor, closed, close_notify).await {
+        return true;
+    }
+    if input_active.load(Ordering::Acquire) {
+        return closed.load(Ordering::Acquire);
+    }
+    let rem = delay - min_floor;
+    let close_fut = close_notify.notified();
+    tokio::pin!(close_fut);
+    close_fut.as_mut().enable();
+    let input_fut = input_notify.notified();
+    tokio::pin!(input_fut);
+    input_fut.as_mut().enable();
+    if closed.load(Ordering::Acquire) {
+        return true;
+    }
+    if input_active.load(Ordering::Acquire) {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = close_fut => true,
+        _ = input_fut => closed.load(Ordering::Acquire),
+        _ = tokio::time::sleep(rem) => closed.load(Ordering::Acquire),
+    }
+}
+
+/// Precomputes nearest-neighbor horizontal source coordinates `x_lut[ox] = (ox * fb_w) / out_w`
+/// once on `ServerInit` / `DesktopSize` change (<= 5 KiB for `out_w <= 1280`, eliminating ~921k
+/// per-frame scalar integer divisions on 4K/5K downscaled previews).
+fn build_x_src_lut(out_w: usize, fb_w: usize) -> Vec<u32> {
+    if out_w == 0 || fb_w == 0 || out_w == fb_w {
+        return Vec::new();
+    }
+    (0..out_w).map(|ox| ((ox * fb_w) / out_w) as u32).collect()
+}
+
 #[cfg(test)]
 fn inflate_rect(
     zlib: &mut Decompress,
@@ -1528,6 +1658,7 @@ fn blit_scaled_row(
     rw: usize,
     ox_start: usize,
     ox_end: usize,
+    x_lut: &[u32],
     row_rgba: &[u8],
 ) {
     if ox_start >= ox_end || rw == 0 || row_rgba.len() < rw * 4 {
@@ -1539,13 +1670,41 @@ fn blit_scaled_row(
     }
     if out_w == fb_w {
         let count = (ox_end - ox_start).min(rw);
-        for i in 0..count {
-            let s = i * 4;
-            let d = dst_row_off + (ox_start + i) * 4;
-            fb[d] = row_rgba[s];
-            fb[d + 1] = row_rgba[s + 1];
-            fb[d + 2] = row_rgba[s + 2];
-            fb[d + 3] = 0xFF;
+        let byte_len = count * 4;
+        let dst_start = dst_row_off + ox_start * 4;
+        let dst_bytes = &mut fb[dst_start..dst_start + byte_len];
+        let src_bytes = &row_rgba[..byte_len];
+        let (dst_chunks, dst_rem) = dst_bytes.as_chunks_mut::<8>();
+        let (src_chunks, src_rem) = src_bytes.as_chunks::<8>();
+        for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            *d = (u64::from_ne_bytes(*s) | ALPHA_MASK_U64).to_ne_bytes();
+        }
+        if dst_rem.len() == 4 {
+            let s_arr = [src_rem[0], src_rem[1], src_rem[2], src_rem[3]];
+            dst_rem.copy_from_slice(&(u32::from_ne_bytes(s_arr) | ALPHA_MASK_U32).to_ne_bytes());
+        }
+        return;
+    }
+    if x_lut.len() >= ox_end {
+        let mut lo = ox_start;
+        let mut hi = ox_end;
+        let rx_end = rx.saturating_add(rw);
+        while lo < hi && (x_lut[lo] as usize) < rx {
+            lo += 1;
+        }
+        while hi > lo && (x_lut[hi - 1] as usize) >= rx_end {
+            hi -= 1;
+        }
+        if lo >= hi {
+            return;
+        }
+        let src_px = row_rgba[..rw * 4].as_chunks::<4>().0;
+        let dst_px = fb[dst_row_off + lo * 4..dst_row_off + hi * 4]
+            .as_chunks_mut::<4>()
+            .0;
+        for (d, &sx_u32) in dst_px.iter_mut().zip(&x_lut[lo..hi]) {
+            let s = src_px[sx_u32 as usize - rx];
+            *d = (u32::from_ne_bytes(s) | ALPHA_MASK_U32).to_ne_bytes();
         }
         return;
     }
@@ -1556,10 +1715,13 @@ fn blit_scaled_row(
         }
         let s = (sx - rx) * 4;
         let d = dst_row_off + ox * 4;
-        fb[d] = row_rgba[s];
-        fb[d + 1] = row_rgba[s + 1];
-        fb[d + 2] = row_rgba[s + 2];
-        fb[d + 3] = 0xFF;
+        let px = [
+            row_rgba[s],
+            row_rgba[s + 1],
+            row_rgba[s + 2],
+            row_rgba[s + 3],
+        ];
+        fb[d..d + 4].copy_from_slice(&(u32::from_ne_bytes(px) | ALPHA_MASK_U32).to_ne_bytes());
     }
 }
 
@@ -1578,24 +1740,78 @@ async fn stream_inflate_rect_into_scaled_fb<R: AsyncReadExt + Unpin>(
     ry: usize,
     rw: usize,
     rh: usize,
-    row_buf: &mut Vec<u8>,
+    x_lut: &[u32],
+    out_scratch: &mut Vec<u8>,
 ) -> Result<(), RfbError> {
+    let _ = stream_inflate_rect_into_scaled_fb_counted(
+        reader,
+        zlen,
+        zlib,
+        z_scratch,
+        fb,
+        fb_w,
+        fb_h,
+        out_w,
+        out_h,
+        rx,
+        ry,
+        rw,
+        rh,
+        x_lut,
+        out_scratch,
+    )
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_inflate_rect_into_scaled_fb_counted<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    zlen: usize,
+    zlib: &mut Decompress,
+    z_scratch: &mut [u8],
+    fb: &mut [u8],
+    fb_w: usize,
+    fb_h: usize,
+    out_w: usize,
+    out_h: usize,
+    rx: usize,
+    ry: usize,
+    rw: usize,
+    rh: usize,
+    x_lut: &[u32],
+    out_scratch: &mut Vec<u8>,
+) -> Result<usize, RfbError> {
     let mut remaining_wire = zlen;
     let mut in_pos = 0usize;
     let mut in_len = 0usize;
+    let mut decompress_calls = 0usize;
 
     if rw > 0 && rh > 0 {
         let row_bytes = rw
             .checked_mul(4)
             .ok_or_else(|| RfbError::Decode("Zlib row size overflow".into()))?;
-        row_buf.resize(row_bytes, 0);
+        // Batch as many complete rows as fit inside `ZLIB_OUT_SCRATCH_BYTES` (64 KiB) per
+        // inflate iteration, slashing per-row `zlib.decompress` FFI calls while preserving
+        // strict 64 KiB scratch bounds (every valid `rw <= 16384` row is `<= 64 KiB`).
+        let rows_per_batch = (ZLIB_OUT_SCRATCH_BYTES / row_bytes).max(1);
+        let max_batch_bytes = rows_per_batch
+            .min(rh)
+            .checked_mul(row_bytes)
+            .ok_or_else(|| RfbError::Decode("Zlib batch size overflow".into()))?;
+        if out_scratch.len() < max_batch_bytes {
+            out_scratch.resize(max_batch_bytes, 0);
+        }
         let ox_start = (rx * out_w).div_ceil(fb_w).min(out_w);
         let ox_end = ((rx + rw) * out_w).div_ceil(fb_w).min(out_w);
         let mut oy = (ry * out_h).div_ceil(fb_h).min(out_h);
 
-        for row in 0..rh {
+        let mut row = 0usize;
+        while row < rh {
+            let batch_rows = (rh - row).min(rows_per_batch);
+            let batch_bytes = batch_rows * row_bytes;
             let mut out_pos = 0usize;
-            while out_pos < row_bytes {
+            while out_pos < batch_bytes {
                 if in_pos == in_len && remaining_wire > 0 {
                     let want = remaining_wire.min(z_scratch.len());
                     let n = reader.read(&mut z_scratch[..want]).await?;
@@ -1611,10 +1827,11 @@ async fn stream_inflate_rect_into_scaled_fb<R: AsyncReadExt + Unpin>(
                 }
                 let before_in = zlib.total_in();
                 let before_out = zlib.total_out();
+                decompress_calls += 1;
                 let status = zlib
                     .decompress(
                         &z_scratch[in_pos..in_len],
-                        &mut row_buf[out_pos..],
+                        &mut out_scratch[out_pos..batch_bytes],
                         FlushDecompress::Sync,
                     )
                     .map_err(|e| RfbError::Decode(e.to_string()))?;
@@ -1652,16 +1869,23 @@ async fn stream_inflate_rect_into_scaled_fb<R: AsyncReadExt + Unpin>(
                     in_len += n;
                 }
             }
-            if out_pos != row_bytes {
+            if out_pos != batch_bytes {
+                let failed_row = row + (out_pos / row_bytes);
                 return Err(RfbError::Decode(format!(
-                    "zlib short inflate on row {row}/{rh}: got {out_pos}, expected {row_bytes}"
+                    "zlib short inflate on row {failed_row}/{rh}: got {out_pos}, expected {batch_bytes}"
                 )));
             }
-            let src_y = ry + row;
-            while oy < out_h && (oy * fb_h) / out_h == src_y {
-                blit_scaled_row(fb, out_w, fb_w, oy, rx, rw, ox_start, ox_end, row_buf);
-                oy += 1;
+            for r in 0..batch_rows {
+                let src_y = ry + row + r;
+                while oy < out_h && (oy * fb_h) / out_h == src_y {
+                    let row_slice = &out_scratch[r * row_bytes..(r + 1) * row_bytes];
+                    blit_scaled_row(
+                        fb, out_w, fb_w, oy, rx, rw, ox_start, ox_end, x_lut, row_slice,
+                    );
+                    oy += 1;
+                }
             }
+            row += batch_rows;
         }
     }
 
@@ -1719,7 +1943,7 @@ async fn stream_inflate_rect_into_scaled_fb<R: AsyncReadExt + Unpin>(
             in_len += n;
         }
     }
-    Ok(())
+    Ok(decompress_calls)
 }
 
 #[cfg(test)]
@@ -1744,21 +1968,32 @@ fn inflate_rect_into_scaled_fb(
     let row_bytes = rw
         .checked_mul(4)
         .ok_or_else(|| RfbError::Decode("Zlib row size overflow".into()))?;
-    row_buf.resize(row_bytes, 0);
+    let x_lut = build_x_src_lut(out_w, fb_w);
+    let rows_per_batch = (ZLIB_OUT_SCRATCH_BYTES / row_bytes).max(1);
+    let max_batch_bytes = rows_per_batch
+        .min(rh)
+        .checked_mul(row_bytes)
+        .ok_or_else(|| RfbError::Decode("Zlib batch size overflow".into()))?;
+    if row_buf.len() < max_batch_bytes {
+        row_buf.resize(max_batch_bytes, 0);
+    }
     let ox_start = (rx * out_w).div_ceil(fb_w).min(out_w);
     let ox_end = ((rx + rw) * out_w).div_ceil(fb_w).min(out_w);
     let mut oy = (ry * out_h).div_ceil(fb_h).min(out_h);
     let mut in_pos = 0usize;
 
-    for row in 0..rh {
+    let mut row = 0usize;
+    while row < rh {
+        let batch_rows = (rh - row).min(rows_per_batch);
+        let batch_bytes = batch_rows * row_bytes;
         let mut out_pos = 0usize;
-        while out_pos < row_bytes {
+        while out_pos < batch_bytes {
             let before_in = zlib.total_in();
             let before_out = zlib.total_out();
             let status = zlib
                 .decompress(
                     &compressed[in_pos..],
-                    &mut row_buf[out_pos..],
+                    &mut row_buf[out_pos..batch_bytes],
                     FlushDecompress::Sync,
                 )
                 .map_err(|e| RfbError::Decode(e.to_string()))?;
@@ -1770,16 +2005,23 @@ fn inflate_rect_into_scaled_fb(
                 break;
             }
         }
-        if out_pos != row_bytes {
+        if out_pos != batch_bytes {
+            let failed_row = row + (out_pos / row_bytes);
             return Err(RfbError::Decode(format!(
-                "zlib short inflate on row {row}/{rh}: got {out_pos}, expected {row_bytes}"
+                "zlib short inflate on row {failed_row}/{rh}: got {out_pos}, expected {batch_bytes}"
             )));
         }
-        let src_y = ry + row;
-        while oy < out_h && (oy * fb_h) / out_h == src_y {
-            blit_scaled_row(fb, out_w, fb_w, oy, rx, rw, ox_start, ox_end, row_buf);
-            oy += 1;
+        for r in 0..batch_rows {
+            let src_y = ry + row + r;
+            while oy < out_h && (oy * fb_h) / out_h == src_y {
+                let row_slice = &row_buf[r * row_bytes..(r + 1) * row_bytes];
+                blit_scaled_row(
+                    fb, out_w, fb_w, oy, rx, rw, ox_start, ox_end, &x_lut, row_slice,
+                );
+                oy += 1;
+            }
         }
+        row += batch_rows;
     }
 
     // Consume any trailing Z_SYNC_FLUSH marker bytes (e.g. `00 00 ff ff`) so the persistent
@@ -1864,7 +2106,7 @@ fn copy_rect(
     let copy_h = rh
         .min(fb_h.saturating_sub(src_y))
         .min(fb_h.saturating_sub(dst_y));
-    if copy_w == 0 || copy_h == 0 {
+    if copy_w == 0 || copy_h == 0 || (src_x == dst_x && src_y == dst_y) {
         return;
     }
     let Some(fb_required) = fb_w.checked_mul(fb_h).and_then(|n| n.checked_mul(4)) else {
@@ -1873,19 +2115,22 @@ fn copy_rect(
     if fb.len() < fb_required {
         return;
     }
-    let Some(tmp_len) = copy_w.checked_mul(copy_h).and_then(|n| n.checked_mul(4)) else {
-        return;
-    };
-    let mut tmp = vec![0u8; tmp_len];
-    for row in 0..copy_h {
-        let s = ((src_y + row) * fb_w + src_x) * 4;
-        let t = row * copy_w * 4;
-        tmp[t..t + copy_w * 4].copy_from_slice(&fb[s..s + copy_w * 4]);
-    }
-    for row in 0..copy_h {
-        let t = row * copy_w * 4;
-        let d = ((dst_y + row) * fb_w + dst_x) * 4;
-        fb[d..d + copy_w * 4].copy_from_slice(&tmp[t..t + copy_w * 4]);
+    let row_bytes = copy_w * 4;
+    if dst_y > src_y {
+        // Shifting down: iterate bottom-to-top so unread source rows are never overwritten.
+        for row in (0..copy_h).rev() {
+            let s = ((src_y + row) * fb_w + src_x) * 4;
+            let d = ((dst_y + row) * fb_w + dst_x) * 4;
+            fb.copy_within(s..s + row_bytes, d);
+        }
+    } else {
+        // Shifting up or strictly horizontally (`dst_y == src_y`): iterate top-to-bottom;
+        // `copy_within` (`memmove`) handles both left- and right-overlapping horizontal spans.
+        for row in 0..copy_h {
+            let s = ((src_y + row) * fb_w + src_x) * 4;
+            let d = ((dst_y + row) * fb_w + dst_x) * 4;
+            fb.copy_within(s..s + row_bytes, d);
+        }
     }
 }
 
@@ -1939,14 +2184,29 @@ pub fn downscale_rgba(
     if out_w == fb_w && out_h == fb_h {
         return (fb_w, fb_h, fb.to_vec());
     }
+    let Some(required) = fb_w.checked_mul(fb_h).and_then(|n| n.checked_mul(4)) else {
+        return (
+            out_w,
+            out_h,
+            vec![0u8; out_w.saturating_mul(out_h).saturating_mul(4)],
+        );
+    };
+    if fb.len() < required {
+        return (
+            out_w,
+            out_h,
+            vec![0u8; out_w.saturating_mul(out_h).saturating_mul(4)],
+        );
+    }
+    let x_lut = build_x_src_lut(out_w, fb_w);
     let mut out = vec![0u8; out_w * out_h * 4];
+    let src_px = fb[..required].as_chunks::<4>().0;
+    let dst_px = out.as_chunks_mut::<4>().0;
     for y in 0..out_h {
-        let sy = (y * fb_h) / out_h;
-        for x in 0..out_w {
-            let sx = (x * fb_w) / out_w;
-            let s = (sy * fb_w + sx) * 4;
-            let d = (y * out_w + x) * 4;
-            out[d..d + 4].copy_from_slice(&fb[s..s + 4]);
+        let sy_off = ((y * fb_h) / out_h) * fb_w;
+        let dst_row = &mut dst_px[y * out_w..(y + 1) * out_w];
+        for (d, &sx) in dst_row.iter_mut().zip(&x_lut) {
+            *d = src_px[sy_off + sx as usize];
         }
     }
     (out_w, out_h, out)
@@ -3452,6 +3712,7 @@ mod tests {
         let mut z_scratch = vec![0u8; ZLIB_SCRATCH_BYTES];
         let mut row_buf = Vec::new();
         let mut fb = vec![0u8; rw * rh * 4];
+        let x_lut = build_x_src_lut(rw, rw);
 
         stream_inflate_rect_into_scaled_fb(
             &mut cursor,
@@ -3467,6 +3728,7 @@ mod tests {
             0,
             rw,
             rh,
+            &x_lut,
             &mut row_buf,
         )
         .await
@@ -3487,6 +3749,7 @@ mod tests {
             0,
             rw,
             rh,
+            &x_lut,
             &mut row_buf,
         )
         .await
@@ -3652,5 +3915,389 @@ mod tests {
             matches!(err, RfbError::ConnectFailed(ref msg) if msg.contains("Tailscale")),
             "expected actionable ConnectFailed mentioning Tailscale, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn chunked_multi_row_inflate_reduces_decompress_calls_and_matches_exact_pixels() {
+        // 512x1024 rect (2048 B/row -> 32 rows per 64 KiB batch): 1024 rows should require
+        // ~32 batched zlib.decompress calls instead of 1024 per-row calls (>16x reduction)
+        // while producing bit-exact pixels and keeping the persistent Zlib stream synchronized.
+        let rw = 512usize;
+        let rh = 1024usize;
+        let mut raw1 = vec![0u8; rw * rh * 4];
+        for y in 0..rh {
+            for x in 0..rw {
+                let off = (y * rw + x) * 4;
+                raw1[off] = (x & 0xFF) as u8;
+                raw1[off + 1] = (y & 0xFF) as u8;
+                raw1[off + 2] = ((x ^ y) & 0xFF) as u8;
+                raw1[off + 3] = 0x00; // verify alpha is forced to 0xFF
+            }
+        }
+        let raw2 = [0x12u8, 0x34, 0x56, 0x00].repeat(64 * 64);
+
+        let mut comp = Compress::new(Compression::fast(), true);
+        let compress_rect = |comp: &mut Compress, raw: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut tmp = vec![0u8; 32 * 1024];
+            let mut off = 0usize;
+            loop {
+                let bi = comp.total_in();
+                let bo = comp.total_out();
+                comp.compress(&raw[off..], &mut tmp, FlushCompress::Sync)
+                    .unwrap();
+                let c = (comp.total_in() - bi) as usize;
+                let p = (comp.total_out() - bo) as usize;
+                off += c;
+                out.extend_from_slice(&tmp[..p]);
+                if off == raw.len() && p < tmp.len() {
+                    break;
+                }
+            }
+            out
+        };
+        let z1 = compress_rect(&mut comp, &raw1);
+        let z2 = compress_rect(&mut comp, &raw2);
+
+        let mut wire = Vec::with_capacity(z1.len() + z2.len());
+        wire.extend_from_slice(&z1);
+        wire.extend_from_slice(&z2);
+        let mut cursor = std::io::Cursor::new(wire);
+
+        let mut zlib = Decompress::new(true);
+        let mut z_scratch = vec![0u8; ZLIB_SCRATCH_BYTES];
+        let mut out_scratch = Vec::new();
+        let mut fb = vec![0u8; rw * rh * 4];
+        let x_lut = build_x_src_lut(rw, rw);
+
+        let calls = stream_inflate_rect_into_scaled_fb_counted(
+            &mut cursor,
+            z1.len(),
+            &mut zlib,
+            &mut z_scratch,
+            &mut fb,
+            rw,
+            rh,
+            rw,
+            rh,
+            0,
+            0,
+            rw,
+            rh,
+            &x_lut,
+            &mut out_scratch,
+        )
+        .await
+        .unwrap();
+        assert!(
+            calls <= 64,
+            "1024-row 512px rect should use <=64 batched decompress calls (got {calls})"
+        );
+        assert!(
+            out_scratch.len() <= ZLIB_OUT_SCRATCH_BYTES,
+            "output scratch must remain capped at 64 KiB (got {})",
+            out_scratch.len()
+        );
+        for y in 0..rh {
+            for x in 0..rw {
+                let off = (y * rw + x) * 4;
+                assert_eq!(
+                    &fb[off..off + 4],
+                    &[
+                        (x & 0xFF) as u8,
+                        (y & 0xFF) as u8,
+                        ((x ^ y) & 0xFF) as u8,
+                        0xFF
+                    ]
+                );
+            }
+        }
+
+        // Second rect on the SAME persistent RFC 6143 Zlib stream must decode cleanly.
+        let mut fb2 = vec![0u8; 64 * 64 * 4];
+        let calls2 = stream_inflate_rect_into_scaled_fb_counted(
+            &mut cursor,
+            z2.len(),
+            &mut zlib,
+            &mut z_scratch,
+            &mut fb2,
+            64,
+            64,
+            64,
+            64,
+            0,
+            0,
+            64,
+            64,
+            &[],
+            &mut out_scratch,
+        )
+        .await
+        .unwrap();
+        assert!(
+            calls2 <= 4,
+            "64x64 rect fits in 16 KiB -> <=4 calls (got {calls2})"
+        );
+        assert_eq!(&fb2[0..4], &[0x12, 0x34, 0x56, 0xFF]);
+        assert_eq!(&fb2[fb2.len() - 4..], &[0x12, 0x34, 0x56, 0xFF]);
+    }
+
+    #[test]
+    fn x_lut_scaling_and_word_1to1_blit_match_scalar_reference() {
+        // 1. 1:1 path with odd pixel count (exercises both 8-byte u64 loop AND 4-byte u32 tail).
+        let fb_w = 19usize;
+        let rx = 3usize;
+        let rw = 13usize; // 6 u64 pairs + 1 u32 tail
+        let mut fb_fast = vec![0x77u8; fb_w * 2 * 4];
+        let mut fb_ref = fb_fast.clone();
+        let row: Vec<u8> = (0..rw * 4).map(|i| (i * 7 + 3) as u8).collect();
+        blit_scaled_row(&mut fb_fast, fb_w, fb_w, 1, rx, rw, rx, rx + rw, &[], &row);
+        for i in 0..rw {
+            let s = i * 4;
+            let d = (fb_w + rx + i) * 4;
+            fb_ref[d] = row[s];
+            fb_ref[d + 1] = row[s + 1];
+            fb_ref[d + 2] = row[s + 2];
+            fb_ref[d + 3] = 0xFF;
+        }
+        assert_eq!(fb_fast, fb_ref);
+
+        // 2. Non-integer downscale (5120 -> 1280 and 3024 -> 1280) with partial sub-rect offset.
+        for (src_w, out_w, sub_rx, sub_rw) in [
+            (5120usize, 1280usize, 500usize, 2117usize),
+            (3024, 1280, 111, 1777),
+            (7096, 1280, 1080, 6016),
+        ] {
+            let lut = build_x_src_lut(out_w, src_w);
+            assert_eq!(lut.len(), out_w);
+            let mut fast = vec![0x33u8; out_w * 4];
+            let mut ref_fb = vec![0x33u8; out_w * 4];
+            let sub_row: Vec<u8> = (0..sub_rw)
+                .flat_map(|c| {
+                    [
+                        ((c * 13) & 0xFF) as u8,
+                        ((c * 29 + 5) & 0xFF) as u8,
+                        ((c * 43 + 9) & 0xFF) as u8,
+                        0x00,
+                    ]
+                })
+                .collect();
+            let ox_start = (sub_rx * out_w).div_ceil(src_w).min(out_w);
+            let ox_end = ((sub_rx + sub_rw) * out_w).div_ceil(src_w).min(out_w);
+            blit_scaled_row(
+                &mut fast, out_w, src_w, 0, sub_rx, sub_rw, ox_start, ox_end, &lut, &sub_row,
+            );
+            for ox in ox_start..ox_end {
+                let sx = (ox * src_w) / out_w;
+                if sx < sub_rx || sx - sub_rx >= sub_rw {
+                    continue;
+                }
+                let s = (sx - sub_rx) * 4;
+                let d = ox * 4;
+                ref_fb[d] = sub_row[s];
+                ref_fb[d + 1] = sub_row[s + 1];
+                ref_fb[d + 2] = sub_row[s + 2];
+                ref_fb[d + 3] = 0xFF;
+            }
+            assert_eq!(
+                fast, ref_fb,
+                "LUT blit diverged from scalar reference for {src_w}->{out_w} rect ({sub_rx}+{sub_rw})"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_rect_in_place_matches_reference_across_all_overlap_directions() {
+        let fb_w = 24usize;
+        let fb_h = 20usize;
+        let initial: Vec<u8> = (0..fb_w * fb_h)
+            .flat_map(|idx| {
+                let x = (idx % fb_w) as u8;
+                let y = (idx / fb_w) as u8;
+                [x.wrapping_mul(9), y.wrapping_mul(11), (x ^ y), 0xFF]
+            })
+            .collect();
+
+        let reference_copy_rect =
+            |fb: &mut [u8], sx: usize, sy: usize, dx: usize, dy: usize, rw: usize, rh: usize| {
+                let cw = rw.min(fb_w - sx).min(fb_w - dx);
+                let ch = rh.min(fb_h - sy).min(fb_h - dy);
+                let mut tmp = vec![0u8; cw * ch * 4];
+                for r in 0..ch {
+                    let s = ((sy + r) * fb_w + sx) * 4;
+                    let t = r * cw * 4;
+                    tmp[t..t + cw * 4].copy_from_slice(&fb[s..s + cw * 4]);
+                }
+                for r in 0..ch {
+                    let t = r * cw * 4;
+                    let d = ((dy + r) * fb_w + dx) * 4;
+                    fb[d..d + cw * 4].copy_from_slice(&tmp[t..t + cw * 4]);
+                }
+            };
+
+        // Exhaustively test all 9 directional shifts (same, left, right, up, down, 4 diagonals)
+        // with heavy overlap + non-overlapping + clamped edge copy.
+        let cases = [
+            (4, 4, 4, 4, 10, 8),      // identical
+            (6, 4, 3, 4, 10, 8),      // left overlap (same Y)
+            (3, 4, 6, 4, 10, 8),      // right overlap (same Y)
+            (4, 6, 4, 3, 10, 8),      // up overlap (same X)
+            (4, 3, 4, 6, 10, 8),      // down overlap (same X)
+            (6, 6, 3, 3, 10, 8),      // up-left overlap
+            (3, 6, 6, 3, 10, 8),      // up-right overlap
+            (6, 3, 3, 6, 10, 8),      // down-left overlap
+            (3, 3, 6, 6, 10, 8),      // down-right overlap
+            (0, 0, 12, 10, 10, 8),    // non-overlapping
+            (18, 15, 20, 16, 10, 10), // clamped at right/bottom edge
+        ];
+        for (sx, sy, dx, dy, rw, rh) in cases {
+            let mut got = initial.clone();
+            let mut expected = initial.clone();
+            copy_rect(&mut got, fb_w, fb_h, sx, sy, dx, dy, rw, rh);
+            reference_copy_rect(&mut expected, sx, sy, dx, dy, rw, rh);
+            assert_eq!(
+                got, expected,
+                "copy_rect mismatch for src=({sx},{sy}) dst=({dx},{dy}) size=({rw}x{rh})"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_request_cadence_fast_when_active_and_smooth_backoff_when_idle() {
+        let mut cadence = AdaptiveRequestCadence::new();
+        assert_eq!(cadence.current_delay(), Duration::from_millis(20));
+
+        // Active pixel updates keep 20ms cadence.
+        for _ in 0..5 {
+            assert_eq!(
+                cadence.on_update(true, false, Duration::from_millis(15)),
+                Duration::from_millis(20)
+            );
+        }
+
+        // Idle (no pixels or slow update with no input) steps smoothly 20 -> 30 -> 40 -> 50 -> 60ms.
+        assert_eq!(
+            cadence.on_update(false, false, Duration::from_millis(20)),
+            Duration::from_millis(30)
+        );
+        assert_eq!(
+            cadence.on_update(true, false, Duration::from_millis(200)),
+            Duration::from_millis(40)
+        );
+        assert_eq!(
+            cadence.on_update(false, false, Duration::from_millis(40)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            cadence.on_update(false, false, Duration::from_millis(50)),
+            Duration::from_millis(60)
+        );
+        // Capped at 60ms.
+        assert_eq!(
+            cadence.on_update(false, false, Duration::from_millis(60)),
+            Duration::from_millis(60)
+        );
+
+        // User input immediately snaps cadence back to 20ms even if frame had no pixels yet.
+        assert_eq!(
+            cadence.on_update(false, true, Duration::from_millis(200)),
+            Duration::from_millis(20)
+        );
+
+        // Step up again then verify active pixels snap back to 20ms too.
+        assert_eq!(
+            cadence.on_update(false, false, Duration::from_millis(20)),
+            Duration::from_millis(30)
+        );
+        assert_eq!(
+            cadence.on_update(true, false, Duration::from_millis(18)),
+            Duration::from_millis(20)
+        );
+    }
+
+    #[tokio::test]
+    async fn synchronous_rfb_frame_callback_reuses_arc_buffer_without_per_frame_clone() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            s.read_exact(&mut cver).await.unwrap();
+            s.write_all(&[1, 1]).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+            s.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+
+            s.write_all(&8u16.to_be_bytes()).await.unwrap();
+            s.write_all(&8u16.to_be_bytes()).await.unwrap();
+            s.write_all(&[0u8; 16]).await.unwrap();
+            s.write_all(&3u32.to_be_bytes()).await.unwrap();
+            s.write_all(b"Arc").await.unwrap();
+
+            let mut pf = [0u8; 20];
+            s.read_exact(&mut pf).await.unwrap();
+            let mut enc_hdr = [0u8; 4];
+            s.read_exact(&mut enc_hdr).await.unwrap();
+            let n_enc = u16::from_be_bytes([enc_hdr[2], enc_hdr[3]]) as usize;
+            let mut encs = vec![0u8; n_enc * 4];
+            s.read_exact(&mut encs).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+
+            // Emit 2 consecutive Raw frames back-to-back.
+            for color in [[0x10u8, 0x20, 0x30, 0x00], [0x40u8, 0x50, 0x60, 0x00]] {
+                let mut fbu = Vec::new();
+                fbu.extend_from_slice(&[0, 0, 0, 1]);
+                fbu.extend_from_slice(&0u16.to_be_bytes());
+                fbu.extend_from_slice(&0u16.to_be_bytes());
+                fbu.extend_from_slice(&8u16.to_be_bytes());
+                fbu.extend_from_slice(&8u16.to_be_bytes());
+                fbu.extend_from_slice(&0i32.to_be_bytes());
+                fbu.extend_from_slice(&color.repeat(64));
+                s.write_all(&fbu).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let (ptrs_tx, mut ptrs_rx) = mpsc::unbounded_channel::<(usize, [u8; 4])>();
+        let handle = connect_and_run_with_options(
+            vec![addr],
+            "bob".into(),
+            "pw".into(),
+            false,
+            Duration::from_secs(2),
+            RfbConnectOptions {
+                allow_insecure_none_auth: true,
+            },
+            move |ev| {
+                if let RfbEvent::Frame { rgba, .. } = ev {
+                    // Synchronous callback reads `&rgba` and drops its `Arc` before returning
+                    // (matching `android_jni::emit_rfb_frame`).
+                    let ptr = rgba.as_ptr() as usize;
+                    let first_px = [rgba[0], rgba[1], rgba[2], rgba[3]];
+                    let _ = ptrs_tx.send((ptr, first_px));
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let (ptr1, px1) = tokio::time::timeout(Duration::from_secs(2), ptrs_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (ptr2, px2) = tokio::time::timeout(Duration::from_secs(2), ptrs_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(px1, [0x10, 0x20, 0x30, 0xFF]);
+        assert_eq!(px2, [0x40, 0x50, 0x60, 0xFF]);
+        assert_eq!(
+            ptr1, ptr2,
+            "synchronous frame callback must reuse the exact Arc<Vec<u8>> allocation with zero per-frame clone"
+        );
+        handle.close();
     }
 }

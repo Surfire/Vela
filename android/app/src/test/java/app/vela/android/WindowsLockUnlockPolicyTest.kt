@@ -6,6 +6,9 @@ import app.vela.android.input.HardwareInputMapper
 import app.vela.android.input.MacModifiers
 import app.vela.android.session.DesktopStateKind
 import app.vela.android.session.DesktopStateV2Payload
+import app.vela.android.session.HostSessionSlot
+import app.vela.android.session.HostSessionSpec
+import app.vela.android.session.HostSessionTransport
 import app.vela.android.session.LockScreenMode
 import app.vela.android.session.SessionControlParser
 import app.vela.android.session.WindowsLockUnlockPolicy
@@ -222,11 +225,43 @@ class WindowsLockUnlockPolicyTest {
     }
 
     @Test
+    fun windowsV2WaitsForWinlogonAndOffersOnlyAdvertisedSas() {
+        val waiting = SessionControlParser.parseDesktopStateV2(
+            JSONObject("""{"state":"locked","desktop_name":"Default","can_send_sas":true,"can_capture_secure_desktop":true}""")
+        )
+        fun resolve(state: DesktopStateV2Payload?) = WindowsLockUnlockPolicy.resolveDesktopState(
+            "windows", state, legacyLocked = true, screenSharingAvailable = true,
+            hostProtocolExtVersion = 2, hostSupportsDesktopStateV2 = true
+        )
+        val wake = resolve(waiting)
+        assertTrue(wake.isLocked && wake.keepLiveStream && wake.canSendSas)
+        assertFalse(wake.showUnlockBar)
+        assertFalse(wake.showWindowsUnlockBar)
+        assertFalse(wake.useQuicUnlockSession)
+        for (state in listOf(null, waiting.copy(canSendSas = false), waiting.copy(desktopName = "", canSendSas = false))) {
+            val blocked = resolve(state)
+            assertFalse(blocked.canSendSas)
+            assertFalse(blocked.showUnlockBar)
+            assertFalse(blocked.useQuicUnlockSession)
+        }
+        val winlogon = resolve(SessionControlParser.parseDesktopStateV2(
+            JSONObject("""{"state":"locked","desktop_name":" WinLogon ","can_send_sas":true,"can_capture_secure_desktop":true}""")
+        ))
+        assertTrue(winlogon.showUnlockBar && winlogon.useQuicUnlockSession && winlogon.canSendSas)
+        assertFalse(resolve(waiting.copy(desktopName = "Winlogon-old")).showUnlockBar)
+        assertFalse(resolve(waiting.copy(desktopName = "Winlogon", canSendSas = false)).canSendSas)
+        assertFalse(resolve(waiting.copy(state = DesktopStateKind.SECURE_PROMPT)).showUnlockBar)
+        assertTrue(WindowsLockUnlockPolicy.resolveDesktopState("macos", waiting, true, true, 2, true).showUnlockBar)
+        assertTrue(WindowsLockUnlockPolicy.resolveDesktopState("windows", waiting, true, true, 1, true).showUnlockBar)
+    }
+
+    @Test
     fun unifiedV2LockPolicyRoutesMacOsAndWindowsOverQuicAndPreservesLegacyFallback() {
         val preLogonPayload = DesktopStateV2Payload(
             sessionId = 1,
             desktopEpoch = 2,
             state = DesktopStateKind.PRE_LOGON,
+            desktopName = "Winlogon",
             canCaptureSecureDesktop = true,
             canSendSas = true,
             suggestedUsername = "chenm"
@@ -294,7 +329,10 @@ class WindowsLockUnlockPolicyTest {
         for (os in listOf("windows", "macos")) {
             val uac = WindowsLockUnlockPolicy.resolveDesktopState(
                 hostOs = os,
-                desktopState = DesktopStateV2Payload(state = DesktopStateKind.SECURE_PROMPT),
+                desktopState = DesktopStateV2Payload(
+                    state = DesktopStateKind.SECURE_PROMPT,
+                    canCaptureSecureDesktop = true
+                ),
                 legacyLocked = false,
                 screenSharingAvailable = true,
                 hostProtocolExtVersion = 2,
@@ -304,10 +342,56 @@ class WindowsLockUnlockPolicyTest {
             assertFalse(uac.isLocked)
             assertFalse(uac.showUnlockBar)
             assertFalse(uac.showWindowsUnlockBar)
+            assertFalse(uac.showAccessDeniedCard)
             assertTrue(uac.showSecurePromptPill)
             assertTrue(uac.keepLiveStream)
             assertEquals(WindowsLockUnlockPolicy.SECURE_PROMPT_PILL_TEXT, uac.statusBannerText)
         }
+
+        // 5b. Windows user-mode secure_prompt (canCaptureSecureDesktop=false): honest non-blocking service hint
+        val winUserModeUac = WindowsLockUnlockPolicy.resolveDesktopState(
+            hostOs = "windows",
+            desktopState = DesktopStateV2Payload(
+                state = DesktopStateKind.SECURE_PROMPT,
+                canCaptureSecureDesktop = false
+            ),
+            legacyLocked = false,
+            screenSharingAvailable = false,
+            hostProtocolExtVersion = 2,
+            hostSupportsDesktopStateV2 = true
+        )
+        assertEquals(LockScreenMode.SECURE_PROMPT, winUserModeUac.mode)
+        assertFalse(winUserModeUac.isLocked)
+        assertFalse(winUserModeUac.showUnlockBar)
+        assertFalse(winUserModeUac.showAccessDeniedCard)
+        assertTrue(winUserModeUac.showSecurePromptPill)
+        assertEquals(
+            WindowsLockUnlockPolicy.WINDOWS_SECURE_PROMPT_SERVICE_REQUIRED_PILL_TEXT,
+            winUserModeUac.statusBannerText
+        )
+
+        // Trailing legacy ScreenLockState (including locked=false) must never clobber authoritative DesktopStateV2
+        assertTrue(
+            WindowsLockUnlockPolicy.shouldIgnoreLegacyScreenLockState(
+                supportsDesktopStateV2 = true,
+                desktopStateV2 = DesktopStateV2Payload(
+                    state = DesktopStateKind.SECURE_PROMPT,
+                    canCaptureSecureDesktop = true
+                )
+            )
+        )
+        assertFalse(
+            WindowsLockUnlockPolicy.shouldIgnoreLegacyScreenLockState(
+                supportsDesktopStateV2 = true,
+                desktopStateV2 = null
+            )
+        )
+        assertFalse(
+            WindowsLockUnlockPolicy.shouldIgnoreLegacyScreenLockState(
+                supportsDesktopStateV2 = false,
+                desktopStateV2 = DesktopStateV2Payload(state = DesktopStateKind.SECURE_PROMPT)
+            )
+        )
 
         // 6. access_denied: OS-specific actionable remediation card
         val macDenied = WindowsLockUnlockPolicy.resolveDesktopState(
@@ -389,10 +473,10 @@ class WindowsLockUnlockPolicyTest {
         val client = VelaNativeClient(bridge)
         assertTrue(client.connect(listOf("127.0.0.1:47890"), "", noopCb))
 
-        // Default ProtocolExtensionCapabilities advertises v2 + desktop_state_v2 + display_geometry_v2
+        // Default ProtocolExtensionCapabilities advertises v5 + desktop_state_v2 + display_geometry_v2
         assertTrue(client.sendProtocolExtensionCapabilities())
         val caps = JSONObject(lastJson).getJSONObject("ProtocolExtensionCapabilities")
-        assertEquals(2, caps.getInt("version"))
+        assertEquals(VelaNativeClient.PROTOCOL_EXTENSION_VERSION_V5, caps.getInt("version"))
         assertTrue(caps.getBoolean("supports_desktop_state_v2"))
         assertTrue(caps.getBoolean("supports_display_geometry_v2"))
 
@@ -411,5 +495,95 @@ class WindowsLockUnlockPolicyTest {
         assertEquals("test-secret", req.getString("secret"))
         assertTrue(req.getBoolean("auto_submit"))
         client.disconnect()
+    }
+
+    @Test
+    fun windowsV2LockedWithInputFrozenStillExposesUnlockBarAndAllowsCredentialDelivery() {
+        for (state in listOf(DesktopStateKind.LOCKED, DesktopStateKind.PRE_LOGON)) {
+            val payload = SessionControlParser.parseDesktopStateV2(
+                JSONObject(
+                    """
+                    {
+                      "session_id": 1,
+                      "desktop_epoch": 3,
+                      "state": "${state.wireValue}",
+                      "desktop_name": "Winlogon",
+                      "can_capture_secure_desktop": true,
+                      "can_send_sas": true,
+                      "input_frozen": true,
+                      "suggested_username": "alice"
+                    }
+                    """.trimIndent()
+                )
+            )
+            assertTrue(payload.inputFrozen)
+
+            val decision = WindowsLockUnlockPolicy.resolveDesktopState(
+                hostOs = "windows",
+                desktopState = payload,
+                legacyLocked = true,
+                screenSharingAvailable = true,
+                hostProtocolExtVersion = 2,
+                hostSupportsDesktopStateV2 = true
+            )
+            assertEquals(LockScreenMode.WINDOWS_LIVE_SERVICE, decision.mode)
+            assertTrue(decision.isLocked)
+            assertTrue(decision.canSendSas)
+            assertTrue(decision.showWindowsUnlockBar)
+            assertTrue(decision.showUnlockBar)
+            assertTrue(decision.useQuicUnlockSession)
+
+            val noopTransport = object : HostSessionTransport<String> {
+                override fun attachVideoSurface(surface: String): Boolean = true
+                override fun detachVideoSurface() {}
+                override fun sendVideoStreamControl(paused: Boolean): Boolean = true
+                override fun sendDisplayTarget(target: String): Boolean = true
+                override fun sendAudioControl(enabled: Boolean): Boolean = true
+                override fun sendAudioMicControl(micEnabled: Boolean): Boolean = true
+                override fun requestKeyframe(): Boolean = true
+                override fun sendPing(tsUs: Long): Boolean = true
+                override fun sendDisconnect(): Boolean = true
+                override fun disconnect() {}
+            }
+            val slot = HostSessionSlot(
+                hostId = "win-1",
+                spec = HostSessionSpec(hostId = "win-1", hostName = "WinPC", hostOs = "windows"),
+                transport = noopTransport
+            ).apply {
+                remoteLocked = true
+                supportsDesktopStateV2 = true
+                protocolExtensionVersion = 2
+                desktopStateV2 = payload
+            }
+
+            // input_frozen=true on Winlogon MUST NOT block UnlockSessionRequest delivery.
+            assertTrue(
+                BiometricUnlockGate.canDeliverUnlockedCredential(
+                    targetHostId = "win-1",
+                    targetSlot = slot,
+                    activeHostId = "win-1",
+                    currentSlotForTarget = slot,
+                    isRemoteLockedUi = decision.isLocked,
+                    intentionalDisconnect = false,
+                    isFinishing = false,
+                    isDestroyed = false
+                )
+            )
+
+            // Default desktop (not yet Winlogon) MUST still block UnlockSessionRequest delivery.
+            slot.desktopStateV2 = payload.copy(desktopName = "Default")
+            assertFalse(
+                BiometricUnlockGate.canDeliverUnlockedCredential(
+                    targetHostId = "win-1",
+                    targetSlot = slot,
+                    activeHostId = "win-1",
+                    currentSlotForTarget = slot,
+                    isRemoteLockedUi = decision.isLocked,
+                    intentionalDisconnect = false,
+                    isFinishing = false,
+                    isDestroyed = false
+                )
+            )
+        }
     }
 }

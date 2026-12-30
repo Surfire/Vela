@@ -17,7 +17,10 @@ pub const DEFAULT_NACK_RING_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// target shards in the ring before expiry.
 pub const NACK_RETENTION_MIN: Duration = Duration::from_millis(450);
 pub const NACK_RETENTION_MAX: Duration = Duration::from_millis(1_200);
-pub const NACK_MIN_RETRANSMIT_COOLDOWN: Duration = Duration::from_millis(12);
+/// Minimum cooldown between retransmissions of the same shard (`25ms`, strictly greater than the
+/// `2 * 10ms` redundant NACK piggyback window while remaining below the receiver's `40ms` genuine
+/// 2nd-attempt NACK repeat interval, so redundant piggybacks never trigger phantom double-sends).
+pub const NACK_MIN_RETRANSMIT_COOLDOWN: Duration = Duration::from_millis(25);
 /// Minimum age (`max(0.75 * rtt, 15ms)`) a newly transmitted shard must reach before a first NACK
 /// retransmit is allowed, preventing phantom NACKs from duplicating shards still in flight.
 pub const NACK_MIN_INFLIGHT_AGE: Duration = Duration::from_millis(15);

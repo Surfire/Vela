@@ -110,6 +110,36 @@ pub fn preferred_client_video_codec() -> VideoCodec {
     }
 }
 
+/// Strict 2-pass video decoder MFT selector preventing silent CPU-decode traps:
+/// - **Pass 1 (`require_hw = true`)**: ONLY accepts candidates that successfully bind to D3D11
+///   (`d3d11_bound == true`), skipping any software/CPU MFTs even if enumerated first.
+/// - **Pass 2 (`require_hw = false`)**: ONLY runs when Pass 1 finds zero usable hardware D3D11
+///   MFTs, cleanly falling back to software/CPU MFTs.
+pub fn select_decoder_candidate_two_pass<C, R, E, F>(
+    candidates: &[C],
+    mut try_init: F,
+) -> Result<(R, bool), E>
+where
+    F: FnMut(&C, bool) -> Result<(R, bool), E>,
+{
+    let mut last_err: Option<E> = None;
+    for require_hw in [true, false] {
+        for cand in candidates {
+            match try_init(cand, require_hw) {
+                Ok((res, is_hw)) => {
+                    if !require_hw || is_hw {
+                        return Ok((res, is_hw));
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+    Err(last_err.expect("candidates must be non-empty or caller provides empty error"))
+}
+
 /// Enforces strict Media Foundation teardown ordering: releases all COM/D3D11/DXGI-manager
 /// interfaces strictly BEFORE `MFShutdown()` runs.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -277,7 +307,10 @@ impl<S, B> PersistentDecodeBuffers<S, B> {
 
 #[cfg(windows)]
 pub(crate) mod win32 {
-    use super::{ContinuityDecision, MfVideoScope, PersistentDecodeBuffers, VideoContinuityGate};
+    use super::{
+        ContinuityDecision, MfVideoScope, PersistentDecodeBuffers, VideoContinuityGate,
+        select_decoder_candidate_two_pass,
+    };
     use anyhow::{Context, Result, anyhow};
     use std::mem::ManuallyDrop;
     use std::time::Instant;
@@ -292,7 +325,7 @@ pub(crate) mod win32 {
     };
     use windows::Win32::Media::MediaFoundation::{
         CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFCollection, IMFDXGIBuffer,
-        IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
+        IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
         MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
         MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
         MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
@@ -303,8 +336,8 @@ pub(crate) mod win32 {
         MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-        MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
-        MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
+        MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnumEx, MFVideoFormat_H264,
+        MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -352,9 +385,13 @@ pub(crate) mod win32 {
         };
 
         let mut out = Vec::new();
+        let mut seen_clsids: Vec<GUID> = Vec::new();
+        // Order strictly hardware-first (HW Sync/Async MFTs, then DXVA-capable Sync MFTs such as
+        // inbox MSH264DecoderMFT/HEVCVideoExtension, then generic Sync/Async SW fallback),
+        // deduplicated by CLSID so Pass 1 probes hardware D3D11-bound decoders before Pass 2 CPU.
         for (flags, is_hw) in [
             (
-                MFT_ENUM_FLAG(MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
+                MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
                 true,
             ),
             (
@@ -364,6 +401,10 @@ pub(crate) mod win32 {
                         | MFT_ENUM_FLAG_SORTANDFILTER.0,
                 ),
                 true,
+            ),
+            (
+                MFT_ENUM_FLAG(MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
+                false,
             ),
             (
                 MFT_ENUM_FLAG(
@@ -390,6 +431,12 @@ pub(crate) mod win32 {
                 let slice = unsafe { std::slice::from_raw_parts_mut(ptr, count as usize) };
                 for slot in slice.iter_mut() {
                     if let Some(act) = slot.take() {
+                        if let Ok(clsid) = unsafe { act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) } {
+                            if seen_clsids.contains(&clsid) {
+                                continue;
+                            }
+                            seen_clsids.push(clsid);
+                        }
                         out.push((act, is_hw));
                     }
                 }
@@ -399,6 +446,18 @@ pub(crate) mod win32 {
             }
         }
         out
+    }
+
+    fn release_rejected_mft(mft: &IMFTransform) {
+        unsafe {
+            let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+        }
+        if let Ok(sd) = mft.cast::<IMFShutdown>() {
+            unsafe {
+                let _ = sd.Shutdown();
+            }
+        }
     }
 
     pub fn probe_hevc_decoder_win32() -> bool {
@@ -606,107 +665,150 @@ pub(crate) mod win32 {
             self.is_hw_gpu = false;
 
             let candidates = collect_decoder_activates(codec);
-            let mut last_err = anyhow!("no Media Foundation video decoder MFT found for {codec:?}");
+            if candidates.is_empty() {
+                anyhow::bail!("no Media Foundation video decoder MFT found for {codec:?}");
+            }
 
-            for (act, _hint_hw) in candidates {
-                let mft = match unsafe { act.ActivateObject::<IMFTransform>() } {
-                    Ok(m) => m,
-                    Err(e) => {
-                        last_err = anyhow!("ActivateObject failed: {e}");
-                        continue;
+            struct ReadyMft {
+                mft: IMFTransform,
+                out_w: u32,
+                out_h: u32,
+                is_p010: bool,
+                stride: u32,
+                min_buf_size: u32,
+                provides_samples: bool,
+            }
+
+            // Strict 2-pass hardware-first selection:
+            // Pass 1 (`require_hw = true`) requires `d3d11_bound == true` (skipping CPU MFTs
+            // even when enumerated ahead of DXVA MFTs). Pass 2 falls back to CPU MFTs strictly
+            // when no D3D11 hardware decoder succeeded.
+            let (ready, d3d11_bound) =
+                select_decoder_candidate_two_pass(&candidates, |(act, _hint_hw), require_hw| {
+                    let mft = unsafe { act.ActivateObject::<IMFTransform>() }
+                        .map_err(|e| anyhow!("ActivateObject failed: {e}"))?;
+
+                    let mut is_d3d_aware = false;
+                    if let Ok(attrs) = unsafe { mft.GetAttributes() } {
+                        if unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0
+                            && unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }.is_err()
+                        {
+                            release_rejected_mft(&mft);
+                            anyhow::bail!("async decoder MFT unlock failed");
+                        }
+                        let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
+                        is_d3d_aware =
+                            unsafe { attrs.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0) != 0;
                     }
-                };
 
-                // Skip async-only MFTs here if synchronous DXVA MFT is available; unlock if needed.
-                let mut is_d3d_aware = false;
-                if let Ok(attrs) = unsafe { mft.GetAttributes() } {
-                    if unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0
-                        && unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }.is_err()
+                    if require_hw && !is_d3d_aware {
+                        release_rejected_mft(&mft);
+                        anyhow::bail!("skipping non-D3D11 decoder MFT during hardware Pass 1");
+                    }
+
+                    if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+                        let v = VARIANT::from(true);
+                        unsafe {
+                            let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &v);
+                        }
+                    }
+
+                    let mut bound = false;
+                    if is_d3d_aware
+                        && unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw) }
+                            .is_ok()
                     {
-                        continue;
+                        bound = true;
                     }
-                    let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
-                    is_d3d_aware = unsafe { attrs.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0) != 0;
-                }
+                    if require_hw && !bound {
+                        release_rejected_mft(&mft);
+                        anyhow::bail!("MFT_MESSAGE_SET_D3D_MANAGER failed during hardware Pass 1");
+                    }
 
-                if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-                    let v = VARIANT::from(true);
+                    let in_type = unsafe { MFCreateMediaType() }?;
+                    let subtype = match codec {
+                        VideoCodec::H264 => MFVideoFormat_H264,
+                        VideoCodec::Hevc => MFVideoFormat_HEVC,
+                    };
                     unsafe {
-                        let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &v);
+                        in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                        in_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+                        in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
+                        in_type.SetUINT32(
+                            &MF_MT_INTERLACE_MODE,
+                            MFVideoInterlace_Progressive.0 as u32,
+                        )?;
                     }
-                }
+                    if let Err(e) = unsafe { mft.SetInputType(0, &in_type, 0) } {
+                        release_rejected_mft(&mft);
+                        return Err(anyhow!("SetInputType({codec:?}) failed: {e}"));
+                    }
 
-                let mut d3d11_bound = false;
-                if is_d3d_aware
-                    && unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw) }.is_ok()
-                {
-                    d3d11_bound = true;
-                }
+                    if let Err(e) = Self::select_output_type(&mft, prefer_ten_bit) {
+                        release_rejected_mft(&mft);
+                        return Err(e);
+                    }
 
-                // Configure input media type (HEVC / H264 Annex-B).
-                let in_type = unsafe { MFCreateMediaType() }?;
-                let subtype = match codec {
-                    VideoCodec::H264 => MFVideoFormat_H264,
-                    VideoCodec::Hevc => MFVideoFormat_HEVC,
-                };
-                unsafe {
-                    in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                    in_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-                    in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
-                    in_type
-                        .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-                }
-                if let Err(e) = unsafe { mft.SetInputType(0, &in_type, 0) } {
-                    last_err = anyhow!("SetInputType({codec:?}) failed: {e}");
-                    continue;
-                }
+                    let out_info = unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
+                    let provides_samples = (out_info.dwFlags
+                        & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                            | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
+                        != 0;
 
-                if let Err(e) = Self::select_output_type(&mft, prefer_ten_bit) {
-                    last_err = e;
-                    continue;
-                }
+                    unsafe {
+                        let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                        let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                    }
 
-                let out_info = unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
-                let provides = (out_info.dwFlags
-                    & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
-                    != 0;
+                    let (out_w, out_h, is_p010, stride) = Self::inspect_current_output_type(&mft)
+                        .unwrap_or((width, height, prefer_ten_bit, width));
 
-                unsafe {
-                    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-                    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-                }
+                    Ok((
+                        ReadyMft {
+                            mft,
+                            out_w,
+                            out_h,
+                            is_p010,
+                            stride,
+                            min_buf_size: out_info.cbSize,
+                            provides_samples,
+                        },
+                        bound,
+                    ))
+                })?;
 
-                let (out_w, out_h, is_p010, stride) = Self::inspect_current_output_type(&mft)
-                    .unwrap_or((width, height, prefer_ten_bit, width));
+            if let Some(res) = self.scope.get_mut() {
+                res.mft = Some(ready.mft);
+            }
+            self.active_codec = Some(codec);
+            self.active_width = width;
+            self.active_height = height;
+            self.surface_width = ready.out_w.max(width);
+            self.surface_height = ready.out_h.max(height);
+            self.output_is_p010 = ready.is_p010;
+            self.output_stride = ready.stride;
+            self.output_min_buf_size = ready.min_buf_size;
+            self.mft_provides_samples = ready.provides_samples;
+            self.d3d11_bound = d3d11_bound;
+            self.is_hw_gpu = d3d11_bound;
 
-                if let Some(res) = self.scope.get_mut() {
-                    res.mft = Some(mft);
-                }
-                self.active_codec = Some(codec);
-                self.active_width = width;
-                self.active_height = height;
-                self.surface_width = out_w.max(width);
-                self.surface_height = out_h.max(height);
-                self.output_is_p010 = is_p010;
-                self.output_stride = stride;
-                self.output_min_buf_size = out_info.cbSize;
-                self.mft_provides_samples = provides;
-                self.d3d11_bound = d3d11_bound;
-                self.is_hw_gpu = d3d11_bound;
-
-                tracing::info!(
-                    "Vela Windows Viewer MF decoder ready: codec={codec:?} {}x{} d3d11_hw={} p010={} provides_samples={}",
+            if !self.d3d11_bound {
+                tracing::warn!(
+                    "Vela Windows Viewer MF decoder fell back to CPU MFT on Pass 2: codec={codec:?} {}x{} p010={}",
                     self.active_width,
                     self.active_height,
-                    self.d3d11_bound,
+                    self.output_is_p010,
+                );
+            } else {
+                tracing::info!(
+                    "Vela Windows Viewer MF decoder ready (Pass 1 D3D11 HW): codec={codec:?} {}x{} p010={} provides_samples={}",
+                    self.active_width,
+                    self.active_height,
                     self.output_is_p010,
                     self.mft_provides_samples
                 );
-                return Ok(());
             }
-
-            Err(last_err)
+            Ok(())
         }
 
         fn select_output_type(mft: &IMFTransform, prefer_ten_bit: bool) -> Result<()> {
@@ -1304,5 +1406,105 @@ mod tests {
             "still-in-flight Frame 1 bitstream must remain intact"
         );
         drop(mft_held_frame1);
+    }
+
+    #[test]
+    fn two_pass_decoder_selector_prefers_d3d11_hw_over_earlier_cpu_mft_and_falls_back_on_pass2() {
+        #[derive(Clone, Copy, Debug)]
+        struct FakeCand {
+            name: &'static str,
+            d3d11_hw: bool,
+            supports_format: bool,
+        }
+
+        // Case 1: CPU MFT is listed FIRST, HW MFT is listed SECOND -> Pass 1 MUST pick HW MFT!
+        let cands_cpu_first = [
+            FakeCand {
+                name: "cpu-sync-mft",
+                d3d11_hw: false,
+                supports_format: true,
+            },
+            FakeCand {
+                name: "broken-hw-mft",
+                d3d11_hw: true,
+                supports_format: false,
+            },
+            FakeCand {
+                name: "dxva-hw-mft",
+                d3d11_hw: true,
+                supports_format: true,
+            },
+        ];
+        let mut attempts = Vec::new();
+        let (picked, is_hw) =
+            select_decoder_candidate_two_pass(&cands_cpu_first, |cand, require_hw| {
+                attempts.push((cand.name, require_hw));
+                if require_hw && !cand.d3d11_hw {
+                    return Err("cpu skipped in pass 1");
+                }
+                if !cand.supports_format {
+                    return Err("format rejected");
+                }
+                Ok((cand.name, cand.d3d11_hw))
+            })
+            .expect("must select HW MFT on Pass 1");
+        assert_eq!(picked, "dxva-hw-mft");
+        assert!(is_hw);
+        assert_eq!(
+            attempts,
+            vec![
+                ("cpu-sync-mft", true),
+                ("broken-hw-mft", true),
+                ("dxva-hw-mft", true),
+            ]
+        );
+
+        // Case 2: No HW MFT supports the format -> Pass 2 cleanly falls back to CPU MFT.
+        let cands_hw_fail = [
+            FakeCand {
+                name: "broken-hw-mft",
+                d3d11_hw: true,
+                supports_format: false,
+            },
+            FakeCand {
+                name: "cpu-fallback-mft",
+                d3d11_hw: false,
+                supports_format: true,
+            },
+        ];
+        attempts.clear();
+        let (picked_sw, is_hw_sw) =
+            select_decoder_candidate_two_pass(&cands_hw_fail, |cand, require_hw| {
+                attempts.push((cand.name, require_hw));
+                if require_hw && !cand.d3d11_hw {
+                    return Err("cpu skipped in pass 1");
+                }
+                if !cand.supports_format {
+                    return Err("format rejected");
+                }
+                Ok((cand.name, cand.d3d11_hw))
+            })
+            .expect("must fall back to CPU MFT on Pass 2");
+        assert_eq!(picked_sw, "cpu-fallback-mft");
+        assert!(!is_hw_sw);
+        assert_eq!(
+            attempts,
+            vec![
+                ("broken-hw-mft", true),
+                ("cpu-fallback-mft", true),
+                ("broken-hw-mft", false),
+                ("cpu-fallback-mft", false),
+            ]
+        );
+
+        // Case 3: All candidates fail -> propagates error cleanly.
+        let cands_all_fail = [FakeCand {
+            name: "bad",
+            d3d11_hw: false,
+            supports_format: false,
+        }];
+        let err: std::result::Result<(&str, bool), &str> =
+            select_decoder_candidate_two_pass(&cands_all_fail, |_, _| Err("boom"));
+        assert_eq!(err, Err("boom"));
     }
 }

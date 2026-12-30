@@ -278,7 +278,7 @@ impl HostConfig {
         }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
-        let mut cfg: Self = serde_json::from_str(&raw)
+        let mut cfg: Self = serde_json::from_str(strip_utf8_bom(&raw))
             .with_context(|| format!("failed to parse config JSON {}", path.display()))?;
         cfg.normalize();
         Ok(cfg)
@@ -1303,10 +1303,14 @@ pub fn write_service_instance_marker(
     Ok(reader_sid)
 }
 
+fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{FEFF}').unwrap_or(raw)
+}
+
 /// Reads [`ServiceInstanceMarker`] from `path`.
 pub fn read_service_instance_marker_from(path: &Path) -> Option<ServiceInstanceMarker> {
     let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    serde_json::from_str(strip_utf8_bom(&raw)).ok()
 }
 
 /// Reads [`ServiceInstanceMarker`] from [`service_instance_marker_path()`].
@@ -1328,7 +1332,7 @@ pub fn read_service_state_raw_from(path: &Path) -> ServiceStateReadResult {
         }
         Err(_) => return ServiceStateReadResult::ParseError,
     };
-    match serde_json::from_str::<ServiceRuntimeState>(&raw) {
+    match serde_json::from_str::<ServiceRuntimeState>(strip_utf8_bom(&raw)) {
         Ok(state) => ServiceStateReadResult::Loaded(Box::new(state)),
         Err(_) => ServiceStateReadResult::ParseError,
     }
@@ -1961,103 +1965,223 @@ pub fn query_launch_at_login() -> Option<bool> {
 pub fn set_launch_at_login(enabled: bool) -> Result<()> {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-        use windows::Win32::System::Registry::{
-            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-            RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
-        };
-        use windows::core::{HRESULT, PCWSTR, w};
-
-        struct RegKeyGuard(HKEY);
-        impl Drop for RegKeyGuard {
-            fn drop(&mut self) {
-                if !self.0.is_invalid() {
-                    unsafe {
-                        let _ = RegCloseKey(self.0);
-                    }
-                }
-            }
-        }
-
-        const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-
         if enabled {
             let exe = std::env::current_exe().context("failed to resolve current executable")?;
-            let command = format!("\"{}\" --background", exe.display());
-            let bytes: Vec<u8> = command
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .flat_map(u16::to_le_bytes)
-                .collect();
-
-            let mut hkey = HKEY::default();
-            let status = unsafe {
-                RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    RUN_SUBKEY,
-                    None,
-                    PCWSTR::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_SET_VALUE,
-                    None,
-                    &mut hkey,
-                    None,
-                )
-            };
-            if status != ERROR_SUCCESS {
-                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
-                    status.0,
-                )))
-                .context("RegCreateKeyExW failed for HKCU Run key");
-            }
-            let _guard = RegKeyGuard(hkey);
-
-            let set_status =
-                unsafe { RegSetValueExW(hkey, w!("Vela"), None, REG_SZ, Some(&bytes)) };
-            if set_status != ERROR_SUCCESS {
-                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
-                    set_status.0,
-                )))
-                .context("RegSetValueExW failed for Vela launch-at-login value");
-            }
+            set_launch_at_login_exe(&exe)
         } else {
-            let mut hkey = HKEY::default();
-            let status = unsafe {
-                RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
-                    RUN_SUBKEY,
-                    None,
-                    KEY_SET_VALUE,
-                    &mut hkey,
-                )
-            };
-            if status == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            if status != ERROR_SUCCESS {
-                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
-                    status.0,
-                )))
-                .context("RegOpenKeyExW failed for HKCU Run key");
-            }
-            let _guard = RegKeyGuard(hkey);
-
-            let del_status = unsafe { RegDeleteValueW(hkey, w!("Vela")) };
-            if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
-                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
-                    del_status.0,
-                )))
-                .context("RegDeleteValueW failed for Vela launch-at-login value");
-            }
+            delete_launch_at_login_value()
         }
-        Ok(())
     }
-
     #[cfg(not(windows))]
     {
         let _ = enabled;
         Ok(())
     }
+}
+
+/// Extracts the normalized executable path from a Windows `HKCU\...\Run` command line
+/// (e.g. `"C:\Users\Alice\AppData\Local\Programs\Vela\vela-win.exe" --background`).
+pub fn extract_run_command_exe_path(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split_once('"').map(|(exe, _)| exe).unwrap_or(rest)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(trimmed)
+    };
+    let clean = raw_exe.trim();
+    (!clean.is_empty()).then(|| clean.replace('/', "\\").to_ascii_lowercase())
+}
+
+/// Returns `true` when `existing_cmd` in `HKCU\...\Run\Vela` currently launches `old_exe`.
+pub fn should_repoint_hkcu_run_value(existing_cmd: &str, old_exe: &Path) -> bool {
+    let Some(existing_norm) = extract_run_command_exe_path(existing_cmd) else {
+        return false;
+    };
+    let old_norm = old_exe
+        .to_string_lossy()
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    !old_norm.is_empty() && existing_norm == old_norm
+}
+
+/// Updates `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Vela` to `new_exe` ONLY when the
+/// existing startup entry currently points to `old_exe`. Returns `Ok(true)` if updated.
+pub fn repoint_hkcu_run_if_pointing_to(old_exe: &Path, new_exe: &Path) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        let Some(existing_cmd) = query_launch_at_login_command() else {
+            return Ok(false);
+        };
+        if !should_repoint_hkcu_run_value(&existing_cmd, old_exe) {
+            return Ok(false);
+        }
+        set_launch_at_login_exe(new_exe)?;
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (old_exe, new_exe);
+        Ok(false)
+    }
+}
+
+#[cfg(windows)]
+fn query_launch_at_login_command() -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::{PCWSTR, w};
+
+    const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let mut byte_len: u32 = 0;
+    let q_status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            w!("Vela"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if q_status != ERROR_SUCCESS || byte_len < 2 {
+        return None;
+    }
+    let word_len = (byte_len as usize).div_ceil(2);
+    let mut wide = vec![0u16; word_len];
+    let mut out_bytes = (word_len * 2) as u32;
+    let read_status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            w!("Vela"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(wide.as_mut_ptr().cast()),
+            Some(&mut out_bytes),
+        )
+    };
+    if read_status != ERROR_SUCCESS {
+        return None;
+    }
+    let nul = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    Some(String::from_utf16_lossy(&wide[..nul]))
+}
+
+#[cfg(windows)]
+fn set_launch_at_login_exe(exe: &Path) -> Result<()> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+    use windows::core::{HRESULT, PCWSTR, w};
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let command = format!("\"{}\" --background", exe.display());
+    let bytes: Vec<u8> = command
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+            status.0,
+        )))
+        .context("RegCreateKeyExW failed for HKCU Run key");
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    let set_status = unsafe { RegSetValueExW(hkey, w!("Vela"), None, REG_SZ, Some(&bytes)) };
+    if set_status != ERROR_SUCCESS {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+            set_status.0,
+        )))
+        .context("RegSetValueExW failed for Vela launch-at-login value");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_launch_at_login_value() -> Result<()> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+    };
+    use windows::core::{HRESULT, PCWSTR, w};
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            None,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if status != ERROR_SUCCESS {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+            status.0,
+        )))
+        .context("RegOpenKeyExW failed for HKCU Run key");
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    let del_status = unsafe { RegDeleteValueW(hkey, w!("Vela")) };
+    if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+            del_status.0,
+        )))
+        .context("RegDeleteValueW failed for Vela launch-at-login value");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2376,6 +2500,62 @@ mod tests {
             read_service_state_raw_from(&state_path),
             ServiceStateReadResult::Missing
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_utf8_bom_in_config_marker_and_service_state_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-utf8-bom-test-{}-{}",
+            current_unix_ms(),
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("config.json");
+        fs::write(&cfg_path, "\u{FEFF}{\"update_channel\":\"prerelease\"}").unwrap();
+        let cfg = HostConfig::load_from(&cfg_path).expect("BOM config.json must parse");
+        assert_eq!(cfg.update_channel, UpdateChannel::Prerelease);
+
+        let marker_path = dir.join("service-instance.json");
+        let marker_json = serde_json::to_string(&ServiceInstanceMarker {
+            edition: SERVICE_EDITION.into(),
+            service_instance_id: "inst-bom".into(),
+            service_pid: 4242,
+            service_version: "0.8.7-rc.1".into(),
+            service_build: "53".into(),
+            supports_silent_update: true,
+            updated_unix_ms: 1_700_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        fs::write(&marker_path, format!("\u{FEFF}{marker_json}")).unwrap();
+        let marker =
+            read_service_instance_marker_from(&marker_path).expect("BOM marker must parse");
+        assert_eq!(marker.service_version, "0.8.7-rc.1");
+
+        let state_path = dir.join("service-state.json");
+        let state_json = format!(
+            "\u{FEFF}{{\"host_name\":\"BOM-HOST\",\"lan_ip\":\"192.168.1.42\",\"tailscale_ip\":\"\",\"port\":47890,\"fingerprint\":\"ab\",\"p2p_endpoint_id\":\"\",\"vdd_driver\":\"\",\"connected\":false,\"client_name\":\"\",\"rtt_ms\":0,\"bitrate_kbps\":0,\"updated_unix_ms\":{}}}",
+            current_unix_ms()
+        );
+        fs::write(&state_path, state_json).unwrap();
+        match read_service_state_raw_from(&state_path) {
+            ServiceStateReadResult::Loaded(s) => assert_eq!(s.host_name, "BOM-HOST"),
+            other => panic!("expected BOM service-state Loaded, got {other:?}"),
+        }
+
+        // Verify HKCU Run value repointing decision helper
+        let old_exe = Path::new(r"C:\Users\Alice\AppData\Local\Programs\Vela\vela-win.exe");
+        assert!(should_repoint_hkcu_run_value(
+            r#""C:\Users\alice\AppData\Local\Programs\Vela\vela-win.exe" --background"#,
+            old_exe
+        ));
+        assert!(!should_repoint_hkcu_run_value(
+            r#""C:\Program Files\Vela\vela-win.exe" --background"#,
+            old_exe
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 
