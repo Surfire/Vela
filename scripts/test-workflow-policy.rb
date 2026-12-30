@@ -5,16 +5,24 @@ require "yaml"
 class WorkflowPolicyError < StandardError; end
 
 READ = { "contents" => "read" }.freeze
+CI_SCOPE_READ = {
+  "contents" => "read",
+  "statuses" => "read"
+}.freeze
 CI_VERIFY_READ = {
   "contents" => "read",
   "checks" => "read",
   "actions" => "read",
   "pull-requests" => "read"
 }.freeze
+CI_MACOS_VERIFY_READ = CI_VERIFY_READ.merge("statuses" => "read").freeze
 JOB_GRANTS = {
+  "ci.yml" => {
+    "scope" => CI_SCOPE_READ
+  },
   "pages.yml" => { "deploy" => { "pages" => "write", "id-token" => "write" } },
   "release.yml" => {
-    "build-macos" => CI_VERIFY_READ,
+    "build-macos" => CI_MACOS_VERIFY_READ,
     "build-android" => CI_VERIFY_READ,
     "build-windows" => CI_VERIFY_READ,
     "publish" => { "contents" => "write" }
@@ -140,6 +148,11 @@ mutations = [
   }],
   ["Stale main run holds the queue", -> {
     check_ci(ci.merge("concurrency" => ci.fetch("concurrency").merge("cancel-in-progress" => "github.event_name == 'pull_request'")))
+  }],
+  ["CI scope write permission", -> {
+    scope = ci.fetch("jobs").fetch("scope")
+    jobs = ci.fetch("jobs").merge("scope" => scope.merge("permissions" => { "contents" => "read", "statuses" => "write" }))
+    check_permissions("ci.yml", ci.merge("jobs" => jobs))
   }],
   ["Release implicit permissions", -> { check_permissions("release.yml", release.reject { |key, _| key == "permissions" }) }],
   ["Release broad permissions", -> { check_permissions("release.yml", release.merge("permissions" => "write-all")) }],

@@ -277,6 +277,257 @@ class CheckVerifiedCiTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(out_file.read_text(encoding="utf-8").strip(), "skip_tests=false")
 
+    def test_local_macos_attestation_accepts_valid_owner_and_matching_tree(self) -> None:
+        head_sha = "aaaa111122223333444455556666777788889999"
+        tree_sha = "0123456789abcdef0123456789abcdef01234567"
+
+        def fake_api(endpoint: str, _token: str):
+            self.assertEqual(
+                endpoint,
+                f"repos/Surfire/Vela/commits/{head_sha}/statuses?per_page=100",
+            )
+            return [
+                {
+                    "id": 20,
+                    "context": "vela/local-macos-verified",
+                    "state": "success",
+                    "description": f"tree={tree_sha} arch=arm64 macOS=15.4 42s",
+                    "created_at": "2026-12-30T14:00:00Z",
+                    "creator": {"login": "surfire", "type": "User"},
+                },
+                {
+                    "id": 10,
+                    "context": "vela/local-macos-verified",
+                    "state": "failure",
+                    "description": f"tree={tree_sha} arch=arm64 macOS=15.4 10s",
+                    "created_at": "2026-12-30T13:00:00Z",
+                    "creator": {"login": "Surfire", "type": "User"},
+                },
+            ]
+
+        ok, reason = MOD.check_local_macos_attestation(
+            "Surfire/Vela",
+            head_sha,
+            tree_sha,
+            "tok",
+            api_fn=fake_api,
+        )
+        self.assertTrue(ok, reason)
+        self.assertIn(tree_sha[:12], reason)
+
+    def test_local_macos_attestation_rejects_untrusted_or_stale_cases(self) -> None:
+        head_sha = "bbbb111122223333444455556666777788889999"
+        tree_sha = "fedcba9876543210fedcba9876543210fedcba98"
+        other_tree = "1111111111111111111111111111111111111111"
+
+        cases = [
+            (
+                "non-owner fork author",
+                [
+                    {
+                        "context": "vela/local-macos-verified",
+                        "state": "success",
+                        "description": f"tree={tree_sha} arch=arm64 macOS=15.4 20s",
+                        "creator": {"login": "external-fork-user", "type": "User"},
+                    }
+                ],
+                "non-owner",
+            ),
+            (
+                "bot creator",
+                [
+                    {
+                        "context": "vela/local-macos-verified",
+                        "state": "success",
+                        "description": f"tree={tree_sha} arch=arm64 macOS=15.4 20s",
+                        "creator": {"login": "Surfire", "type": "Bot"},
+                    }
+                ],
+                "creator.type",
+            ),
+            (
+                "newest status failed despite older success (list order)",
+                [
+                    {
+                        "context": "vela/local-macos-verified",
+                        "state": "failure",
+                        "description": f"tree={tree_sha} arch=arm64 macOS=15.4 20s",
+                        "creator": {"login": "Surfire", "type": "User"},
+                    },
+                    {
+                        "context": "vela/local-macos-verified",
+                        "state": "success",
+                        "description": f"tree={tree_sha} arch=arm64 macOS=15.4 20s",
+                        "creator": {"login": "Surfire", "type": "User"},
+                    },
+                ],
+                "state='failure'",
+            ),
+            (
+                "newest status pending by timestamp",
+                [
+                    {
+                        "id": 1,
+                        "context": "vela/local-macos-verified",
+                        "state": "success",
+                        "description": f"tree={tree_sha} arch=arm64 macOS=15.4 20s",
+                        "created_at": "2026-12-30T13:00:00Z",
+                        "creator": {"login": "Surfire", "type": "User"},
+                    },
+                    {
+                        "id": 2,
+                        "context": "vela/local-macos-verified",
+                        "state": "pending",
+                        "description": f"tree={tree_sha} arch=arm64 macOS=15.4 20s",
+                        "created_at": "2026-12-30T14:00:00Z",
+                        "creator": {"login": "Surfire", "type": "User"},
+                    },
+                ],
+                "state='pending'",
+            ),
+            (
+                "tree mismatch (stale PR base)",
+                [
+                    {
+                        "context": "vela/local-macos-verified",
+                        "state": "success",
+                        "description": f"tree={other_tree} arch=arm64 macOS=15.4 20s",
+                        "creator": {"login": "Surfire", "type": "User"},
+                    }
+                ],
+                "tree mismatch",
+            ),
+            (
+                "missing tree token",
+                [
+                    {
+                        "context": "vela/local-macos-verified",
+                        "state": "success",
+                        "description": "arch=arm64 macOS=15.4 20s",
+                        "creator": {"login": "Surfire", "type": "User"},
+                    }
+                ],
+                "missing a valid 'tree=<40-hex>'",
+            ),
+            (
+                "unexpected non-list payload",
+                {"message": "not a list"},
+                "Unexpected GitHub statuses payload",
+            ),
+        ]
+
+        for label, payload, expected_substr in cases:
+            with self.subTest(case=label):
+                ok, reason = MOD.check_local_macos_attestation(
+                    "Surfire/Vela",
+                    head_sha,
+                    tree_sha,
+                    "tok",
+                    api_fn=lambda _ep, _tok, p=payload: p,
+                )
+                self.assertFalse(ok, f"{label} unexpectedly passed: {reason}")
+                self.assertIn(expected_substr, reason)
+
+    def test_local_macos_attestation_fails_closed_on_api_error(self) -> None:
+        ok, reason = MOD.check_local_macos_attestation(
+            "Surfire/Vela",
+            "cccc111122223333444455556666777788889999",
+            "0123456789abcdef0123456789abcdef01234567",
+            "tok",
+            api_fn=lambda _ep, _tok: (_ for _ in ()).throw(RuntimeError("HTTP 503")),
+        )
+        self.assertFalse(ok)
+        self.assertIn("lookup failed", reason)
+
+    def test_verify_release_ci_accepts_owner_local_macos_attestation_only_for_verify_macos(
+        self,
+    ) -> None:
+        merge_sha = "1111111111111111111111111111111111111111"
+        pr_head_sha = "2222222222222222222222222222222222222222"
+        tree_sha = "abcdef0123456789abcdef0123456789abcdef01"
+
+        def fake_api(endpoint: str, _token: str):
+            if endpoint == f"repos/Surfire/Vela/commits/{merge_sha}/pulls":
+                return [
+                    {
+                        "merge_commit_sha": merge_sha,
+                        "base": {"ref": "main"},
+                        "head": {"sha": pr_head_sha},
+                    }
+                ]
+            if endpoint == f"repos/Surfire/Vela/git/commits/{pr_head_sha}":
+                return {"tree": {"sha": tree_sha}}
+            if f"/commits/{merge_sha}/check-runs?check_name=verify-rust" in endpoint:
+                return {
+                    "check_runs": [
+                        {
+                            "id": 501,
+                            "name": "verify-rust",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                }
+            if endpoint == "repos/Surfire/Vela/actions/jobs/501":
+                return {
+                    "steps": [
+                        {
+                            "name": "Verify Rust formatting, lints, and tests",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                }
+            if "check-runs?check_name=verify-macos" in endpoint:
+                return {"check_runs": []}
+            if endpoint == f"repos/Surfire/Vela/commits/{merge_sha}/statuses?per_page=100":
+                return []
+            if endpoint == f"repos/Surfire/Vela/commits/{pr_head_sha}/statuses?per_page=100":
+                return [
+                    {
+                        "context": "vela/local-macos-verified",
+                        "state": "success",
+                        "description": f"tree={tree_sha} arch=arm64 macOS=15.4 55s",
+                        "creator": {"login": "Surfire", "type": "User"},
+                    }
+                ]
+            if "check-runs?check_name=verify-android" in endpoint:
+                return {"check_runs": []}
+            raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+        reqs = MOD.parse_job_requirements(
+            [
+                "verify-rust=Verify Rust formatting, lints, and tests",
+                "verify-macos=Build Swift packages and tests (warnings as errors)|Test Swift packages",
+            ]
+        )
+        skip, reason = MOD.verify_tree_passed_ci(
+            "Surfire/Vela",
+            merge_sha,
+            reqs,
+            "tok",
+            Path("."),
+            api_fn=fake_api,
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertTrue(skip, reason)
+        self.assertIn("local attestation vela/local-macos-verified", reason)
+        self.assertIn(pr_head_sha[:12], reason)
+
+        # Ensure local macOS attestation never satisfies non-macOS jobs such as verify-android.
+        android_reqs = MOD.parse_job_requirements(["verify-android=Run Android tests"])
+        skip_android, reason_android = MOD.verify_tree_passed_ci(
+            "Surfire/Vela",
+            merge_sha,
+            android_reqs,
+            "tok",
+            Path("."),
+            api_fn=fake_api,
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertFalse(skip_android)
+        self.assertIn("verify-android", reason_android)
+
 
 if __name__ == "__main__":
     unittest.main()

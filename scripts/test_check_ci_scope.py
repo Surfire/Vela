@@ -20,6 +20,7 @@ _SPEC.loader.exec_module(_MODULE)
 
 normalize_path = _MODULE.normalize_path
 classify_scope = _MODULE.classify_scope
+apply_local_macos_attestation = _MODULE.apply_local_macos_attestation
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -37,6 +38,11 @@ class CheckCiScopeTests(unittest.TestCase):
         workflow = (_SCRIPT_PATH.parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         scope = workflow.split("  scope:", 1)[1].split("  verify-scripts:", 1)[0]
         self.assertIn("fetch-depth: 0", scope)
+        self.assertIn("statuses: read", scope)
+        self.assertIn("GITHUB_TOKEN:", scope)
+        self.assertIn("PR_HEAD_SHA:", scope)
+        self.assertIn("FORCE_CLOUD_MACOS:", scope)
+        self.assertIn("force-cloud-macos", scope)
 
     def _assert_scope(
         self,
@@ -267,6 +273,167 @@ class CheckCiScopeTests(unittest.TestCase):
                     "scripts_site=true",
                 ],
             )
+
+    def test_local_macos_attestation_skips_only_macos_on_routine_pr(self) -> None:
+        head_sha = "1234567890abcdef1234567890abcdef12345678"
+        tree_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        base_scope = classify_scope(["core/vela-transport/src/lib.rs"], event_name="pull_request")
+        self.assertTrue(base_scope["macos"])
+        self.assertFalse(base_scope["full_release_check"])
+
+        def fake_api(endpoint: str, _token: str):
+            self.assertEqual(
+                endpoint,
+                f"repos/Surfire/Vela/commits/{head_sha}/statuses?per_page=100",
+            )
+            return [
+                {
+                    "context": "vela/local-macos-verified",
+                    "state": "success",
+                    "description": f"tree={tree_sha} arch=arm64 macOS=15.4 31s",
+                    "creator": {"login": "Surfire", "type": "User"},
+                }
+            ]
+
+        updated, note = apply_local_macos_attestation(
+            base_scope,
+            event_name="pull_request",
+            ref="refs/pull/140/merge",
+            repo="Surfire/Vela",
+            head_sha=head_sha,
+            token="tok",
+            repo_root=Path("."),
+            force_cloud_macos=False,
+            api_fn=fake_api,
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertFalse(updated["macos"])
+        self.assertTrue(updated["rust_core"])
+        self.assertTrue(updated["windows"])
+        self.assertTrue(updated["android"])
+        self.assertTrue(updated["scripts_site"])
+        self.assertIn("Skipping cloud verify-macos", note or "")
+
+    def test_local_macos_attestation_escape_hatches_and_fail_closed(self) -> None:
+        head_sha = "1234567890abcdef1234567890abcdef12345678"
+        tree_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        stale_tree = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        pr_macos_scope = classify_scope(["macos/Sources/VelaHostCore/Foo.swift"], event_name="pull_request")
+        full_macos_scope = classify_scope(["macos/Package.swift"], event_name="pull_request")
+        main_scope = classify_scope(["macos/Sources/VelaHostCore/Foo.swift"], event_name="push", ref="refs/heads/main")
+
+        def must_not_call(_ep: str, _tok: str):
+            raise AssertionError("GitHub API should not be called when escape hatch is active")
+
+        # 1. force-cloud-macos label never skips
+        updated, note = apply_local_macos_attestation(
+            pr_macos_scope,
+            event_name="pull_request",
+            ref="refs/pull/140/merge",
+            repo="Surfire/Vela",
+            head_sha=head_sha,
+            token="tok",
+            repo_root=Path("."),
+            force_cloud_macos=True,
+            api_fn=must_not_call,
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertTrue(updated["macos"])
+        self.assertIn("force-cloud-macos", note or "")
+
+        # 2. full_release_check=true never skips
+        updated, note = apply_local_macos_attestation(
+            full_macos_scope,
+            event_name="pull_request",
+            ref="refs/pull/140/merge",
+            repo="Surfire/Vela",
+            head_sha=head_sha,
+            token="tok",
+            repo_root=Path("."),
+            force_cloud_macos=False,
+            api_fn=must_not_call,
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertTrue(updated["macos"])
+        self.assertIn("full_release_check=true", note or "")
+
+        # 3. push to main never skips
+        updated, note = apply_local_macos_attestation(
+            main_scope,
+            event_name="push",
+            ref="refs/heads/main",
+            repo="Surfire/Vela",
+            head_sha=head_sha,
+            token="tok",
+            repo_root=Path("."),
+            force_cloud_macos=False,
+            api_fn=must_not_call,
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertTrue(updated["macos"])
+        self.assertIn("event='push'", note or "")
+
+        # 4. stale PR base (tree mismatch) fails closed
+        updated, note = apply_local_macos_attestation(
+            pr_macos_scope,
+            event_name="pull_request",
+            ref="refs/pull/140/merge",
+            repo="Surfire/Vela",
+            head_sha=head_sha,
+            token="tok",
+            repo_root=Path("."),
+            force_cloud_macos=False,
+            api_fn=lambda _ep, _tok: [
+                {
+                    "context": "vela/local-macos-verified",
+                    "state": "success",
+                    "description": f"tree={stale_tree} arch=arm64 macOS=15.4 30s",
+                    "creator": {"login": "Surfire", "type": "User"},
+                }
+            ],
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertTrue(updated["macos"])
+        self.assertIn("tree mismatch", note or "")
+
+        # 5. non-owner creator fails closed
+        updated, note = apply_local_macos_attestation(
+            pr_macos_scope,
+            event_name="pull_request",
+            ref="refs/pull/140/merge",
+            repo="Surfire/Vela",
+            head_sha=head_sha,
+            token="tok",
+            repo_root=Path("."),
+            force_cloud_macos=False,
+            api_fn=lambda _ep, _tok: [
+                {
+                    "context": "vela/local-macos-verified",
+                    "state": "success",
+                    "description": f"tree={tree_sha} arch=arm64 macOS=15.4 30s",
+                    "creator": {"login": "fork-attacker", "type": "User"},
+                }
+            ],
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertTrue(updated["macos"])
+        self.assertIn("non-owner", note or "")
+
+        # 6. API error fails closed
+        updated, note = apply_local_macos_attestation(
+            pr_macos_scope,
+            event_name="pull_request",
+            ref="refs/pull/140/merge",
+            repo="Surfire/Vela",
+            head_sha=head_sha,
+            token="tok",
+            repo_root=Path("."),
+            force_cloud_macos=False,
+            api_fn=lambda _ep, _tok: (_ for _ in ()).throw(RuntimeError("timeout")),
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertTrue(updated["macos"])
+        self.assertIn("lookup failed", note or "")
 
 
 if __name__ == "__main__":
