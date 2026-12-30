@@ -5,6 +5,34 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0-rc.6] - 2026-12-30
+
+> **Vela v0.9.0-rc.6 候选版（build 64）：根治 `rc.5` 5G 户外实测暴露的 3 类体验问题（Windows `FocusArbitrator` 合成输入误判 `focus_drops` 与静默丢弃 `PointerDelta` 导致鼠标回跳、Android 端 5G RTT 尖峰 500ms 过早回跳 / DRS 同方向缩放清预测 / Direct-Touch 点击假序号污染、以及 Windows MFT 编码器全量软件枚举引发的 `21–35s` 卡死与断连后 4 线程僵尸管线级联），新增 10 项 `exam_rc5_*` 永久错题本回归测试全绿**
+
+### 核心更新（简体中文）
+
+- **Windows 焦点仲裁彻底告别误判 `focus_drops` 与鼠标回跳**
+  - 新增会话级 Win32 **Raw Input 物理 HID 监听器**（`RawInputHidMonitor`，`RIDEV_INPUTSINK` + 内核 `hDevice != NULL` 鉴权，并过滤 `|dx|+|dy| < 4` 的鼠标光学桌面微振），彻底隔离 `SendInput` / `SetCursorPos` / 显示切换与真实物理键鼠，空载 0 线程。
+  - 加固 `GetLastInputInfo()` 回退路径：为 `Win32InputWorker` 全部 `SendInput` 路径和 `ClipboardWorker::send_transient_paste` 增加 RAII `RemoteSendGuard`（`in_flight_remote_sends`），并将回退宽限窗口从 `80ms` 提至 `250ms`，免疫 `>140ms` 编码/系统抖动自毒化。
+  - 真实物理键鼠触发 `RequireBorrow` 拦截 `FastInput` 指针时，不再静默丢弃，改为发送限流 `FocusRequiredNotice` 并立刻通过 `echo_suppressed_cursor_seq` 因果回显真实 OS 光标坐标。
+- **Android 光标预测 5G 抗抖动与同方向 DRS 无缝保持**
+  - `RemoteCursorOverlayView` 解耦「主机物理鼠标独立移动（`500ms` 快收敛）」与「5G RTT 尖峰回显在途（`2500ms..5000ms` 保护，因果回显抵达仍 `0ms` 即时对齐）」，并新增 `onFocusRequiredNotice()` 实现真实焦点借用场景 `0ms` 瞬时对齐。
+  - `SessionActivity` 同屏同方向 DRS 缩放（`2600x1200 → 1920x886 → 1280x590`）不再误清光标预测保持；3 处 `PointerButton` 点击改用 `expectCausalSeq = false`，避免未随线上发送的假序号污染 `lastLocalInputSeq`。
+- **Windows MFT 编码器懒加载分层枚举与防僵尸管线级联**
+  - `mf_encoder.rs` 改为 `SameAdapterHardware → AnyAdapterHardware → Software` 懒加载分层枚举，硬件编码器成功时不再调用易在 Windows 11 AppX/DCOM 下阻塞 `20–35s` 的 `MFTEnumEx(sw_all)`，并对 `>=500ms` 的慢开启输出 `yuv/enum/activate/cfg` 阶段耗时拆解。
+  - `capture/mod.rs` 引入 `run_with_lifecycle_lock_if_not_stopped`，抢到 `PIPELINE_LIFECYCLE_LOCK` 后与 MFT 激活前均复检 `CaptureControl::is_stopped()`，彻底阻断断连重连后的僵尸管线排队创建；10 秒采样日志升级为 `kf=N(req=M)` 区分主动请求与编码器内部关键帧。
+- **永久错题本回归测试（10 项全绿）**
+  - 新增 6 项 Windows Rust `exam_rc5_*` 与 4 项 Android JVM `exam_rc5_*` 回归考题，双端 CI（含真实 `windows-latest` MSVC 与 Android）全部通过。
+
+### Highlights (English)
+
+- **Windows FocusArbitrator Raw Input HID & Zero Silent Pointer Drops**: Adds a session-scoped Win32 Raw Input HID monitor (`RIDEV_INPUTSINK`, kernel `hDevice != NULL`, filtering `<4`-count optical desk vibration) so synthetic `SendInput` / display mode stalls can never false-trigger `focus_drops`; hardens the `GetLastInputInfo()` fallback with RAII `RemoteSendGuard` across `Win32InputWorker` & `ClipboardWorker` (`250ms` grace); emits rate-limited `FocusRequiredNotice` + causal `echo_suppressed_cursor_seq` on genuine `RequireBorrow`.
+- **Android 5G Cursor Stability & DRS Prediction Invariance**: Decouples independent post-prediction host mouse movement (`500ms` fallback) from in-flight delayed causal echoes during 5G RTT spikes (`2500ms..5000ms` hold, still `0ms` on causal arrival); adds `onFocusRequiredNotice()` for immediate snap on genuine local HID lock; preserves prediction hold across same-orientation DRS scaling and stops `PointerButton` calls from polluting `lastLocalInputSeq`.
+- **Windows Lazy Tiered MFT Enumeration & Zombie-Cascade Prevention**: Lazily enumerates `SameAdapterHardware -> AnyAdapterHardware -> Software` so hardware opens never trigger Windows 11 AppX/DCOM `20–35s` software-MFT stalls (plus `>=500ms` stage-timing logs); re-checks `CaptureControl::is_stopped()` right after acquiring `PIPELINE_LIFECYCLE_LOCK` and logs `kf=N(req=M)` forced-vs-internal keyframe telemetry.
+- **Permanent Regression Exams**: Adds 10 `exam_rc5_*` automated regression exams (6 Windows Rust + 4 Android JVM) verified green locally and on real Windows MSVC + Android CI.
+
+---
+
 ## [0.9.0-rc.5] - 2026-12-30
 
 > **Vela v0.9.0-rc.5 候选版（build 63）：彻底根除 `rc.4` 47 分钟户外 5G 实测暴露的 6 项核心缺陷（采集端单帧排空误跳帧与硬件 MFT GOP 级联回退、AAudio 100Hz 墙钟慢衰减峰值抖动包络与 WAN `Cruise` 1x 主动音频 RED、Android 熄屏/切后台自动暂停宿主音视频并严防后台重连错挂手柄与黑屏唤醒竞态、`ProbeUp` 2s 震荡与 `fec_ratio` 滞后 1 拍砸穿 -26%、`1600x738` 天花板-DRS 自锁脱困与低 RTT 抖动/深队列坍塌隔离、以及移动网持续 3s 稳态 `120fps` 准入门槛），新增 `E21a`–`E21f` 实景与对抗仿真考题（27/27 全绿）**
