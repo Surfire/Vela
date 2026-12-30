@@ -354,7 +354,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private let hidIdleProvider: @Sendable () -> TimeInterval
     private let cacheHidIdleReads: Bool
     internal var hidIdleProviderOverrideForTest: (@Sendable () -> TimeInterval)?
-    /// 5ms monotonic-clock TTL cache for kernel `CGEventSource.secondsSinceLastEventType(.hidSystemState, kCGAnyInputEventType)`.
+    /// 5ms monotonic-clock TTL cache for kernel `CGEventSource.secondsSinceLastEventType(.hidSystemState, ...)`
+    /// sampled strictly across explicit `physicalHidEventTypes` (never `kCGAnyInputEventType`).
     public static let hidIdleCacheTtlSec: TimeInterval = 0.005
     private var cachedHidIdleValue: TimeInterval = 0
     private var cachedHidIdleUptime: TimeInterval = -1
@@ -673,21 +674,34 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return resolved
     }
 
-    /// Computes kernel physical Mac HID idle time in a single `kCGAnyInputEventType` (`UInt32.max`)
-    /// `.hidSystemState` syscall (8x fewer kernel traps than iterating all 8 event types; strictly
-    /// ignores Vela's `.privateState` synthetic events per AGENTS.md Red Line #1).
-    public static func localPhysicalHidIdleSeconds() -> TimeInterval {
-        if let anyEvent = CGEventType(rawValue: UInt32.max) {
-            return CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyEvent)
-        }
+    /// Computes the minimum physical HID idle duration strictly across `physicalHidEventTypes`.
+    ///
+    /// **Hard kernel invariant**: NEVER query `kCGAnyInputEventType` (`UInt32.max`) or `.null` (`0`)
+    /// on `.hidSystemState`. Live macOS WindowServer probes proved `kCGAnyInputEventType` resets to
+    /// `0s` on Vela's own `.privateState`/`.cgSessionEventTap` synthetic input (while the 8 explicit
+    /// `physicalHidEventTypes` remain untouched), causing false local-HID detection and tearing down
+    /// paused Loopback RFB Curtain Mode (which makes macOS immediately re-lock the screen).
+    public static func minimumPhysicalHidIdleSeconds(
+        sampler: (CGEventType) -> TimeInterval
+    ) -> TimeInterval {
         var minIdle: TimeInterval = .greatestFiniteMagnitude
         for eventType in physicalHidEventTypes {
-            let idle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: eventType)
-            if idle < minIdle {
+            let idle = sampler(eventType)
+            if idle >= 0 && idle < minIdle {
                 minIdle = idle
             }
         }
         return minIdle
+    }
+
+    /// Computes kernel physical Mac HID idle time strictly across the 8 explicit
+    /// `physicalHidEventTypes` on `.hidSystemState` (ignoring Vela's `.privateState` synthetic
+    /// events per AGENTS.md Red Line #1). Hot-path calls are amortized by the 5ms TTL cache in
+    /// `currentPhysicalHidIdleSeconds()`.
+    public static func localPhysicalHidIdleSeconds() -> TimeInterval {
+        minimumPhysicalHidIdleSeconds { eventType in
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: eventType)
+        }
     }
 
     /// Pure threshold evaluation helper for HID idle samples.
@@ -697,7 +711,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     /// Returns current physical HID idle time in seconds (using test override when installed, or
-    /// 5ms monotonic-clock cache over the kernel `.hidSystemState` `kCGAnyInputEventType` syscall).
+    /// 5ms monotonic-clock cache over explicit `.hidSystemState` `physicalHidEventTypes` queries).
     public func currentPhysicalHidIdleSeconds() -> TimeInterval {
         if let override = hidIdleProviderOverrideForTest {
             return override()

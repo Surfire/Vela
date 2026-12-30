@@ -1059,4 +1059,44 @@ final class MacLockAndUnlockOverhaulTests: XCTestCase {
             )
         )
     }
+
+    func testExamRc6LocalPhysicalHidIdleExcludesAnyEventAndNullEventTypes() {
+        // Reproduces live macOS rc.5 field bug (2026-12-30T10:54:54Z & 10:55:20Z):
+        // After remote RFB unlock, moving the mouse from Android caused
+        // `CGEventSource.secondsSinceLastEventType(.hidSystemState, kCGAnyInputEventType)`
+        // to drop to 0.06s even while all 8 physical HID types were 2531s idle, falsely
+        // releasing paused loopback RFB Curtain Mode and causing macOS to re-lock 0.36s later.
+        let rawValues = Set(InputAndAXEngine.physicalHidEventTypes.map(\.rawValue))
+        XCTAssertFalse(rawValues.isEmpty)
+        XCTAssertFalse(
+            rawValues.contains(UInt32.max),
+            "physicalHidEventTypes must NEVER include kCGAnyInputEventType (UInt32.max)"
+        )
+        XCTAssertFalse(
+            rawValues.contains(CGEventType.null.rawValue),
+            "physicalHidEventTypes must NEVER include CGEventType.null (0)"
+        )
+
+        // Simulate real macOS WindowServer readings where kCGAnyInputEventType / .null report 0.06s
+        // from synthetic remote input while all physical HID event types report 2531s idle:
+        var sampledTypes: [UInt32] = []
+        let idle = InputAndAXEngine.minimumPhysicalHidIdleSeconds { evType in
+            sampledTypes.append(evType.rawValue)
+            if evType.rawValue == UInt32.max || evType == .null {
+                return 0.06
+            }
+            return 2531.0
+        }
+        XCTAssertEqual(idle, 2531.0, accuracy: 0.001)
+        XCTAssertFalse(sampledTypes.contains(UInt32.max))
+        XCTAssertFalse(sampledTypes.contains(CGEventType.null.rawValue))
+        XCTAssertFalse(
+            HostSessionController.shouldReleasePausedRfbKeepAliveOnLocalHid(
+                isRfbConnectedAndPaused: true,
+                desktopState: .interactive,
+                localPhysicalHidIdleSeconds: idle
+            ),
+            "Synthetic remote input must NEVER trigger paused RFB teardown and macOS screen re-lock"
+        )
+    }
 }

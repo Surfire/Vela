@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.9.0-rc.6] - 2026-12-30
 
-> **Vela v0.9.0-rc.6 候选版（build 64）：根治 `rc.5` 5G 户外实测暴露的 3 类体验问题（Windows `FocusArbitrator` 合成输入误判 `focus_drops` 与静默丢弃 `PointerDelta` 导致鼠标回跳、Android 端 5G RTT 尖峰 500ms 过早回跳 / DRS 同方向缩放清预测 / Direct-Touch 点击假序号污染、以及 Windows MFT 编码器全量软件枚举引发的 `21–35s` 卡死与断连后 4 线程僵尸管线级联），新增 10 项 `exam_rc5_*` 永久错题本回归测试全绿**
+> **Vela v0.9.0-rc.6 候选版（build 64）：根治 `rc.5` 实测暴露的 4 类核心缺陷（macOS 远程解锁后 `kCGAnyInputEventType` 被合成输入污染导致误释 Curtain 保活并 0.36s 瞬间重锁、Windows `FocusArbitrator` 合成输入误判 `focus_drops` 与静默丢弃 `PointerDelta` 导致鼠标回跳、Android 端 5G RTT 尖峰 500ms 过早回跳 / DRS 同方向缩放清预测 / Direct-Touch 点击假序号污染、以及 Windows MFT 编码器全量软件枚举引发的 `21–35s` 卡死与断连后 4 线程僵尸管线级联），新增 11 项 `exam_rc5_*` / `ExamRc6` 永久错题本回归测试全绿**
 
 ### 核心更新（简体中文）
 
+- **macOS 远程解锁防瞬间重锁与物理 HID 空闲度根治**
+  - 修复 `InputAndAXEngine.localPhysicalHidIdleSeconds()` 误用 `kCGAnyInputEventType`（`UInt32.max`）导致 macOS WindowServer 将远程合成事件计入 `.hidSystemState` 的内核回归，恢复严格按 8 类显式物理键鼠事件（`physicalHidEventTypes`，复用 5ms TTL 缓存）采样，彻底消除远程操作后误判“本机有人操作”→ 断开 `screensharingd` 幕布保活 → 0.36 秒后 Mac 被系统强制重新锁屏的问题，同时恢复 macOS 单座焦点仲裁与自动跟随准确性。
 - **Windows 焦点仲裁彻底告别误判 `focus_drops` 与鼠标回跳**
   - 新增会话级 Win32 **Raw Input 物理 HID 监听器**（`RawInputHidMonitor`，`RIDEV_INPUTSINK` + 内核 `hDevice != NULL` 鉴权，并过滤 `|dx|+|dy| < 4` 的鼠标光学桌面微振），彻底隔离 `SendInput` / `SetCursorPos` / 显示切换与真实物理键鼠，空载 0 线程。
   - 加固 `GetLastInputInfo()` 回退路径：为 `Win32InputWorker` 全部 `SendInput` 路径和 `ClipboardWorker::send_transient_paste` 增加 RAII `RemoteSendGuard`（`in_flight_remote_sends`），并将回退宽限窗口从 `80ms` 提至 `250ms`，免疫 `>140ms` 编码/系统抖动自毒化。
@@ -21,11 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Windows MFT 编码器懒加载分层枚举与防僵尸管线级联**
   - `mf_encoder.rs` 改为 `SameAdapterHardware → AnyAdapterHardware → Software` 懒加载分层枚举，硬件编码器成功时不再调用易在 Windows 11 AppX/DCOM 下阻塞 `20–35s` 的 `MFTEnumEx(sw_all)`，并对 `>=500ms` 的慢开启输出 `yuv/enum/activate/cfg` 阶段耗时拆解。
   - `capture/mod.rs` 引入 `run_with_lifecycle_lock_if_not_stopped`，抢到 `PIPELINE_LIFECYCLE_LOCK` 后与 MFT 激活前均复检 `CaptureControl::is_stopped()`，彻底阻断断连重连后的僵尸管线排队创建；10 秒采样日志升级为 `kf=N(req=M)` 区分主动请求与编码器内部关键帧。
-- **永久错题本回归测试（10 项全绿）**
-  - 新增 6 项 Windows Rust `exam_rc5_*` 与 4 项 Android JVM `exam_rc5_*` 回归考题，双端 CI（含真实 `windows-latest` MSVC 与 Android）全部通过。
+- **永久错题本回归测试（11 项全绿）**
+  - 新增 6 项 Windows Rust `exam_rc5_*`、4 项 Android JVM `exam_rc5_*` 与 1 项 macOS Swift `testExamRc6LocalPhysicalHidIdleExcludesAnyEventAndNullEventTypes` 回归考题，跨端全部通过。
 
 ### Highlights (English)
 
+- **macOS Remote Unlock Re-Lock & Physical HID Fix**: Replaces `kCGAnyInputEventType` (`UInt32.max`) in `InputAndAXEngine.localPhysicalHidIdleSeconds()` with explicit iteration over `physicalHidEventTypes` (amortized by the existing 5ms TTL cache), preventing synthetic remote input from resetting `.hidSystemState` to `0s`, falsely tearing down paused Loopback RFB Curtain Mode, and causing macOS to re-lock 0.36s after remote activity.
 - **Windows FocusArbitrator Raw Input HID & Zero Silent Pointer Drops**: Adds a session-scoped Win32 Raw Input HID monitor (`RIDEV_INPUTSINK`, kernel `hDevice != NULL`, filtering `<4`-count optical desk vibration) so synthetic `SendInput` / display mode stalls can never false-trigger `focus_drops`; hardens the `GetLastInputInfo()` fallback with RAII `RemoteSendGuard` across `Win32InputWorker` & `ClipboardWorker` (`250ms` grace); emits rate-limited `FocusRequiredNotice` + causal `echo_suppressed_cursor_seq` on genuine `RequireBorrow`.
 - **Android 5G Cursor Stability & DRS Prediction Invariance**: Decouples independent post-prediction host mouse movement (`500ms` fallback) from in-flight delayed causal echoes during 5G RTT spikes (`2500ms..5000ms` hold, still `0ms` on causal arrival); adds `onFocusRequiredNotice()` for immediate snap on genuine local HID lock; preserves prediction hold across same-orientation DRS scaling and stops `PointerButton` calls from polluting `lastLocalInputSeq`.
 - **Windows Lazy Tiered MFT Enumeration & Zombie-Cascade Prevention**: Lazily enumerates `SameAdapterHardware -> AnyAdapterHardware -> Software` so hardware opens never trigger Windows 11 AppX/DCOM `20–35s` software-MFT stalls (plus `>=500ms` stage-timing logs); re-checks `CaptureControl::is_stopped()` right after acquiring `PIPELINE_LIFECYCLE_LOCK` and logs `kf=N(req=M)` forced-vs-internal keyframe telemetry.
