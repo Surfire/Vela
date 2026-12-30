@@ -104,19 +104,6 @@ python3 -B scripts/verify-artifact-metadata.py --self-test
 scripts/privacy-scan.sh
 ```
 
-## macOS Local-First CI Verification
-
-On Apple Silicon macOS, run local verification and attest the PR head commit when pushing or opening PRs so routine PRs skip GitHub Actions macOS queue wait automatically while preserving Linux/Windows/Android checks:
-
-```sh
-scripts/local-verify-macos.sh --attest --push  # run full local macOS suite, push non-main branch, and post vela/local-macos-verified
-scripts/local-verify-macos.sh --attest         # attest an already-pushed clean HEAD
-scripts/local-verify-macos.sh --release        # optional release-profile local verification
-```
-
-- Trust boundary: CI skips `verify-macos` ONLY on `pull_request` events when the newest `vela/local-macos-verified` Commit Status is `state=success`, authored by the repository owner (`creator.type == "User"`), and its `tree=<40-hex>` matches `git rev-parse HEAD^{tree}` (fails closed on stale PR base, non-owner/fork status, or API errors).
-- Escape hatches: pushes to `main`, PRs with `full_release_check=true`, and PRs labeled `force-cloud-macos` always run cloud `verify-macos`.
-
 ## Workflow & Release Verification
 
 For changes to Actions permissions, triggers, or release workflows, run:
