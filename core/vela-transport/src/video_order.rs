@@ -54,6 +54,9 @@ pub(crate) struct SendVideoState {
     /// Timestamp when the current `active_gop`'s in-flight IDR was observed finished, so same-GOP
     /// P-frames queued behind a legitimately draining IDR aren't falsely flagged stalled at 200ms.
     pub(crate) active_gop_idr_finished_at: Option<(u32, Instant)>,
+    /// Starting `frame_id` of `active_gop` (usually `0`), used to compute strictly decreasing
+    /// per-GOP relative frame priorities even if a host emits globally monotonic `frame_id`s.
+    pub(crate) active_gop_base_frame_id: u32,
 }
 
 impl SendVideoState {
@@ -106,6 +109,7 @@ impl SendVideoState {
             self.active_gop = Some(header.gop_id);
             self.gop_epoch = self.gop_epoch.wrapping_add(1);
             self.active_gop_idr_finished_at = None;
+            self.active_gop_base_frame_id = header.frame_id;
             // Abort obsolete P-frames and expired prior IDRs from older GOPs so they never block
             // bandwidth, while letting any actively draining prior IDR still within its size/RTT
             // budget finish cleanly instead of triggering a RESET_STREAM(1) abort spiral.
@@ -133,6 +137,7 @@ impl SendVideoState {
 
         if self.active_gop.is_none() {
             self.active_gop = Some(header.gop_id);
+            self.active_gop_base_frame_id = header.frame_id;
         }
 
         // Pass 1: prune completed tasks and detect whether the current GOP's IDR is actively

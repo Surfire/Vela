@@ -89,6 +89,7 @@ pub const VELA_CLIENT_EVENT_AUDIO_FRAME: u32 = 6;
 pub const VELA_CLIENT_EVENT_CURSOR_UPDATE: u32 = 7;
 pub const VELA_CLIENT_EVENT_BINARY_ASSET: u32 = 8;
 pub const VELA_CLIENT_EVENT_FILE_RECEIVED: u32 = 9;
+pub const VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED: u32 = 10;
 
 pub const VELA_RFB_EVENT_CONNECTED: u32 = 1;
 pub const VELA_RFB_EVENT_FRAME_RGBA: u32 = 2;
@@ -2770,29 +2771,9 @@ pub unsafe extern "C" fn vela_client_connect(
             while let Ok(item) = media_sess.recv_media().await {
                 match item {
                     ReceivedMedia::Video { header, payload } => {
+                        let skipped = media_sess.take_skipped_disposable_frames();
                         let split = *media_split_cb.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some((cb_fn, ud)) = split {
-                            media_cb.barrier.run(|| {
-                                cb_fn(
-                                    ud as *mut c_void,
-                                    header.gop_id,
-                                    header.frame_id,
-                                    header.pts_us,
-                                    header.width,
-                                    header.height,
-                                    header.codec as u8,
-                                    header.flags,
-                                    payload.as_ptr(),
-                                    payload.len(),
-                                );
-                            });
-                        } else {
-                            let mut buf =
-                                BytesMut::with_capacity(VideoFrameHeader::WIRE_LEN + payload.len());
-                            header.encode_body(&mut buf);
-                            buf.extend_from_slice(&payload);
-                            media_cb.emit(VELA_CLIENT_EVENT_VIDEO_FRAME, &buf);
-                        }
+                        emit_client_video_with_skips(&media_cb, split, &skipped, header, &payload);
                     }
                     ReceivedMedia::Still { header, payload } => {
                         let mut buf =
@@ -2937,6 +2918,53 @@ pub unsafe extern "C" fn vela_client_connect(
             video_split_cb,
         }))
     })
+}
+
+/// Packs confirmed skipped disposable `(gop_id, frame_id)` pairs into big-endian 8-byte records
+/// for `VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED` (`10`).
+fn pack_skipped_disposable_frames(skipped: &[(u32, u32)]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(skipped.len().saturating_mul(8));
+    for &(gop_id, frame_id) in skipped {
+        buf.extend_from_slice(&gop_id.to_be_bytes());
+        buf.extend_from_slice(&frame_id.to_be_bytes());
+    }
+    buf
+}
+
+/// Emits `VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED` (only when `!skipped.is_empty()`, 0 tax on LAN)
+/// strictly BEFORE delivering the incoming video frame to either the split or unified C callback.
+fn emit_client_video_with_skips(
+    media_cb: &CallbackCtx,
+    split: Option<(VelaClientVideoSplitCallbackFn, usize)>,
+    skipped: &[(u32, u32)],
+    header: VideoFrameHeader,
+    payload: &[u8],
+) {
+    if !skipped.is_empty() {
+        let skip_buf = pack_skipped_disposable_frames(skipped);
+        media_cb.emit(VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED, &skip_buf);
+    }
+    if let Some((cb_fn, ud)) = split {
+        media_cb.barrier.run(|| {
+            cb_fn(
+                ud as *mut c_void,
+                header.gop_id,
+                header.frame_id,
+                header.pts_us,
+                header.width,
+                header.height,
+                header.codec as u8,
+                header.flags,
+                payload.as_ptr(),
+                payload.len(),
+            );
+        });
+    } else {
+        let mut buf = BytesMut::with_capacity(VideoFrameHeader::WIRE_LEN + payload.len());
+        header.encode_body(&mut buf);
+        buf.extend_from_slice(payload);
+        media_cb.emit(VELA_CLIENT_EVENT_VIDEO_FRAME, &buf);
+    }
 }
 
 /// Registers (or clears when `cb` is NULL) a zero-concat split-slice video callback on a live
@@ -9008,5 +9036,151 @@ mod tests {
         });
 
         unsafe { vela_server_stop(handle) };
+    }
+
+    #[test]
+    fn exam_rc7_client_event_disposable_skipped_packing_and_ordering_before_video() {
+        assert_eq!(VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED, 10);
+        assert!(pack_skipped_disposable_frames(&[]).is_empty());
+        let packed = pack_skipped_disposable_frames(&[(1, 3), (0x0102_0304, 0x0506_0708)]);
+        assert_eq!(
+            packed,
+            vec![
+                0, 0, 0, 1, 0, 0, 0, 3, // (1, 3) BE
+                1, 2, 3, 4, 5, 6, 7, 8, // (0x01020304, 0x05060708) BE
+            ]
+        );
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Skipped(Vec<(u32, u32)>),
+            VideoUnified(u32, u32, Vec<u8>),
+            VideoSplit(u32, u32, Vec<u8>),
+        }
+
+        struct Recorder {
+            events: Mutex<Vec<Ev>>,
+        }
+
+        extern "C" fn unified_cb(userdata: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            let rec = unsafe { &*(userdata as *const Recorder) };
+            let bytes = if data.is_null() || len == 0 {
+                &[]
+            } else {
+                unsafe { slice::from_raw_parts(data, len) }
+            };
+            match kind {
+                VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED => {
+                    assert_eq!(bytes.len() % 8, 0);
+                    let mut pairs = Vec::with_capacity(bytes.len() / 8);
+                    let mut idx = 0;
+                    while idx + 8 <= bytes.len() {
+                        pairs.push((
+                            u32::from_be_bytes([
+                                bytes[idx],
+                                bytes[idx + 1],
+                                bytes[idx + 2],
+                                bytes[idx + 3],
+                            ]),
+                            u32::from_be_bytes([
+                                bytes[idx + 4],
+                                bytes[idx + 5],
+                                bytes[idx + 6],
+                                bytes[idx + 7],
+                            ]),
+                        ));
+                        idx += 8;
+                    }
+                    rec.events.lock().unwrap().push(Ev::Skipped(pairs));
+                }
+                VELA_CLIENT_EVENT_VIDEO_FRAME => {
+                    let hdr = VideoFrameHeader::decode_body(&bytes[..VideoFrameHeader::WIRE_LEN])
+                        .unwrap();
+                    rec.events.lock().unwrap().push(Ev::VideoUnified(
+                        hdr.gop_id,
+                        hdr.frame_id,
+                        bytes[VideoFrameHeader::WIRE_LEN..].to_vec(),
+                    ));
+                }
+                other => panic!("unexpected event kind {other}"),
+            }
+        }
+
+        extern "C" fn split_cb(
+            userdata: *mut c_void,
+            gop_id: u32,
+            frame_id: u32,
+            _pts_us: u64,
+            _width: u16,
+            _height: u16,
+            _codec: u8,
+            _flags: u8,
+            payload: *const u8,
+            payload_len: usize,
+        ) {
+            let rec = unsafe { &*(userdata as *const Recorder) };
+            let bytes = if payload.is_null() || payload_len == 0 {
+                Vec::new()
+            } else {
+                unsafe { slice::from_raw_parts(payload, payload_len) }.to_vec()
+            };
+            rec.events
+                .lock()
+                .unwrap()
+                .push(Ev::VideoSplit(gop_id, frame_id, bytes));
+        }
+
+        let rec = Arc::new(Recorder {
+            events: Mutex::new(Vec::new()),
+        });
+        let ctx = CallbackCtx {
+            cb: unified_cb,
+            userdata: Arc::as_ptr(&rec) as usize,
+            barrier: Arc::new(CallbackBarrier::new()),
+        };
+        let mk_hdr = |gop_id, frame_id| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: u64::from(frame_id) * 16_666,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags: if frame_id == 0 { 0x01 } else { 0 },
+        };
+
+        // 1. Clean LAN (empty skipped): ZERO DISPOSABLE_SKIPPED emitted (both unified & split).
+        emit_client_video_with_skips(&ctx, None, &[], mk_hdr(1, 0), b"idr");
+        emit_client_video_with_skips(
+            &ctx,
+            Some((split_cb, Arc::as_ptr(&rec) as usize)),
+            &[],
+            mk_hdr(1, 1),
+            b"p1",
+        );
+
+        // 2. Non-empty skipped: DISPOSABLE_SKIPPED MUST fire strictly BEFORE unified video callback.
+        emit_client_video_with_skips(&ctx, None, &[(1, 2), (1, 3)], mk_hdr(1, 4), b"p4");
+
+        // 3. Non-empty skipped: DISPOSABLE_SKIPPED MUST fire strictly BEFORE split video callback.
+        emit_client_video_with_skips(
+            &ctx,
+            Some((split_cb, Arc::as_ptr(&rec) as usize)),
+            &[(1, 5)],
+            mk_hdr(1, 6),
+            b"p6",
+        );
+
+        let recorded = rec.events.lock().unwrap();
+        assert_eq!(
+            *recorded,
+            vec![
+                Ev::VideoUnified(1, 0, b"idr".to_vec()),
+                Ev::VideoSplit(1, 1, b"p1".to_vec()),
+                Ev::Skipped(vec![(1, 2), (1, 3)]),
+                Ev::VideoUnified(1, 4, b"p4".to_vec()),
+                Ev::Skipped(vec![(1, 5)]),
+                Ev::VideoSplit(1, 6, b"p6".to_vec()),
+            ]
+        );
     }
 }
