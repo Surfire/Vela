@@ -36,7 +36,7 @@ typedef struct VelaUpdaterWatchdogHandle VelaUpdaterWatchdogHandle;
 /// - CURSOR_UPDATE: 30-byte big-endian `CursorUpdateHeader` body + optional PNG bytes
 /// - BINARY_ASSET: 15-byte big-endian `AssetFrameHeader` body + raw asset bytes
 /// - FILE_RECEIVED: UTF-8 JSON `{"transfer_id":...,"path":"...","size_bytes":...,"sha256_hex":"..."}`
-/// - DISPOSABLE_SKIPPED: packed big-endian pairs of `(gop_id: uint32_t BE, frame_id: uint32_t BE)` (`N * 8` bytes)
+/// - DISPOSABLE_SKIPPED: packed big-endian `(gop_id: uint32_t, frame_id: uint32_t)` pairs (`N * 8` bytes)
 #define VELA_CLIENT_EVENT_CONNECTED          1
 #define VELA_CLIENT_EVENT_DISCONNECTED       2
 #define VELA_CLIENT_EVENT_CONTROL_JSON       3
