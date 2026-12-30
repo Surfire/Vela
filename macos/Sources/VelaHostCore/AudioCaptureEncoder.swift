@@ -1,4 +1,3 @@
-import AudioToolbox
 import CoreMedia
 import Foundation
 
@@ -8,7 +7,7 @@ public enum VelaAudioCodec: UInt8, Sendable, Equatable {
     case pcm16 = 2
 }
 
-/// Callback invoked for each encoded 20ms audio packet ready for QUIC uni-stream delivery.
+/// Legacy callback signature for pre-encoded audio packets.
 public typealias EncodedAudioHandler = @Sendable (
     _ seq: UInt32,
     _ ptsUs: UInt64,
@@ -18,88 +17,75 @@ public typealias EncodedAudioHandler = @Sendable (
     _ data: Data
 ) -> Void
 
-/// Native macOS 48kHz stereo system audio encoder using Apple's built-in `AudioToolbox`
-/// (`AudioConverterNew` -> `kAudioFormatOpus`, ~96 kbps, 20ms / 960-frame packets) with
-/// automatic zero-dependency fallback to interleaved 16-bit PCM (`codec = 2`) if Opus
-/// converter creation or encoding is unavailable on the current runtime.
+/// Zero-copy borrowed callback invoked for each normalized interleaved Float32 stereo PCM chunk
+/// ready for direct submission to `vela_server_submit_audio_pcm_f32` (pure-Rust `rusty-opus`
+/// `RestrictedLowDelay` 128 kbps encoder + depth-3 drop-oldest ring).
+/// Callers must consume the buffer synchronously and must not retain the pointer after return.
+public typealias PcmAudioHandler = @Sendable (
+    _ ptsUs: UInt64,
+    _ sampleRate: UInt32,
+    _ channels: UInt8,
+    _ pcmF32: UnsafeBufferPointer<Float>,
+    _ numFrames: Int
+) -> Void
+
+/// Native macOS 48kHz stereo system audio capture normalizer.
+///
+/// Converts `ScreenCaptureKit` (`SCStreamOutputType.audio`) `CMSampleBuffer`s (interleaved or
+/// non-interleaved Float32 / Int16, mono / stereo / multi-channel, arbitrary source sample rate)
+/// directly into interleaved 48kHz stereo Float32 PCM chunks with zero encoder priming delay and
+/// submits them straight to Rust `vela_server_submit_audio_pcm_f32` (`rusty-opus`
+/// `RestrictedLowDelay` 128 kbps, 10ms `0x19` datagrams on `ext_v3` peers / 20ms `0x03` streams on
+/// legacy peers).
 public final class AudioCaptureEncoder: @unchecked Sendable {
     public static let targetSampleRate: UInt32 = 48_000
     public static let targetChannels: UInt8 = 2
-    public static let framesPerPacket: Int = 960 // 20 ms at 48 kHz
-    public static let targetBitrateBps: UInt32 = 96_000
-    /// Silence gap / clock discontinuity threshold (250ms) triggering PTS re-anchor & ring reset.
-    /// Avoids false AudioConverter resets on normal 40-100ms ScreenCaptureKit delivery jitter.
+    /// Legacy 20ms packet frame count at 48 kHz (retained as a reference constant for tests/metrics).
+    public static let framesPerPacket: Int = 960
+    /// Maximum frames submitted in a single FFI call (100ms at 48 kHz, safely below the 200ms FFI cap).
+    public static let maxFramesPerSubmission: Int = 4_800
+    /// Silence gap / clock discontinuity threshold (250ms) triggering resampler state reset.
     public static let silenceGapResetThresholdUs: UInt64 = 250_000
 
-    /// Sentinel OSStatus returned from the AudioConverter input callback when the current
-    /// 960-frame chunk has already been handed off and no more samples are queued yet
-    /// (prevents AudioConverter from interpreting 0 packets as end-of-stream flush).
-    private static let statusNoMoreDataNow: OSStatus = 0x5645_4C41 // 'VELA'
-    private static let floatsPerPacket: Int = framesPerPacket * Int(targetChannels) // 1920 floats
-    private static let packetDurationUs: UInt64 = 20_000
-
     private let lock = NSLock()
-    private let onEncoded: EncodedAudioHandler
-    private let preferOpus: Bool
+    private let onPcm: PcmAudioHandler
 
-    private var converter: AudioConverterRef?
-    private var maxOutputPacketSize: Int = 4096
-    private var activeCodec: VelaAudioCodec = .pcm16
-
-    // Reusable ring buffer and scratch buffers (eliminates per-20ms heap allocations).
-    private var ringBuffer: [Float]
-    private var ringReadIndex: Int = 0
-    private var ringCount: Int = 0
-    private var packetScratch: [Float]
-    private var opusOutputScratch: [UInt8]
+    // Reusable scratch buffers (eliminates per-callback heap allocations on the audio hot path).
     private var interleavedScratch: [Float] = []
+    private var resampledScratch: [Float] = []
     private var ablScratch: UnsafeMutableRawPointer?
     private var ablScratchCapacity: Int = 0
+    private var lastExpectedNextPtsUs: UInt64?
 
-    private var pendingBasePtsUs: UInt64?
-    private var nextSeq: UInt32 = 0
-
-    /// Currently active audio codec (`.opus` when Apple AudioToolbox Opus encoder initialized, else `.pcm16`).
+    /// Active wire codec produced downstream by Rust `rusty-opus` (`RestrictedLowDelay`).
     public var codec: VelaAudioCodec {
-        lock.withLock { activeCodec }
+        .opus
     }
 
-    public init(preferOpus: Bool = true, onEncoded: @escaping EncodedAudioHandler) {
-        self.preferOpus = preferOpus
-        self.onEncoded = onEncoded
-        self.ringBuffer = [Float](repeating: 0, count: Self.floatsPerPacket * 8)
-        self.packetScratch = [Float](repeating: 0, count: Self.floatsPerPacket)
-        self.opusOutputScratch = [UInt8](repeating: 0, count: 4096)
-        self.interleavedScratch.reserveCapacity(Self.floatsPerPacket * 4)
-        configureConverterLocked()
-        if opusOutputScratch.count < max(1024, maxOutputPacketSize) {
-            opusOutputScratch = [UInt8](repeating: 0, count: max(1024, maxOutputPacketSize))
-        }
+    public init(onPcm: @escaping PcmAudioHandler) {
+        self.onPcm = onPcm
+        self.interleavedScratch.reserveCapacity(Self.framesPerPacket * Int(Self.targetChannels) * 4)
+        self.resampledScratch.reserveCapacity(Self.framesPerPacket * Int(Self.targetChannels) * 4)
     }
 
     deinit {
-        if let conv = converter {
-            AudioConverterDispose(conv)
-        }
         if let abl = ablScratch {
             abl.deallocate()
         }
     }
 
-    /// Resets accumulated PCM frames and AudioConverter state cleanly (e.g. on capture restart).
+    /// Resets transient PTS continuity and scratch state cleanly (e.g. on capture restart).
     public func reset() {
         lock.withLock {
-            ringReadIndex = 0
-            ringCount = 0
-            pendingBasePtsUs = nil
-            if let conv = converter {
-                AudioConverterReset(conv)
-            }
+            lastExpectedNextPtsUs = nil
+            interleavedScratch.removeAll(keepingCapacity: true)
+            resampledScratch.removeAll(keepingCapacity: true)
         }
     }
 
     /// Consumes a `CMSampleBuffer` from `ScreenCaptureKit` (`SCStreamOutputType.audio`),
-    /// handling both interleaved and non-interleaved Float32 / Int16 PCM cleanly with reusable buffers.
+    /// normalizing Float32/Int16 interleaved/non-interleaved PCM to 48kHz stereo Float32 and
+    /// immediately submitting it via `onPcm` with zero lookahead buffering.
     public func process(sampleBuffer: CMSampleBuffer) {
         guard CMSampleBufferIsValid(sampleBuffer),
               CMSampleBufferDataIsReady(sampleBuffer),
@@ -116,6 +102,9 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let ptsSec = CMTimeGetSeconds(pts)
         let ptsUs: UInt64 = (ptsSec.isFinite && ptsSec > 0) ? UInt64((ptsSec * 1_000_000.0).rounded()) : 0
+        let sourceSampleRate: Double = (asbd.mSampleRate.isFinite && asbd.mSampleRate > 0)
+            ? asbd.mSampleRate
+            : Double(Self.targetSampleRate)
 
         // Query exact AudioBufferList size needed (non-interleaved stereo requires 2 AudioBuffers).
         var bufferListSizeNeeded = 0
@@ -132,8 +121,6 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
         guard (sizeStatus == noErr || sizeStatus == kCMSampleBufferError_BufferHasNoSampleSizes),
               bufferListSizeNeeded >= MemoryLayout<AudioBufferList>.size
         else { return }
-
-        var emitted: [(seq: UInt32, ptsUs: UInt64, codec: UInt8, data: Data)] = []
 
         lock.withLock {
             if ablScratchCapacity < bufferListSizeNeeded {
@@ -263,266 +250,114 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
                 return
             }
 
-            let count = (interleavedScratch.count / 2) * 2
-            guard count > 0 else { return }
-            interleavedScratch.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return }
-                emitted = ingestInterleavedLocked(ptr: base, floatCount: count, ptsUs: ptsUs)
+            let sourceFrames = interleavedScratch.count / Int(Self.targetChannels)
+            guard sourceFrames > 0 else { return }
+            emitStereoLocked(sourceSampleRate: sourceSampleRate, ptsUs: ptsUs)
+        }
+    }
+
+    /// Feeds interleaved Float32 samples (mono, stereo, or multi-channel; any positive sample rate)
+    /// directly to `onPcm` as normalized 48kHz stereo Float32 PCM chunks.
+    public func processInterleavedFloat32(
+        samples: [Float],
+        ptsUs: UInt64,
+        sampleRate: UInt32 = AudioCaptureEncoder.targetSampleRate,
+        channels: UInt8 = AudioCaptureEncoder.targetChannels
+    ) {
+        let ch = max(1, Int(channels))
+        let frameCount = samples.count / ch
+        guard frameCount > 0 else { return }
+        let sourceRate = sampleRate > 0 ? Double(sampleRate) : Double(Self.targetSampleRate)
+
+        lock.withLock {
+            interleavedScratch.removeAll(keepingCapacity: true)
+            if interleavedScratch.capacity < frameCount * 2 {
+                interleavedScratch.reserveCapacity(frameCount * 2)
             }
-        }
-
-        for pkt in emitted {
-            onEncoded(pkt.seq, pkt.ptsUs, Self.targetSampleRate, Self.targetChannels, pkt.codec, pkt.data)
-        }
-    }
-
-    /// Feeds interleaved 48kHz stereo Float32 samples (`[L0, R0, L1, R1, ...]`), anchoring packet PTS
-    /// to the incoming sample clock (resetting on >40ms silence gaps) and emitting exact 960-frame (20ms) packets.
-    public func processInterleavedFloat32(samples: [Float], ptsUs: UInt64) {
-        let usableFloats = (samples.count / 2) * 2
-        guard usableFloats > 0 else { return }
-
-        let emitted: [(seq: UInt32, ptsUs: UInt64, codec: UInt8, data: Data)] = lock.withLock {
-            samples.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return [] }
-                return ingestInterleavedLocked(ptr: base, floatCount: usableFloats, ptsUs: ptsUs)
-            }
-        }
-
-        for pkt in emitted {
-            onEncoded(pkt.seq, pkt.ptsUs, Self.targetSampleRate, Self.targetChannels, pkt.codec, pkt.data)
-        }
-    }
-
-    private func ensureRingCapacityLocked(additional: Int) {
-        let needed = ringCount + additional
-        guard needed > ringBuffer.count else { return }
-        var newCap = max(ringBuffer.count * 2, needed)
-        newCap = max(newCap, Self.floatsPerPacket * 8)
-        var grown = [Float](repeating: 0, count: newCap)
-        if ringCount > 0 {
-            let firstSpan = min(ringCount, ringBuffer.count - ringReadIndex)
-            for i in 0..<firstSpan {
-                grown[i] = ringBuffer[ringReadIndex + i]
-            }
-            let secondSpan = ringCount - firstSpan
-            for i in 0..<secondSpan {
-                grown[firstSpan + i] = ringBuffer[i]
-            }
-        }
-        ringBuffer = grown
-        ringReadIndex = 0
-    }
-
-    private func appendToRingLocked(ptr: UnsafePointer<Float>, count: Int) {
-        ensureRingCapacityLocked(additional: count)
-        let cap = ringBuffer.count
-        let writeIndex = (ringReadIndex + ringCount) % cap
-        let firstSpan = min(count, cap - writeIndex)
-        for i in 0..<firstSpan {
-            ringBuffer[writeIndex + i] = ptr[i]
-        }
-        let secondSpan = count - firstSpan
-        for i in 0..<secondSpan {
-            ringBuffer[i] = ptr[firstSpan + i]
-        }
-        ringCount += count
-    }
-
-    private func popPacketIntoScratchLocked() {
-        let cap = ringBuffer.count
-        let count = Self.floatsPerPacket
-        let firstSpan = min(count, cap - ringReadIndex)
-        for i in 0..<firstSpan {
-            packetScratch[i] = ringBuffer[ringReadIndex + i]
-        }
-        let secondSpan = count - firstSpan
-        for i in 0..<secondSpan {
-            packetScratch[firstSpan + i] = ringBuffer[i]
-        }
-        ringReadIndex = (ringReadIndex + count) % cap
-        ringCount -= count
-        if ringCount == 0 {
-            ringReadIndex = 0
-        }
-    }
-
-    private func ingestInterleavedLocked(
-        ptr: UnsafePointer<Float>,
-        floatCount: Int,
-        ptsUs: UInt64
-    ) -> [(seq: UInt32, ptsUs: UInt64, codec: UInt8, data: Data)] {
-        let bufferedFrames = UInt64(ringCount / Int(Self.targetChannels))
-        let bufferedDurationUs = (bufferedFrames * 1_000_000) / UInt64(Self.targetSampleRate)
-
-        if let basePts = pendingBasePtsUs {
-            let expectedIncomingPtsUs = basePts &+ bufferedDurationUs
-            let gapUs = ptsUs >= expectedIncomingPtsUs
-                ? (ptsUs - expectedIncomingPtsUs)
-                : (expectedIncomingPtsUs - ptsUs)
-            if gapUs > Self.silenceGapResetThresholdUs {
-                // >40ms silence gap or clock discontinuity: discard stale buffered remainder,
-                // reset AudioConverter state, and re-anchor cleanly to the incoming sample clock.
-                ringReadIndex = 0
-                ringCount = 0
-                if let conv = converter {
-                    AudioConverterReset(conv)
+            if ch == 2 {
+                interleavedScratch.append(contentsOf: samples.prefix(frameCount * 2))
+            } else if ch == 1 {
+                for i in 0..<frameCount {
+                    let s = samples[i]
+                    interleavedScratch.append(s)
+                    interleavedScratch.append(s)
                 }
-                pendingBasePtsUs = ptsUs
             } else {
-                // Continuous stream: smoothly anchor base PTS to the live sample clock so rounding never drifts.
-                pendingBasePtsUs = ptsUs >= bufferedDurationUs ? (ptsUs - bufferedDurationUs) : ptsUs
+                for i in 0..<frameCount {
+                    let base = i * ch
+                    interleavedScratch.append(samples[base])
+                    interleavedScratch.append(samples[base + 1])
+                }
             }
-        } else {
-            pendingBasePtsUs = ptsUs
+            emitStereoLocked(sourceSampleRate: sourceRate, ptsUs: ptsUs)
         }
-
-        appendToRingLocked(ptr: ptr, count: floatCount)
-
-        var emitted: [(seq: UInt32, ptsUs: UInt64, codec: UInt8, data: Data)] = []
-        while ringCount >= Self.floatsPerPacket {
-            popPacketIntoScratchLocked()
-
-            let packetPts = pendingBasePtsUs ?? ptsUs
-            pendingBasePtsUs = packetPts &+ Self.packetDurationUs
-
-            if let encoded = encodePacketScratchLocked() {
-                nextSeq &+= 1
-                emitted.append((nextSeq, packetPts, encoded.codec.rawValue, encoded.data))
-            }
-        }
-
-        if ringCount == 0 {
-            // Keep pendingBasePtsUs anchored to next expected sample timestamp so a silence gap
-            // on the subsequent buffer is still detected accurately even when ring emptied on exact boundary.
-        }
-        return emitted
     }
 
-    // MARK: - Private AudioToolbox Opus / PCM16 Encoder
+    /// Resamples `interleavedScratch` to 48kHz stereo if needed, tracks silence-gap PTS continuity,
+    /// and invokes `onPcm` in chunks bounded by `maxFramesPerSubmission`.
+    private func emitStereoLocked(sourceSampleRate: Double, ptsUs: UInt64) {
+        let srcFrames = interleavedScratch.count / 2
+        guard srcFrames > 0 else { return }
 
-    private func configureConverterLocked() {
-        if let existing = converter {
-            AudioConverterDispose(existing)
-            converter = nil
+        let targetRate = Double(Self.targetSampleRate)
+        let needsResample = abs(sourceSampleRate - targetRate) > 1.0
+
+        if let expected = lastExpectedNextPtsUs {
+            let gapUs = ptsUs >= expected ? (ptsUs - expected) : (expected - ptsUs)
+            if gapUs > Self.silenceGapResetThresholdUs {
+                lastExpectedNextPtsUs = nil
+            }
         }
 
-        guard preferOpus else {
-            activeCodec = .pcm16
-            return
-        }
-
-        var inDesc = AudioStreamBasicDescription(
-            mSampleRate: Float64(Self.targetSampleRate),
-            mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-            mBytesPerPacket: 8,
-            mFramesPerPacket: 1,
-            mBytesPerFrame: 8,
-            mChannelsPerFrame: UInt32(Self.targetChannels),
-            mBitsPerChannel: 32,
-            mReserved: 0
-        )
-
-        var outDesc = AudioStreamBasicDescription(
-            mSampleRate: Float64(Self.targetSampleRate),
-            mFormatID: kAudioFormatOpus,
-            mFormatFlags: 0,
-            mBytesPerPacket: 0,
-            mFramesPerPacket: UInt32(Self.framesPerPacket),
-            mBytesPerFrame: 0,
-            mChannelsPerFrame: UInt32(Self.targetChannels),
-            mBitsPerChannel: 0,
-            mReserved: 0
-        )
-
-        var convOut: AudioConverterRef?
-        let status = AudioConverterNew(&inDesc, &outDesc, &convOut)
-        guard status == noErr, let conv = convOut else {
-            print("[vela-audio] AudioConverterNew(kAudioFormatOpus) unavailable (status=\(status)); falling back to PCM16")
-            activeCodec = .pcm16
-            return
-        }
-
-        var bitrate: UInt32 = Self.targetBitrateBps
-        _ = AudioConverterSetProperty(
-            conv,
-            kAudioConverterEncodeBitRate,
-            UInt32(MemoryLayout<UInt32>.size),
-            &bitrate
-        )
-
-        var maxPktSize: UInt32 = 0
-        var propSize = UInt32(MemoryLayout<UInt32>.size)
-        if AudioConverterGetProperty(conv, kAudioConverterPropertyMaximumOutputPacketSize, &propSize, &maxPktSize) == noErr,
-           maxPktSize > 0 {
-            self.maxOutputPacketSize = Int(maxPktSize)
+        if needsResample {
+            let dstFrames = max(1, Int((Double(srcFrames) * targetRate / sourceSampleRate).rounded()))
+            resampledScratch.removeAll(keepingCapacity: true)
+            if resampledScratch.capacity < dstFrames * 2 {
+                resampledScratch.reserveCapacity(dstFrames * 2)
+            }
+            let ratio = sourceSampleRate / targetRate
+            let maxSrcIdx = srcFrames - 1
+            for i in 0..<dstFrames {
+                let srcPos = Double(i) * ratio
+                let idx0 = min(Int(srcPos), maxSrcIdx)
+                let idx1 = min(idx0 + 1, maxSrcIdx)
+                let frac = Float(srcPos - Double(idx0))
+                let l0 = interleavedScratch[idx0 * 2]
+                let r0 = interleavedScratch[idx0 * 2 + 1]
+                let l1 = interleavedScratch[idx1 * 2]
+                let r1 = interleavedScratch[idx1 * 2 + 1]
+                resampledScratch.append(l0 + (l1 - l0) * frac)
+                resampledScratch.append(r0 + (r1 - r0) * frac)
+            }
+            submitChunkedLocked(buffer: resampledScratch, ptsUs: ptsUs)
+            let durationUs = (UInt64(dstFrames) * 1_000_000) / UInt64(Self.targetSampleRate)
+            lastExpectedNextPtsUs = ptsUs &+ durationUs
         } else {
-            self.maxOutputPacketSize = 4096
+            submitChunkedLocked(buffer: interleavedScratch, ptsUs: ptsUs)
+            let durationUs = (UInt64(srcFrames) * 1_000_000) / UInt64(Self.targetSampleRate)
+            lastExpectedNextPtsUs = ptsUs &+ durationUs
         }
-
-        self.converter = conv
-        self.activeCodec = .opus
     }
 
-    private func encodePacketScratchLocked() -> (codec: VelaAudioCodec, data: Data)? {
-        if activeCodec == .opus, let conv = converter {
-            let requiredOut = max(1024, maxOutputPacketSize)
-            if opusOutputScratch.count < requiredOut {
-                opusOutputScratch = [UInt8](repeating: 0, count: requiredOut)
-            }
-            var ioOutputPackets: UInt32 = 1
-            var outPacketDesc = AudioStreamPacketDescription()
+    private func submitChunkedLocked(buffer: [Float], ptsUs: UInt64) {
+        let channels = Int(Self.targetChannels)
+        let totalFrames = buffer.count / channels
+        guard totalFrames > 0 else { return }
 
-            let encodeStatus: OSStatus = packetScratch.withUnsafeBytes { inputRawBuf in
-                guard let inputBase = inputRawBuf.baseAddress else { return -1 }
-                var ctx = OpusInputContext(
-                    data: UnsafeMutableRawPointer(mutating: inputBase),
-                    byteSize: UInt32(inputRawBuf.count),
-                    frameCount: UInt32(Self.framesPerPacket),
-                    channels: UInt32(Self.targetChannels),
-                    consumed: false
+        buffer.withUnsafeBufferPointer { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var frameOffset = 0
+            while frameOffset < totalFrames {
+                let chunkFrames = min(Self.maxFramesPerSubmission, totalFrames - frameOffset)
+                let chunkPtsUs = ptsUs &+ (UInt64(frameOffset) * 1_000_000) / UInt64(Self.targetSampleRate)
+                let slice = UnsafeBufferPointer(
+                    start: base.advanced(by: frameOffset * channels),
+                    count: chunkFrames * channels
                 )
-
-                return opusOutputScratch.withUnsafeMutableBytes { outRawBuf in
-                    var outABL = AudioBufferList(
-                        mNumberBuffers: 1,
-                        mBuffers: AudioBuffer(
-                            mNumberChannels: UInt32(Self.targetChannels),
-                            mDataByteSize: UInt32(outRawBuf.count),
-                            mData: outRawBuf.baseAddress
-                        )
-                    )
-                    return AudioConverterFillComplexBuffer(
-                        conv,
-                        opusConverterInputProc,
-                        &ctx,
-                        &ioOutputPackets,
-                        &outABL,
-                        &outPacketDesc
-                    )
-                }
+                onPcm(chunkPtsUs, Self.targetSampleRate, Self.targetChannels, slice, chunkFrames)
+                frameOffset += chunkFrames
             }
-
-            if encodeStatus == noErr || encodeStatus == Self.statusNoMoreDataNow {
-                let producedLen = Int(outPacketDesc.mDataByteSize)
-                if ioOutputPackets > 0 && producedLen > 0 && producedLen <= opusOutputScratch.count {
-                    return (.opus, Data(opusOutputScratch[0..<producedLen]))
-                }
-                // Initial Opus lookahead buffering may consume 1 chunk before emitting the first packet.
-                if encodeStatus == Self.statusNoMoreDataNow {
-                    return nil
-                }
-            }
-
-            // Unexpected AudioConverter failure: gracefully downgrade to PCM16 so audio never drops silently.
-            print("[vela-audio] Opus AudioConverterFillComplexBuffer failed (status=\(encodeStatus)); switching to PCM16 fallback")
-            AudioConverterDispose(conv)
-            self.converter = nil
-            self.activeCodec = .pcm16
         }
-
-        return (.pcm16, Self.encodePCM16LittleEndian(packetScratch))
     }
 
     /// Converts interleaved Float32 samples `[-1.0, 1.0]` into packed little-endian Int16 PCM bytes.
@@ -536,39 +371,4 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
         }
         return out
     }
-}
-
-private struct OpusInputContext {
-    var data: UnsafeMutableRawPointer
-    var byteSize: UInt32
-    var frameCount: UInt32
-    var channels: UInt32
-    var consumed: Bool
-}
-
-private func opusConverterInputProc(
-    _ inAudioConverter: AudioConverterRef,
-    _ ioNumberDataPackets: UnsafeMutablePointer<UInt32>,
-    _ ioData: UnsafeMutablePointer<AudioBufferList>,
-    _ outDataPacketDescription: UnsafeMutablePointer<UnsafeMutablePointer<AudioStreamPacketDescription>?>?,
-    _ inUserData: UnsafeMutableRawPointer?
-) -> OSStatus {
-    guard let inUserData else {
-        ioNumberDataPackets.pointee = 0
-        return -50
-    }
-    let ctx = inUserData.assumingMemoryBound(to: OpusInputContext.self)
-    if ctx.pointee.consumed {
-        ioNumberDataPackets.pointee = 0
-        ioData.pointee.mBuffers.mData = nil
-        ioData.pointee.mBuffers.mDataByteSize = 0
-        return 0x5645_4C41 // 'VELA' - no more data in this chunk (do not flush/EOF)
-    }
-    ctx.pointee.consumed = true
-    ioNumberDataPackets.pointee = ctx.pointee.frameCount
-    ioData.pointee.mNumberBuffers = 1
-    ioData.pointee.mBuffers.mNumberChannels = ctx.pointee.channels
-    ioData.pointee.mBuffers.mDataByteSize = ctx.pointee.byteSize
-    ioData.pointee.mBuffers.mData = ctx.pointee.data
-    return noErr
 }

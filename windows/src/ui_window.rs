@@ -55,6 +55,7 @@ pub enum HostToUi {
         authorized_peer_count: usize,
         pairing_json: String,
         qr_svg: String,
+        listening_port: Option<u16>,
         config: HostConfig,
         display: DisplayModeStatus,
         session: SessionStatusSnapshot,
@@ -81,6 +82,10 @@ pub enum HostToUi {
         discovered_hosts: Vec<DiscoveredHost>,
         active_viewer_slots: Vec<ViewerActiveSlotSummary>,
     },
+    ConfigSaveResult {
+        request_id: u64,
+        config: Option<HostConfig>,
+    },
     SwitchTab {
         tab: String,
     },
@@ -99,6 +104,7 @@ pub enum HostToUi {
 pub enum UiToHost {
     RequestState,
     SaveConfig {
+        request_id: u64,
         config: HostConfig,
     },
     CopyPairingJson,
@@ -106,6 +112,7 @@ pub enum UiToHost {
     RevokeAllAuthorizedPeers,
     RefreshDisplays,
     RefreshUsb,
+    RepairService,
     CheckUpdates {
         #[serde(default)]
         channel: Option<UpdateChannel>,
@@ -266,6 +273,42 @@ pub fn decode_ui_message(raw_json: &str) -> anyhow::Result<UiToHost> {
 /// values `> 32` indicate success; values `<= 32` are Win32 Shell error codes.
 pub fn validate_shell_execute_result(code: isize) -> anyhow::Result<()> {
     anyhow::ensure!(code > 32, "ShellExecuteW failed with error code {code}");
+    Ok(())
+}
+
+/// Launch only this companion and a fixed operation. Never accept paths or arguments from WebView.
+#[cfg(windows)]
+pub fn run_service_repair() -> anyhow::Result<()> {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    let exe = std::env::current_exe()?;
+    crate::config::reject_if_reparse_point(&exe)?;
+    let target = HSTRING::from(exe.as_os_str());
+    let mut command = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(target.as_ptr()),
+        lpParameters: w!("--install-service"),
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut command) }?;
+    let process = command.hProcess;
+    anyhow::ensure!(!process.is_invalid(), "no installer process handle");
+    let mut code = 0;
+    let completed = unsafe {
+        let ok = WaitForSingleObject(process, 60_000) == WAIT_OBJECT_0
+            && GetExitCodeProcess(process, &mut code).is_ok();
+        let _ = CloseHandle(process);
+        ok
+    };
+    anyhow::ensure!(
+        completed && code == 0,
+        "service installer did not complete successfully"
+    );
     Ok(())
 }
 
@@ -1177,6 +1220,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn service_repair_is_a_parameterless_host_command() {
+        assert_eq!(
+            decode_ui_message(r#"{"type":"repair_service"}"#).unwrap(),
+            UiToHost::RepairService
+        );
+    }
+
+    #[test]
     fn ui_origin_routing_and_security_lockdown() {
         assert!(is_allowed_ui_url("https://vela-ui.invalid/index.html"));
         assert!(!is_allowed_ui_url("https://example.com/"));
@@ -1252,6 +1303,7 @@ mod tests {
             authorized_peer_count: 2,
             pairing_json: "{}".into(),
             qr_svg: String::new(),
+            listening_port: Some(47901),
             config: HostConfig::default(),
             display: DisplayModeStatus::default(),
             session: SessionStatusSnapshot::default(),
@@ -1308,6 +1360,7 @@ mod tests {
         assert!(json.contains("\"control_mode\":\"full_control\""));
         assert!(json.contains("\"serving_display_mode\":\"primary\""));
         assert!(json.contains("\"service_mode_active\":true"));
+        assert!(json.contains("\"listening_port\":47901"));
         assert!(json.contains("\"update_available_version\":\"0.5.0\""));
         assert!(json.contains("\"session_controls_available\":true"));
         assert!(json.contains("\"can_return_windows\":true"));
@@ -1324,6 +1377,7 @@ mod tests {
             authorized_peer_count: 0,
             pairing_json: "{}".into(),
             qr_svg: String::new(),
+            listening_port: Some(47901),
             config: HostConfig::default(),
             display: DisplayModeStatus::default(),
             session: SessionStatusSnapshot::default(),
@@ -1367,6 +1421,29 @@ mod tests {
     fn decodes_ui_messages_plain_and_double_encoded() {
         let msg = decode_ui_message(r#"{"type":"request_state"}"#).unwrap();
         assert_eq!(msg, UiToHost::RequestState);
+        let save =
+            decode_ui_message(r#"{"type":"save_config","request_id":42,"config":{"port":48123}}"#)
+                .unwrap();
+        let UiToHost::SaveConfig { request_id, config } = save else {
+            panic!("expected save_config");
+        };
+        assert_eq!(request_id, 42);
+        assert_eq!(config.port, 48123);
+        let failed = serde_json::to_value(HostToUi::ConfigSaveResult {
+            request_id,
+            config: None,
+        })
+        .unwrap();
+        assert_eq!(
+            failed,
+            serde_json::json!({"type":"config_save_result","request_id":42,"config":null})
+        );
+        let saved = serde_json::to_value(HostToUi::ConfigSaveResult {
+            request_id,
+            config: Some(config),
+        })
+        .unwrap();
+        assert_eq!(saved["config"]["port"], 48123);
         let nested = decode_ui_message(r#""{\"type\":\"check_updates\"}""#).unwrap();
         assert_eq!(nested, UiToHost::CheckUpdates { channel: None });
         let with_channel =

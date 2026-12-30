@@ -44,6 +44,21 @@ pub const ROUTER_LAN_CLEAN_RTT_MAX: Duration = Duration::from_millis(15);
 pub const ROUTER_LAN_CLEAN_LOSS_MAX: f64 = 0.0005;
 /// Sustained clean hold duration (`>= 5s`) required before returning `VelaRtc -> StreamPerFrame`.
 pub const ROUTER_LAN_RETURN_HOLD: Duration = Duration::from_secs(5);
+/// RTT ceiling (`< 12ms`) with `0%` loss required to latch `lan_proven = true` on `StreamPerFrame`.
+pub const ROUTER_LAN_PROVEN_RTT_MAX: Duration = Duration::from_millis(12);
+/// Sustained clean LAN duration (`>= 1.0s`) required to latch `lan_proven = true`.
+pub const ROUTER_LAN_PROVEN_HOLD: Duration = Duration::from_secs(1);
+/// RTT threshold (`>= 40ms`) required to leave a proven LAN into `VelaRtc` under
+/// `AutoPreferRtcOnWan`, absorbing 15–35ms home Wi-Fi interference spikes without flapping.
+pub const ROUTER_PROVEN_LAN_WAN_RTT_TRIGGER: Duration = Duration::from_millis(40);
+/// Sustained duration (`>= 2.0s`) at `rtt >= 40ms` required to leave a proven LAN into `VelaRtc`.
+pub const ROUTER_PROVEN_LAN_WAN_HOLD: Duration = Duration::from_secs(2);
+/// Rule 1B elevated RTT floor (`>= 30ms`) for leaving a proven LAN on packet loss.
+pub const ROUTER_PROVEN_LAN_HOL_LOSS_MIN_RTT: Duration = Duration::from_millis(30);
+/// Rule 1B elevated sustained loss floor (`>= 2.5%`) for leaving a proven LAN on packet loss.
+pub const ROUTER_PROVEN_LAN_HOL_LOSS_TRIGGER: f64 = 0.025;
+/// Rule 1B elevated sustained duration (`>= 1.0s`) before leaving a proven LAN on packet loss.
+pub const ROUTER_PROVEN_LAN_HOL_LOSS_HOLD: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoTransportMode {
@@ -54,6 +69,12 @@ pub enum VideoTransportMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtcRoutingPolicy {
     Auto,
+    /// Like [`Self::Auto`], keeps clean LAN/USB (`rtt < 15ms`) 100% on zero-tax `StreamPerFrame`,
+    /// but enters paced `VelaRtc` immediately on frame #1 whenever the path is non-LAN
+    /// (`rtt >= 15ms`) and `VelaRtc` is negotiated (`max_datagram >= 1080`). Prevents unpaced
+    /// 4K cold-start bursts over 20–60ms WAN paths while still returning cleanly to
+    /// `StreamPerFrame` after roaming onto clean LAN (`rtt < 15ms && loss <= 0.05%` for `>= 5s`).
+    AutoPreferRtcOnWan,
     ForceStream,
     ForceRtcIfNegotiated,
 }
@@ -66,6 +87,9 @@ pub struct AdaptiveVideoRouter {
     wan_rtt_since: Option<Instant>,
     loss_hol_since: Option<Instant>,
     clean_since: Option<Instant>,
+    lan_proven: bool,
+    lan_prove_since: Option<Instant>,
+    proven_lan_wan_since: Option<Instant>,
     mode_switches: u64,
 }
 
@@ -79,8 +103,15 @@ impl AdaptiveVideoRouter {
             wan_rtt_since: None,
             loss_hol_since: None,
             clean_since: None,
+            lan_proven: false,
+            lan_prove_since: None,
+            proven_lan_wan_since: None,
             mode_switches: 0,
         }
+    }
+
+    pub fn is_lan_proven(&self) -> bool {
+        self.lan_proven
     }
 
     pub fn set_policy(&mut self, policy: RtcRoutingPolicy) {
@@ -90,6 +121,7 @@ impl AdaptiveVideoRouter {
             self.wan_rtt_since = None;
             self.loss_hol_since = None;
             self.clean_since = None;
+            self.proven_lan_wan_since = None;
         }
     }
 
@@ -187,6 +219,8 @@ impl AdaptiveVideoRouter {
             self.wan_rtt_since = None;
             self.loss_hol_since = None;
             self.clean_since = None;
+            self.lan_prove_since = None;
+            self.proven_lan_wan_since = None;
             return self.mode;
         }
         if self.policy == RtcRoutingPolicy::ForceRtcIfNegotiated {
@@ -194,6 +228,8 @@ impl AdaptiveVideoRouter {
             self.wan_rtt_since = None;
             self.loss_hol_since = None;
             self.clean_since = None;
+            self.lan_prove_since = None;
+            self.proven_lan_wan_since = None;
             return self.mode;
         }
 
@@ -201,6 +237,37 @@ impl AdaptiveVideoRouter {
         match self.mode {
             VideoTransportMode::StreamPerFrame => {
                 self.clean_since = None;
+
+                // Latch `lan_proven` once clean LAN/USB (`rtt < 12ms && loss == 0.0`) holds for
+                // `>= 1.0s`. While `!lan_proven`, preserve immediate `AutoPreferRtcOnWan` WAN
+                // cold-start (`rtt >= 15ms`) so initial 4K IDRs never blast unpaced into finite
+                // WAN/5G pipes; once `lan_proven == true`, suppress transient Wi-Fi jitter
+                // spikes and require sustained `rtt >= 40ms` for `>= 2.0s` (or Rule 1A/1B).
+                if rtt < ROUTER_LAN_PROVEN_RTT_MAX && loss == 0.0 {
+                    let start = *self.lan_prove_since.get_or_insert(now);
+                    if now.saturating_duration_since(start) >= ROUTER_LAN_PROVEN_HOLD {
+                        self.lan_proven = true;
+                    }
+                } else {
+                    self.lan_prove_since = None;
+                }
+
+                let enter_for_wan_cold_start =
+                    if self.policy == RtcRoutingPolicy::AutoPreferRtcOnWan {
+                        if !self.lan_proven {
+                            self.proven_lan_wan_since = None;
+                            rtt >= ROUTER_LAN_CLEAN_RTT_MAX
+                        } else if rtt >= ROUTER_PROVEN_LAN_WAN_RTT_TRIGGER {
+                            let start = *self.proven_lan_wan_since.get_or_insert(now);
+                            now.saturating_duration_since(start) >= ROUTER_PROVEN_LAN_WAN_HOLD
+                        } else {
+                            self.proven_lan_wan_since = None;
+                            false
+                        }
+                    } else {
+                        self.proven_lan_wan_since = None;
+                        false
+                    };
 
                 // Rule 1A (High-RTT WAN): enter `VelaRtc` when `rtt >= 80ms` persists for `>= 2s`.
                 let enter_for_wan_rtt = if rtt >= ROUTER_WAN_RTT_TRIGGER {
@@ -213,25 +280,44 @@ impl AdaptiveVideoRouter {
 
                 // Rule 1B (Non-LAN HOL-Stall Cost): keep zero-loss LAN/USB/5G 100% on zero-tax
                 // `StreamPerFrame`, and enter `VelaRtc` when sustained real loss (`>= 1.0%`) on a
-                // non-LAN path (`rtt >= 20ms`) persists for `>= 0.5s`.
-                let enter_for_hol_loss =
-                    if rtt >= ROUTER_HOL_LOSS_MIN_RTT && loss >= ROUTER_HOL_LOSS_TRIGGER {
-                        let start = *self.loss_hol_since.get_or_insert(now);
-                        now.saturating_duration_since(start) >= ROUTER_HOL_LOSS_HOLD
-                    } else {
-                        self.loss_hol_since = None;
-                        false
-                    };
+                // non-LAN path (`rtt >= 20ms`) persists for `>= 0.5s`. Once `lan_proven == true`,
+                // require stronger sustained loss/RTT (`>= 30ms && >= 2.5%` for `>= 1.0s`) so
+                // brief Wi-Fi interference bursts never flap a local LAN into `VelaRtc`.
+                let (hol_min_rtt, hol_loss_trigger, hol_hold) = if self.lan_proven {
+                    (
+                        ROUTER_PROVEN_LAN_HOL_LOSS_MIN_RTT,
+                        ROUTER_PROVEN_LAN_HOL_LOSS_TRIGGER,
+                        ROUTER_PROVEN_LAN_HOL_LOSS_HOLD,
+                    )
+                } else {
+                    (
+                        ROUTER_HOL_LOSS_MIN_RTT,
+                        ROUTER_HOL_LOSS_TRIGGER,
+                        ROUTER_HOL_LOSS_HOLD,
+                    )
+                };
+                let enter_for_hol_loss = if rtt >= hol_min_rtt && loss >= hol_loss_trigger {
+                    let start = *self.loss_hol_since.get_or_insert(now);
+                    now.saturating_duration_since(start) >= hol_hold
+                } else {
+                    self.loss_hol_since = None;
+                    false
+                };
 
-                if enter_for_wan_rtt || enter_for_hol_loss {
+                if enter_for_wan_cold_start || enter_for_wan_rtt || enter_for_hol_loss {
                     self.wan_rtt_since = None;
                     self.loss_hol_since = None;
+                    self.lan_prove_since = None;
+                    self.proven_lan_wan_since = None;
+                    self.lan_proven = false;
                     self.transition_to(VideoTransportMode::VelaRtc);
                 }
             }
             VideoTransportMode::VelaRtc => {
                 self.wan_rtt_since = None;
                 self.loss_hol_since = None;
+                self.lan_prove_since = None;
+                self.proven_lan_wan_since = None;
 
                 let lan_clean = rtt < ROUTER_LAN_CLEAN_RTT_MAX && loss <= ROUTER_LAN_CLEAN_LOSS_MAX;
                 if lan_clean {
@@ -239,6 +325,7 @@ impl AdaptiveVideoRouter {
                     if now.saturating_duration_since(start) >= ROUTER_LAN_RETURN_HOLD {
                         self.transition_to(VideoTransportMode::StreamPerFrame);
                         self.clean_since = None;
+                        self.lan_proven = true;
                     }
                 } else {
                     self.clean_since = None;
@@ -252,6 +339,9 @@ impl AdaptiveVideoRouter {
         self.wan_rtt_since = None;
         self.loss_hol_since = None;
         self.clean_since = None;
+        self.lan_proven = false;
+        self.lan_prove_since = None;
+        self.proven_lan_wan_since = None;
     }
 
     pub fn current_mode(&self) -> VideoTransportMode {
@@ -824,5 +914,200 @@ mod tests {
             VideoTransportMode::StreamPerFrame
         );
         assert_eq!(router.mode_switches(), 2);
+    }
+
+    #[test]
+    fn wan_cold_start_enters_paced_rtc_immediately_while_lan_stays_zero_tax_stream() {
+        let mut wan_router = AdaptiveVideoRouter::new(RtcRoutingPolicy::AutoPreferRtcOnWan);
+        negotiate(&mut wan_router);
+        let t0 = Instant::now();
+
+        // On 30ms WAN with negotiated VelaRtc and max_datagram >= 1080, enter paced VelaRtc
+        // immediately on frame #1 (0ms wait) so 4K MFT IDR never blasts unpaced StreamPerFrame.
+        assert_eq!(
+            wan_router.evaluate(t0, Duration::from_millis(30), 0.0, Some(1080)),
+            VideoTransportMode::VelaRtc
+        );
+        assert_eq!(wan_router.mode_switches(), 1);
+
+        // Insufficient datagram MTU (< 1080) still falls back safely to StreamPerFrame.
+        assert_eq!(
+            wan_router.evaluate(
+                t0 + Duration::from_millis(50),
+                Duration::from_millis(30),
+                0.0,
+                Some(1079),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+
+        // Re-acquiring >= 1080 datagram on 30ms WAN immediately re-engages paced VelaRtc.
+        assert_eq!(
+            wan_router.evaluate(
+                t0 + Duration::from_millis(100),
+                Duration::from_millis(30),
+                0.0,
+                Some(1150),
+            ),
+            VideoTransportMode::VelaRtc
+        );
+
+        // Roaming onto clean LAN (< 15ms, 0% loss for >= 5s) returns to zero-tax StreamPerFrame.
+        let t_lan = t0 + Duration::from_secs(1);
+        assert_eq!(
+            wan_router.evaluate(t_lan, Duration::from_millis(3), 0.0, Some(1150)),
+            VideoTransportMode::VelaRtc
+        );
+        assert_eq!(
+            wan_router.evaluate(
+                t_lan + Duration::from_secs(5),
+                Duration::from_millis(3),
+                0.0,
+                Some(1150),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+
+        // Fresh cold start on clean < 10ms LAN/USB stays 100% on zero-tax StreamPerFrame.
+        let mut lan_router = AdaptiveVideoRouter::new(RtcRoutingPolicy::AutoPreferRtcOnWan);
+        negotiate(&mut lan_router);
+        for step in 0..20u64 {
+            assert_eq!(
+                lan_router.evaluate(
+                    t0 + Duration::from_millis(step * 100),
+                    Duration::from_millis(3),
+                    0.0,
+                    Some(1150),
+                ),
+                VideoTransportMode::StreamPerFrame
+            );
+        }
+        assert_eq!(lan_router.mode_switches(), 0);
+    }
+
+    #[test]
+    fn lan_proven_suppresses_wifi_jitter_spikes_and_resets_on_roam() {
+        let mut router = AdaptiveVideoRouter::new(RtcRoutingPolicy::AutoPreferRtcOnWan);
+        negotiate(&mut router);
+        let t0 = Instant::now();
+
+        // 1.0s of clean 7ms LAN Wi-Fi latches `lan_proven = true`.
+        assert!(!router.is_lan_proven());
+        for step in 0..=4u64 {
+            assert_eq!(
+                router.evaluate(
+                    t0 + Duration::from_millis(step * 250),
+                    Duration::from_millis(7),
+                    0.0,
+                    Some(1150),
+                ),
+                VideoTransportMode::StreamPerFrame
+            );
+        }
+        assert!(router.is_lan_proven());
+
+        // Single-tick and repeated 18ms Wi-Fi jitter spikes (< 25ms) NEVER flap into VelaRtc!
+        let t1 = t0 + Duration::from_secs(2);
+        for step in 0..10u64 {
+            let rtt = if step % 2 == 0 { 18 } else { 7 };
+            assert_eq!(
+                router.evaluate(
+                    t1 + Duration::from_millis(step * 250),
+                    Duration::from_millis(rtt),
+                    0.0,
+                    Some(1150),
+                ),
+                VideoTransportMode::StreamPerFrame
+            );
+        }
+        assert_eq!(router.mode_switches(), 0);
+
+        // Home Wi-Fi interference bursts (26–35ms for 2s, or 24ms with 1.5% loss for 1s) MUST
+        // stay on zero-tax StreamPerFrame once `lan_proven == true`.
+        let t2 = t1 + Duration::from_secs(4);
+        for step in 0..=8u64 {
+            assert_eq!(
+                router.evaluate(
+                    t2 + Duration::from_millis(step * 250),
+                    Duration::from_millis(28),
+                    0.0,
+                    Some(1150),
+                ),
+                VideoTransportMode::StreamPerFrame
+            );
+        }
+        assert_eq!(
+            router.evaluate(
+                t2 + Duration::from_secs(3),
+                Duration::from_millis(24),
+                0.015,
+                Some(1150),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+        assert_eq!(
+            router.evaluate(
+                t2 + Duration::from_secs(4),
+                Duration::from_millis(24),
+                0.015,
+                Some(1150),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+        assert_eq!(router.mode_switches(), 0);
+
+        // Sustained >= 40ms for >= 2.0s DOES transition cleanly into VelaRtc (e.g. Tailscale LAN -> 5G).
+        let t3 = t2 + Duration::from_secs(5);
+        assert_eq!(
+            router.evaluate(t3, Duration::from_millis(45), 0.0, Some(1150)),
+            VideoTransportMode::StreamPerFrame
+        );
+        assert_eq!(
+            router.evaluate(
+                t3 + Duration::from_millis(1500),
+                Duration::from_millis(45),
+                0.0,
+                Some(1150),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+        assert_eq!(
+            router.evaluate(
+                t3 + Duration::from_secs(2),
+                Duration::from_millis(45),
+                0.0,
+                Some(1150),
+            ),
+            VideoTransportMode::VelaRtc
+        );
+        assert_eq!(router.mode_switches(), 1);
+        assert!(!router.is_lan_proven());
+
+        // Returning via ROUTER_LAN_RETURN_HOLD latches `lan_proven = true` immediately.
+        let t4 = t3 + Duration::from_secs(2);
+        let _ = router.evaluate(t4, Duration::from_millis(5), 0.0, Some(1150));
+        assert_eq!(
+            router.evaluate(
+                t4 + ROUTER_LAN_RETURN_HOLD,
+                Duration::from_millis(5),
+                0.0,
+                Some(1150),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+        assert!(router.is_lan_proven());
+
+        // Roam clears `lan_proven` so immediate WAN cold-start behavior is restored.
+        router.reset_on_roam(t4 + Duration::from_secs(6));
+        assert!(!router.is_lan_proven());
+        assert_eq!(
+            router.evaluate(
+                t4 + Duration::from_secs(7),
+                Duration::from_millis(20),
+                0.0,
+                Some(1150),
+            ),
+            VideoTransportMode::VelaRtc
+        );
     }
 }

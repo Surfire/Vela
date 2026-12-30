@@ -1,20 +1,21 @@
 //! Low-latency Windows WASAPI stereo audio player supporting BOTH `AudioCodec::Pcm16`
-//! (Windows hosts) AND `AudioCodec::Opus` (macOS hosts via inbox Windows 10/11 Media Foundation
-//! `MSOpusDecoder.dll` / `MFAudioFormat_Opus` MFT — zero external C library required!).
+//! (Windows hosts) AND `AudioCodec::Opus` (macOS/WAN hosts via pure-Rust `rusty_opus::OpusDecoder`
+//! with in-band FEC + PLC and zero external C libraries or inbox `MSOpusDecoder.dll` dependency).
 //!
-//! Enforces a strict `<= 140ms` latency ceiling so audio never drifts behind live 60/120Hz video.
+//! Uses a compact sequence-aware adaptive jitter/reorder ring + `IAudioClient3` minimal-period
+//! event-driven WASAPI playback (with clean fallback to polling) targeting ~15–30ms glass-to-glass
+//! audio latency so sound stays tightly locked to 60/120Hz video.
 
 use bytes::Bytes;
-use std::collections::VecDeque;
+use rusty_opus::OpusDecoder as RustyOpusCodec;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-#[cfg(windows)]
-use vela_protocol::AudioCodec;
-use vela_protocol::AudioFrameHeader;
+use vela_protocol::{AudioCodec, AudioFrameHeader};
 
 /// Converts interleaved signed 16-bit little-endian PCM bytes into normalized stereo `f32` samples.
 pub fn pcm16_le_to_stereo_f32(payload: &[u8], channels: u8, out: &mut Vec<f32>) {
@@ -72,21 +73,57 @@ pub fn resample_stereo_f32(src: &[f32], in_rate: u32, out_rate: u32, out: &mut V
     }
 }
 
-/// Computes a reachable WASAPI lead-frame ceiling strictly below `buffer_frames` (targeting
-/// <=80ms while keeping at least one 20ms frame of headroom whenever the hardware ring allows).
+/// Computes a reachable low-latency WASAPI lead-frame ceiling strictly below `buffer_frames`
+/// (targeting `<= 30ms` total hardware ring lead while leaving room for the active period).
 pub fn compute_max_lead_frames(out_rate: u32, buffer_frames: u32) -> u32 {
     if buffer_frames <= 1 {
         return 0;
     }
     let rate = u64::from(out_rate.max(8_000));
-    let cap_80ms = ((rate * 80) / 1000) as u32;
-    let one_20ms = ((rate * 20) / 1000) as u32;
-    let headroom_cap = if buffer_frames > one_20ms {
-        buffer_frames - one_20ms
+    let cap_30ms = ((rate * 30) / 1000) as u32;
+    let one_10ms = ((rate * 10) / 1000) as u32;
+    let headroom_cap = if buffer_frames > one_10ms {
+        buffer_frames - one_10ms
     } else {
         buffer_frames - 1
     };
-    cap_80ms.min(headroom_cap).min(buffer_frames - 1)
+    cap_30ms.min(headroom_cap).min(buffer_frames - 1)
+}
+
+/// Selects the optimal minimal shared-mode engine period for `IAudioClient3::InitializeSharedAudioStream`.
+///
+/// Aligns to `fundamental_frames`, clamps to `[min_frames, default_frames]`, and targets the
+/// smallest stable period `>= ~2.5ms` (capped at `10ms` when `min_frames` permits) so WASAPI
+/// shared-mode latency drops from 10–20ms default down to ~2.67–5.33ms.
+pub fn choose_wasapi_low_latency_period(
+    out_rate: u32,
+    default_frames: u32,
+    fundamental_frames: u32,
+    min_frames: u32,
+    max_frames: u32,
+) -> Option<u32> {
+    if default_frames == 0 || min_frames == 0 || max_frames < min_frames {
+        return None;
+    }
+    let rate = u64::from(out_rate.max(8_000));
+    let target_floor = ((rate * 25) / 10_000).max(1) as u32; // 2.5ms floor
+    let upper = default_frames.min(max_frames).max(min_frames);
+    let mut chosen = min_frames.max(target_floor).min(upper);
+    if fundamental_frames > 0 {
+        let rem = chosen % fundamental_frames;
+        if rem != 0 {
+            chosen = chosen.saturating_add(fundamental_frames - rem);
+        }
+        if chosen < min_frames {
+            let steps = min_frames.div_ceil(fundamental_frames);
+            chosen = steps.saturating_mul(fundamental_frames);
+        }
+        if chosen > upper {
+            chosen = (upper / fundamental_frames).saturating_mul(fundamental_frames);
+        }
+    }
+    let final_period = chosen.clamp(min_frames, upper);
+    (final_period > 0).then_some(final_period)
 }
 
 /// Write policy for a single resampled stereo audio packet against the WASAPI ring buffer.
@@ -245,14 +282,118 @@ impl<D> OpusDecoderCache<D> {
     }
 }
 
-/// Decodes one incoming remote audio packet (`Pcm16` or `Opus`) into interleaved stereo `f32`.
-/// Useful both for live playback and `--probe-viewer` real macOS/Windows audio verification.
-#[cfg(windows)]
-pub struct WindowsAudioDecoder {
-    opus: OpusDecoderCache<win32::MfOpusDecoder>,
+/// Pure-Rust `rusty_opus::OpusDecoder` wrapper supporting zero-allocation steady-state decode,
+/// in-band SILK LBRR FEC (`decode_fec`), and packet-loss concealment (`decode(&[], ...)`).
+pub struct RustyOpusDecoder {
+    decoder: RustyOpusCodec,
+    sample_rate: u32,
+    channels: usize,
+    scratch: Vec<f32>,
+    last_frame_samples: usize,
 }
 
-#[cfg(windows)]
+impl RustyOpusDecoder {
+    /// Maximum RFC 6716 Opus packet duration: 120ms @ 48kHz = 5760 samples/channel.
+    const MAX_FRAME_SAMPLES: usize = 5760;
+
+    pub fn new(sample_rate: u32, channels: u8) -> Result<Self, String> {
+        let valid_rate = match sample_rate {
+            8_000 | 12_000 | 16_000 | 24_000 | 48_000 => sample_rate,
+            _ => 48_000,
+        };
+        let ch = usize::from(channels.clamp(1, 2));
+        let decoder = RustyOpusCodec::new(valid_rate as i32, ch)
+            .map_err(|e| format!("rusty_opus::OpusDecoder::new({valid_rate}, {ch}) failed: {e}"))?;
+        let default_20ms = (valid_rate as usize / 50).clamp(120, Self::MAX_FRAME_SAMPLES);
+        Ok(Self {
+            decoder,
+            sample_rate: valid_rate,
+            channels: ch,
+            scratch: vec![0.0f32; Self::MAX_FRAME_SAMPLES * ch],
+            last_frame_samples: default_20ms,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn last_frame_samples(&self) -> usize {
+        self.last_frame_samples
+    }
+
+    fn write_scratch_to_stereo(&self, decoded_frames: usize, out_stereo: &mut Vec<f32>) {
+        out_stereo.clear();
+        if decoded_frames == 0 {
+            return;
+        }
+        if self.channels == 1 {
+            out_stereo.reserve(decoded_frames * 2);
+            for &s in &self.scratch[..decoded_frames] {
+                out_stereo.push(s);
+                out_stereo.push(s);
+            }
+        } else {
+            out_stereo.extend_from_slice(&self.scratch[..decoded_frames * 2]);
+        }
+    }
+
+    pub fn decode_packet(&mut self, opus_bytes: &[u8], out_stereo: &mut Vec<f32>) -> bool {
+        out_stereo.clear();
+        if opus_bytes.is_empty() {
+            return self.decode_plc(out_stereo);
+        }
+        let cap = (Self::MAX_FRAME_SAMPLES).min(self.scratch.len() / self.channels);
+        match self.decoder.decode(opus_bytes, cap, &mut self.scratch) {
+            Ok(frames) if frames > 0 => {
+                self.last_frame_samples = frames.clamp(120, Self::MAX_FRAME_SAMPLES);
+                self.write_scratch_to_stereo(frames, out_stereo);
+                true
+            }
+            Ok(_) => false,
+            Err(err) => {
+                tracing::debug!("rusty_opus decode error: {err}");
+                false
+            }
+        }
+    }
+
+    /// Reconstructs one lost frame using in-band FEC from `next_opus_bytes` (falling back
+    /// automatically inside `rusty_opus` to PLC on CELT-only or non-LBRR packets).
+    pub fn decode_fec_or_plc(
+        &mut self,
+        next_opus_bytes: Option<&[u8]>,
+        out_stereo: &mut Vec<f32>,
+    ) -> bool {
+        out_stereo.clear();
+        let req = self
+            .last_frame_samples
+            .clamp(120, (self.sample_rate as usize / 25).max(120))
+            .min(self.scratch.len() / self.channels);
+        let res = match next_opus_bytes {
+            Some(next) if !next.is_empty() => self.decoder.decode_fec(next, req, &mut self.scratch),
+            _ => self.decoder.decode(&[], req, &mut self.scratch),
+        };
+        match res {
+            Ok(frames) if frames > 0 => {
+                self.write_scratch_to_stereo(frames, out_stereo);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn decode_plc(&mut self, out_stereo: &mut Vec<f32>) -> bool {
+        self.decode_fec_or_plc(None, out_stereo)
+    }
+}
+
+/// Decodes incoming remote audio packets (`Pcm16` or `Opus`) into interleaved stereo `f32`
+/// using pure-Rust `rusty_opus::OpusDecoder` (supports FEC/PLC on all platforms).
+pub struct WindowsAudioDecoder {
+    opus: OpusDecoderCache<RustyOpusDecoder>,
+}
+
 impl WindowsAudioDecoder {
     pub fn new() -> Self {
         Self {
@@ -285,27 +426,268 @@ impl WindowsAudioDecoder {
                 header.channels,
                 payload,
                 out,
-                win32::MfOpusDecoder::new,
+                RustyOpusDecoder::new,
                 |dec, bytes, dst| dec.decode_packet(bytes, dst),
             ) {
                 Ok(decoded) => decoded,
                 Err(err) => {
-                    tracing::warn!("Inbox MF Opus decoder unavailable (Opus audio muted): {err:#}");
+                    tracing::warn!("rusty_opus decoder init failed: {err}");
                     false
                 }
             },
         }
     }
+
+    /// Conceals one missing Opus frame via in-band FEC (from `next_payload`) or PLC.
+    /// For PCM16 streams, emits a short silence concealment frame matching 20ms @ `sample_rate`.
+    pub fn conceal_missing_to_stereo_f32(
+        &mut self,
+        codec: AudioCodec,
+        sample_rate: u32,
+        channels: u8,
+        next_payload: Option<&[u8]>,
+        out: &mut Vec<f32>,
+    ) -> bool {
+        out.clear();
+        match codec {
+            AudioCodec::Opus => {
+                if let Some(ref mut dec) = self.opus.decoder {
+                    return dec.decode_fec_or_plc(next_payload, out);
+                }
+                let rate = if sample_rate > 0 { sample_rate } else { 48_000 };
+                let ch = channels.clamp(1, 2);
+                if let Ok(mut dec) = RustyOpusDecoder::new(rate, ch) {
+                    let ok = dec.decode_fec_or_plc(next_payload, out);
+                    self.opus.decoder = Some(dec);
+                    self.opus.active_config = Some((rate, ch));
+                    return ok;
+                }
+                false
+            }
+            AudioCodec::Pcm16 => {
+                let rate = if sample_rate > 0 { sample_rate } else { 48_000 };
+                let frames = (rate as usize / 50).clamp(120, 2880);
+                out.resize(frames * 2, 0.0);
+                true
+            }
+        }
+    }
 }
 
-#[cfg(windows)]
 impl Default for WindowsAudioDecoder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Compact sequence-aware adaptive jitter / reorder / PLC ring targeting ~15–30ms playback delay.
+#[derive(Debug)]
+pub struct AudioJitterRing {
+    /// Buffered out-of-order/pending packets indexed by monotonic unwrapped sequence number.
+    slots: BTreeMap<u64, (QueuedAudioFrame, Instant)>,
+    next_seq: Option<u64>,
+    seq_epoch: u64,
+    last_raw_seq: Option<u32>,
+    /// Target reorder grace window (adapts smoothly between 12ms on LAN and 30ms under jitter).
+    reorder_grace: Duration,
+    last_arrival: Option<Instant>,
+    jitter_ewma_ms: f64,
+    missing_since: Option<Instant>,
+    last_codec: AudioCodec,
+    last_sample_rate: u32,
+    last_channels: u8,
+}
+
+/// Action yielded by [`AudioJitterRing::pop_ready`].
+pub enum AudioJitterAction {
+    /// Decode and play the exact next in-sequence packet.
+    PlayPacket(AudioFrameHeader, Bytes),
+    /// Missing packet past reorder grace: invoke Opus in-band FEC (using optional `next_payload`)
+    /// or PLC to fill the 20ms gap smoothly without stalling playback.
+    ConcealMissing {
+        codec: AudioCodec,
+        sample_rate: u32,
+        channels: u8,
+        next_payload: Option<Bytes>,
+    },
+    /// Waiting for expected packet (caller should wait up to `Duration` or WASAPI event).
+    Wait(Duration),
+    /// Ring is empty.
+    Empty,
+}
+
+impl Default for AudioJitterRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioJitterRing {
+    /// Maximum packets retained in the reorder ring (`4 * 20ms = 80ms` hard ceiling; steady-state
+    /// holds 0–1 packets = 0–20ms).
+    pub const MAX_RING_PACKETS: usize = 4;
+    const MIN_REORDER_GRACE: Duration = Duration::from_millis(12);
+    const MAX_REORDER_GRACE: Duration = Duration::from_millis(30);
+    /// Maximum sequential PLC gap before fast-forwarding to the oldest buffered packet.
+    const MAX_GAP_CONCEAL: u64 = 3;
+
+    pub fn new() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            next_seq: None,
+            seq_epoch: 0,
+            last_raw_seq: None,
+            reorder_grace: Self::MIN_REORDER_GRACE,
+            last_arrival: None,
+            jitter_ewma_ms: 0.0,
+            missing_since: None,
+            last_codec: AudioCodec::Opus,
+            last_sample_rate: 48_000,
+            last_channels: 2,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.slots.clear();
+        self.next_seq = None;
+        self.seq_epoch = 0;
+        self.last_raw_seq = None;
+        self.reorder_grace = Self::MIN_REORDER_GRACE;
+        self.last_arrival = None;
+        self.jitter_ewma_ms = 0.0;
+        self.missing_since = None;
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn reorder_grace(&self) -> Duration {
+        self.reorder_grace
+    }
+
+    fn unwrap_seq(&mut self, raw: u32) -> u64 {
+        if let Some(prev) = self.last_raw_seq {
+            let diff = raw.wrapping_sub(prev) as i32;
+            if diff > 0 && raw < prev {
+                self.seq_epoch = self.seq_epoch.saturating_add(1);
+            } else if diff < 0 && raw > prev && self.seq_epoch > 0 {
+                return ((self.seq_epoch - 1) << 32) | u64::from(raw);
+            }
+        }
+        self.last_raw_seq = Some(raw);
+        (self.seq_epoch << 32) | u64::from(raw)
+    }
+
+    pub fn push(&mut self, header: AudioFrameHeader, payload: Bytes, now: Instant) {
+        if let Some(prev_at) = self.last_arrival {
+            let delta_ms = now.saturating_duration_since(prev_at).as_secs_f64() * 1000.0;
+            // Nominal 20ms packet cadence; deviations estimate arrival jitter.
+            let dev_ms = (delta_ms - 20.0).abs().min(80.0);
+            self.jitter_ewma_ms = self.jitter_ewma_ms * 0.85 + dev_ms * 0.15;
+            let grace_ms = (self.jitter_ewma_ms * 1.5).round().clamp(
+                Self::MIN_REORDER_GRACE.as_millis() as f64,
+                Self::MAX_REORDER_GRACE.as_millis() as f64,
+            ) as u64;
+            self.reorder_grace = Duration::from_millis(grace_ms);
+        }
+        self.last_arrival = Some(now);
+        self.last_codec = header.codec;
+        if header.sample_rate > 0 {
+            self.last_sample_rate = header.sample_rate;
+        }
+        if header.channels > 0 {
+            self.last_channels = header.channels;
+        }
+
+        let seq = self.unwrap_seq(header.seq);
+        if let Some(expected) = self.next_seq {
+            // Drop late duplicate / already-played packet (unless sender restarted seq near 0).
+            if seq < expected {
+                if expected.saturating_sub(seq) > 64 {
+                    // Sender stream restarted sequence numbering: resync cleanly.
+                    self.slots.clear();
+                    self.next_seq = Some(seq);
+                    self.missing_since = None;
+                } else {
+                    return;
+                }
+            }
+        } else {
+            self.next_seq = Some(seq);
+        }
+
+        self.slots
+            .insert(seq, (QueuedAudioFrame { header, payload }, now));
+
+        // Hard cap ring size: drop oldest buffered packets so latency never balloons to 100-240ms.
+        while self.slots.len() > Self::MAX_RING_PACKETS {
+            if let Some((oldest_seq, _)) = self.slots.pop_first() {
+                self.next_seq = Some(oldest_seq.saturating_add(1));
+                self.missing_since = None;
+            }
+        }
+    }
+
+    pub fn pop_ready(&mut self, now: Instant) -> AudioJitterAction {
+        let Some(expected) = self.next_seq else {
+            return AudioJitterAction::Empty;
+        };
+
+        // 1. Exact next expected packet is already buffered -> zero-delay immediate pop!
+        if let Some((frame, _)) = self.slots.remove(&expected) {
+            self.next_seq = Some(expected.saturating_add(1));
+            self.missing_since = None;
+            return AudioJitterAction::PlayPacket(frame.header, frame.payload);
+        }
+
+        // 2. Check whether a newer packet has already arrived (gap detected!).
+        let Some(&first_avail_seq) = self.slots.keys().next() else {
+            return AudioJitterAction::Empty;
+        };
+        let gap = first_avail_seq.saturating_sub(expected);
+        if gap > Self::MAX_GAP_CONCEAL {
+            // Large discontinuity (e.g. pause/roam): fast-forward cleanly to the earliest buffered packet.
+            self.next_seq = Some(first_avail_seq);
+            self.missing_since = None;
+            if let Some((frame, _)) = self.slots.remove(&first_avail_seq) {
+                self.next_seq = Some(first_avail_seq.saturating_add(1));
+                return AudioJitterAction::PlayPacket(frame.header, frame.payload);
+            }
+            return AudioJitterAction::Empty;
+        }
+
+        // 3. Small gap (1..=3): wait up to `reorder_grace` (12–30ms) for out-of-order arrival,
+        //    OR conceal immediately if backlog already holds >= 2 future packets.
+        let since = *self.missing_since.get_or_insert(now);
+        let waited = now.saturating_duration_since(since);
+        if waited >= self.reorder_grace || self.slots.len() >= 2 {
+            let next_payload = (gap == 1)
+                .then(|| {
+                    self.slots
+                        .get(&first_avail_seq)
+                        .map(|(f, _)| f.payload.clone())
+                })
+                .flatten();
+            self.next_seq = Some(expected.saturating_add(1));
+            self.missing_since = None;
+            return AudioJitterAction::ConcealMissing {
+                codec: self.last_codec,
+                sample_rate: self.last_sample_rate,
+                channels: self.last_channels,
+                next_payload,
+            };
+        }
+
+        AudioJitterAction::Wait(self.reorder_grace.saturating_sub(waited))
+    }
+}
+
+#[derive(Debug)]
 struct QueuedAudioFrame {
     header: AudioFrameHeader,
     payload: Bytes,
@@ -332,7 +714,7 @@ struct AudioPacketQueue {
 }
 
 impl AudioPacketQueue {
-    const MAX_QUEUED_PACKETS: usize = 7; // 7 * 20ms = 140ms hard queue cap
+    const MAX_QUEUED_PACKETS: usize = 5; // 5 * 20ms = 100ms hard ingress cap (jitter ring holds ~15-30ms)
 
     fn new() -> Self {
         Self {
@@ -343,12 +725,30 @@ impl AudioPacketQueue {
     fn push(&self, frame: QueuedAudioFrame) -> bool {
         let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if g.closed || g.packets.len() >= Self::MAX_QUEUED_PACKETS {
+        if g.closed {
             return false;
+        }
+        // Drop oldest packet when full so fresh real-time audio replaces stale packets instead
+        // of freezing out newer frames.
+        if g.packets.len() >= Self::MAX_QUEUED_PACKETS {
+            let _ = g.packets.pop_front();
         }
         g.packets.push_back(frame);
         cvar.notify_one();
         true
+    }
+
+    fn try_pop(&self) -> Option<AudioQueueItem> {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return Some(AudioQueueItem::Closed);
+        }
+        if g.pending_reset {
+            g.pending_reset = false;
+            return Some(AudioQueueItem::Reset);
+        }
+        g.packets.pop_front().map(AudioQueueItem::Frame)
     }
 
     fn request_reset(&self) {
@@ -425,6 +825,12 @@ trait RenderEndpoint {
     fn write_stereo_f32(&mut self, stereo_f32: &[f32]) -> Result<(), String>;
     fn flush_hardware(&mut self) -> Result<(), String>;
     fn stop_hardware(&mut self);
+    /// Event-driven wait for the next WASAPI render buffer period (no-op on polling endpoints).
+    fn wait_for_render_ready(&mut self, _timeout: Duration) {}
+    /// Returns `true` when `wait_for_render_ready` is backed by a real WASAPI event handle.
+    fn is_event_driven(&self) -> bool {
+        false
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -439,6 +845,16 @@ trait RenderBackend {
         payload: &[u8],
         out: &mut Vec<f32>,
     ) -> bool;
+    fn conceal_missing(
+        &mut self,
+        _codec: AudioCodec,
+        _sample_rate: u32,
+        _channels: u8,
+        _next_payload: Option<&[u8]>,
+        _out: &mut Vec<f32>,
+    ) -> bool {
+        false
+    }
     fn reset_decoder(&mut self);
 }
 
@@ -474,7 +890,10 @@ fn run_render_loop_with_backend<B: RenderBackend>(
 ) {
     let mut decoded = Vec::<f32>::with_capacity(4096);
     let mut resampled = Vec::<f32>::with_capacity(4096);
+    let mut pcm_staging = VecDeque::<f32>::with_capacity(8192);
+    let mut write_chunk = Vec::<f32>::with_capacity(4096);
     let mut fade_scratch = Vec::<f32>::with_capacity(AudioFadeState::FADE_FRAMES * 2);
+    let mut jitter_ring = AudioJitterRing::new();
     let mut reopen_count = 0u32;
 
     while !stop.load(Ordering::Relaxed) && !queue.is_closed() {
@@ -483,6 +902,8 @@ fn run_render_loop_with_backend<B: RenderBackend>(
             Err(err) => {
                 tracing::debug!("WASAPI render endpoint open failed (will retry): {err}");
                 queue.drain_packets();
+                jitter_ring.reset();
+                pcm_staging.clear();
                 wait_interruptible_reopen(queue, stop, timings.reopen_delay);
                 continue;
             }
@@ -490,10 +911,16 @@ fn run_render_loop_with_backend<B: RenderBackend>(
 
         if reopen_count > 0 {
             queue.drain_packets();
+            jitter_ring.reset();
+            pcm_staging.clear();
         }
         let out_rate = endpoint.sample_rate().max(8_000);
         let buffer_frames = endpoint.buffer_frames();
         let max_lead_frames = compute_max_lead_frames(out_rate, buffer_frames);
+        // Total staged + hardware ceiling (~35ms) ensures low latency even with small IAudioClient3
+        // periods (2.67–10ms where buffer_frames < 960 frames of one 20ms Opus packet).
+        let max_total_lead_frames =
+            ((u64::from(out_rate) * 35) / 1000).max(u64::from(buffer_frames)) as usize;
         let mut fade = AudioFadeState::new();
         let mut last_endpoint_check = Instant::now();
         let mut needs_reopen = false;
@@ -510,40 +937,178 @@ fn run_render_loop_with_backend<B: RenderBackend>(
                 }
             }
 
-            let pkt = match queue.recv_timeout(timings.recv_poll_timeout) {
-                AudioQueueItem::Frame(p) => p,
-                AudioQueueItem::Reset => {
-                    backend.reset_decoder();
-                    fade.reset();
-                    if let Err(err) = endpoint.flush_hardware() {
+            // 1. Drain any freshly arrived packets from the ingress queue into the reorder ring.
+            let mut saw_reset = false;
+            while let Some(item) = queue.try_pop() {
+                match item {
+                    AudioQueueItem::Frame(p) => {
+                        jitter_ring.push(p.header, p.payload, Instant::now());
+                    }
+                    AudioQueueItem::Reset => {
+                        saw_reset = true;
+                        break;
+                    }
+                    AudioQueueItem::Closed => {
+                        endpoint.stop_hardware();
+                        return;
+                    }
+                    AudioQueueItem::Timeout => break,
+                }
+            }
+
+            if saw_reset {
+                backend.reset_decoder();
+                jitter_ring.reset();
+                pcm_staging.clear();
+                fade.reset();
+                if let Err(err) = endpoint.flush_hardware() {
+                    tracing::info!(
+                        "WASAPI flush failed during stream reset ({err}); reopening endpoint"
+                    );
+                    needs_reopen = true;
+                    break;
+                }
+                continue;
+            }
+
+            // 2. If staging has audio waiting to flush to a small IAudioClient3 ring, write it now.
+            if !pcm_staging.is_empty() {
+                let padding = match endpoint.current_padding() {
+                    Ok(p) => p,
+                    Err(err) => {
                         tracing::info!(
-                            "WASAPI flush failed during stream reset ({err}); reopening endpoint"
+                            "WASAPI endpoint invalidated on GetCurrentPadding ({err}); reopening"
                         );
                         needs_reopen = true;
                         break;
                     }
+                };
+                let avail_frames = buffer_frames.saturating_sub(padding) as usize;
+                let staged_frames = pcm_staging.len() / 2;
+                let to_write = avail_frames.min(staged_frames);
+                if to_write > 0 {
+                    write_chunk.clear();
+                    write_chunk.reserve(to_write * 2);
+                    for _ in 0..(to_write * 2) {
+                        if let Some(s) = pcm_staging.pop_front() {
+                            write_chunk.push(s);
+                        }
+                    }
+                    fade.prepare_write_frame(&mut write_chunk);
+                    if let Err(err) = endpoint.write_stereo_f32(&write_chunk) {
+                        tracing::info!("WASAPI render write failed ({err}); reopening");
+                        needs_reopen = true;
+                        break;
+                    }
+                } else if endpoint.is_event_driven() {
+                    endpoint.wait_for_render_ready(Duration::from_millis(8));
                     continue;
                 }
-                AudioQueueItem::Timeout => continue,
-                AudioQueueItem::Closed => {
-                    endpoint.stop_hardware();
-                    return;
-                }
-            };
+            }
 
-            if !enabled.load(Ordering::Relaxed) || muted.load(Ordering::Relaxed) {
-                fade.reset();
-                continue;
+            // 3. Pop next ordered packet (or conceal missing packet via Opus FEC/PLC).
+            let now = Instant::now();
+            match jitter_ring.pop_ready(now) {
+                AudioJitterAction::PlayPacket(header, payload) => {
+                    if !enabled.load(Ordering::Relaxed) || muted.load(Ordering::Relaxed) {
+                        fade.reset();
+                        pcm_staging.clear();
+                        continue;
+                    }
+                    if !backend.decode_packet(&header, &payload, &mut decoded) {
+                        continue;
+                    }
+                    let in_rate = if header.sample_rate > 0 {
+                        header.sample_rate
+                    } else {
+                        48_000
+                    };
+                    resample_stereo_f32(&decoded, in_rate, out_rate, &mut resampled);
+                }
+                AudioJitterAction::ConcealMissing {
+                    codec,
+                    sample_rate,
+                    channels,
+                    next_payload,
+                } => {
+                    if !enabled.load(Ordering::Relaxed) || muted.load(Ordering::Relaxed) {
+                        fade.reset();
+                        pcm_staging.clear();
+                        continue;
+                    }
+                    if !backend.conceal_missing(
+                        codec,
+                        sample_rate,
+                        channels,
+                        next_payload.as_deref(),
+                        &mut decoded,
+                    ) {
+                        continue;
+                    }
+                    let in_rate = if sample_rate > 0 { sample_rate } else { 48_000 };
+                    resample_stereo_f32(&decoded, in_rate, out_rate, &mut resampled);
+                }
+                AudioJitterAction::Wait(wait_dur) => {
+                    let step = wait_dur.min(timings.recv_poll_timeout);
+                    if !pcm_staging.is_empty() && endpoint.is_event_driven() {
+                        endpoint.wait_for_render_ready(step.min(Duration::from_millis(5)));
+                        continue;
+                    }
+                    match queue.recv_timeout(step) {
+                        AudioQueueItem::Frame(p) => {
+                            jitter_ring.push(p.header, p.payload, Instant::now());
+                        }
+                        AudioQueueItem::Reset => {
+                            backend.reset_decoder();
+                            jitter_ring.reset();
+                            pcm_staging.clear();
+                            fade.reset();
+                            if endpoint.flush_hardware().is_err() {
+                                needs_reopen = true;
+                                break;
+                            }
+                        }
+                        AudioQueueItem::Closed => {
+                            endpoint.stop_hardware();
+                            return;
+                        }
+                        AudioQueueItem::Timeout => {}
+                    }
+                    continue;
+                }
+                AudioJitterAction::Empty => {
+                    if !pcm_staging.is_empty() {
+                        if endpoint.is_event_driven() {
+                            endpoint.wait_for_render_ready(Duration::from_millis(8));
+                        } else {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        continue;
+                    }
+                    match queue.recv_timeout(timings.recv_poll_timeout) {
+                        AudioQueueItem::Frame(p) => {
+                            jitter_ring.push(p.header, p.payload, Instant::now());
+                        }
+                        AudioQueueItem::Reset => {
+                            backend.reset_decoder();
+                            jitter_ring.reset();
+                            pcm_staging.clear();
+                            fade.reset();
+                            if endpoint.flush_hardware().is_err() {
+                                needs_reopen = true;
+                                break;
+                            }
+                        }
+                        AudioQueueItem::Closed => {
+                            endpoint.stop_hardware();
+                            return;
+                        }
+                        AudioQueueItem::Timeout => {}
+                    }
+                    continue;
+                }
             }
-            if !backend.decode_packet(&pkt.header, &pkt.payload, &mut decoded) {
-                continue;
-            }
-            let in_rate = if pkt.header.sample_rate > 0 {
-                pkt.header.sample_rate
-            } else {
-                48_000
-            };
-            resample_stereo_f32(&decoded, in_rate, out_rate, &mut resampled);
+
             let frames = resampled.len() / 2;
             if frames == 0 {
                 continue;
@@ -559,6 +1124,44 @@ fn run_render_loop_with_backend<B: RenderBackend>(
                     break;
                 }
             };
+
+            // For small low-latency IAudioClient3 rings (`buffer_frames <= frames`), stage into
+            // `pcm_staging` (strictly capped at `max_total_lead_frames`) and drain immediately!
+            let total_lead_frames = (padding as usize) + (pcm_staging.len() / 2);
+            if (buffer_frames as usize) <= frames {
+                if total_lead_frames >= max_total_lead_frames {
+                    let avail = buffer_frames.saturating_sub(padding) as usize;
+                    let fade_frames = fade.on_drop_or_discontinuity(avail, &mut fade_scratch);
+                    if fade_frames > 0
+                        && let Err(err) =
+                            endpoint.write_stereo_f32(&fade_scratch[..fade_frames * 2])
+                    {
+                        tracing::info!("WASAPI fade-out write failed ({err}); reopening");
+                        needs_reopen = true;
+                        break;
+                    }
+                    continue;
+                }
+                pcm_staging.extend(resampled.iter().copied());
+                let avail_frames = buffer_frames.saturating_sub(padding) as usize;
+                let to_write = avail_frames.min(pcm_staging.len() / 2);
+                if to_write > 0 {
+                    write_chunk.clear();
+                    write_chunk.reserve(to_write * 2);
+                    for _ in 0..(to_write * 2) {
+                        if let Some(s) = pcm_staging.pop_front() {
+                            write_chunk.push(s);
+                        }
+                    }
+                    fade.prepare_write_frame(&mut write_chunk);
+                    if let Err(err) = endpoint.write_stereo_f32(&write_chunk) {
+                        tracing::info!("WASAPI render write failed ({err}); reopening");
+                        needs_reopen = true;
+                        break;
+                    }
+                }
+                continue;
+            }
 
             match decide_wasapi_write(padding, buffer_frames, max_lead_frames, frames) {
                 WasapiWriteDecision::SkipEmpty => continue,
@@ -589,6 +1192,8 @@ fn run_render_loop_with_backend<B: RenderBackend>(
         if needs_reopen && !stop.load(Ordering::Relaxed) && !queue.is_closed() {
             reopen_count = reopen_count.saturating_add(1);
             backend.reset_decoder();
+            jitter_ring.reset();
+            pcm_staging.clear();
             wait_interruptible_reopen(queue, stop, timings.reopen_delay);
         } else {
             break;
@@ -712,13 +1317,13 @@ impl Drop for ViewerAudioPlayer {
 
 /// Enforces strict teardown ordering: inner Media Foundation / COM resources (`R`) are ALWAYS
 /// dropped BEFORE invoking the `MFShutdown` teardown closure (`F`).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 struct MfResourceScope<R, F: FnOnce()> {
     resources: Option<R>,
     shutdown: Option<F>,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 impl<R, F: FnOnce()> MfResourceScope<R, F> {
     fn new(resources: R, shutdown: F) -> Self {
         Self {
@@ -732,6 +1337,7 @@ impl<R, F: FnOnce()> MfResourceScope<R, F> {
     }
 }
 
+#[cfg(test)]
 impl<R, F: FnOnce()> Drop for MfResourceScope<R, F> {
     fn drop(&mut self) {
         // Strictly release all MF/COM interfaces BEFORE MFShutdown() executes.
@@ -745,374 +1351,46 @@ impl<R, F: FnOnce()> Drop for MfResourceScope<R, F> {
 #[cfg(windows)]
 mod win32 {
     use super::{
-        AudioPacketQueue, MfResourceScope, RenderBackend, RenderEndpoint, RenderLoopTimings,
-        WindowsAudioDecoder, run_render_loop_with_backend,
+        AudioPacketQueue, RenderBackend, RenderEndpoint, RenderLoopTimings, WindowsAudioDecoder,
+        choose_wasapi_low_latency_period, run_render_loop_with_backend,
     };
     use crate::audio::{WasapiSampleFormat, classify_wasapi_sample_format};
-    use anyhow::{Context, Result, anyhow};
-    use std::mem::ManuallyDrop;
     use std::sync::{Arc, atomic::AtomicBool};
     use std::time::Duration;
-    use vela_protocol::AudioFrameHeader;
+    use vela_protocol::{AudioCodec, AudioFrameHeader};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Media::Audio::{
-        AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
-        MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
-    };
-    use windows::Win32::Media::MediaFoundation::{
-        IMFActivate, IMFCollection, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
-        MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-        MF_MT_AUDIO_CHANNEL_MASK, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_VERSION, MFAudioFormat_Float,
-        MFAudioFormat_Opus, MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer,
-        MFCreateSample, MFMediaType_Audio, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
-        MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioClient, IAudioClient3,
+        IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+        WAVEFORMATEXTENSIBLE, eConsole, eRender,
     };
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize,
     };
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::{Interface, PCWSTR};
 
-    struct MfOpusResources {
-        mft: IMFTransform,
-    }
-
-    struct MfStartupRollback(bool);
-    impl MfStartupRollback {
-        fn startup() -> Result<Self> {
-            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
-                .context("MFStartup failed for Opus decoder")?;
-            Ok(Self(true))
+    struct EventHandleGuard(HANDLE);
+    impl EventHandleGuard {
+        fn create_auto_reset() -> Option<Self> {
+            unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+                .ok()
+                .filter(|h| !h.is_invalid())
+                .map(Self)
         }
 
-        fn disarm(&mut self) {
-            self.0 = false;
+        fn handle(&self) -> HANDLE {
+            self.0
         }
     }
-    impl Drop for MfStartupRollback {
+    impl Drop for EventHandleGuard {
         fn drop(&mut self) {
-            if self.0 {
+            if !self.0.is_invalid() {
                 unsafe {
-                    let _ = MFShutdown();
+                    let _ = CloseHandle(self.0);
                 }
             }
-        }
-    }
-
-    fn mf_shutdown_once() {
-        unsafe {
-            let _ = MFShutdown();
-        }
-    }
-
-    /// Inbox Windows 10/11 Media Foundation Opus Decoder MFT (`MSOpusDecoder.dll`).
-    ///
-    /// Wraps `IMFTransform` inside [`MfResourceScope`] so the MFT COM object is guaranteed to be
-    /// released strictly BEFORE `MFShutdown()` runs during `Drop`.
-    pub struct MfOpusDecoder {
-        scope: MfResourceScope<MfOpusResources, fn()>,
-        channels: u8,
-        out_is_pcm16: bool,
-        provides_samples: bool,
-        output_buf_size: u32,
-        sample_pts_100ns: i64,
-        logged_err: bool,
-    }
-
-    fn build_opus_head(sample_rate: u32, channels: u8) -> [u8; 19] {
-        let mut h = [0u8; 19];
-        h[0..8].copy_from_slice(b"OpusHead");
-        h[8] = 1; // version
-        h[9] = channels.clamp(1, 2);
-        // pre_skip = 0 (bytes 10..12)
-        h[12..16].copy_from_slice(&sample_rate.to_le_bytes());
-        // output_gain = 0 (bytes 16..18), channel_mapping_family = 0 (byte 18)
-        h
-    }
-
-    impl MfOpusDecoder {
-        pub fn new(sample_rate: u32, channels: u8) -> Result<Self> {
-            // Declared FIRST so any early `?` return drops all local COM objects (`activates`,
-            // `mft`, `in_type`, `out_type`) strictly BEFORE `MFShutdown()` executes!
-            let mut mf_guard = MfStartupRollback::startup()?;
-
-            let in_info = MFT_REGISTER_TYPE_INFO {
-                guidMajorType: MFMediaType_Audio,
-                guidSubtype: MFAudioFormat_Opus,
-            };
-            let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_ALL.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
-            let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
-            let mut count: u32 = 0;
-            let enum_res = unsafe {
-                MFTEnumEx(
-                    MFT_CATEGORY_AUDIO_DECODER,
-                    flags,
-                    Some(&in_info),
-                    None,
-                    &mut ptr,
-                    &mut count,
-                )
-            };
-            let mut activates = Vec::new();
-            if enum_res.is_ok() && count > 0 && !ptr.is_null() {
-                let slice = unsafe { std::slice::from_raw_parts_mut(ptr, count as usize) };
-                for slot in slice.iter_mut() {
-                    if let Some(a) = slot.take() {
-                        activates.push(a);
-                    }
-                }
-            }
-            if !ptr.is_null() {
-                unsafe { CoTaskMemFree(Some(ptr.cast())) };
-            }
-
-            let mut last_err = anyhow!("no MF Opus audio decoder MFT installed");
-            for act in activates {
-                let mft = match unsafe { act.ActivateObject::<IMFTransform>() } {
-                    Ok(m) => m,
-                    Err(e) => {
-                        last_err = anyhow!("Opus ActivateObject failed: {e}");
-                        continue;
-                    }
-                };
-                let ch = u32::from(channels.clamp(1, 2));
-                let ch_mask: u32 = if ch == 1 { 0x4 } else { 0x3 };
-                let opus_head = build_opus_head(sample_rate, channels);
-
-                // Try input type with RFC 7845 OpusHead user data first, then without.
-                let mut input_ok = false;
-                for with_head in [true, false] {
-                    let in_type = unsafe { MFCreateMediaType() }?;
-                    unsafe {
-                        in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-                        in_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Opus)?;
-                        in_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, ch)?;
-                        in_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)?;
-                        in_type.SetUINT32(&MF_MT_AUDIO_CHANNEL_MASK, ch_mask)?;
-                        if with_head {
-                            let _ = in_type.SetBlob(&MF_MT_USER_DATA, &opus_head);
-                        }
-                    }
-                    if let Err(e) = unsafe { mft.SetInputType(0, &in_type, 0) } {
-                        last_err = anyhow!("Opus SetInputType(head={with_head}) failed: {e}");
-                    } else {
-                        input_ok = true;
-                        break;
-                    }
-                }
-                if !input_ok {
-                    continue;
-                }
-
-                // Prefer MFT's own enumerated Float32 output type, then PCM16, then explicit Float32.
-                let mut out_is_pcm16 = false;
-                let mut picked = false;
-                for want_sub in [MFAudioFormat_Float, MFAudioFormat_PCM] {
-                    let mut idx = 0u32;
-                    while let Ok(mt) = unsafe { mft.GetOutputAvailableType(0, idx) } {
-                        if unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }.ok() == Some(want_sub)
-                            && unsafe { mft.SetOutputType(0, &mt, 0) }.is_ok()
-                        {
-                            out_is_pcm16 = want_sub == MFAudioFormat_PCM;
-                            picked = true;
-                            break;
-                        }
-                        idx += 1;
-                        if idx > 16 {
-                            break;
-                        }
-                    }
-                    if picked {
-                        break;
-                    }
-                }
-                if !picked {
-                    let out_type = unsafe { MFCreateMediaType() }?;
-                    unsafe {
-                        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-                        out_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
-                        out_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, ch)?;
-                        out_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)?;
-                        out_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)?;
-                        out_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, ch * 4)?;
-                    }
-                    if let Err(e) = unsafe { mft.SetOutputType(0, &out_type, 0) } {
-                        last_err = anyhow!("Opus SetOutputType failed: {e}");
-                        continue;
-                    }
-                }
-
-                let out_info = unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
-                let provides = (out_info.dwFlags
-                    & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
-                    != 0;
-                let output_buf_size = out_info.cbSize.max(262_144);
-                unsafe {
-                    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-                    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-                }
-
-                tracing::info!(
-                    "Vela Windows Viewer MF Opus decoder ready: {}Hz {}ch pcm16={} provides_samples={} min_out_bytes={}",
-                    sample_rate,
-                    ch,
-                    out_is_pcm16,
-                    provides,
-                    output_buf_size
-                );
-
-                mf_guard.disarm();
-                return Ok(Self {
-                    scope: MfResourceScope::new(MfOpusResources { mft }, mf_shutdown_once),
-                    channels: channels.clamp(1, 2),
-                    out_is_pcm16,
-                    provides_samples: provides,
-                    output_buf_size,
-                    sample_pts_100ns: 0,
-                    logged_err: false,
-                });
-            }
-
-            Err(last_err)
-        }
-
-        pub fn decode_packet(&mut self, opus_bytes: &[u8], out_stereo: &mut Vec<f32>) -> bool {
-            out_stereo.clear();
-            let Some(mft) = self.scope.get().map(|r| r.mft.clone()) else {
-                return false;
-            };
-            let Ok(sample) = (unsafe { MFCreateSample() }) else {
-                return false;
-            };
-            let Ok(buf) = (unsafe { MFCreateMemoryBuffer(opus_bytes.len() as u32) }) else {
-                return false;
-            };
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            if unsafe { buf.Lock(&mut ptr, None, None) }.is_err() {
-                return false;
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(opus_bytes.as_ptr(), ptr, opus_bytes.len());
-                let _ = buf.Unlock();
-                let _ = buf.SetCurrentLength(opus_bytes.len() as u32);
-                let _ = sample.AddBuffer(&buf);
-                let _ = sample.SetSampleTime(self.sample_pts_100ns);
-                let _ = sample.SetSampleDuration(200_000); // 20ms frame
-            }
-            self.sample_pts_100ns = self.sample_pts_100ns.saturating_add(200_000);
-            if let Err(e) = unsafe { mft.ProcessInput(0, &sample, 0) } {
-                if !self.logged_err {
-                    self.logged_err = true;
-                    tracing::warn!("MF Opus ProcessInput failed: {e}");
-                }
-                return false;
-            }
-
-            for _ in 0..4 {
-                let mut out_sample_opt: Option<IMFSample> = if self.provides_samples {
-                    None
-                } else {
-                    let Ok(s) = (unsafe { MFCreateSample() }) else {
-                        break;
-                    };
-                    let Ok(b) = (unsafe { MFCreateMemoryBuffer(self.output_buf_size) }) else {
-                        break;
-                    };
-                    if unsafe { s.AddBuffer(&b) }.is_err() {
-                        break;
-                    }
-                    Some(s)
-                };
-                let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
-                    dwStreamID: 0,
-                    pSample: ManuallyDrop::new(out_sample_opt.take()),
-                    dwStatus: 0,
-                    pEvents: ManuallyDrop::new(None::<IMFCollection>),
-                }];
-                let mut status: u32 = 0;
-                let res = unsafe { mft.ProcessOutput(0, &mut out_buf, &mut status) };
-                let produced = unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
-                let _events = unsafe { ManuallyDrop::take(&mut out_buf[0].pEvents) };
-
-                match res {
-                    Ok(()) => {
-                        if let Some(s) = produced
-                            && let Ok(mb) = unsafe { s.ConvertToContiguousBuffer() }
-                        {
-                            let mut p: *mut u8 = std::ptr::null_mut();
-                            let mut len: u32 = 0;
-                            if unsafe { mb.Lock(&mut p, None, Some(&mut len)) }.is_ok() {
-                                if self.out_is_pcm16 {
-                                    let bytes =
-                                        unsafe { std::slice::from_raw_parts(p, len as usize) };
-                                    let mut tmp = Vec::new();
-                                    super::pcm16_le_to_stereo_f32(bytes, self.channels, &mut tmp);
-                                    out_stereo.extend_from_slice(&tmp);
-                                } else {
-                                    let floats = (len as usize) / 4;
-                                    let raw = unsafe {
-                                        std::slice::from_raw_parts(p.cast::<f32>(), floats)
-                                    };
-                                    if self.channels == 1 {
-                                        out_stereo.reserve(floats * 2);
-                                        for &v in raw {
-                                            out_stereo.push(v);
-                                            out_stereo.push(v);
-                                        }
-                                    } else {
-                                        out_stereo.extend_from_slice(raw);
-                                    }
-                                }
-                                unsafe {
-                                    let _ = mb.Unlock();
-                                }
-                            }
-                        }
-                    }
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                        if !self.logged_err {
-                            tracing::debug!("MF Opus ProcessOutput: NEED_MORE_INPUT");
-                        }
-                        break;
-                    }
-                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        for want_sub in [MFAudioFormat_Float, MFAudioFormat_PCM] {
-                            let mut idx = 0u32;
-                            let mut ok = false;
-                            while let Ok(mt) = unsafe { mft.GetOutputAvailableType(0, idx) } {
-                                if unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }.ok() == Some(want_sub)
-                                    && unsafe { mft.SetOutputType(0, &mt, 0) }.is_ok()
-                                {
-                                    self.out_is_pcm16 = want_sub == MFAudioFormat_PCM;
-                                    let out_info =
-                                        unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
-                                    self.output_buf_size = out_info.cbSize.max(262_144);
-                                    ok = true;
-                                    break;
-                                }
-                                idx += 1;
-                                if idx > 16 {
-                                    break;
-                                }
-                            }
-                            if ok {
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if !self.logged_err {
-                            self.logged_err = true;
-                            tracing::warn!("MF Opus ProcessOutput failed: {e}");
-                        }
-                        break;
-                    }
-                }
-            }
-            !out_stereo.is_empty()
         }
     }
 
@@ -1127,6 +1405,7 @@ mod win32 {
         device_id: Option<String>,
         client: IAudioClient,
         render: IAudioRenderClient,
+        render_event: Option<EventHandleGuard>,
         out_rate: u32,
         out_channels: usize,
         buffer_frames: u32,
@@ -1174,6 +1453,19 @@ mod win32 {
                 let _ = self.client.Stop();
             }
         }
+
+        fn wait_for_render_ready(&mut self, timeout: Duration) {
+            if let Some(ref ev) = self.render_event {
+                let ms = timeout.as_millis().clamp(1, 50) as u32;
+                unsafe {
+                    let _ = WaitForSingleObject(ev.handle(), ms);
+                }
+            }
+        }
+
+        fn is_event_driven(&self) -> bool {
+            self.render_event.is_some()
+        }
     }
 
     struct WasapiRenderBackend {
@@ -1188,33 +1480,160 @@ mod win32 {
             let device = unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
                 .map_err(|e| format!("GetDefaultAudioEndpoint failed: {e}"))?;
             let device_id = read_device_id(&device);
-            let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
-                .map_err(|e| format!("IMMDevice::Activate(IAudioClient) failed: {e}"))?;
-            let mix_ptr = unsafe { client.GetMixFormat() }
-                .map_err(|e| format!("IAudioClient::GetMixFormat failed: {e}"))?;
-            let mix = unsafe { *mix_ptr };
-            let out_rate = mix.nSamplesPerSec.max(8_000);
-            let out_channels = usize::from(mix.nChannels.max(1));
-            let sample_fmt = detect_mix_format(mix_ptr);
-            if sample_fmt == WasapiSampleFormat::Unsupported {
-                unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
-                return Err("unsupported WASAPI mix format".to_string());
+
+            struct OpenedRenderClient {
+                client: IAudioClient,
+                render_event: Option<EventHandleGuard>,
+                out_rate: u32,
+                out_channels: usize,
+                sample_fmt: WasapiSampleFormat,
+                mode_label: &'static str,
             }
 
-            // 100ms shared-mode WASAPI render buffer (low latency, glitch-free across jitter).
-            let buf_duration_100ns = 1_000_000i64;
-            let init_res = unsafe {
-                client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    0,
-                    buf_duration_100ns,
-                    0,
-                    mix_ptr,
-                    None,
-                )
+            // 1. Prefer `IAudioClient3::InitializeSharedAudioStream` with minimal engine period
+            //    and `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` (~2.67–10ms WASAPI ring latency!).
+            let mut initialized_client: Option<OpenedRenderClient> = None;
+
+            if let Ok(client3) = unsafe { device.Activate::<IAudioClient3>(CLSCTX_ALL, None) }
+                && let Ok(mix_ptr) = unsafe { client3.GetMixFormat() }
+            {
+                let mix = unsafe { *mix_ptr };
+                let out_rate = mix.nSamplesPerSec.max(8_000);
+                let out_channels = usize::from(mix.nChannels.max(1));
+                let sample_fmt = detect_mix_format(mix_ptr);
+                if sample_fmt != WasapiSampleFormat::Unsupported {
+                    let mut default_p = 0u32;
+                    let mut fundamental_p = 0u32;
+                    let mut min_p = 0u32;
+                    let mut max_p = 0u32;
+                    if unsafe {
+                        client3.GetSharedModeEnginePeriod(
+                            mix_ptr,
+                            &mut default_p,
+                            &mut fundamental_p,
+                            &mut min_p,
+                            &mut max_p,
+                        )
+                    }
+                    .is_ok()
+                        && let Some(period) = choose_wasapi_low_latency_period(
+                            out_rate,
+                            default_p,
+                            fundamental_p,
+                            min_p,
+                            max_p,
+                        )
+                        && let Some(ev) = EventHandleGuard::create_auto_reset()
+                        && unsafe {
+                            client3.InitializeSharedAudioStream(
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                period,
+                                mix_ptr,
+                                None,
+                            )
+                        }
+                        .is_ok()
+                        && unsafe { client3.SetEventHandle(ev.handle()) }.is_ok()
+                        && let Ok(client) = client3.cast::<IAudioClient>()
+                    {
+                        initialized_client = Some(OpenedRenderClient {
+                            client,
+                            render_event: Some(ev),
+                            out_rate,
+                            out_channels,
+                            sample_fmt,
+                            mode_label: "IAudioClient3_event_min_period",
+                        });
+                    }
+                }
+                unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+            }
+
+            // 2. Fallback to standard `IAudioClient` (event-driven 30ms first, then polling 40ms).
+            let OpenedRenderClient {
+                client,
+                render_event,
+                out_rate,
+                out_channels,
+                sample_fmt,
+                mode_label,
+            } = if let Some(init) = initialized_client {
+                init
+            } else {
+                let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                    .map_err(|e| format!("IMMDevice::Activate(IAudioClient) failed: {e}"))?;
+                let mix_ptr = unsafe { client.GetMixFormat() }
+                    .map_err(|e| format!("IAudioClient::GetMixFormat failed: {e}"))?;
+                let mix = unsafe { *mix_ptr };
+                let out_rate = mix.nSamplesPerSec.max(8_000);
+                let out_channels = usize::from(mix.nChannels.max(1));
+                let sample_fmt = detect_mix_format(mix_ptr);
+                if sample_fmt == WasapiSampleFormat::Unsupported {
+                    unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+                    return Err("unsupported WASAPI mix format".to_string());
+                }
+
+                let mut ev_opt = EventHandleGuard::create_auto_reset();
+                let event_ok = if let Some(ref ev) = ev_opt {
+                    let buf_30ms_100ns = 300_000i64;
+                    unsafe {
+                        client.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            buf_30ms_100ns,
+                            0,
+                            mix_ptr,
+                            None,
+                        )
+                    }
+                    .is_ok()
+                        && unsafe { client.SetEventHandle(ev.handle()) }.is_ok()
+                } else {
+                    false
+                };
+
+                if event_ok {
+                    unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+                    OpenedRenderClient {
+                        client,
+                        render_event: ev_opt,
+                        out_rate,
+                        out_channels,
+                        sample_fmt,
+                        mode_label: "IAudioClient_event_30ms",
+                    }
+                } else {
+                    ev_opt = None;
+                    // Re-activate fresh client for clean polling fallback if event Initialize failed.
+                    drop(client);
+                    let client_poll: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                        .map_err(|e| {
+                            unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+                            format!("IMMDevice::Activate(IAudioClient poll) failed: {e}")
+                        })?;
+                    let buf_40ms_100ns = 400_000i64;
+                    let init_res = unsafe {
+                        client_poll.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            0,
+                            buf_40ms_100ns,
+                            0,
+                            mix_ptr,
+                            None,
+                        )
+                    };
+                    unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+                    init_res.map_err(|e| format!("WASAPI IAudioClient::Initialize failed: {e}"))?;
+                    OpenedRenderClient {
+                        client: client_poll,
+                        render_event: ev_opt,
+                        out_rate,
+                        out_channels,
+                        sample_fmt,
+                        mode_label: "IAudioClient_poll_40ms",
+                    }
+                }
             };
-            unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
-            init_res.map_err(|e| format!("WASAPI IAudioClient::Initialize failed: {e}"))?;
 
             let buffer_frames = unsafe { client.GetBufferSize() }
                 .map_err(|e| format!("GetBufferSize failed: {e}"))?;
@@ -1222,10 +1641,19 @@ mod win32 {
                 .map_err(|e| format!("GetService(IAudioRenderClient) failed: {e}"))?;
             unsafe { client.Start() }.map_err(|e| format!("IAudioClient::Start failed: {e}"))?;
 
+            tracing::info!(
+                "WASAPI viewer render opened ({mode_label}): {}Hz {}ch buffer_frames={} ({:.1}ms)",
+                out_rate,
+                out_channels,
+                buffer_frames,
+                (f64::from(buffer_frames) * 1000.0) / f64::from(out_rate),
+            );
+
             Ok(WasapiRenderEndpoint {
                 device_id,
                 client,
                 render,
+                render_event,
                 out_rate,
                 out_channels,
                 buffer_frames,
@@ -1245,6 +1673,23 @@ mod win32 {
             out: &mut Vec<f32>,
         ) -> bool {
             self.decoder.decode_to_stereo_f32(header, payload, out)
+        }
+
+        fn conceal_missing(
+            &mut self,
+            codec: AudioCodec,
+            sample_rate: u32,
+            channels: u8,
+            next_payload: Option<&[u8]>,
+            out: &mut Vec<f32>,
+        ) -> bool {
+            self.decoder.conceal_missing_to_stereo_f32(
+                codec,
+                sample_rate,
+                channels,
+                next_payload,
+                out,
+            )
         }
 
         fn reset_decoder(&mut self) {
@@ -1275,7 +1720,7 @@ mod win32 {
                 RenderLoopTimings {
                     endpoint_poll_interval: Duration::from_millis(300),
                     reopen_delay: Duration::from_millis(180),
-                    recv_poll_timeout: Duration::from_millis(40),
+                    recv_poll_timeout: Duration::from_millis(12),
                 },
             );
         } else {
@@ -1439,20 +1884,20 @@ mod tests {
 
     #[test]
     fn reachable_max_lead_frames_drops_whole_excess_packets_with_fade_without_truncation() {
-        let buffer_frames = 4800u32; // 100ms @ 48kHz
+        let buffer_frames = 2400u32; // 50ms @ 48kHz
         let max_lead = compute_max_lead_frames(48_000, buffer_frames);
         assert!(
             max_lead < buffer_frames,
             "max_lead_frames ({max_lead}) must be strictly below buffer_frames ({buffer_frames})"
         );
-        assert_eq!(max_lead, 3840); // 80ms ceiling leaving full 20ms frame room
+        assert_eq!(max_lead, 1440); // 30ms low-latency ceiling
 
         // Whole 960-frame (20ms) packet fits while padding < max_lead and avail >= 960.
         assert_eq!(
-            decide_wasapi_write(2880, buffer_frames, max_lead, 960),
+            decide_wasapi_write(480, buffer_frames, max_lead, 960),
             WasapiWriteDecision::WriteWholeFrame(960)
         );
-        // Reaching max_lead drops the whole packet (reachable cap!).
+        // Reaching max_lead drops the whole packet (reachable low-latency cap!).
         assert_eq!(
             decide_wasapi_write(max_lead, buffer_frames, max_lead, 960),
             WasapiWriteDecision::DropExcessWholeFrame
@@ -1460,7 +1905,7 @@ mod tests {
         // If padding < max_lead yet remaining avail < 960 (e.g. smaller driver ring), drop whole
         // packet instead of truncating mid-waveform.
         assert_eq!(
-            decide_wasapi_write(4000, buffer_frames, 4200, 960),
+            decide_wasapi_write(1600, buffer_frames, 1800, 960),
             WasapiWriteDecision::DropExcessWholeFrame
         );
 
@@ -1483,6 +1928,122 @@ mod tests {
             "first sample after drop must fade in smoothly"
         );
         assert!((frame2[959 * 2] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rusty_opus_decoder_decodes_rfc6716_stereo_and_plc_without_mf_mft() {
+        let mut dec = WindowsAudioDecoder::new();
+        // Standard RFC 6716 48kHz stereo 20ms CELT silence frame (3 bytes).
+        let opus_silence = Bytes::from_static(&[0xFC, 0xFF, 0xFE]);
+        let hdr = AudioFrameHeader {
+            seq: 1,
+            pts_us: 20_000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+        };
+        let mut out = Vec::new();
+        assert!(dec.decode_to_stereo_f32(&hdr, &opus_silence, &mut out));
+        assert_eq!(out.len(), 960 * 2);
+
+        // Real Opus encoded 440Hz tone roundtrips cleanly through pure-Rust decoder + PLC.
+        let mut enc =
+            rusty_opus::OpusEncoder::new(48_000, 2, rusty_opus::Application::Audio).unwrap();
+        let mut pcm_in = vec![0.0f32; 960 * 2];
+        for i in 0..960 {
+            let v = (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 0.5;
+            pcm_in[i * 2] = v;
+            pcm_in[i * 2 + 1] = v;
+        }
+        let mut pkt = [0u8; 1500];
+        let n = enc.encode(&pcm_in, 960, &mut pkt).unwrap();
+        assert!(dec.decode_to_stereo_f32(&hdr, &pkt[..n], &mut out));
+        assert_eq!(out.len(), 960 * 2);
+        assert!(out.iter().any(|&s| s.abs() > 0.05));
+
+        // PLC conceals a missing packet into a full 960-frame stereo buffer.
+        assert!(dec.conceal_missing_to_stereo_f32(AudioCodec::Opus, 48_000, 2, None, &mut out));
+        assert_eq!(out.len(), 960 * 2);
+    }
+
+    #[test]
+    fn audio_jitter_ring_reorders_out_of_order_packets_and_triggers_plc_within_30ms() {
+        let mut ring = AudioJitterRing::new();
+        let t0 = Instant::now();
+        let mk_hdr = |seq: u32| AudioFrameHeader {
+            seq,
+            pts_us: u64::from(seq) * 20_000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+        };
+
+        // In-order packet 1 plays immediately with 0ms added delay.
+        ring.push(mk_hdr(1), Bytes::from_static(&[1]), t0);
+        match ring.pop_ready(t0) {
+            AudioJitterAction::PlayPacket(h, _) => assert_eq!(h.seq, 1),
+            _ => panic!("expected immediate PlayPacket(1)"),
+        }
+
+        // Packet 3 arrives before packet 2 (out of order): ring waits up to reorder grace (12–30ms).
+        let t1 = t0 + Duration::from_millis(20);
+        ring.push(mk_hdr(3), Bytes::from_static(&[3]), t1);
+        match ring.pop_ready(t1) {
+            AudioJitterAction::Wait(d) => assert!(d <= Duration::from_millis(30)),
+            _ => panic!("expected short Wait for out-of-order packet 2"),
+        }
+
+        // Packet 2 arrives 4ms later -> plays 2 then 3 in exact order!
+        let t2 = t1 + Duration::from_millis(4);
+        ring.push(mk_hdr(2), Bytes::from_static(&[2]), t2);
+        match ring.pop_ready(t2) {
+            AudioJitterAction::PlayPacket(h, _) => assert_eq!(h.seq, 2),
+            _ => panic!("expected reordered PlayPacket(2)"),
+        }
+        match ring.pop_ready(t2) {
+            AudioJitterAction::PlayPacket(h, _) => assert_eq!(h.seq, 3),
+            _ => panic!("expected PlayPacket(3)"),
+        }
+
+        // Packet 4 truly lost, packet 5 arrives -> after reorder grace, emits ConcealMissing with
+        // packet 5 payload for in-band FEC, then plays packet 5 cleanly!
+        let t3 = t2 + Duration::from_millis(40);
+        ring.push(mk_hdr(5), Bytes::from_static(&[5]), t3);
+        assert!(matches!(ring.pop_ready(t3), AudioJitterAction::Wait(_)));
+        let t4 = t3 + Duration::from_millis(32);
+        match ring.pop_ready(t4) {
+            AudioJitterAction::ConcealMissing { next_payload, .. } => {
+                assert_eq!(next_payload, Some(Bytes::from_static(&[5])));
+            }
+            _ => panic!("expected ConcealMissing for lost packet 4"),
+        }
+        match ring.pop_ready(t4) {
+            AudioJitterAction::PlayPacket(h, _) => assert_eq!(h.seq, 5),
+            _ => panic!("expected PlayPacket(5) after concealing 4"),
+        }
+    }
+
+    #[test]
+    fn choose_wasapi_low_latency_period_picks_aligned_minimal_period() {
+        // Realtek HDA / USB DAC @ 48kHz: default=480 (10ms), fundamental=128 (~2.67ms), min=128, max=480.
+        assert_eq!(
+            choose_wasapi_low_latency_period(48_000, 480, 128, 128, 480),
+            Some(128)
+        );
+        // Driver with fundamental=64, min=64 (~1.33ms), default=480 -> snaps to 128 (~2.67ms >= 2.5ms floor).
+        assert_eq!(
+            choose_wasapi_low_latency_period(48_000, 480, 64, 64, 480),
+            Some(128)
+        );
+        // Driver that only allows 480 (10ms) min == default -> returns 480 cleanly.
+        assert_eq!(
+            choose_wasapi_low_latency_period(48_000, 480, 480, 480, 480),
+            Some(480)
+        );
+        assert_eq!(
+            choose_wasapi_low_latency_period(48_000, 0, 128, 128, 480),
+            None
+        );
     }
 
     #[test]
@@ -1791,57 +2352,5 @@ mod tests {
         }
         player.reset_stream();
         player.stop();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn inbox_mf_opus_decoder_decodes_rfc6716_stereo_frame() {
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_test_writer()
-            .try_init();
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-        let co_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        let mut dec = match win32::MfOpusDecoder::new(48_000, 2) {
-            Ok(d) => d,
-            Err(err)
-                if err
-                    .to_string()
-                    .contains("no MF Opus audio decoder MFT installed") =>
-            {
-                // Headless Windows Server CI runners may omit inbox Web Media Extensions.
-                eprintln!("skipping inbox MF Opus decode assertion: {err}");
-                if co_ok {
-                    unsafe { CoUninitialize() };
-                }
-                return;
-            }
-            Err(err) => {
-                panic!("Windows MF Opus decoder initialization failed unexpectedly: {err:#}")
-            }
-        };
-        // Standard RFC 6716 48kHz stereo 20ms CELT silence frame (3 bytes).
-        let opus_silence: [u8; 3] = [0xFC, 0xFF, 0xFE];
-        let mut out = Vec::new();
-        let mut decoded_any = false;
-        for _ in 0..4 {
-            if dec.decode_packet(&opus_silence, &mut out) && !out.is_empty() {
-                decoded_any = true;
-                break;
-            }
-        }
-        drop(dec);
-        if co_ok {
-            unsafe { CoUninitialize() };
-        }
-        assert!(
-            decoded_any,
-            "Expected inbox MF Opus decoder to decode 20ms stereo frames"
-        );
-        assert_eq!(
-            out.len(),
-            960 * 2,
-            "Expected 960 stereo f32 frames (1920 samples) per 20ms Opus packet"
-        );
     }
 }

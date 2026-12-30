@@ -3,11 +3,87 @@
 //! honest [`CaptureColorProfile`] negotiation, and CPU BT.709 NV12 fallback.
 
 use super::VideoColorMode;
+use super::sources::{DirtyRect, is_dirty_area_below_full_copy_threshold};
 use vela_protocol::VideoCodec;
 
 /// Number of D3D11 NV12/P010 output textures cycled in `GpuYuvConverter` so pipelined Async HW
 /// MFT encoders (NVENC/AMF/QSV) never read a surface while the next frame is blitting into it.
 pub const YUV_RING_SLOTS: usize = 3;
+
+/// Per-slot damage tracker for the 3-slot `GpuYuvConverter` NV12/P010 ring buffer.
+///
+/// Because each ring slot is reused every `YUV_RING_SLOTS` frames, restricting a blit/shader pass
+/// to a partial dirty rectangle is ONLY safe when EVERY slot accumulates the union of all dirty
+/// rects since that slot was last written. On any full-frame update, scaled conversion
+/// (`src != dst`), or accumulated slot dirty area `>= 60%`, that slot falls back cleanly to a
+/// full-frame blit/draw so triple-buffered surfaces never suffer stale-region ghosting.
+#[derive(Clone, Debug)]
+pub struct GpuYuvSlotDamageTracker {
+    slot_needs_full: Vec<bool>,
+    slot_dirty_union: Vec<Option<DirtyRect>>,
+}
+
+impl GpuYuvSlotDamageTracker {
+    pub fn new(slot_count: usize) -> Self {
+        let count = slot_count.max(1);
+        Self {
+            slot_needs_full: vec![true; count],
+            slot_dirty_union: vec![None; count],
+        }
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.slot_needs_full.fill(true);
+        self.slot_dirty_union.fill(None);
+    }
+
+    /// Records incoming frame damage across every ring slot, then resolves the exact even-aligned
+    /// dirty region (`Some(rect)`) or full-frame (`None`) required to bring `slot_idx` up to date
+    /// and marks `slot_idx` clean.
+    pub fn resolve_slot_region(
+        &mut self,
+        slot_idx: usize,
+        incoming_dirty: Option<DirtyRect>,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Option<DirtyRect> {
+        let count = self.slot_needs_full.len();
+        if slot_idx >= count {
+            return None;
+        }
+        match incoming_dirty {
+            None => self.invalidate_all(),
+            Some(rect) => {
+                for s in 0..count {
+                    if !self.slot_needs_full[s] {
+                        self.slot_dirty_union[s] = Some(match self.slot_dirty_union[s] {
+                            Some(prev) => prev.union(rect),
+                            None => rect,
+                        });
+                    }
+                }
+            }
+        }
+
+        let needs_full = self.slot_needs_full[slot_idx];
+        let accumulated = self.slot_dirty_union[slot_idx].take();
+        self.slot_needs_full[slot_idx] = false;
+
+        // Only restrict sub-rect conversion on 1:1 unscaled passes; scaled passes convert full
+        // frame to guarantee zero bilinear/chroma boundary filter bleed.
+        if needs_full || src_w != dst_w || src_h != dst_h {
+            return None;
+        }
+        let aligned = accumulated?.align_even_for_yuv420(dst_w, dst_h)?;
+        if is_dirty_area_below_full_copy_threshold(aligned.area(), dst_w, dst_h) {
+            Some(aligned)
+        } else {
+            None
+        }
+    }
+}
 
 /// Clockwise rotation required to normalize an unrotated DXGI Desktop Duplication scanout surface
 /// (`IDXGIOutputDuplication::AcquireNextFrame`) into upright desktop coordinates.
@@ -161,11 +237,18 @@ impl CaptureColorProfile {
 /// Resolves the target [`CaptureColorProfile`] from negotiated codec, requested [`VideoColorMode`],
 /// and live desktop HDR state (`IDXGIOutput6::GetDesc1()`).
 ///
-/// - When `VideoColorMode::Hdr10Bit420` is requested with HEVC (or `VideoColorMode::Auto` on an
-///   active HDR desktop with HEVC), selects [`CaptureColorProfile::Hdr10Bit420PqBt2020`] (FP16
-///   linear scRGB capture -> BT.2020 PQ P010).
+/// - When `VideoColorMode::Hdr10Bit420` is requested with HEVC on an active HDR desktop (or
+///   `VideoColorMode::Auto` on an active HDR desktop with HEVC), selects
+///   [`CaptureColorProfile::Hdr10Bit420PqBt2020`] (FP16 linear scRGB capture -> BT.2020 PQ P010).
+/// - When `VideoColorMode::Hdr10Bit420` is requested with HEVC on an SDR desktop, selects
+///   [`CaptureColorProfile::Sdr10Bit420Bt709`] (HEVC Main10 P010 BT.709 Studio-Range, eliminating
+///   8-bit gradient banding without falsely tagging an SDR desktop as BT.2020 PQ HDR).
 /// - When `VideoColorMode::Chroma444` is requested on Windows MF NV12/P010, honestly resolves to
 ///   [`CaptureColorProfile::Sdr8Bit420Bt709`] (4:2:0) rather than misreporting 4:4:4 flags.
+/// - [`CaptureColorProfile::Sdr10Bit420Bt709`] is intentionally gated off for `VideoColorMode::Auto`
+///   SDR desktops: several Android hardware HEVC decoders only validate 10-bit Main10 for HDR10 PQ
+///   BT.2020 or apply erroneous HDR tone-mapping to SDR 10-bit streams, so SDR desktops stay on
+///   universally safe 8-bit BT.709 NV12 until an explicit client-verified SDR-10bit mode is opted in.
 /// - H.264 always resolves to [`CaptureColorProfile::Sdr8Bit420Bt709`].
 pub fn resolve_capture_color_profile(
     codec: VideoCodec,
@@ -176,7 +259,8 @@ pub fn resolve_capture_color_profile(
         return CaptureColorProfile::Sdr8Bit420Bt709;
     }
     match requested {
-        VideoColorMode::Hdr10Bit420 => CaptureColorProfile::Hdr10Bit420PqBt2020,
+        VideoColorMode::Hdr10Bit420 if desktop_is_hdr => CaptureColorProfile::Hdr10Bit420PqBt2020,
+        VideoColorMode::Hdr10Bit420 => CaptureColorProfile::Sdr10Bit420Bt709,
         VideoColorMode::Auto if desktop_is_hdr => CaptureColorProfile::Hdr10Bit420PqBt2020,
         VideoColorMode::Auto | VideoColorMode::Sdr8Bit420 | VideoColorMode::Chroma444 => {
             CaptureColorProfile::Sdr8Bit420Bt709
@@ -408,8 +492,10 @@ pub fn scrgb_linear_to_bt2020_pq_p010(r709: f32, g709: f32, b709: f32) -> (u16, 
 #[cfg(windows)]
 pub(crate) mod win32 {
     use super::{
-        CaptureColorProfile, CaptureRotation, YUV_RING_SLOTS, plan_video_processor_colors,
+        CaptureColorProfile, CaptureRotation, GpuYuvSlotDamageTracker, YUV_RING_SLOTS,
+        plan_video_processor_colors,
     };
+    use crate::capture::sources::DirtyRect;
     use anyhow::{Context, Result, anyhow};
     use std::mem::ManuallyDrop;
     use std::sync::OnceLock;
@@ -833,6 +919,10 @@ float4 ps_rot270(VsOut i) : SV_Target {
         ps_sdr_bgra: ID3D11PixelShader,
         sampler: ID3D11SamplerState,
         rasterizer: ID3D11RasterizerState,
+        rasterizer_scissor: ID3D11RasterizerState,
+        srv_staging: Option<ID3D11Texture2D>,
+        srv_view: Option<ID3D11ShaderResourceView>,
+        srv_staging_key: Option<(u32, u32, i32)>,
     }
 
     impl HdrShaderConverter {
@@ -876,12 +966,25 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 FillMode: D3D11_FILL_SOLID,
                 CullMode: D3D11_CULL_NONE,
                 DepthClipEnable: false.into(),
+                ScissorEnable: false.into(),
                 ..Default::default()
             };
             let mut rast_opt = None;
             unsafe { device.CreateRasterizerState(&rast_desc, Some(&mut rast_opt)) }?;
             let rasterizer =
                 rast_opt.ok_or_else(|| anyhow!("CreateRasterizerState returned null"))?;
+
+            let rast_scissor_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: false.into(),
+                ScissorEnable: true.into(),
+                ..Default::default()
+            };
+            let mut rast_sc_opt = None;
+            unsafe { device.CreateRasterizerState(&rast_scissor_desc, Some(&mut rast_sc_opt)) }?;
+            let rasterizer_scissor = rast_sc_opt
+                .ok_or_else(|| anyhow!("CreateRasterizerState(scissor) returned null"))?;
 
             Ok(Self {
                 device: device.clone(),
@@ -894,18 +997,48 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 ps_sdr_bgra,
                 sampler,
                 rasterizer,
+                rasterizer_scissor,
+                srv_staging: None,
+                srv_view: None,
+                srv_staging_key: None,
             })
         }
 
         pub(crate) fn create_srv(
-            &self,
+            &mut self,
             src_tex: &ID3D11Texture2D,
         ) -> Result<ID3D11ShaderResourceView> {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_tex.GetDesc(&mut desc) };
-            let srv_source = if (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0 {
-                src_tex.clone()
-            } else {
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: desc.Format,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+            if (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0 {
+                let mut srv_opt = None;
+                unsafe {
+                    self.device.CreateShaderResourceView(
+                        src_tex,
+                        Some(&srv_desc),
+                        Some(&mut srv_opt),
+                    )
+                }?;
+                return srv_opt.ok_or_else(|| anyhow!("CreateShaderResourceView returned null"));
+            }
+
+            // Cache the ~66MB 4K FP16 SRV staging texture + view keyed by `(Width, Height, Format)`
+            // matching `GpuRotationBlitter`, avoiding per-frame VRAM allocation churn.
+            let key = (desc.Width, desc.Height, desc.Format.0);
+            if self.srv_staging_key != Some(key)
+                || self.srv_staging.is_none()
+                || self.srv_view.is_none()
+            {
                 let mut copy_desc = desc;
                 copy_desc.Usage = D3D11_USAGE_DEFAULT;
                 copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
@@ -917,30 +1050,28 @@ float4 ps_rot270(VsOut i) : SV_Target {
                         .CreateTexture2D(&copy_desc, None, Some(&mut tmp_opt))
                 }?;
                 let tmp = tmp_opt.ok_or_else(|| anyhow!("FP16 SRV staging copy failed"))?;
-                unsafe { self.context.CopyResource(&tmp, src_tex) };
-                tmp
-            };
-            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: desc.Format,
-                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
-                    },
-                },
-            };
-            let mut srv_opt = None;
-            unsafe {
-                self.device.CreateShaderResourceView(
-                    &srv_source,
-                    Some(&srv_desc),
-                    Some(&mut srv_opt),
-                )
-            }?;
-            srv_opt.ok_or_else(|| anyhow!("CreateShaderResourceView returned null"))
+                let mut view_opt = None;
+                unsafe {
+                    self.device
+                        .CreateShaderResourceView(&tmp, Some(&srv_desc), Some(&mut view_opt))
+                }?;
+                let view = view_opt
+                    .ok_or_else(|| anyhow!("Cached FP16 SRV view creation returned null"))?;
+                self.srv_staging = Some(tmp);
+                self.srv_view = Some(view);
+                self.srv_staging_key = Some(key);
+            }
+            let staging = self
+                .srv_staging
+                .as_ref()
+                .ok_or_else(|| anyhow!("FP16 SRV staging texture missing"))?;
+            unsafe { self.context.CopyResource(staging, src_tex) };
+            self.srv_view
+                .clone()
+                .ok_or_else(|| anyhow!("FP16 SRV cached view missing"))
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn convert_to_yuv_planes(
             &self,
             src_srv: &ID3D11ShaderResourceView,
@@ -949,6 +1080,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
             dst_w: u32,
             dst_h: u32,
             is_p010: bool,
+            dirty_rect: Option<DirtyRect>,
         ) {
             let (ps_y, ps_uv) = if is_p010 {
                 (&self.ps_p010_y, &self.ps_p010_uv)
@@ -982,22 +1114,47 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 self.context
                     .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 self.context.VSSetShader(&self.vs, None);
-                self.context.RSSetState(&self.rasterizer);
+                if dirty_rect.is_some() {
+                    self.context.RSSetState(&self.rasterizer_scissor);
+                } else {
+                    self.context.RSSetState(&self.rasterizer);
+                }
                 self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
                 self.context.OMSetDepthStencilState(None, 0);
                 self.context.PSSetSamplers(0, Some(&samplers));
                 self.context.PSSetShaderResources(0, Some(&srvs));
 
                 self.context.RSSetViewports(Some(&[vp_y]));
+                if let Some(dr) = dirty_rect {
+                    let y_scissor = RECT {
+                        left: dr.left,
+                        top: dr.top,
+                        right: dr.right,
+                        bottom: dr.bottom,
+                    };
+                    self.context.RSSetScissorRects(Some(&[y_scissor]));
+                }
                 self.context.OMSetRenderTargets(Some(&y_rtvs), None);
                 self.context.PSSetShader(ps_y, None);
                 self.context.Draw(3, 0);
 
                 self.context.RSSetViewports(Some(&[vp_uv]));
+                if let Some(dr) = dirty_rect {
+                    let uv_scissor = RECT {
+                        left: dr.left / 2,
+                        top: dr.top / 2,
+                        right: (dr.right / 2).max((dr.left / 2) + 1),
+                        bottom: (dr.bottom / 2).max((dr.top / 2) + 1),
+                    };
+                    self.context.RSSetScissorRects(Some(&[uv_scissor]));
+                }
                 self.context.OMSetRenderTargets(Some(&uv_rtvs), None);
                 self.context.PSSetShader(ps_uv, None);
                 self.context.Draw(3, 0);
 
+                if dirty_rect.is_some() {
+                    self.context.RSSetScissorRects(None);
+                }
                 self.context.PSSetShaderResources(0, Some(&empty_srvs));
                 self.context.OMSetRenderTargets(None, None);
             }
@@ -1214,6 +1371,8 @@ float4 ps_rot270(VsOut i) : SV_Target {
         input_views: Vec<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
         input_srvs: Vec<(usize, ID3D11Texture2D, ID3D11ShaderResourceView)>,
         hdr_shader: Option<HdrShaderConverter>,
+        slot_damage: GpuYuvSlotDamageTracker,
+        applied_vp_rect: Option<DirtyRect>,
         pub(crate) color_profile: CaptureColorProfile,
         pub(crate) src_is_fp16: bool,
         pub(crate) src_w: u32,
@@ -1322,7 +1481,13 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
             }
 
-            let slot_rtvs = vec![None; slots.len()];
+            let slot_count = slots.len();
+            let slot_rtvs = vec![None; slot_count];
+            let initial_vp_rect = if src_w == dst_w && src_h == dst_h {
+                Some(DirtyRect::full_frame(dst_w, dst_h))
+            } else {
+                None
+            };
             Ok(Self {
                 device: device.clone(),
                 context: context.clone(),
@@ -1336,6 +1501,8 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 input_views: Vec::with_capacity(MAX_CACHED_INPUT_VIEWS),
                 input_srvs: Vec::with_capacity(MAX_CACHED_INPUT_VIEWS),
                 hdr_shader: None,
+                slot_damage: GpuYuvSlotDamageTracker::new(slot_count),
+                applied_vp_rect: initial_vp_rect,
                 color_profile,
                 src_is_fp16,
                 src_w,
@@ -1444,7 +1611,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
             }
             let srv = self
                 .hdr_shader
-                .as_ref()
+                .as_mut()
                 .ok_or_else(|| anyhow!("HDR shader missing"))?
                 .create_srv(src_tex)?;
             if can_cache {
@@ -1457,11 +1624,20 @@ float4 ps_rot270(VsOut i) : SV_Target {
         }
 
         pub(crate) fn convert(&mut self, src_tex: &ID3D11Texture2D) -> Result<&ID3D11Texture2D> {
+            self.convert_with_dirty(src_tex, None)
+        }
+
+        pub(crate) fn convert_with_dirty(
+            &mut self,
+            src_tex: &ID3D11Texture2D,
+            dirty_union: Option<DirtyRect>,
+        ) -> Result<&ID3D11Texture2D> {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_tex.GetDesc(&mut desc) };
             let actual_fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
             if actual_fp16 != self.src_is_fp16 {
                 self.src_is_fp16 = actual_fp16;
+                self.slot_damage.invalidate_all();
                 Self::apply_color_spaces(
                     &self.video_context,
                     &self.processor,
@@ -1470,15 +1646,25 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 );
             }
 
+            self.current_slot = (self.current_slot + 1) % self.slots.len();
+            let slot_idx = self.current_slot;
+            let slot_dirty = self.slot_damage.resolve_slot_region(
+                slot_idx,
+                dirty_union,
+                self.src_w,
+                self.src_h,
+                self.dst_w,
+                self.dst_h,
+            );
+
             // Route FP16 scRGB textures through our universal D3D11 HLSL shader directly into
             // the 3-slot P010/NV12 ring (R16_UNORM/R16G16_UNORM or R8_UNORM/R8G8_UNORM RTVs).
             // NVIDIA D3D11 VideoProcessor reports `in=0` for `R16G16B16A16_FLOAT`, so the shader
             // guarantees bit-exact scRGB -> Rec.2020 -> ST.2084 PQ -> studio P010 across all GPUs.
+            // No eager `context.Flush()`: MF/D3D11 share the same immediate device context.
             if actual_fp16 {
                 let src_srv = self.get_or_create_input_srv(src_tex)?;
                 let is_p010 = self.color_profile.is_ten_bit();
-                self.current_slot = (self.current_slot + 1) % self.slots.len();
-                let slot_idx = self.current_slot;
                 if self.slot_rtvs[slot_idx].is_none() {
                     let rtvs =
                         create_yuv_plane_rtvs(&self.device, &self.slots[slot_idx].0, is_p010)?;
@@ -1492,17 +1678,45 @@ float4 ps_rot270(VsOut i) : SV_Target {
                     .as_ref()
                     .ok_or_else(|| anyhow!("HDR shader missing"))?;
                 shader.convert_to_yuv_planes(
-                    &src_srv, y_rtv, uv_rtv, self.dst_w, self.dst_h, is_p010,
+                    &src_srv, y_rtv, uv_rtv, self.dst_w, self.dst_h, is_p010, slot_dirty,
                 );
-                unsafe {
-                    self.context.Flush();
-                }
                 return Ok(&self.slots[slot_idx].0);
             }
 
             let in_view = self.get_or_create_input_view(src_tex)?;
-            self.current_slot = (self.current_slot + 1) % self.slots.len();
-            let out_view = &self.slots[self.current_slot].1;
+            if self.src_w == self.dst_w && self.src_h == self.dst_h {
+                let desired =
+                    slot_dirty.unwrap_or_else(|| DirtyRect::full_frame(self.dst_w, self.dst_h));
+                if self.applied_vp_rect != Some(desired) {
+                    let rect = RECT {
+                        left: desired.left,
+                        top: desired.top,
+                        right: desired.right,
+                        bottom: desired.bottom,
+                    };
+                    unsafe {
+                        self.video_context.VideoProcessorSetStreamSourceRect(
+                            &self.processor,
+                            0,
+                            true,
+                            Some(&rect),
+                        );
+                        self.video_context.VideoProcessorSetStreamDestRect(
+                            &self.processor,
+                            0,
+                            true,
+                            Some(&rect),
+                        );
+                        self.video_context.VideoProcessorSetOutputTargetRect(
+                            &self.processor,
+                            true,
+                            Some(&rect),
+                        );
+                    }
+                    self.applied_vp_rect = Some(desired);
+                }
+            }
+            let out_view = &self.slots[slot_idx].1;
 
             let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -1533,10 +1747,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
                     self.color_profile.label()
                 )
             })?;
-            unsafe {
-                self.context.Flush();
-            }
-            Ok(&self.slots[self.current_slot].0)
+            Ok(&self.slots[slot_idx].0)
         }
 
         pub(crate) fn current_output_tex(&self) -> &ID3D11Texture2D {
@@ -1691,8 +1902,8 @@ float4 ps_rot270(VsOut i) : SV_Target {
             })
         }
 
-        pub(crate) fn scale(&self, src_tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
-            if let (Some(rtv), Some(shader)) = (self.hdr_rtv.as_ref(), self.hdr_shader.as_ref()) {
+        pub(crate) fn scale(&mut self, src_tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+            if let (Some(rtv), Some(shader)) = (self.hdr_rtv.as_ref(), self.hdr_shader.as_mut()) {
                 let src_srv = shader.create_srv(src_tex)?;
                 shader.convert_to_sdr_bgra(&src_srv, rtv, self.dst_w, self.dst_h);
                 return Ok(self.output_tex.clone());
@@ -1766,15 +1977,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn color_profile_negotiation_handles_hdr_desktop_and_honest_420_reporting() {
-        // Explicit 10-bit HDR request on HEVC -> true 10-bit HDR PQ BT.2020.
-        let hdr =
+    fn color_profile_negotiation_handles_hdr_desktop_sdr_main10_and_honest_420_reporting() {
+        // Explicit 10-bit request on SDR desktop with HEVC -> 10-bit Main10 SDR BT.709 (P010, not fake PQ).
+        let sdr10 =
             resolve_capture_color_profile(VideoCodec::Hevc, VideoColorMode::Hdr10Bit420, false);
+        assert_eq!(sdr10, CaptureColorProfile::Sdr10Bit420Bt709);
+        assert!(sdr10.is_ten_bit());
+        assert!(!sdr10.is_hdr_pq());
+        assert!(!sdr10.is_chroma_444());
+        assert!(!sdr10.wants_fp16_capture());
+        assert!(wants_p010_hevc(
+            VideoCodec::Hevc,
+            VideoColorMode::Hdr10Bit420
+        ));
+        assert!(!wants_fp16_surface_capture(
+            VideoCodec::Hevc,
+            VideoColorMode::Hdr10Bit420,
+            false
+        ));
+
+        // Explicit 10-bit request on HDR desktop with HEVC -> true 10-bit HDR PQ BT.2020.
+        let hdr =
+            resolve_capture_color_profile(VideoCodec::Hevc, VideoColorMode::Hdr10Bit420, true);
         assert_eq!(hdr, CaptureColorProfile::Hdr10Bit420PqBt2020);
         assert!(hdr.is_ten_bit());
         assert!(hdr.is_hdr_pq());
         assert!(!hdr.is_chroma_444());
         assert!(hdr.wants_fp16_capture());
+        assert!(wants_fp16_surface_capture(
+            VideoCodec::Hevc,
+            VideoColorMode::Hdr10Bit420,
+            true
+        ));
 
         // Auto on HDR desktop with HEVC -> automatically activates 10-bit HDR PQ BT.2020.
         assert_eq!(
@@ -1802,6 +2036,12 @@ mod tests {
         assert!(hdr_plan.input_is_scrgb_g10);
         assert!(hdr_plan.output_is_p010);
         assert!(hdr_plan.output_is_pq_bt2020);
+
+        let sdr10_plan = plan_video_processor_colors(CaptureColorProfile::Sdr10Bit420Bt709, false);
+        assert!(!sdr10_plan.input_is_fp16);
+        assert!(!sdr10_plan.input_is_scrgb_g10);
+        assert!(sdr10_plan.output_is_p010);
+        assert!(!sdr10_plan.output_is_pq_bt2020);
 
         let sdr_plan = plan_video_processor_colors(CaptureColorProfile::Sdr8Bit420Bt709, false);
         assert!(!sdr_plan.input_is_fp16);
@@ -1915,6 +2155,86 @@ mod tests {
         assert_eq!(
             resolve_dxgi_capture_rotation(2, 2, 1848, 2960, 1848, 2960),
             CaptureRotation::Identity
+        );
+    }
+
+    #[test]
+    fn gpu_yuv_slot_damage_tracker_unions_across_triple_buffer_and_falls_back_when_scaled() {
+        let mut tracker = GpuYuvSlotDamageTracker::new(YUV_RING_SLOTS);
+        // Initial 3 frames fill every slot full-frame before partial regions are allowed.
+        assert_eq!(
+            tracker.resolve_slot_region(
+                0,
+                Some(DirtyRect::new(10, 10, 50, 50)),
+                1920,
+                1080,
+                1920,
+                1080
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.resolve_slot_region(
+                1,
+                Some(DirtyRect::new(100, 100, 150, 150)),
+                1920,
+                1080,
+                1920,
+                1080
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.resolve_slot_region(
+                2,
+                Some(DirtyRect::new(200, 200, 250, 250)),
+                1920,
+                1080,
+                1920,
+                1080
+            ),
+            None
+        );
+
+        // Frame 4 on slot 0 must cover damage from frames 2, 3, AND 4 (even-aligned for 4:2:0!).
+        let r0 = tracker.resolve_slot_region(
+            0,
+            Some(DirtyRect::new(301, 301, 351, 351)),
+            1920,
+            1080,
+            1920,
+            1080,
+        );
+        assert_eq!(r0, Some(DirtyRect::new(100, 100, 352, 352)));
+
+        // Scaled conversion (3840x2160 -> 1920x1080) always falls back cleanly to full-frame.
+        assert_eq!(
+            tracker.resolve_slot_region(
+                1,
+                Some(DirtyRect::new(10, 10, 40, 40)),
+                3840,
+                2160,
+                1920,
+                1080
+            ),
+            None
+        );
+
+        // Full-frame update invalidates every slot so next round on slot 2 is full-frame.
+        assert_eq!(
+            tracker.resolve_slot_region(2, None, 1920, 1080, 1920, 1080),
+            None
+        );
+        assert_eq!(
+            tracker.resolve_slot_region(
+                0,
+                Some(DirtyRect::new(0, 0, 20, 20)),
+                1920,
+                1080,
+                1920,
+                1080
+            ),
+            None
         );
     }
 }

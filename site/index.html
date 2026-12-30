@@ -17,14 +17,32 @@
   <script>
     (function () {
       try {
-        var SUPPORTED = ["en", "zh-CN", "zh-TW", "ja", "ko", "de", "fr", "es", "pt-BR"];
+        var SITE_LOCALES = ["en", "zh-CN"];
+        var README_LOCALES = ["zh-TW", "ja", "ko", "de", "fr", "es", "pt-BR"];
+        var normalizeSiteLang = function (raw) {
+          if (!raw) return null;
+          if (raw === "zh" || raw === "zh-Hans") return "zh-CN";
+          return SITE_LOCALES.indexOf(raw) !== -1 ? raw : null;
+        };
+        var normalizeReadmeLang = function (raw) {
+          if (!raw) return null;
+          if (raw === "zh-Hant") return "zh-TW";
+          return README_LOCALES.indexOf(raw) !== -1 ? raw : null;
+        };
         var params = new URLSearchParams(window.location.search);
-        var rawLang = params.get("lang") || localStorage.getItem("vela-lang") || "en";
-        if (rawLang === "zh") rawLang = "zh-CN";
-        var locale = SUPPORTED.indexOf(rawLang) !== -1 ? rawLang : "en";
+        var rawQueryLang = params.get("lang");
+        var qSiteLang = normalizeSiteLang(rawQueryLang);
+        var qNoticeLang = normalizeReadmeLang(rawQueryLang);
+        var storedLang = normalizeSiteLang(localStorage.getItem("vela-lang"));
+        var locale = qNoticeLang ? "en" : (qSiteLang || storedLang || "en");
         document.documentElement.dataset.locale = locale;
         document.documentElement.dataset.lang = locale === "zh-CN" ? "zh" : "en";
         document.documentElement.lang = locale;
+        if (qNoticeLang) {
+          document.documentElement.dataset.noticeLocale = qNoticeLang;
+        } else {
+          delete document.documentElement.dataset.noticeLocale;
+        }
 
         var qTheme = params.get("theme");
         var storedTheme = localStorage.getItem("vela-theme");
@@ -61,13 +79,6 @@
         <select class="lang-select" id="lang-select" aria-label="Select language">
           <option value="en">English</option>
           <option value="zh-CN">简体中文</option>
-          <option value="zh-TW">繁體中文</option>
-          <option value="ja">日本語</option>
-          <option value="ko">한국어</option>
-          <option value="de">Deutsch</option>
-          <option value="fr">Français</option>
-          <option value="es">Español</option>
-          <option value="pt-BR">Português</option>
         </select>
 
         <button type="button" class="toggle-btn" id="theme-toggle" aria-label="Toggle light or dark appearance">
@@ -86,14 +97,48 @@
           </svg>
           <span class="github-label">GitHub</span>
         </a>
+
+        <button type="button" class="toggle-btn mobile-menu-btn" id="mobile-menu-toggle" aria-expanded="false" aria-controls="mobile-nav-drawer" aria-label="Open navigation menu">
+          <svg class="menu-icon-open" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13"/>
+          </svg>
+          <svg class="menu-icon-close" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15"/>
+          </svg>
+        </button>
       </div>
     </div>
   </header>
 
+  <div class="mobile-nav-backdrop" id="mobile-nav-backdrop" hidden></div>
+  <nav class="mobile-nav-drawer" id="mobile-nav-drawer" aria-label="Mobile navigation" hidden>
+    <ul class="mobile-nav-list">
+      <li><a href="#features" data-i18n="navFeatures">Why Vela</a></li>
+      <li><a href="#benchmarks" data-i18n="navBench">Benchmarks</a></li>
+      <li><a href="#download" data-i18n="navDownload">Download</a></li>
+      <li><a href="#architecture" data-i18n="navArch">Under the Hood</a></li>
+      <li><a href="#faq" data-i18n="navFaq">FAQ</a></li>
+      <li><a href="./SKILL.md">SKILL.md</a></li>
+    </ul>
+    <div class="mobile-nav-footer">
+      <a href="#footer-i18n">
+        <span data-i18n="mobileDrawerOtherLangs">Other languages:</span>
+        <span class="mobile-nav-readme-link" data-i18n="mobileDrawerReadmes">README translations</span>
+      </a>
+    </div>
+  </nav>
+
   <div class="locale-notice" id="locale-notice" hidden>
     <div class="container locale-notice-inner">
       <span id="locale-notice-text"></span>
-      <a id="locale-notice-link" href="https://github.com/Surfire/Vela/blob/main/README.md" target="_blank" rel="noopener noreferrer">README ↗</a>
+      <div class="locale-notice-actions">
+        <a id="locale-notice-link" href="https://github.com/Surfire/Vela/blob/main/README.md" target="_blank" rel="noopener noreferrer">README ↗</a>
+        <button type="button" class="locale-notice-dismiss" id="locale-notice-dismiss" aria-label="Dismiss language notice">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
     </div>
   </div>
 
@@ -102,8 +147,8 @@
       <div class="container">
         <div class="hero-copy">
           <div class="hero-badges">
-            <span class="meta-pill" data-i18n="heroBadge">v0.8.4 · macOS 15+ · Windows 10/11 · Android 10+ · AGPL-3.0 + MIT Protocol</span>
-            <a class="rc-pill" href="https://github.com/Surfire/Vela/releases/tag/v0.8.4" target="_blank" rel="noopener noreferrer" data-i18n="heroRcPill">v0.8.4 GA Live ↗</a>
+            <span class="meta-pill" data-i18n="heroBadge">v0.9.0 · macOS 15+ · Windows 10/11 · Android 10+ · AGPL-3.0 + MIT Protocol</span>
+            <a class="rc-pill" href="https://github.com/Surfire/Vela/releases/tag/v0.9.0" target="_blank" rel="noopener noreferrer" data-i18n="heroRcPill">v0.9.0 GA Live ↗</a>
             <a class="bench-rank-badge" id="bench-rank-slot" href="#benchmarks" data-i18n="heroBenchPill">56.3 fps @ 240ms/2% loss · 47.8 fps China↔LA IPv6 · 120Hz LAN/USB →</a>
           </div>
 
@@ -111,19 +156,19 @@
           <p class="hero-subtitle" data-i18n="heroSubtitle">No accounts, no subscriptions, no black screens. Turn any phone, tablet, or laptop into a crisp native display over USB-C, Wi-Fi, or the open internet — with built-in open-source AI remote control that runs in a virtual screen without stealing your mouse.</p>
 
           <div class="hero-ctas">
-            <a class="btn btn-primary" id="cta-mac-download" href="https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-macos-arm64.dmg">
+            <a class="btn btn-primary" id="cta-mac-download" href="https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-macos-arm64.dmg">
               <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
               </svg>
               <span data-i18n="ctaMac">macOS (.dmg)</span>
             </a>
-            <a class="btn btn-secondary" id="cta-win-download" href="https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-0.8.4-win64-setup.exe">
+            <a class="btn btn-secondary" id="cta-win-download" href="https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-0.9.0-win64-setup.exe">
               <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
               </svg>
               <span data-i18n="ctaWin">Windows (.exe)</span>
             </a>
-            <a class="btn btn-secondary" id="cta-android-download" href="https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-android-arm64.apk">
+            <a class="btn btn-secondary" id="cta-android-download" href="https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-android-arm64.apk">
               <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
               </svg>
@@ -411,7 +456,7 @@
 
         <div class="bench-footnote" data-i18n="benchFootnote">
           <p><strong>*</strong> Vela <code>56.27 fps</code> (240ms / 2% loss) and <code>119.77 fps</code> (LAN 120Hz) are measured with real encrypted QUIC + H.264 through our open-source Chaos Proxy (<code>scripts/run-vela-rtc-rdbench.py</code>); <code>47.81 fps</code> is measured over a real ~300ms China↔Los Angeles Telecom IPv6 link (3.5 Mbps 720p60, with carrier QUIC throttling).</p>
-          <p><strong>†</strong> Competitor figures are cited from TailRemote's published <code>rd-bench</code> live screen-capture results for transparent reference. The open-source same-machine shootout harness lives in <code>benchmarks/vela-bench/</code>, and anyone can reproduce our transport benchmarks today with <code>v0.8.4</code>.</p>
+          <p><strong>†</strong> Competitor figures are cited from TailRemote's published <code>rd-bench</code> live screen-capture results for transparent reference. The open-source same-machine shootout harness lives in <code>benchmarks/vela-bench/</code>, and anyone can reproduce our transport benchmarks today with <code>v0.9.0</code>.</p>
         </div>
 
         <div class="table-head-block">
@@ -500,7 +545,7 @@
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="dlTitle">Download &amp; first-open guide</h2>
-          <p data-i18n="dlLead">Direct downloads for Vela v0.8.4 GA alongside rolling latest links. Every release ships with SHA256SUMS.txt, full license notices, exact corresponding source archive, and Ed25519-signed update manifests.</p>
+          <p data-i18n="dlLead">Direct downloads for Vela v0.9.0 GA alongside rolling latest links. Every release ships with SHA256SUMS.txt, full license notices, exact corresponding source archive, and Ed25519-signed update manifests.</p>
         </div>
 
         <div class="download-grid">
@@ -515,11 +560,11 @@
             <p class="card-desc" data-i18n="platMacBody">Apple Silicon host with sharp Retina virtual second displays that keep your main monitor lit, crisp text on scroll stop, bundled AI control CLI/MCP, and built-in Desktop Viewer (up to 4 hot-standby hosts).</p>
 
             <div class="channel-group channel-group-rc">
-              <span class="channel-label" data-i18n="chanRcLabel">v0.8.4 GA · Direct Download</span>
+              <span class="channel-label" data-i18n="chanRcLabel">v0.9.0 GA · Direct Download</span>
               <p class="channel-files">Vela-macos-arm64.dmg · Vela-macos-arm64.zip</p>
               <div class="download-links">
-                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-macos-arm64.dmg">.dmg</a>
-                <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-macos-arm64.zip">.zip</a>
+                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-macos-arm64.dmg">.dmg</a>
+                <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-macos-arm64.zip">.zip</a>
               </div>
             </div>
 
@@ -549,17 +594,17 @@
             <p class="card-desc" data-i18n="platWinBody">Low-latency DXGI capture with 10-bit HDR support, stabilized virtual displays, optional Lock Screen &amp; UAC remote unlock service, and built-in Desktop Viewer (Win ↔ Win / Mac).</p>
 
             <div class="channel-group channel-group-rc">
-              <span class="channel-label" data-i18n="chanRcLabel">v0.8.4 GA · Direct Download</span>
-              <p class="channel-files" data-i18n="winRcFiles">Vela-0.8.4-win64-setup.exe · Vela-windows-x64-portable.zip</p>
+              <span class="channel-label" data-i18n="chanRcLabel">v0.9.0 GA · Direct Download</span>
+              <p class="channel-files" data-i18n="winRcFiles">Vela-0.9.0-win64-setup.exe · Vela-windows-x64-portable.zip</p>
               <div class="download-links">
-                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-0.8.4-win64-setup.exe" data-i18n="dlRcSetup">Setup (.exe)</a>
-                <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-windows-x64-portable.zip" data-i18n="dlRcZip">Portable (.zip)</a>
+                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-0.9.0-win64-setup.exe" data-i18n="dlRcSetup">Setup (.exe)</a>
+                <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-windows-x64-portable.zip" data-i18n="dlRcZip">Portable (.zip)</a>
               </div>
             </div>
 
             <div class="channel-group">
               <span class="channel-label channel-label-stable" data-i18n="chanStableWinLabel">Stable GA · Release Page</span>
-              <p class="channel-files" data-i18n="winCardFiles">Vela-0.8.4-win64-setup.exe · Portable: Vela-windows-x64-portable.zip</p>
+              <p class="channel-files" data-i18n="winCardFiles">Vela-0.9.0-win64-setup.exe · Portable: Vela-windows-x64-portable.zip</p>
               <div class="download-links">
                 <a class="btn btn-ghost btn-sm" href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="dlStablePage">Latest Stable Page ↗</a>
                 <a class="btn btn-ghost btn-sm" href="https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip" data-i18n="dlStableZip">Stable Portable (.zip)</a>
@@ -578,10 +623,10 @@
             <p class="card-desc" data-i18n="platAndroidBody">Native 120Hz hardware video decoding with smooth weak-network pacing, low-latency sound, Mac-grade touchpad gestures, direct CJK/voice typing, dual-rumble gamepads, and fingerprint unlock.</p>
 
             <div class="channel-group channel-group-rc">
-              <span class="channel-label" data-i18n="chanRcLabel">v0.8.4 GA · Direct Download</span>
+              <span class="channel-label" data-i18n="chanRcLabel">v0.9.0 GA · Direct Download</span>
               <p class="channel-files">Vela-android-arm64.apk</p>
               <div class="download-links">
-                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-android-arm64.apk" data-i18n="dlRcApk">Android APK (.apk)</a>
+                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-android-arm64.apk" data-i18n="dlRcApk">Android APK (.apk)</a>
               </div>
             </div>
 
@@ -630,7 +675,7 @@
         <details class="verify-drawer">
           <summary data-i18n="verifySummary">Verify SHA256SUMS.txt &amp; Ed25519-signed update manifests</summary>
           <div class="verify-drawer-body">
-            <p class="verify-intro" data-i18n="verifyIntro">Every release publishes <code>SHA256SUMS.txt</code> alongside Ed25519-signed <code>vela-update-*.json.sig</code> manifests. Download checksums from the <a href="https://github.com/Surfire/Vela/releases/tag/v0.8.4" target="_blank" rel="noopener noreferrer">v0.8.4 release page ↗</a> (or <a href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer">Latest Stable ↗</a>) before running the commands below.</p>
+            <p class="verify-intro" data-i18n="verifyIntro">Every release publishes <code>SHA256SUMS.txt</code> alongside Ed25519-signed <code>vela-update-*.json.sig</code> manifests. Download checksums from the <a href="https://github.com/Surfire/Vela/releases/tag/v0.9.0" target="_blank" rel="noopener noreferrer">v0.9.0 release page ↗</a> (or <a href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer">Latest Stable ↗</a>) before running the commands below.</p>
             <div class="verify-cols">
               <div>
                 <div class="install-label">macOS / Linux</div>
@@ -646,7 +691,7 @@
                 <div class="install-label">Windows PowerShell</div>
                 <div class="cmd-row cmd-row-compact">
                   <span class="cmd-prompt" aria-hidden="true">&gt;</span>
-                  <code id="cmd-sha-win">Get-FileHash .\Vela-0.8.4-win64-setup.exe -Algorithm SHA256</code>
+                  <code id="cmd-sha-win">Get-FileHash .\Vela-0.9.0-win64-setup.exe -Algorithm SHA256</code>
                   <button type="button" class="copy-btn" data-copy-target="cmd-sha-win">
                     <span data-copy-label data-i18n="copyBtnShort">Copy</span>
                   </button>
@@ -774,7 +819,7 @@
       <div class="footer-top">
         <div class="footer-brand">
           <img src="./assets/brand/vela-favicon.svg" alt="Vela" width="22" height="22">
-          <span data-i18n="footerBrand">Vela v0.8.4 · GNU AGPL-3.0-or-later (Core &amp; Apps) · MIT (Protocol, SKILL.md &amp; Docs) · Commercial Dual-License · Zero Telemetry</span>
+          <span data-i18n="footerBrand">Vela v0.9.0 · GNU AGPL-3.0-or-later (Core &amp; Apps) · MIT (Protocol, SKILL.md &amp; Docs) · Commercial Dual-License · Zero Telemetry</span>
         </div>
 
         <nav class="footer-links" aria-label="Footer navigation">
@@ -788,7 +833,7 @@
         </nav>
       </div>
 
-      <div class="footer-i18n" aria-label="Translated README links">
+      <div class="footer-i18n" id="footer-i18n" aria-label="Translated README links">
         <span class="footer-i18n-label" data-i18n="footI18nLabel">README Languages:</span>
         <a href="https://github.com/Surfire/Vela/blob/main/README.md" target="_blank" rel="noopener noreferrer">English</a>
         <a href="https://github.com/Surfire/Vela/blob/main/docs/i18n/README.zh-CN.md" target="_blank" rel="noopener noreferrer">简体中文</a>

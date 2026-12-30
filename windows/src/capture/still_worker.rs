@@ -1,11 +1,13 @@
-//! Lossless 4:4:4 crisp still-frame PNG encoder (`StillFormat::Png`), 250ms idle debouncer,
-//! and off-thread [`StillFrameWorker`] matching macOS Vela's Hybrid Still-Sharpness semantics.
+//! Lossless 4:4:4 crisp still-frame PNG encoder (`StillFormat::Png`), 750ms idle debouncer
+//! with adaptive thrash backoff, and off-thread [`StillFrameWorker`] matching macOS Vela's
+//! Hybrid Still-Sharpness semantics without blinking-cursor video<->still strobing.
 //!
 //! During active video motion (`60–120fps`), [`StillFrameDebouncer::on_motion_frame`] records only
 //! the latest `(gop_id, frame_id)` and timestamp with zero pixel touching or GPU readback. Once
-//! the display stays visually still for `>= 250ms`, [`StillFrameDebouncer::peek_due_still`]
-//! triggers a single GPU-downscaled copy queued onto [`StillFrameWorker`], keeping the 120Hz
-//! capture thread 100% free of 40–150ms PNG compression stalls.
+//! the display stays visually still for `>= 750ms` (strictly above Windows's 530ms caret blink
+//! and 500ms terminal/IDE cursor blink), [`StillFrameDebouncer::peek_due_still`] triggers a
+//! single GPU-downscaled copy queued onto [`StillFrameWorker`], keeping the 120Hz capture thread
+//! 100% free of 40–150ms PNG compression stalls.
 
 use crate::png_util;
 use anyhow::{Context, Result, bail};
@@ -16,11 +18,55 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use vela_protocol::{StillFormat, StillFrameHeader};
 
-/// Visual stillness duration before emitting a crisp lossless still overlay (matches macOS Vela).
-pub const STILL_IDLE_DELAY: Duration = Duration::from_millis(250);
+/// Visual stillness duration before emitting a crisp lossless still overlay.
+/// Strictly exceeds Windows's default 530ms caret blink and 500ms terminal/IDE cursor blink so
+/// an idle editor or terminal never strobes between video and still PNGs.
+pub const STILL_IDLE_DELAY: Duration = Duration::from_millis(750);
 
-/// Maximum long edge (in pixels) for emitted still-frame PNGs so decode/upload stays fast on mobile.
-pub const STILL_MAX_LONG_EDGE: u32 = 2560;
+/// Motion arriving within `< 1.5s` of an emitted still counts as still/video thrashing (e.g.,
+/// a 1 Hz clock tick or spinner interrupting the still overlay).
+pub const STILL_THRASH_INTERRUPT_WINDOW: Duration = Duration::from_millis(1_500);
+
+/// Undisturbed still lifetime (`>= 3.0s`) required to clear accumulated thrash backoff.
+pub const STILL_THRASH_RECOVERY_WINDOW: Duration = Duration::from_millis(3_000);
+
+/// First backed-off idle delay once `thrash_streak >= 2` (suppresses 1 Hz periodic updates).
+pub const STILL_THRASH_BACKOFF_LEVEL1: Duration = Duration::from_millis(1_500);
+
+/// Maximum backed-off idle delay under sustained periodic low-FPS updates (`thrash_streak >= 3`).
+pub const STILL_THRASH_BACKOFF_MAX: Duration = Duration::from_millis(2_500);
+
+/// Maximum long edge (in pixels) for emitted still-frame overlays.
+/// Supports 1:1 Retina displays (2880x1800, 3200x2000, 3840x2160, 3840x2400) with zero
+/// nearest-neighbor downscaling.
+pub const STILL_MAX_LONG_EDGE: u32 = 3840;
+
+/// WIC JPEG quality (`0.92`) used for WAN idle still-frame sharpen overlays (`StillFormat::Jpeg`),
+/// keeping Retina text crisp while shrinking wire payloads from 2–4 MB PNG to ~200–400 KB.
+pub const WAN_STILL_JPEG_QUALITY: f32 = 0.92;
+
+/// Bitrate budget threshold (`15_000 kbps` = 15 Mbps) below which idle still overlays switch from
+/// lossless 4:4:4 PNG to high-quality JPEG (`q=0.92`) to protect WAN / constrained links.
+pub const STILL_WAN_BITRATE_THRESHOLD_KBPS: u32 = 15_000;
+
+/// Returns `true` when idle still overlays should encode high-quality JPEG (`q=0.92`) instead of
+/// lossless 4:4:4 PNG to avoid multi-megabyte bursts over WAN or constrained links.
+#[inline]
+pub fn should_use_wan_still_jpeg(is_wan: bool, target_bitrate_kbps: u32) -> bool {
+    is_wan || target_bitrate_kbps < STILL_WAN_BITRATE_THRESHOLD_KBPS
+}
+
+/// Maximum long edge (in pixels) for Winlogon lock-screen preview frames (1080p cap keeps
+/// sign-in UI crisp while shrinking payload size and WAN bandwidth by ~15–30x vs 4K/2.5K PNG).
+pub const LOCK_STILL_MAX_LONG_EDGE: u32 = 1920;
+
+/// WIC JPEG quality (`0.80`) used for Winlogon lock-screen previews (`StillFormat::Jpeg`),
+/// falling back cleanly to opaque PNG when WIC JPEG is unavailable.
+pub const LOCK_STILL_JPEG_QUALITY: f32 = 0.80;
+
+/// WIC JPEG quality (`0.82`) used for on-demand `SnapshotRequest` captures (`StillFormat::Jpeg`),
+/// balancing crisp UI text with ~15-25x smaller wire payloads vs CPU PNG.
+pub const ON_DEMAND_SNAPSHOT_JPEG_QUALITY: f32 = 0.82;
 
 /// Maximum encoded PNG payload size (6 MiB safety guard matching transport/mobile memory budgets).
 pub const STILL_MAX_PAYLOAD_BYTES: usize = 6 * 1024 * 1024;
@@ -90,20 +136,8 @@ fn downscale_bgra_if_needed<'a>(
     }
 
     let out_stride = (out_w as usize) * 4;
-    let mut scaled = vec![0u8; out_stride * (out_h as usize)];
-    for dy in 0..out_h {
-        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(out_h)).min(u64::from(src_h - 1))
-            as usize;
-        let src_row = &bgra[sy * stride..sy * stride + src_row_bytes];
-        let dst_row = &mut scaled[(dy as usize) * out_stride..(dy as usize + 1) * out_stride];
-        for dx in 0..out_w {
-            let sx = ((u64::from(dx) * u64::from(src_w)) / u64::from(out_w))
-                .min(u64::from(src_w - 1)) as usize;
-            let s0 = sx * 4;
-            let d0 = (dx as usize) * 4;
-            dst_row[d0..d0 + 4].copy_from_slice(&src_row[s0..s0 + 4]);
-        }
-    }
+    let scaled =
+        super::scale_bgra_nearest_fixed16(bgra, src_w, src_h, stride, out_w, out_h, false)?;
     Ok((Cow::Owned(scaled), out_w, out_h, out_stride))
 }
 
@@ -144,7 +178,248 @@ pub fn build_still_frame_png(
     })
 }
 
-/// Pure-Rust 250ms visual-stillness debouncer matching macOS Vela's Hybrid Still-Sharpness rules.
+/// Builds an idle still-frame overlay for the active transport path:
+/// - On LAN (`!is_wan`): lossless 4:4:4 `StillFormat::Png`.
+/// - On WAN (`is_wan`): high-quality `StillFormat::Jpeg` (`q=0.92`) via `jpeg_encoder` (~200–400 KB
+///   so WAN still-sharpen arrives in <120ms without congesting Tailscale/4G), falling back cleanly
+///   to lossless `StillFormat::Png` if WIC JPEG is unavailable or fails.
+#[allow(clippy::too_many_arguments)]
+pub fn build_still_frame_for_path_with<J>(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    max_long_edge: u32,
+    is_wan: bool,
+    jpeg_encoder: J,
+) -> Result<EncodedStillFrame>
+where
+    J: FnOnce(&[u8], u32, u32, usize, f32) -> Result<Vec<u8>>,
+{
+    if !is_wan {
+        return build_still_frame_png(gop_id, frame_id, bgra, src_w, src_h, stride, max_long_edge);
+    }
+    build_on_demand_snapshot_with(
+        gop_id,
+        frame_id,
+        bgra,
+        src_w,
+        src_h,
+        stride,
+        max_long_edge,
+        StillFormat::Jpeg,
+        WAN_STILL_JPEG_QUALITY,
+        jpeg_encoder,
+    )
+}
+
+/// Builds an idle still-frame overlay using lossless PNG on LAN and native Windows WIC JPEG
+/// (`q=0.92`, PNG fallback) on WAN.
+#[allow(clippy::too_many_arguments)]
+pub fn build_still_frame_for_path(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    max_long_edge: u32,
+    is_wan: bool,
+) -> Result<EncodedStillFrame> {
+    build_still_frame_for_path_with(
+        gop_id,
+        frame_id,
+        bgra,
+        src_w,
+        src_h,
+        stride,
+        max_long_edge,
+        is_wan,
+        png_util::encode_bgra_to_jpeg,
+    )
+}
+
+/// Builds a compact Winlogon lock-screen [`EncodedStillFrame`] capped at `max_long_edge`
+/// (default [`LOCK_STILL_MAX_LONG_EDGE`] = 1920px), encoding as `StillFormat::Jpeg` via
+/// `jpeg_encoder` when valid and within [`STILL_MAX_PAYLOAD_BYTES`], and transparently falling
+/// back to opaque `StillFormat::Png` on failure or non-Windows hosts.
+#[allow(clippy::too_many_arguments)]
+pub fn build_lock_screen_still_frame_with<J>(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    max_long_edge: u32,
+    jpeg_quality: f32,
+    jpeg_encoder: J,
+) -> Result<EncodedStillFrame>
+where
+    J: FnOnce(&[u8], u32, u32, usize, f32) -> Result<Vec<u8>>,
+{
+    let capped_edge = max_long_edge.clamp(2, LOCK_STILL_MAX_LONG_EDGE);
+    let (buf, out_w, out_h, out_stride) =
+        downscale_bgra_if_needed(bgra, src_w, src_h, stride, capped_edge)?;
+    let width = u16::try_from(out_w).context("lock still frame width exceeds u16::MAX")?;
+    let height = u16::try_from(out_h).context("lock still frame height exceeds u16::MAX")?;
+    let q = png_util::clamp_jpeg_quality(jpeg_quality);
+
+    if let Ok(jpeg) = jpeg_encoder(&buf, out_w, out_h, out_stride, q)
+        && png_util::is_valid_jpeg_bytes(&jpeg)
+        && jpeg.len() <= STILL_MAX_PAYLOAD_BYTES
+    {
+        return Ok(EncodedStillFrame {
+            header: StillFrameHeader {
+                gop_id,
+                frame_id,
+                width,
+                height,
+                format: StillFormat::Jpeg,
+            },
+            payload: Bytes::from(jpeg),
+        });
+    }
+
+    let payload = png_util::encode_bgra_to_png(&buf, out_w, out_h, out_stride, true)?;
+    if payload.len() > STILL_MAX_PAYLOAD_BYTES {
+        bail!(
+            "encoded lock still PNG {} bytes exceeds {} byte guard ({width}x{height})",
+            payload.len(),
+            STILL_MAX_PAYLOAD_BYTES
+        );
+    }
+    Ok(EncodedStillFrame {
+        header: StillFrameHeader {
+            gop_id,
+            frame_id,
+            width,
+            height,
+            format: StillFormat::Png,
+        },
+        payload,
+    })
+}
+
+/// Builds an on-demand snapshot [`EncodedStillFrame`] for `ControlMessage::SnapshotRequest`,
+/// honoring `StillFormat::Png` losslessly when requested, encoding `StillFormat::Jpeg` (and
+/// `StillFormat::WebP` fallback on Windows) via `jpeg_encoder` at `jpeg_quality` with clean
+/// fallback to opaque `StillFormat::Png` if JPEG encoding fails or exceeds payload limits.
+#[allow(clippy::too_many_arguments)]
+pub fn build_on_demand_snapshot_with<J>(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    max_long_edge: u32,
+    format: StillFormat,
+    jpeg_quality: f32,
+    jpeg_encoder: J,
+) -> Result<EncodedStillFrame>
+where
+    J: FnOnce(&[u8], u32, u32, usize, f32) -> Result<Vec<u8>>,
+{
+    let (buf, out_w, out_h, out_stride) =
+        downscale_bgra_if_needed(bgra, src_w, src_h, stride, max_long_edge)?;
+    let width = u16::try_from(out_w).context("snapshot width exceeds u16::MAX")?;
+    let height = u16::try_from(out_h).context("snapshot height exceeds u16::MAX")?;
+
+    if matches!(format, StillFormat::Jpeg | StillFormat::WebP) {
+        let q = png_util::clamp_jpeg_quality(jpeg_quality);
+        if let Ok(jpeg) = jpeg_encoder(&buf, out_w, out_h, out_stride, q)
+            && png_util::is_valid_jpeg_bytes(&jpeg)
+            && jpeg.len() <= STILL_MAX_PAYLOAD_BYTES
+        {
+            return Ok(EncodedStillFrame {
+                header: StillFrameHeader {
+                    gop_id,
+                    frame_id,
+                    width,
+                    height,
+                    format: StillFormat::Jpeg,
+                },
+                payload: Bytes::from(jpeg),
+            });
+        }
+    }
+
+    let payload = png_util::encode_bgra_to_png(&buf, out_w, out_h, out_stride, true)?;
+    if payload.len() > STILL_MAX_PAYLOAD_BYTES {
+        bail!(
+            "encoded snapshot PNG {} bytes exceeds {} byte guard ({width}x{height})",
+            payload.len(),
+            STILL_MAX_PAYLOAD_BYTES
+        );
+    }
+    Ok(EncodedStillFrame {
+        header: StillFrameHeader {
+            gop_id,
+            frame_id,
+            width,
+            height,
+            format: StillFormat::Png,
+        },
+        payload,
+    })
+}
+
+/// Builds an on-demand snapshot [`EncodedStillFrame`] using native Windows WIC JPEG at quality
+/// `0.82` for `StillFormat::Jpeg` (and `StillFormat::WebP` fallback), falling back cleanly to
+/// opaque PNG on WIC failure, and honoring `StillFormat::Png` losslessly when requested.
+#[allow(clippy::too_many_arguments)]
+pub fn build_on_demand_snapshot(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    max_long_edge: u32,
+    format: StillFormat,
+) -> Result<EncodedStillFrame> {
+    build_on_demand_snapshot_with(
+        gop_id,
+        frame_id,
+        bgra,
+        src_w,
+        src_h,
+        stride,
+        max_long_edge,
+        format,
+        ON_DEMAND_SNAPSHOT_JPEG_QUALITY,
+        png_util::encode_bgra_to_jpeg,
+    )
+}
+
+/// Builds a compact Winlogon lock-screen [`EncodedStillFrame`] (1080p cap, native Windows WIC
+/// `StillFormat::Jpeg` at quality `0.80` with automatic `StillFormat::Png` fallback).
+pub fn build_lock_screen_still_frame(
+    gop_id: u32,
+    frame_id: u32,
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+) -> Result<EncodedStillFrame> {
+    build_lock_screen_still_frame_with(
+        gop_id,
+        frame_id,
+        bgra,
+        src_w,
+        src_h,
+        stride,
+        LOCK_STILL_MAX_LONG_EDGE,
+        LOCK_STILL_JPEG_QUALITY,
+        png_util::encode_bgra_to_jpeg,
+    )
+}
+
+/// Pure-Rust visual-stillness debouncer (`750ms` default + adaptive thrash backoff up to `2500ms`)
+/// preventing blinking carets (530ms) and 1 Hz clocks/spinners from strobing video<->still.
 #[derive(Clone, Debug)]
 pub struct StillFrameDebouncer {
     idle_delay: Duration,
@@ -152,6 +427,8 @@ pub struct StillFrameDebouncer {
     last_gop_id: u32,
     last_frame_id: u32,
     last_emitted: Option<(u32, u32)>,
+    last_emitted_at: Option<Instant>,
+    thrash_streak: u32,
 }
 
 impl Default for StillFrameDebouncer {
@@ -161,12 +438,13 @@ impl Default for StillFrameDebouncer {
 }
 
 impl StillFrameDebouncer {
-    /// Creates a debouncer with the standard 250ms idle threshold.
+    /// Creates a debouncer with the standard 750ms idle threshold and adaptive thrash backoff.
     pub fn new() -> Self {
         Self::with_delay(STILL_IDLE_DELAY)
     }
 
-    /// Creates a debouncer with a custom idle threshold (useful in unit tests).
+    /// Creates a debouncer with a custom base idle threshold (custom delays `< 250ms` stay
+    /// unscaled for deterministic fast unit tests).
     pub fn with_delay(idle_delay: Duration) -> Self {
         Self {
             idle_delay,
@@ -174,19 +452,44 @@ impl StillFrameDebouncer {
             last_gop_id: 0,
             last_frame_id: 0,
             last_emitted: None,
+            last_emitted_at: None,
+            thrash_streak: 0,
         }
     }
 
-    /// Records an emitted motion video frame and resets the visual-stillness timer.
+    /// Computes the active idle delay accounting for adaptive thrash backoff (`750ms -> 1500ms -> 2500ms`).
+    #[inline]
+    pub fn effective_idle_delay(&self) -> Duration {
+        if self.idle_delay < Duration::from_millis(250) || self.thrash_streak < 2 {
+            return self.idle_delay;
+        }
+        if self.thrash_streak == 2 {
+            self.idle_delay.max(STILL_THRASH_BACKOFF_LEVEL1)
+        } else {
+            self.idle_delay.max(STILL_THRASH_BACKOFF_MAX)
+        }
+    }
+
+    /// Records an emitted motion video frame, updates adaptive thrash state against the previous
+    /// still emission (if any), and resets the visual-stillness timer.
     #[inline]
     pub fn on_motion_frame(&mut self, gop_id: u32, frame_id: u32, now: Instant) {
+        if let Some(emitted_at) = self.last_emitted_at.take()
+            && let Some(survived) = now.checked_duration_since(emitted_at)
+        {
+            if survived < STILL_THRASH_INTERRUPT_WINDOW {
+                self.thrash_streak = self.thrash_streak.saturating_add(1);
+            } else if survived >= STILL_THRASH_RECOVERY_WINDOW {
+                self.thrash_streak = 0;
+            }
+        }
         self.last_motion_at = Some(now);
         self.last_gop_id = gop_id;
         self.last_frame_id = frame_id;
     }
 
     /// Checks whether a still frame is due at `now` WITHOUT marking it emitted yet.
-    /// Call [`Self::mark_emitted`] strictly after the job has been queued onto the encoder thread.
+    /// Call [`Self::mark_emitted`] / [`Self::mark_emitted_at`] strictly after queuing onto the encoder.
     #[inline]
     pub fn peek_due_still(&self, now: Instant) -> Option<(u32, u32)> {
         let last_at = self.last_motion_at?;
@@ -195,40 +498,55 @@ impl StillFrameDebouncer {
             return None;
         }
         let elapsed = now.checked_duration_since(last_at)?;
-        (elapsed >= self.idle_delay).then_some(candidate)
+        (elapsed >= self.effective_idle_delay()).then_some(candidate)
     }
 
-    /// Marks `(gop_id, frame_id)` as emitted so it will not be re-queued until new motion arrives.
+    /// Marks `(gop_id, frame_id)` as emitted at `now` so it will not be re-queued until new
+    /// motion arrives and so adaptive thrash tracking can measure how long the still survived.
+    #[inline]
+    pub fn mark_emitted_at(&mut self, gop_id: u32, frame_id: u32, now: Instant) {
+        self.last_emitted = Some((gop_id, frame_id));
+        self.last_emitted_at = Some(now);
+    }
+
+    /// Marks `(gop_id, frame_id)` as emitted at `Instant::now()`.
     #[inline]
     pub fn mark_emitted(&mut self, gop_id: u32, frame_id: u32) {
-        self.last_emitted = Some((gop_id, frame_id));
+        self.mark_emitted_at(gop_id, frame_id, Instant::now());
     }
 
-    /// Returns `Some((gop_id, frame_id))` ONCE when `now` is at least `idle_delay` past the last
-    /// recorded motion frame and that exact `(gop_id, frame_id)` has not yet been emitted.
+    /// Returns `Some((gop_id, frame_id))` ONCE when `now` is at least `effective_idle_delay()`
+    /// past the last recorded motion frame and that exact `(gop_id, frame_id)` has not yet been emitted.
     #[inline]
     pub fn should_emit_still(&mut self, now: Instant) -> Option<(u32, u32)> {
         let candidate = self.peek_due_still(now)?;
-        self.mark_emitted(candidate.0, candidate.1);
+        self.mark_emitted_at(candidate.0, candidate.1, now);
         Some(candidate)
     }
 
-    /// Clears all motion and emission history (call when the capture stream restarts).
+    /// Clears all motion, emission, and adaptive thrash history (call when capture stream restarts).
     pub fn reset(&mut self) {
         self.last_motion_at = None;
         self.last_gop_id = 0;
         self.last_frame_id = 0;
         self.last_emitted = None;
+        self.last_emitted_at = None;
+        self.thrash_streak = 0;
     }
 
-    /// Returns the configured idle delay.
+    /// Returns the currently active idle delay (base delay or backed-off thrash delay).
     pub fn idle_delay(&self) -> Duration {
-        self.idle_delay
+        self.effective_idle_delay()
+    }
+
+    /// Returns the consecutive rapid-still-interruption count.
+    pub fn thrash_streak(&self) -> u32 {
+        self.thrash_streak
     }
 }
 
 /// Raw BGRA still-frame job handed from the capture thread to [`StillFrameWorker`] for off-thread
-/// PNG compression (zero 40-150ms stalls on the 60-120fps capture loop).
+/// PNG/JPEG compression (zero 40-150ms stalls on the 60-120fps capture loop).
 #[derive(Debug)]
 pub struct StillEncodeJob {
     pub gop_id: u32,
@@ -237,6 +555,7 @@ pub struct StillEncodeJob {
     pub height: u32,
     pub stride: usize,
     pub max_long_edge: u32,
+    pub is_wan: bool,
     pub bgra: Vec<u8>,
 }
 
@@ -292,7 +611,7 @@ impl StillFrameWorker {
                     };
 
                     if !still_tx.is_closed() {
-                        match build_still_frame_png(
+                        match build_still_frame_for_path(
                             job.gop_id,
                             job.frame_id,
                             &job.bgra,
@@ -300,10 +619,13 @@ impl StillFrameWorker {
                             job.height,
                             job.stride,
                             job.max_long_edge,
+                            job.is_wan,
                         ) {
                             Ok(still) => {
                                 tracing::debug!(
-                                    "[vela-win-still-enc] encoded 250ms still PNG: gop={} id={} {}x{} bytes={}",
+                                    "[vela-win-still-enc] encoded idle still {:?} (wan={}): gop={} id={} {}x{} bytes={}",
+                                    still.header.format,
+                                    job.is_wan,
                                     still.header.gop_id,
                                     still.header.frame_id,
                                     still.header.width,
@@ -314,7 +636,7 @@ impl StillFrameWorker {
                             }
                             Err(err) => {
                                 tracing::debug!(
-                                    "[vela-win-still-enc] still PNG skipped: {err:#}"
+                                    "[vela-win-still-enc] still encode skipped: {err:#}"
                                 );
                             }
                         }
@@ -466,35 +788,48 @@ mod tests {
         (width, height, color_type, idat)
     }
 
-    /// Reconstructs RGBA pixels from zlib-compressed PNG scanlines (supporting None + Sub filters).
+    /// Reconstructs RGBA pixels from zlib-compressed PNG scanlines (supporting color type 2 RGB24
+    /// with opaque alpha=255 and color type 6 RGBA32, under None + Sub filters).
     fn decode_png_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
         let (w, h, color_type, idat) = parse_and_verify_png(png);
-        assert_eq!(color_type, 6, "expected RGBA color type 6");
+        let bpp = match color_type {
+            2 => 3usize,
+            6 => 4usize,
+            other => panic!("expected RGB24 (2) or RGBA32 (6) color type, got {other}"),
+        };
         let mut raw = Vec::new();
         ZlibDecoder::new(idat.as_slice())
             .read_to_end(&mut raw)
             .expect("zlib decompress IDAT");
 
-        let row_bytes = (w as usize) * 4;
+        let row_bytes = (w as usize) * bpp;
         assert_eq!(raw.len(), (h as usize) * (1 + row_bytes));
 
-        let mut rgba = vec![0u8; (h as usize) * row_bytes];
+        let mut unfiltered = vec![0u8; (h as usize) * row_bytes];
         for y in 0..(h as usize) {
             let filter = raw[y * (1 + row_bytes)];
             let src = &raw[y * (1 + row_bytes) + 1..(y + 1) * (1 + row_bytes)];
-            let dst = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+            let dst = &mut unfiltered[y * row_bytes..(y + 1) * row_bytes];
             match filter {
                 0 => dst.copy_from_slice(src),
                 1 => {
                     for i in 0..row_bytes {
-                        let left = if i >= 4 { dst[i - 4] } else { 0 };
+                        let left = if i >= bpp { dst[i - bpp] } else { 0 };
                         dst[i] = src[i].wrapping_add(left);
                     }
                 }
                 other => panic!("unexpected PNG filter byte {other}"),
             }
         }
-        (w, h, rgba)
+        if bpp == 4 {
+            (w, h, unfiltered)
+        } else {
+            let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for rgb in unfiltered.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            (w, h, rgba)
+        }
     }
 
     #[test]
@@ -574,8 +909,15 @@ mod tests {
     }
 
     #[test]
-    fn build_still_frame_png_caps_4k_and_forces_opaque_alpha() {
-        let src_w = 3200u32;
+    fn build_still_frame_png_preserves_retina_4k_caps_5k_and_forces_opaque_alpha() {
+        assert_eq!(STILL_MAX_LONG_EDGE, 3840);
+        // Zero point-downscale for 1:1 Retina and 4K resolutions:
+        for (w, h) in [(2880u32, 1800u32), (3200, 2000), (3840, 2160), (3840, 2400)] {
+            assert_eq!(cap_still_dimensions(w, h, STILL_MAX_LONG_EDGE), (w, h));
+        }
+
+        // 2880x1800 Retina frame encodes 1:1 without downscaling and forces opaque alpha.
+        let src_w = 2880u32;
         let src_h = 1800u32;
         let stride = (src_w as usize) * 4;
         let mut bgra = vec![0u8; stride * (src_h as usize)];
@@ -587,21 +929,117 @@ mod tests {
         }
 
         let still = build_still_frame_png(7, 42, &bgra, src_w, src_h, stride, STILL_MAX_LONG_EDGE)
-            .expect("build still frame");
+            .expect("build 1:1 Retina still frame");
         assert_eq!(still.header.gop_id, 7);
         assert_eq!(still.header.frame_id, 42);
-        assert_eq!(still.header.width, 2560);
-        assert_eq!(still.header.height, 1440);
+        assert_eq!(still.header.width, 2880);
+        assert_eq!(still.header.height, 1800);
         assert_eq!(still.header.format, StillFormat::Png);
         assert!(still.payload.len() <= STILL_MAX_PAYLOAD_BYTES);
 
         let (dw, dh, rgba) = decode_png_rgba(&still.payload);
-        assert_eq!((dw, dh), (2560, 1440));
+        assert_eq!((dw, dh), (2880, 1800));
         assert_eq!(&rgba[0..4], &[30, 20, 10, 255]);
+
+        // Above 3840px (e.g. 5K 5120x2880) still caps cleanly to 3840x2160.
+        assert_eq!(
+            cap_still_dimensions(5120, 2880, STILL_MAX_LONG_EDGE),
+            (3840, 2160)
+        );
     }
 
     #[test]
-    fn still_frame_debouncer_enforces_250ms_threshold_dedup_and_reset() {
+    fn build_still_frame_for_path_selects_lan_png_vs_wan_high_q_jpeg_and_fallback() {
+        assert!(!should_use_wan_still_jpeg(false, 25_000));
+        assert!(!should_use_wan_still_jpeg(
+            false,
+            STILL_WAN_BITRATE_THRESHOLD_KBPS
+        ));
+        assert!(should_use_wan_still_jpeg(
+            false,
+            STILL_WAN_BITRATE_THRESHOLD_KBPS - 1
+        ));
+        assert!(should_use_wan_still_jpeg(true, 45_000));
+
+        let src_w = 2880u32;
+        let src_h = 1800u32;
+        let stride = (src_w as usize) * 4;
+        let bgra = vec![0x55u8; stride * (src_h as usize)];
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9];
+
+        // 1. LAN (!is_wan) -> lossless 4:4:4 PNG at 1:1 2880x1800, never calls JPEG encoder.
+        let mut jpeg_called = false;
+        let lan_still = build_still_frame_for_path_with(
+            4,
+            10,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            STILL_MAX_LONG_EDGE,
+            false,
+            |_buf, _w, _h, _stride, _q| {
+                jpeg_called = true;
+                Ok(fake_jpeg.clone())
+            },
+        )
+        .expect("LAN PNG still");
+        assert!(!jpeg_called);
+        assert_eq!(lan_still.header.format, StillFormat::Png);
+        assert_eq!(
+            (lan_still.header.width, lan_still.header.height),
+            (2880, 1800)
+        );
+        assert_eq!(&lan_still.payload[..8], &PNG_SIGNATURE);
+
+        // 2. WAN (is_wan) -> high-quality JPEG (q=0.92) at 1:1 2880x1800.
+        let mut seen_dims = (0u32, 0u32);
+        let mut seen_q = 0.0f32;
+        let wan_still = build_still_frame_for_path_with(
+            4,
+            11,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            STILL_MAX_LONG_EDGE,
+            true,
+            |_buf, w, h, _stride, q| {
+                seen_dims = (w, h);
+                seen_q = q;
+                Ok(fake_jpeg.clone())
+            },
+        )
+        .expect("WAN JPEG still");
+        assert_eq!(seen_dims, (2880, 1800));
+        assert!((seen_q - WAN_STILL_JPEG_QUALITY).abs() < 1e-6);
+        assert_eq!(wan_still.header.format, StillFormat::Jpeg);
+        assert_eq!(
+            (wan_still.header.width, wan_still.header.height),
+            (2880, 1800)
+        );
+        assert_eq!(wan_still.payload.as_ref(), fake_jpeg.as_slice());
+
+        // 3. WAN fallback -> falls back cleanly to lossless PNG if WIC JPEG fails.
+        let wan_fallback = build_still_frame_for_path_with(
+            4,
+            12,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            STILL_MAX_LONG_EDGE,
+            true,
+            |_buf, _w, _h, _stride, _q| anyhow::bail!("simulated WIC failure"),
+        )
+        .expect("WAN JPEG->PNG fallback");
+        assert_eq!(wan_fallback.header.format, StillFormat::Png);
+        assert_eq!(&wan_fallback.payload[..8], &PNG_SIGNATURE);
+    }
+
+    #[test]
+    fn still_frame_debouncer_enforces_750ms_threshold_dedup_and_reset() {
+        assert_eq!(STILL_IDLE_DELAY, Duration::from_millis(750));
         let t0 = Instant::now();
         let mut debouncer = StillFrameDebouncer::new();
 
@@ -613,22 +1051,22 @@ mod tests {
 
         debouncer.on_motion_frame(1, 10, t0);
         assert_eq!(
-            debouncer.should_emit_still(t0 + Duration::from_millis(249)),
+            debouncer.should_emit_still(t0 + Duration::from_millis(749)),
             None
         );
 
-        let t1 = t0 + Duration::from_millis(200);
+        let t1 = t0 + Duration::from_millis(500);
         debouncer.on_motion_frame(1, 11, t1);
         assert_eq!(
-            debouncer.should_emit_still(t0 + Duration::from_millis(300)),
+            debouncer.should_emit_still(t0 + Duration::from_millis(800)),
             None
         );
         assert_eq!(
-            debouncer.should_emit_still(t1 + Duration::from_millis(249)),
+            debouncer.should_emit_still(t1 + Duration::from_millis(749)),
             None
         );
 
-        let t2 = t1 + Duration::from_millis(250);
+        let t2 = t1 + Duration::from_millis(750);
         assert_eq!(debouncer.should_emit_still(t2), Some((1, 11)));
         assert_eq!(debouncer.should_emit_still(t2), None);
         assert_eq!(
@@ -636,18 +1074,21 @@ mod tests {
             None
         );
 
-        let t3 = t2 + Duration::from_secs(1);
+        // After surviving >= 3.0s undisturbed, new motion keeps base 750ms threshold.
+        let t3 = t2 + Duration::from_secs(4);
         debouncer.on_motion_frame(1, 12, t3);
+        assert_eq!(debouncer.thrash_streak(), 0);
         assert_eq!(
-            debouncer.should_emit_still(t3 + Duration::from_millis(250)),
+            debouncer.should_emit_still(t3 + Duration::from_millis(750)),
             Some((1, 12))
         );
         assert_eq!(
-            debouncer.should_emit_still(t3 + Duration::from_millis(500)),
+            debouncer.should_emit_still(t3 + Duration::from_millis(1_500)),
             None
         );
 
         debouncer.reset();
+        assert_eq!(debouncer.thrash_streak(), 0);
         assert_eq!(
             debouncer.should_emit_still(t3 + Duration::from_secs(2)),
             None
@@ -655,8 +1096,100 @@ mod tests {
         let t4 = t3 + Duration::from_secs(2);
         debouncer.on_motion_frame(1, 1, t4);
         assert_eq!(
-            debouncer.should_emit_still(t4 + Duration::from_millis(250)),
+            debouncer.should_emit_still(t4 + Duration::from_millis(750)),
             Some((1, 1))
+        );
+    }
+
+    #[test]
+    fn still_frame_debouncer_suppresses_530ms_blinking_cursor_and_backs_off_1hz_thrashing() {
+        let t0 = Instant::now();
+        let mut debouncer = StillFrameDebouncer::new();
+
+        // 1. Windows 530ms caret blink (and 500ms IDE/terminal cursor) MUST emit ZERO stills!
+        for tick in 0u64..12 {
+            let now = t0 + Duration::from_millis(tick * 530);
+            debouncer.on_motion_frame(1, (tick + 1) as u32, now);
+            assert_eq!(
+                debouncer.should_emit_still(now + Duration::from_millis(529)),
+                None,
+                "530ms cursor blink must never emit a still overlay"
+            );
+        }
+
+        // 2. 1 Hz clock/spinner interrupts stills within < 1.5s -> adaptive thrash backoff
+        //    escalates 750ms -> 1500ms -> 2500ms so sustained 1 Hz ticks emit ZERO further stills!
+        debouncer.reset();
+        let base = t0 + Duration::from_secs(10);
+
+        // Tick 0 -> emits still #1 at +750ms; Tick 1 at +1000ms interrupts it after 250ms (< 1.5s) -> streak = 1 (still 750ms).
+        debouncer.on_motion_frame(2, 1, base);
+        assert_eq!(
+            debouncer.should_emit_still(base + Duration::from_millis(750)),
+            Some((2, 1))
+        );
+        let tick1 = base + Duration::from_millis(1_000);
+        debouncer.on_motion_frame(2, 2, tick1);
+        assert_eq!(debouncer.thrash_streak(), 1);
+        assert_eq!(debouncer.effective_idle_delay(), Duration::from_millis(750));
+
+        // Still #2 emitted at tick1 + 750ms; Tick 2 at tick1 + 1000ms interrupts -> streak = 2 -> backoff 1500ms!
+        assert_eq!(
+            debouncer.should_emit_still(tick1 + Duration::from_millis(750)),
+            Some((2, 2))
+        );
+        let tick2 = tick1 + Duration::from_millis(1_000);
+        debouncer.on_motion_frame(2, 3, tick2);
+        assert_eq!(debouncer.thrash_streak(), 2);
+        assert_eq!(
+            debouncer.effective_idle_delay(),
+            Duration::from_millis(1_500)
+        );
+
+        // Subsequent 1 Hz ticks (1000ms apart < 1500ms backoff) produce ZERO stills!
+        for k in 0u64..5 {
+            let tick_at = tick2 + Duration::from_millis(k * 1_000);
+            debouncer.on_motion_frame(2, (3 + k) as u32, tick_at);
+            assert_eq!(
+                debouncer.should_emit_still(tick_at + Duration::from_millis(999)),
+                None,
+                "1 Hz tick during 1500ms backoff must not emit still"
+            );
+        }
+
+        // A slower 2.0s pulse (1500ms still interrupted at 2000ms -> 500ms < 1.5s) escalates to 2500ms max!
+        let slow0 = tick2 + Duration::from_secs(6);
+        debouncer.on_motion_frame(2, 20, slow0);
+        assert_eq!(
+            debouncer.should_emit_still(slow0 + Duration::from_millis(1_499)),
+            None
+        );
+        assert_eq!(
+            debouncer.should_emit_still(slow0 + Duration::from_millis(1_500)),
+            Some((2, 20))
+        );
+        let slow1 = slow0 + Duration::from_millis(2_000);
+        debouncer.on_motion_frame(2, 21, slow1);
+        assert_eq!(debouncer.thrash_streak(), 3);
+        assert_eq!(
+            debouncer.effective_idle_delay(),
+            Duration::from_millis(2_500)
+        );
+        assert_eq!(
+            debouncer.should_emit_still(slow1 + Duration::from_millis(2_499)),
+            None
+        );
+        let still_quiet = slow1 + Duration::from_millis(2_500);
+        assert_eq!(debouncer.should_emit_still(still_quiet), Some((2, 21)));
+
+        // 3. Recovery: once that still survives >= 3.0s undisturbed, next motion resets streak -> 0 (750ms)!
+        let recovered_motion = still_quiet + Duration::from_secs(3);
+        debouncer.on_motion_frame(2, 22, recovered_motion);
+        assert_eq!(debouncer.thrash_streak(), 0);
+        assert_eq!(debouncer.effective_idle_delay(), Duration::from_millis(750));
+        assert_eq!(
+            debouncer.should_emit_still(recovered_motion + Duration::from_millis(750)),
+            Some((2, 22))
         );
     }
 
@@ -691,6 +1224,7 @@ mod tests {
                 height: 4,
                 stride: 32,
                 max_long_edge: STILL_MAX_LONG_EDGE,
+                is_wan: false,
                 bgra: buf,
             })
             .expect("queued");
@@ -721,5 +1255,150 @@ mod tests {
         assert!(recycled.capacity() >= 8 * 4 * 4);
 
         worker.stop();
+    }
+
+    #[test]
+    fn build_lock_screen_still_frame_caps_4k_to_1080p_jpeg_and_falls_back_to_png() {
+        let src_w = 3840u32;
+        let src_h = 2160u32;
+        let stride = (src_w as usize) * 4;
+        let bgra = vec![0x42u8; stride * (src_h as usize)];
+
+        // 1. Valid JPEG encoder output -> 1920x1080 StillFormat::Jpeg (never 2560px/4K PNG).
+        let mut seen_dims = (0u32, 0u32);
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+        let jpeg_still = build_lock_screen_still_frame_with(
+            3,
+            7,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            STILL_MAX_LONG_EDGE, // intentionally pass 2560 to verify 1920 hard cap
+            LOCK_STILL_JPEG_QUALITY,
+            |_buf, w, h, _stride, _q| {
+                seen_dims = (w, h);
+                Ok(fake_jpeg.clone())
+            },
+        )
+        .expect("build JPEG lock still");
+        assert_eq!(seen_dims, (1920, 1080));
+        assert_eq!(jpeg_still.header.width, 1920);
+        assert_eq!(jpeg_still.header.height, 1080);
+        assert_eq!(jpeg_still.header.format, StillFormat::Jpeg);
+        assert_eq!(jpeg_still.payload.as_ref(), fake_jpeg.as_slice());
+
+        // 2. WIC JPEG failure or malformed bytes -> falls back cleanly to opaque 1080p PNG.
+        let png_still = build_lock_screen_still_frame_with(
+            3,
+            8,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            LOCK_STILL_MAX_LONG_EDGE,
+            LOCK_STILL_JPEG_QUALITY,
+            |_buf, _w, _h, _stride, _q| anyhow::bail!("simulated WIC unavailable"),
+        )
+        .expect("build PNG fallback lock still");
+        assert_eq!(png_still.header.width, 1920);
+        assert_eq!(png_still.header.height, 1080);
+        assert_eq!(png_still.header.format, StillFormat::Png);
+        assert_eq!(&png_still.payload[..8], &PNG_SIGNATURE);
+    }
+
+    #[test]
+    fn build_on_demand_snapshot_honors_jpeg_webp_and_png_with_fallback() {
+        let src_w = 2560u32;
+        let src_h = 1440u32;
+        let stride = (src_w as usize) * 4;
+        let bgra = vec![0x7Au8; stride * (src_h as usize)];
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9];
+
+        // 1. StillFormat::Jpeg encodes via JPEG encoder at 0.82 quality and returns Jpeg header.
+        let mut seen_dims = (0u32, 0u32);
+        let mut seen_q = 0.0f32;
+        let jpeg_snap = build_on_demand_snapshot_with(
+            vela_protocol::SNAPSHOT_GOP_ID,
+            41,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            1280,
+            StillFormat::Jpeg,
+            ON_DEMAND_SNAPSHOT_JPEG_QUALITY,
+            |_buf, w, h, _stride, q| {
+                seen_dims = (w, h);
+                seen_q = q;
+                Ok(fake_jpeg.clone())
+            },
+        )
+        .expect("jpeg snapshot");
+        assert_eq!(seen_dims, (1280, 720));
+        assert!((seen_q - 0.82).abs() < 1e-6);
+        assert_eq!(jpeg_snap.header.format, StillFormat::Jpeg);
+        assert_eq!(
+            (jpeg_snap.header.width, jpeg_snap.header.height),
+            (1280, 720)
+        );
+        assert!(png_util::is_valid_jpeg_bytes(&jpeg_snap.payload));
+
+        // 2. StillFormat::WebP falls back to StillFormat::Jpeg on Windows.
+        let webp_snap = build_on_demand_snapshot_with(
+            vela_protocol::SNAPSHOT_GOP_ID,
+            42,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            1280,
+            StillFormat::WebP,
+            ON_DEMAND_SNAPSHOT_JPEG_QUALITY,
+            |_buf, _w, _h, _stride, _q| Ok(fake_jpeg.clone()),
+        )
+        .expect("webp->jpeg snapshot");
+        assert_eq!(webp_snap.header.format, StillFormat::Jpeg);
+        assert!(png_util::is_valid_jpeg_bytes(&webp_snap.payload));
+
+        // 3. StillFormat::Png honors lossless PNG without invoking JPEG encoder.
+        let mut jpeg_called = false;
+        let png_snap = build_on_demand_snapshot_with(
+            vela_protocol::SNAPSHOT_GOP_ID,
+            43,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            1280,
+            StillFormat::Png,
+            ON_DEMAND_SNAPSHOT_JPEG_QUALITY,
+            |_buf, _w, _h, _stride, _q| {
+                jpeg_called = true;
+                Ok(fake_jpeg.clone())
+            },
+        )
+        .expect("png snapshot");
+        assert!(!jpeg_called);
+        assert_eq!(png_snap.header.format, StillFormat::Png);
+        assert_eq!((png_snap.header.width, png_snap.header.height), (1280, 720));
+        assert_eq!(&png_snap.payload[..8], &PNG_SIGNATURE);
+
+        // 4. WIC JPEG failure falls back cleanly to StillFormat::Png.
+        let fallback_snap = build_on_demand_snapshot_with(
+            vela_protocol::SNAPSHOT_GOP_ID,
+            44,
+            &bgra,
+            src_w,
+            src_h,
+            stride,
+            1280,
+            StillFormat::Jpeg,
+            ON_DEMAND_SNAPSHOT_JPEG_QUALITY,
+            |_buf, _w, _h, _stride, _q| anyhow::bail!("simulated WIC JPEG failure"),
+        )
+        .expect("jpeg->png fallback snapshot");
+        assert_eq!(fallback_snap.header.format, StillFormat::Png);
+        assert_eq!(&fallback_snap.payload[..8], &PNG_SIGNATURE);
     }
 }

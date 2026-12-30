@@ -53,7 +53,7 @@ pub fn service_state_sddl(interactive_user_sid: Option<&str>) -> String {
 }
 
 /// Resolves which user SID should receive read-only `(A;;FR;;;{sid})` access on
-/// `service-state.json` and `service-instance.json`:
+/// `service-state.json`:
 /// - Prefers the currently active logged-in interactive user SID (`active_sid`).
 /// - When the active console session is at `PreLogon` (`active_sid == None`, e.g. Session 2 right
 ///   after RDP disconnect), preserves read access strictly for the **sole unique** valid
@@ -278,7 +278,7 @@ impl HostConfig {
         }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
-        let mut cfg: Self = serde_json::from_str(&raw)
+        let mut cfg: Self = serde_json::from_str(strip_utf8_bom(&raw))
             .with_context(|| format!("failed to parse config JSON {}", path.display()))?;
         cfg.normalize();
         Ok(cfg)
@@ -393,6 +393,61 @@ impl HostConfig {
         let sys_path = system_service_config_path();
         let user_path = active_interactive_user_config_path();
         Self::load_for_service_agent_from(&sys_path, user_path.as_deref())
+    }
+
+    pub fn save_user_edit(&mut self, edit: Self) -> Result<()> {
+        self.save_user_edit_to(edit, &active_user_config_path(), |enabled| {
+            let previous = query_launch_at_login().context("could not read launch at login")?;
+            if previous != enabled {
+                set_launch_at_login(enabled)?;
+                if query_launch_at_login() != Some(enabled) {
+                    set_launch_at_login(previous).context("could not restore launch at login")?;
+                    anyhow::bail!("could not confirm launch at login");
+                }
+            }
+            Ok(previous)
+        })
+    }
+
+    fn save_user_edit_to(
+        &mut self,
+        mut edit: Self,
+        path: &Path,
+        apply_login: impl Fn(bool) -> Result<bool>,
+    ) -> Result<()> {
+        ensure!(edit.port >= 1024, "invalid listen port");
+        let has_relay = !edit.custom_relay_url.trim().is_empty();
+        edit.normalize();
+        ensure!(
+            !has_relay
+                || edit
+                    .custom_relay_url
+                    .strip_prefix("https://")
+                    .is_some_and(|s| {
+                        !s.split(['/', '?', '#'])
+                            .next()
+                            .unwrap_or_default()
+                            .is_empty()
+                    }),
+            "invalid relay URL"
+        );
+        // The UI thread serializes edits. Do not publish any runtime settings until
+        // both stores have succeeded. Undo the HKCU change if atomic replace fails.
+        let previous_login = if edit.launch_at_login != self.launch_at_login {
+            Some(apply_login(edit.launch_at_login)?)
+        } else {
+            None
+        };
+        if let Err(err) = edit.save_to(path) {
+            if let Some(previous) = previous_login
+                && previous != edit.launch_at_login
+            {
+                apply_login(previous).context("could not restore launch at login")?;
+            }
+            return Err(err);
+        }
+        *self = edit;
+        Ok(())
     }
 
     /// Saves to the default OS configuration path.
@@ -989,9 +1044,18 @@ pub fn service_instance_marker_path() -> PathBuf {
     program_data_dir().join("service-instance.json")
 }
 
+/// The original service-state schema did not identify the distribution.
+pub const SERVICE_EDITION: &str = "oss";
+
+fn legacy_service_edition() -> String {
+    "oss".to_string()
+}
+
 /// Non-secret supervisor marker identifying the currently running `VelaHostService` instance.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceInstanceMarker {
+    #[serde(default = "legacy_service_edition")]
+    pub edition: String,
     pub service_instance_id: String,
     pub service_version: String,
     pub service_build: String,
@@ -1016,6 +1080,8 @@ pub enum ServiceStateReadResult {
 /// Live runtime state published by `VelaHostService --session-agent` for the desktop GUI companion viewer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceRuntimeState {
+    #[serde(default = "legacy_service_edition")]
+    pub edition: String,
     #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]
@@ -1094,7 +1160,8 @@ impl ServiceRuntimeState {
 
     /// Compares all UI-visible and health-relevant fields while ignoring heartbeat timestamp refreshes.
     pub fn same_visible_state(&self, other: &Self) -> bool {
-        self.schema_version == other.schema_version
+        self.edition == other.edition
+            && self.schema_version == other.schema_version
             && self.app_version == other.app_version
             && self.app_build == other.app_build
             && self.service_version == other.service_version
@@ -1171,43 +1238,79 @@ pub fn write_service_state(state: &ServiceRuntimeState) -> Result<()> {
     write_service_state_to(&service_state_path(), state)
 }
 
-/// Atomically writes `marker` to [`service_instance_marker_path()`].
-pub fn write_service_instance_marker(marker: &ServiceInstanceMarker) -> Result<()> {
+/// The supervisor runs in Session 0. Only the agent's own session can authorize
+/// a reader, even when another console or disconnected session has a valid token.
+#[cfg(any(windows, test))]
+fn resolve_marker_reader_sid(
+    target: Option<u32>,
+    enumerate: impl FnOnce() -> Vec<crate::service::WtsSessionCandidate>,
+    query_sid: impl Fn(u32) -> Option<String>,
+) -> Option<String> {
+    use crate::service::INVALID_SESSION_ID;
+    if let Some(id) = target {
+        return match id {
+            0 | INVALID_SESSION_ID => None,
+            _ => query_sid(id),
+        };
+    }
+    // Before the agent has been selected, only an unambiguous active user may read.
+    let active: Vec<_> = enumerate()
+        .into_iter()
+        .filter(|s| s.is_active && s.session_id != 0 && s.session_id != INVALID_SESSION_ID)
+        .filter_map(|s| query_sid(s.session_id))
+        .collect();
+    resolve_service_state_reader_sid(None, &active)
+}
+
+#[cfg(windows)]
+pub(crate) fn service_instance_reader_sid(target: Option<u32>) -> Option<String> {
+    resolve_marker_reader_sid(
+        target,
+        crate::service::enumerate_wts_sessions,
+        windows_security::sid_string_for_session_win32,
+    )
+}
+
+/// Atomically publishes the marker and returns the SID granted read access on success.
+pub fn write_service_instance_marker(
+    marker: &ServiceInstanceMarker,
+    session_id: Option<u32>,
+) -> Result<Option<String>> {
+    ensure!(
+        session_id == marker.active_session_id,
+        "marker session mismatch"
+    );
     #[cfg(windows)]
-    if crate::service::is_running_as_system() {
-        let _ = ensure_program_data_hardened();
-        let reader_sid = windows_security::effective_service_state_reader_sid();
-        let sddl = service_state_sddl(reader_sid.as_deref());
-        let json = serde_json::to_string_pretty(marker)
-            .context("failed to serialize ServiceInstanceMarker")?;
-        let path = service_instance_marker_path();
-        return write_file_atomic_hardened_with_sddl(
-            &path,
-            format!("{json}\n").as_bytes(),
-            Some(&sddl),
-        )
+    let reader_sid = if crate::service::is_running_as_system() {
+        ensure_program_data_hardened()?;
+        service_instance_reader_sid(session_id)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let reader_sid: Option<String> = None;
+    let path = service_instance_marker_path();
+    let json = serde_json::to_string_pretty(marker)
+        .context("failed to serialize ServiceInstanceMarker")?;
+    let sddl = service_state_sddl(reader_sid.as_deref());
+    write_file_atomic_hardened_with_sddl(&path, format!("{json}\n").as_bytes(), Some(&sddl))
         .with_context(|| {
             format!(
                 "failed to write service instance marker to {}",
                 path.display()
             )
-        });
-    }
-    let path = service_instance_marker_path();
-    let json = serde_json::to_string_pretty(marker)
-        .context("failed to serialize ServiceInstanceMarker")?;
-    write_file_atomic_hardened(&path, format!("{json}\n").as_bytes()).with_context(|| {
-        format!(
-            "failed to write service instance marker to {}",
-            path.display()
-        )
-    })
+        })?;
+    Ok(reader_sid)
+}
+
+fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{FEFF}').unwrap_or(raw)
 }
 
 /// Reads [`ServiceInstanceMarker`] from `path`.
 pub fn read_service_instance_marker_from(path: &Path) -> Option<ServiceInstanceMarker> {
     let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    serde_json::from_str(strip_utf8_bom(&raw)).ok()
 }
 
 /// Reads [`ServiceInstanceMarker`] from [`service_instance_marker_path()`].
@@ -1229,7 +1332,7 @@ pub fn read_service_state_raw_from(path: &Path) -> ServiceStateReadResult {
         }
         Err(_) => return ServiceStateReadResult::ParseError,
     };
-    match serde_json::from_str::<ServiceRuntimeState>(&raw) {
+    match serde_json::from_str::<ServiceRuntimeState>(strip_utf8_bom(&raw)) {
         Ok(state) => ServiceStateReadResult::Loaded(Box::new(state)),
         Err(_) => ServiceStateReadResult::ParseError,
     }
@@ -1704,7 +1807,7 @@ mod windows_security {
         resolve_known_folder(&FOLDERID_Downloads, None)
     }
 
-    fn sid_string_for_session_win32(session_id: u32) -> Option<String> {
+    pub(super) fn sid_string_for_session_win32(session_id: u32) -> Option<String> {
         if session_id == 0 || session_id == 0xFFFF_FFFF {
             return None;
         }
@@ -1779,8 +1882,8 @@ mod windows_security {
         sids
     }
 
-    /// Resolves the effective user SID allowed to read `service-state.json` and
-    /// `service-instance.json`, preserving read ACE `(A;;FR;;;{sid})` for the sole disconnected
+    /// Resolves the effective user SID allowed to read `service-state.json`,
+    /// preserving read ACE `(A;;FR;;;{sid})` for the sole disconnected
     /// interactive user when the active console session is at `PreLogon`.
     pub fn effective_service_state_reader_sid() -> Option<String> {
         let active = active_interactive_user_sid();
@@ -1862,103 +1965,223 @@ pub fn query_launch_at_login() -> Option<bool> {
 pub fn set_launch_at_login(enabled: bool) -> Result<()> {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-        use windows::Win32::System::Registry::{
-            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-            RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
-        };
-        use windows::core::{HRESULT, PCWSTR, w};
-
-        struct RegKeyGuard(HKEY);
-        impl Drop for RegKeyGuard {
-            fn drop(&mut self) {
-                if !self.0.is_invalid() {
-                    unsafe {
-                        let _ = RegCloseKey(self.0);
-                    }
-                }
-            }
-        }
-
-        const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-
         if enabled {
             let exe = std::env::current_exe().context("failed to resolve current executable")?;
-            let command = format!("\"{}\" --background", exe.display());
-            let bytes: Vec<u8> = command
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .flat_map(u16::to_le_bytes)
-                .collect();
-
-            let mut hkey = HKEY::default();
-            let status = unsafe {
-                RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    RUN_SUBKEY,
-                    None,
-                    PCWSTR::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_SET_VALUE,
-                    None,
-                    &mut hkey,
-                    None,
-                )
-            };
-            if status != ERROR_SUCCESS {
-                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
-                    status.0,
-                )))
-                .context("RegCreateKeyExW failed for HKCU Run key");
-            }
-            let _guard = RegKeyGuard(hkey);
-
-            let set_status =
-                unsafe { RegSetValueExW(hkey, w!("Vela"), None, REG_SZ, Some(&bytes)) };
-            if set_status != ERROR_SUCCESS {
-                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
-                    set_status.0,
-                )))
-                .context("RegSetValueExW failed for Vela launch-at-login value");
-            }
+            set_launch_at_login_exe(&exe)
         } else {
-            let mut hkey = HKEY::default();
-            let status = unsafe {
-                RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
-                    RUN_SUBKEY,
-                    None,
-                    KEY_SET_VALUE,
-                    &mut hkey,
-                )
-            };
-            if status == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            if status != ERROR_SUCCESS {
-                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
-                    status.0,
-                )))
-                .context("RegOpenKeyExW failed for HKCU Run key");
-            }
-            let _guard = RegKeyGuard(hkey);
-
-            let del_status = unsafe { RegDeleteValueW(hkey, w!("Vela")) };
-            if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
-                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
-                    del_status.0,
-                )))
-                .context("RegDeleteValueW failed for Vela launch-at-login value");
-            }
+            delete_launch_at_login_value()
         }
-        Ok(())
     }
-
     #[cfg(not(windows))]
     {
         let _ = enabled;
         Ok(())
     }
+}
+
+/// Extracts the normalized executable path from a Windows `HKCU\...\Run` command line
+/// (e.g. `"C:\Users\Alice\AppData\Local\Programs\Vela\vela-win.exe" --background`).
+pub fn extract_run_command_exe_path(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split_once('"').map(|(exe, _)| exe).unwrap_or(rest)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(trimmed)
+    };
+    let clean = raw_exe.trim();
+    (!clean.is_empty()).then(|| clean.replace('/', "\\").to_ascii_lowercase())
+}
+
+/// Returns `true` when `existing_cmd` in `HKCU\...\Run\Vela` currently launches `old_exe`.
+pub fn should_repoint_hkcu_run_value(existing_cmd: &str, old_exe: &Path) -> bool {
+    let Some(existing_norm) = extract_run_command_exe_path(existing_cmd) else {
+        return false;
+    };
+    let old_norm = old_exe
+        .to_string_lossy()
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    !old_norm.is_empty() && existing_norm == old_norm
+}
+
+/// Updates `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Vela` to `new_exe` ONLY when the
+/// existing startup entry currently points to `old_exe`. Returns `Ok(true)` if updated.
+pub fn repoint_hkcu_run_if_pointing_to(old_exe: &Path, new_exe: &Path) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        let Some(existing_cmd) = query_launch_at_login_command() else {
+            return Ok(false);
+        };
+        if !should_repoint_hkcu_run_value(&existing_cmd, old_exe) {
+            return Ok(false);
+        }
+        set_launch_at_login_exe(new_exe)?;
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (old_exe, new_exe);
+        Ok(false)
+    }
+}
+
+#[cfg(windows)]
+fn query_launch_at_login_command() -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::{PCWSTR, w};
+
+    const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let mut byte_len: u32 = 0;
+    let q_status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            w!("Vela"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if q_status != ERROR_SUCCESS || byte_len < 2 {
+        return None;
+    }
+    let word_len = (byte_len as usize).div_ceil(2);
+    let mut wide = vec![0u16; word_len];
+    let mut out_bytes = (word_len * 2) as u32;
+    let read_status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            w!("Vela"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(wide.as_mut_ptr().cast()),
+            Some(&mut out_bytes),
+        )
+    };
+    if read_status != ERROR_SUCCESS {
+        return None;
+    }
+    let nul = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    Some(String::from_utf16_lossy(&wide[..nul]))
+}
+
+#[cfg(windows)]
+fn set_launch_at_login_exe(exe: &Path) -> Result<()> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+    use windows::core::{HRESULT, PCWSTR, w};
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let command = format!("\"{}\" --background", exe.display());
+    let bytes: Vec<u8> = command
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+            status.0,
+        )))
+        .context("RegCreateKeyExW failed for HKCU Run key");
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    let set_status = unsafe { RegSetValueExW(hkey, w!("Vela"), None, REG_SZ, Some(&bytes)) };
+    if set_status != ERROR_SUCCESS {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+            set_status.0,
+        )))
+        .context("RegSetValueExW failed for Vela launch-at-login value");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_launch_at_login_value() -> Result<()> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+    };
+    use windows::core::{HRESULT, PCWSTR, w};
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            None,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if status != ERROR_SUCCESS {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+            status.0,
+        )))
+        .context("RegOpenKeyExW failed for HKCU Run key");
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    let del_status = unsafe { RegDeleteValueW(hkey, w!("Vela")) };
+    if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+            del_status.0,
+        )))
+        .context("RegDeleteValueW failed for Vela launch-at-login value");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1973,6 +2196,84 @@ mod tests {
         std::env::temp_dir()
             .join(format!("vela-win-config-{tag}-{nanos}"))
             .join("config.json")
+    }
+
+    #[test]
+    fn user_edit_keeps_previous_settings_on_disk_and_login_failures_then_retries() {
+        let path = temp_config_path("save-edit");
+        let mut current = HostConfig::default();
+        current.save_to(&path).unwrap();
+        let previous = current.clone();
+        let edit = HostConfig {
+            port: 48123,
+            launch_at_login: true,
+            custom_relay_url: "https://relay.example/".into(),
+            ..previous.clone()
+        };
+
+        // The file is deliberately used as a directory, forcing a real atomic write failure.
+        let login = std::cell::Cell::new(false);
+        let apply_login = |enabled| Ok(login.replace(enabled));
+        assert!(
+            current
+                .save_user_edit_to(edit.clone(), &path.join("bad"), apply_login)
+                .is_err()
+        );
+        assert_eq!(current, previous);
+        assert!(!login.get());
+        assert_eq!(HostConfig::load_from(&path).unwrap(), previous);
+
+        // Another program enabled startup since our snapshot. A file failure
+        // must not undo a registry entry that this save never had to change.
+        login.set(true);
+        assert!(
+            current
+                .save_user_edit_to(edit.clone(), &path.join("bad"), apply_login)
+                .is_err()
+        );
+        assert!(login.get());
+        login.set(false);
+
+        assert!(
+            current
+                .save_user_edit_to(edit.clone(), &path, |_| anyhow::bail!("HKCU denied"))
+                .is_err()
+        );
+        assert_eq!(current, previous);
+        assert_eq!(HostConfig::load_from(&path).unwrap(), previous);
+
+        current.save_user_edit_to(edit, &path, apply_login).unwrap();
+        assert!(login.get());
+        assert_eq!(current.port, 48123);
+        assert_eq!(current.custom_relay_url, "https://relay.example");
+        assert_eq!(HostConfig::load_from(&path).unwrap(), current);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn user_edit_rejects_invalid_input_without_replacing_existing_settings() {
+        let path = temp_config_path("invalid-edit");
+        let mut current = HostConfig::default();
+        current.save_to(&path).unwrap();
+        for edit in [
+            HostConfig {
+                port: 80,
+                ..current.clone()
+            },
+            HostConfig {
+                custom_relay_url: "http://insecure.example".into(),
+                ..current.clone()
+            },
+        ] {
+            assert!(
+                current
+                    .save_user_edit_to(edit, &path, |_| Ok(false))
+                    .is_err()
+            );
+            assert_eq!(current, HostConfig::default());
+            assert_eq!(HostConfig::load_from(&path).unwrap(), current);
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -2036,6 +2337,39 @@ mod tests {
     }
 
     #[test]
+    fn service_edition_legacy_and_explicit_round_trip() {
+        for (is_marker, mut json) in [
+            (
+                true,
+                serde_json::to_value(ServiceInstanceMarker::default()).unwrap(),
+            ),
+            (
+                false,
+                serde_json::to_value(ServiceRuntimeState::default()).unwrap(),
+            ),
+        ] {
+            json.as_object_mut().unwrap().remove("edition");
+            for expected in ["oss", "alternate"] {
+                if expected != "oss" {
+                    json["edition"] = expected.into();
+                }
+                let encoded = if is_marker {
+                    serde_json::to_value(
+                        serde_json::from_value::<ServiceInstanceMarker>(json.clone()).unwrap(),
+                    )
+                    .unwrap()
+                } else {
+                    serde_json::to_value(
+                        serde_json::from_value::<ServiceRuntimeState>(json.clone()).unwrap(),
+                    )
+                    .unwrap()
+                };
+                assert_eq!(encoded["edition"], expected);
+            }
+        }
+    }
+
+    #[test]
     fn service_runtime_state_json_roundtrip_and_freshness_check() {
         let dir = temp_config_path("service-state")
             .parent()
@@ -2046,6 +2380,7 @@ mod tests {
 
         let now = current_unix_ms();
         let fresh = ServiceRuntimeState {
+            edition: SERVICE_EDITION.into(),
             schema_version: crate::health::SERVICE_STATE_SCHEMA_VERSION,
             app_version: "0.8.0".into(),
             app_build: "38".into(),
@@ -2169,6 +2504,62 @@ mod tests {
     }
 
     #[test]
+    fn strips_utf8_bom_in_config_marker_and_service_state_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-utf8-bom-test-{}-{}",
+            current_unix_ms(),
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("config.json");
+        fs::write(&cfg_path, "\u{FEFF}{\"update_channel\":\"prerelease\"}").unwrap();
+        let cfg = HostConfig::load_from(&cfg_path).expect("BOM config.json must parse");
+        assert_eq!(cfg.update_channel, UpdateChannel::Prerelease);
+
+        let marker_path = dir.join("service-instance.json");
+        let marker_json = serde_json::to_string(&ServiceInstanceMarker {
+            edition: SERVICE_EDITION.into(),
+            service_instance_id: "inst-bom".into(),
+            service_pid: 4242,
+            service_version: "0.8.7-rc.1".into(),
+            service_build: "53".into(),
+            supports_silent_update: true,
+            updated_unix_ms: 1_700_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        fs::write(&marker_path, format!("\u{FEFF}{marker_json}")).unwrap();
+        let marker =
+            read_service_instance_marker_from(&marker_path).expect("BOM marker must parse");
+        assert_eq!(marker.service_version, "0.8.7-rc.1");
+
+        let state_path = dir.join("service-state.json");
+        let state_json = format!(
+            "\u{FEFF}{{\"host_name\":\"BOM-HOST\",\"lan_ip\":\"192.168.1.42\",\"tailscale_ip\":\"\",\"port\":47890,\"fingerprint\":\"ab\",\"p2p_endpoint_id\":\"\",\"vdd_driver\":\"\",\"connected\":false,\"client_name\":\"\",\"rtt_ms\":0,\"bitrate_kbps\":0,\"updated_unix_ms\":{}}}",
+            current_unix_ms()
+        );
+        fs::write(&state_path, state_json).unwrap();
+        match read_service_state_raw_from(&state_path) {
+            ServiceStateReadResult::Loaded(s) => assert_eq!(s.host_name, "BOM-HOST"),
+            other => panic!("expected BOM service-state Loaded, got {other:?}"),
+        }
+
+        // Verify HKCU Run value repointing decision helper
+        let old_exe = Path::new(r"C:\Users\Alice\AppData\Local\Programs\Vela\vela-win.exe");
+        assert!(should_repoint_hkcu_run_value(
+            r#""C:\Users\alice\AppData\Local\Programs\Vela\vela-win.exe" --background"#,
+            old_exe
+        ));
+        assert!(!should_repoint_hkcu_run_value(
+            r#""C:\Program Files\Vela\vela-win.exe" --background"#,
+            old_exe
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn active_cert_dir_separates_system_and_user_modes() {
         assert_eq!(active_cert_dir(false), default_cert_dir());
         assert_eq!(active_cert_dir(true), program_data_dir().join("certs"));
@@ -2180,6 +2571,56 @@ mod tests {
         {
             assert_ne!(active_cert_dir(true), active_cert_dir(false));
         }
+    }
+
+    #[test]
+    fn marker_reader_is_bound_to_the_agent_and_never_borrows_another_session() {
+        use crate::service::WtsSessionCandidate;
+        let sessions = || {
+            vec![
+                WtsSessionCandidate {
+                    session_id: 0,
+                    is_active: true,
+                },
+                WtsSessionCandidate {
+                    session_id: 1,
+                    is_active: false,
+                },
+                WtsSessionCandidate {
+                    session_id: 2,
+                    is_active: true,
+                },
+            ]
+        };
+        let console = "S-1-5-21-1-2-3-1001";
+        let rdp = "S-1-5-21-1-2-3-1002";
+        let sid = |id| match id {
+            1 => Some(console.to_string()),
+            2 => Some(rdp.to_string()),
+            _ => None,
+        };
+        let expected = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{rdp})");
+        for target in [Some(2), None] {
+            let reader = resolve_marker_reader_sid(target, sessions, sid);
+            assert_eq!(service_state_sddl(reader.as_deref()), expected);
+        }
+        for target in [Some(3), Some(0), Some(u32::MAX)] {
+            let reader = resolve_marker_reader_sid(target, sessions, sid);
+            assert_eq!(
+                service_state_sddl(reader.as_deref()),
+                "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+            );
+        }
+        assert_eq!(resolve_marker_reader_sid(None, Vec::new, sid), None);
+        let mut both = sessions();
+        both[1].is_active = true;
+        assert_eq!(resolve_marker_reader_sid(None, || both, sid), None);
+        let unavailable = resolve_marker_reader_sid(
+            Some(2),
+            || panic!("never enumerate other sessions for an explicit target"),
+            |_| None,
+        );
+        assert_eq!(unavailable, None);
     }
 
     #[test]

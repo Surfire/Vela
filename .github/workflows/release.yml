@@ -19,12 +19,22 @@ on:
         required: false
         type: boolean
         default: true
+      force_full_checks:
+        description: 'Force full fmt/clippy/test/lint gates even if this commit already passed CI'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos:
+    permissions:
+      contents: read
+      checks: read
+      actions: read
+      pull-requests: read
     runs-on: macos-15
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -40,6 +50,18 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
+      - name: Check whether exact tree already passed Rust and macOS CI
+        id: ci_verified
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FORCE_FULL_CHECKS: ${{ inputs.force_full_checks || false }}
+        run: |
+          python3 -B scripts/check-verified-ci.py verify-release-ci \
+            --sha "$(git rev-parse HEAD)" \
+            --require-job "verify-rust=Verify Rust formatting, lints, and tests" \
+            --require-job "verify-macos=Build Swift packages and tests (warnings as errors)|Test Swift packages" \
+            --force-full "$FORCE_FULL_CHECKS"
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -50,23 +72,55 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: core -> target
-          shared-key: "macos-release"
+          shared-key: "macos-ffi"
 
-      - name: Run core verification gates
+      - name: Resolve Swift toolchain fingerprint
+        id: swift_env
+        run: |
+          SWIFT_VER="$(swift --version | head -n 1)"
+          echo "Swift: $SWIFT_VER"
+          SWIFT_HASH="$(printf '%s' "$SWIFT_VER" | shasum -a 256 | cut -c1-12)"
+          echo "hash=$SWIFT_HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Swift build artifacts
+        uses: actions/cache@v4
+        with:
+          path: macos/.build
+          key: ${{ runner.os }}-swift-${{ steps.swift_env.outputs.hash }}-full-${{ hashFiles('macos/Package.swift', 'macos/Sources/**/*.swift', 'macos/Sources/**/*.m', 'macos/Sources/**/*.h', 'macos/Tests/**/*.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-swift-${{ steps.swift_env.outputs.hash }}-full-
+            ${{ runner.os }}-swift-${{ steps.swift_env.outputs.hash }}-
+
+      - name: Install cargo-nextest
+        if: steps.ci_verified.outputs.skip_tests != 'true'
+        uses: taiki-e/install-action@nextest
+
+      - name: Run Rust formatting, lints, and tests
+        if: steps.ci_verified.outputs.skip_tests != 'true'
+        run: |
+          cargo fmt --manifest-path core/Cargo.toml --all --check
+          cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
+          cargo nextest run --manifest-path core/Cargo.toml --locked --workspace --no-fail-fast -E 'not (test(wan_150ms_1pct_perf_gate) | test(eu240_2pct_perf_gate) | test(mobile_5g_60ms_spikes_perf_gate))'
+          cargo nextest run --manifest-path core/Cargo.toml --locked -p vela-transport --test rtc_quic_e2e_perf_gate --test-threads=1
+          cargo test --manifest-path core/Cargo.toml --locked --workspace --doc
+
+      - name: Verify release metadata and build Rust vela-ffi
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          cargo fmt --manifest-path core/Cargo.toml --all --check
-          cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
-          cargo test --manifest-path core/Cargo.toml --locked --workspace -- --skip wan_150ms_1pct_perf_gate --skip eu240_2pct_perf_gate --skip mobile_5g_60ms_spikes_perf_gate
-          cargo test --manifest-path core/Cargo.toml --locked -p vela-transport --test rtc_quic_e2e_perf_gate -- --test-threads=1
           cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
           python3 -B scripts/check-version-sync.py --strict --tag "$TAG"
           python3 -B scripts/check-design-tokens.py
           scripts/privacy-scan.sh
           ./scripts/build-rust-macos.sh
-          (cd macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors)
+
+      - name: Build and test Swift packages
+        if: steps.ci_verified.outputs.skip_tests != 'true'
+        run: |
+          cd macos
+          swift build --build-tests -Xswiftc -warnings-as-errors
+          swift test --skip-build
 
       - name: Prepare release notes and signing mode
         id: meta
@@ -80,6 +134,10 @@ jobs:
           HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9.+-]+$ ]]; then
+            printf 'error: invalid release tag %q (allowed characters: A-Za-z0-9.+-)\n' "$TAG" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
           DEFAULT_BUILD="$(python3 -c 'import pathlib, re; t = pathlib.Path("scripts/build-macos-app.sh").read_text(encoding="utf-8"); m = re.search(r"VELA_BUILD_NUMBER=\"\$\{VELA_BUILD_NUMBER:-(\d+)\}\"", t); assert m, "VELA_BUILD_NUMBER default not found"; print(m.group(1))')"
           RUN_NUM="${GITHUB_RUN_NUMBER:-0}"
@@ -154,8 +212,9 @@ jobs:
           VELA_VERSION: ${{ steps.meta.outputs.version }}
           VELA_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
           VELA_SIGN_IDENTITY: ${{ secrets.VELA_SIGN_IDENTITY }}
+          SIGNED: ${{ steps.meta.outputs.signed }}
         run: |
-          if [ "${{ steps.meta.outputs.signed }}" = "true" ]; then
+          if [ "$SIGNED" = "true" ]; then
             scripts/package-macos-release.sh dist /tmp/vela-notes.txt
           else
             VELA_ALLOW_UNSIGNED=1 scripts/package-macos-release.sh dist /tmp/vela-notes.txt
@@ -187,6 +246,11 @@ jobs:
           retention-days: 5
 
   build-android:
+    permissions:
+      contents: read
+      checks: read
+      actions: read
+      pull-requests: read
     runs-on: ubuntu-latest
     outputs:
       signed: ${{ steps.android_meta.outputs.signed }}
@@ -195,6 +259,17 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+
+      - name: Check whether exact tree already passed Android CI
+        id: ci_verified
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FORCE_FULL_CHECKS: ${{ inputs.force_full_checks || false }}
+        run: |
+          python3 -B scripts/check-verified-ci.py verify-release-ci \
+            --sha "$(git rev-parse HEAD)" \
+            --require-job "verify-android=Lint Rust vela-ffi for Android arm64-v8a|Run Android unit tests, lint, and release assembly (full release check)" \
+            --force-full "$FORCE_FULL_CHECKS"
 
       - name: Setup Java 17
         uses: actions/setup-java@v5
@@ -205,6 +280,13 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache Robolectric Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-robolectric-m2-${{ hashFiles('android/app/build.gradle.kts') }}
+          restore-keys: ${{ runner.os }}-robolectric-m2-
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -214,7 +296,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: core -> target
-          shared-key: "android-release"
+          shared-key: "android-ffi"
 
       - name: Ensure Android NDK
         run: |
@@ -244,6 +326,10 @@ jobs:
           HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9.+-]+$ ]]; then
+            printf 'error: invalid release tag %q (allowed characters: A-Za-z0-9.+-)\n' "$TAG" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
           python3 -B scripts/check-version-sync.py --strict --tag "$TAG"
           DEFAULT_VC="$(python3 -c 'import pathlib, re; t = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8"); m = re.search(r"\bversionCode\s*=\s*(\d+)", t); assert m, "versionCode not found"; print(m.group(1))')"
@@ -283,10 +369,21 @@ jobs:
           VELA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           VELA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           VELA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          SIGNED: ${{ steps.android_meta.outputs.signed }}
+          SKIP_TESTS: ${{ steps.ci_verified.outputs.skip_tests }}
         run: |
           ./scripts/build-rust-android.sh
-          (cd android && ./gradlew :app:testDebugUnitTest)
-          if [ "${{ steps.android_meta.outputs.signed }}" = "true" ]; then
+          if [ "${SKIP_TESTS:-false}" != "true" ]; then
+            rm -f android/app/build/outputs/apk/release/*.apk
+            (
+              cd android
+              VELA_VERSION_NAME="$VELA_VERSION" \
+              VELA_VERSION_CODE="$VELA_VERSION_CODE" \
+              ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
+            )
+            export VELA_SKIP_GRADLE_ASSEMBLE=1
+          fi
+          if [ "$SIGNED" = "true" ]; then
             scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
           else
             VELA_ALLOW_UNSIGNED=1 scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
@@ -314,12 +411,31 @@ jobs:
   build-windows:
     # Build Windows Host installer & portable archive by default on all v* tags (and workflow_dispatch unless opted out).
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_windows != false }}
+    permissions:
+      contents: read
+      checks: read
+      actions: read
+      pull-requests: read
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+
+      - name: Check whether exact tree already passed Windows CI
+        id: ci_verified
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FORCE_FULL_CHECKS: ${{ inputs.force_full_checks || false }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = (git rev-parse HEAD).Trim()
+          python -B scripts/check-verified-ci.py verify-release-ci `
+            --sha $sha `
+            --require-job "verify-windows=Verify Windows Host formatting, lints, tests, and build" `
+            --force-full $env:FORCE_FULL_CHECKS
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -330,7 +446,11 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: windows -> target
-          shared-key: "windows-release"
+          shared-key: "windows-host"
+
+      - name: Install cargo-nextest
+        if: steps.ci_verified.outputs.skip_tests != 'true'
+        uses: taiki-e/install-action@nextest
 
       - name: Prepare Windows release metadata (version + monotonic build)
         shell: pwsh
@@ -348,14 +468,21 @@ jobs:
           "VELA_BUILD_NUMBER=$buildNum" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Prepared Windows build metadata: version=$version build=$buildNum"
 
-      - name: Verify, test, and build Windows Host release binary
+      - name: Run Windows Host formatting, lints, and tests
+        if: steps.ci_verified.outputs.skip_tests != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt --manifest-path windows/Cargo.toml --check
           cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
-          cargo test --manifest-path windows/Cargo.toml --locked
+          cargo nextest run --manifest-path windows/Cargo.toml --locked --no-tests=pass
+
+      - name: Build Windows Host release binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build --manifest-path windows/Cargo.toml --locked --release
 
       - name: Package Windows Portable ZIP, Inno Setup installer, and update manifest
@@ -475,6 +602,8 @@ jobs:
           retention-days: 5
 
   publish:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     needs: [build-macos, build-android, build-windows]
     concurrency:
@@ -706,9 +835,12 @@ jobs:
 
       - name: Skip Homebrew tap sync on prerelease or unset credentials
         if: needs.build-macos.outputs.is_prerelease == 'true' || (needs.build-macos.outputs.has_homebrew_tap_deploy_key != 'true' && needs.build-macos.outputs.has_homebrew_tap_token != 'true')
+        env:
+          IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
+          RELEASE_TAG: ${{ needs.build-macos.outputs.tag }}
         run: |
-          if [ "${{ needs.build-macos.outputs.is_prerelease }}" = "true" ]; then
-            echo "::notice::Release ${{ needs.build-macos.outputs.tag }} is a prerelease; skipping Surfire/homebrew-tap Casks/vela.rb sync."
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "::notice::Release ${RELEASE_TAG} is a prerelease; skipping Surfire/homebrew-tap Casks/vela.rb sync."
           else
             echo "::notice::Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is set; skipping Surfire/homebrew-tap Casks/vela.rb sync."
           fi
@@ -733,6 +865,8 @@ jobs:
 
       - name: Sync Casks/vela.rb to Surfire/homebrew-tap
         if: needs.build-macos.outputs.is_prerelease != 'true' && (needs.build-macos.outputs.has_homebrew_tap_deploy_key == 'true' || needs.build-macos.outputs.has_homebrew_tap_token == 'true')
+        env:
+          RELEASE_VERSION: ${{ needs.build-macos.outputs.version }}
         run: |
           if [ ! -f homebrew-tap/Casks/vela.rb ]; then
             echo "::notice::homebrew-tap/Casks/vela.rb does not exist yet; skipping Homebrew tap sync."
@@ -763,7 +897,7 @@ jobs:
             ruby -c homebrew-tap/Casks/vela.rb
           fi
           if git -C homebrew-tap diff --quiet -- Casks/vela.rb; then
-            echo "::notice::Surfire/homebrew-tap Casks/vela.rb already matches v${{ needs.build-macos.outputs.version }}; skipping push."
+            echo "::notice::Surfire/homebrew-tap Casks/vela.rb already matches v${RELEASE_VERSION}; skipping push."
             exit 0
           fi
           VERSION="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("release-assets/vela-update-macos.json").read_text(encoding="utf-8"))["version"])')"

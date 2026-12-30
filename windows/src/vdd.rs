@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tracing::{info, warn};
 use vela_protocol::Orientation;
 
@@ -2589,20 +2589,25 @@ pub fn build_mode_apply_plan(
 }
 
 /// Polls `probe` in bounded intervals until an active virtual display appears with valid dimensions
-/// AND passes the caller's live capture-readiness check (`is_ready`).
-pub fn poll_until_virtual_monitor_ready_with_check<FProbe, FReady>(
+/// AND passes `is_ready`, stopping immediately if `is_cancelled()` becomes `true`.
+pub fn poll_until_virtual_monitor_ready_interruptible<FProbe, FReady, FCancel>(
     max_wait: std::time::Duration,
     poll_interval: std::time::Duration,
     mut probe: FProbe,
     mut is_ready: FReady,
+    mut is_cancelled: FCancel,
 ) -> Option<MonitorDescriptor>
 where
     FProbe: FnMut() -> Vec<MonitorDescriptor>,
     FReady: FnMut(&str) -> bool,
+    FCancel: FnMut() -> bool,
 {
     let deadline = std::time::Instant::now() + max_wait;
     let step = poll_interval.max(std::time::Duration::from_millis(5));
     loop {
+        if is_cancelled() {
+            return None;
+        }
         let monitors = probe();
         if let Some(vm) = monitors
             .into_iter()
@@ -2619,6 +2624,23 @@ where
 }
 
 /// Polls `probe` in bounded intervals until an active virtual display appears with valid dimensions
+/// AND passes the caller's live capture-readiness check (`is_ready`).
+pub fn poll_until_virtual_monitor_ready_with_check<FProbe, FReady>(
+    max_wait: std::time::Duration,
+    poll_interval: std::time::Duration,
+    probe: FProbe,
+    is_ready: FReady,
+) -> Option<MonitorDescriptor>
+where
+    FProbe: FnMut() -> Vec<MonitorDescriptor>,
+    FReady: FnMut(&str) -> bool,
+{
+    poll_until_virtual_monitor_ready_interruptible(max_wait, poll_interval, probe, is_ready, || {
+        false
+    })
+}
+
+/// Polls `probe` in bounded intervals until an active virtual display appears with valid dimensions
 /// (IddCx swapchain bring-up after GDI/CCD re-attach typically settles in 100–800ms on Windows 11).
 pub fn poll_until_virtual_monitor_ready<F>(
     max_wait: std::time::Duration,
@@ -2631,16 +2653,18 @@ where
     poll_until_virtual_monitor_ready_with_check(max_wait, poll_interval, probe, |_| true)
 }
 
-/// Polls `probe` in bounded intervals until `device_name` is no longer present in active monitor
-/// enumeration, confirming Windows CCD/DWM actually finished detaching the virtual output.
-pub fn poll_until_virtual_monitor_detached<F>(
+/// Interruptible variant of [`poll_until_virtual_monitor_detached`] checking `is_cancelled()`
+/// before each sleep slice so superseding operations exit early.
+pub fn poll_until_virtual_monitor_detached_interruptible<F, FCancel>(
     device_name: &str,
     max_wait: std::time::Duration,
     poll_interval: std::time::Duration,
     mut probe: F,
+    mut is_cancelled: FCancel,
 ) -> bool
 where
     F: FnMut() -> Vec<MonitorDescriptor>,
+    FCancel: FnMut() -> bool,
 {
     let needle = device_name.trim();
     if needle.is_empty() {
@@ -2649,6 +2673,9 @@ where
     let deadline = std::time::Instant::now() + max_wait;
     let step = poll_interval.max(std::time::Duration::from_millis(5));
     loop {
+        if is_cancelled() {
+            return false;
+        }
         let still_active = probe()
             .iter()
             .any(|m| m.device_name.eq_ignore_ascii_case(needle));
@@ -2661,6 +2688,26 @@ where
         }
         std::thread::sleep((deadline - now).min(step));
     }
+}
+
+/// Polls `probe` in bounded intervals until `device_name` is no longer present in active monitor
+/// enumeration, confirming Windows CCD/DWM actually finished detaching the virtual output.
+pub fn poll_until_virtual_monitor_detached<F>(
+    device_name: &str,
+    max_wait: std::time::Duration,
+    poll_interval: std::time::Duration,
+    probe: F,
+) -> bool
+where
+    F: FnMut() -> Vec<MonitorDescriptor>,
+{
+    poll_until_virtual_monitor_detached_interruptible(
+        device_name,
+        max_wait,
+        poll_interval,
+        probe,
+        || false,
+    )
 }
 
 /// Idempotent, bounded virtual-display attach reconciler against live OS monitor truth.
@@ -2720,23 +2767,28 @@ where
     None
 }
 
-/// Polls `probe` briefly after `ChangeDisplaySettingsExW` until `device_name` reflects the newly
-/// applied `(expected_w, expected_h)`, returning the latest observed descriptor if still settling.
-pub fn poll_until_monitor_matches_mode<F>(
+/// Interruptible variant of [`poll_until_monitor_matches_mode`] checking `is_cancelled()` before
+/// each sleep slice so superseding operations exit promptly without holding `op_lock`.
+pub fn poll_until_monitor_matches_mode_interruptible<F, FCancel>(
     device_name: &str,
     expected_w: u16,
     expected_h: u16,
     max_wait: std::time::Duration,
     poll_interval: std::time::Duration,
     mut probe: F,
+    mut is_cancelled: FCancel,
 ) -> Option<MonitorDescriptor>
 where
     F: FnMut() -> Vec<MonitorDescriptor>,
+    FCancel: FnMut() -> bool,
 {
     let deadline = std::time::Instant::now() + max_wait;
     let step = poll_interval.max(std::time::Duration::from_millis(5));
     let mut latest = None;
     loop {
+        if is_cancelled() {
+            return latest;
+        }
         let monitors = probe();
         if let Some(m) = monitors
             .into_iter()
@@ -2753,6 +2805,30 @@ where
         }
         std::thread::sleep((deadline - now).min(step));
     }
+}
+
+/// Polls `probe` briefly after `ChangeDisplaySettingsExW` until `device_name` reflects the newly
+/// applied `(expected_w, expected_h)`, returning the latest observed descriptor if still settling.
+pub fn poll_until_monitor_matches_mode<F>(
+    device_name: &str,
+    expected_w: u16,
+    expected_h: u16,
+    max_wait: std::time::Duration,
+    poll_interval: std::time::Duration,
+    probe: F,
+) -> Option<MonitorDescriptor>
+where
+    F: FnMut() -> Vec<MonitorDescriptor>,
+{
+    poll_until_monitor_matches_mode_interruptible(
+        device_name,
+        expected_w,
+        expected_h,
+        max_wait,
+        poll_interval,
+        probe,
+        || false,
+    )
 }
 
 #[derive(Default)]
@@ -2787,17 +2863,36 @@ struct ManagerState {
 
 /// Thread-safe Windows Virtual Display controller with automatic RAII restoration on `Drop`.
 ///
-/// Uses a dedicated `op_lock` to serialize all Win32 display/DPI/snapshot transitions end-to-end
-/// across `ChangeDisplaySettingsExW` and `DisplayConfigSetDeviceInfo` calls so concurrent
-/// `ensure_display`, `set_placement`, and `restore_and_release` calls can never interleave or
-/// strand mutated display geometry.
+/// Uses `op_lock` strictly around short Win32 display/DPI/snapshot mutations (NEVER held across
+/// multi-hundred-ms `poll_until_*` sleep waits!) paired with `op_in_flight` + monotonic
+/// `op_generation` fencing so concurrent `WM_DISPLAYCHANGE`, `recover_orphaned_leases`, and
+/// non-blocking `try_*` queries fail-fast cleanly without freezing OS threads while superseding
+/// disconnects abort stale polls immediately.
 pub struct VirtualDisplayManager {
     allow_physical_resize: bool,
     op_lock: Mutex<()>,
+    op_in_flight: AtomicUsize,
+    op_generation: AtomicU64,
     auto_detach_virtual_display: AtomicBool,
     lease_generation: AtomicU64,
     state: Mutex<ManagerState>,
     recovery_in_progress: AtomicBool,
+}
+
+/// Refcounted RAII scope tracking active multi-step VDD transitions across unlocked
+/// `poll_until_*` waits so an aborted/superseded thread exiting early NEVER clears `op_in_flight`
+/// while a superseding thread is still mid-poll.
+struct VddOpInFlightGuard<'a>(&'a AtomicUsize);
+impl<'a> VddOpInFlightGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+impl Drop for VddOpInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Default for VirtualDisplayManager {
@@ -2818,11 +2913,41 @@ impl VirtualDisplayManager {
         Self {
             allow_physical_resize,
             op_lock: Mutex::new(()),
+            op_in_flight: AtomicUsize::new(0),
+            op_generation: AtomicU64::new(0),
             auto_detach_virtual_display: AtomicBool::new(true),
             lease_generation: AtomicU64::new(1),
             state: Mutex::new(ManagerState::default()),
             recovery_in_progress: AtomicBool::new(false),
         }
+    }
+
+    /// Returns `true` when one or more display attach/mode/detach transitions are currently in
+    /// flight (including during unlocked `poll_until_*` settle waits).
+    pub fn is_operation_in_flight(&self) -> bool {
+        self.op_in_flight.load(Ordering::Acquire) > 0 || self.op_lock.try_lock().is_err()
+    }
+
+    fn begin_op_generation(&self) -> u64 {
+        self.op_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Runs `poll_fn` with `op_lock` released (so concurrent disconnect/try_lock callers never
+    /// freeze across multi-hundred-ms sleeps!) while keeping `op_in_flight` asserted, then
+    /// re-acquires `op_lock` before returning.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn with_unlocked_poll<'a, T, F>(
+        &'a self,
+        op_guard: std::sync::MutexGuard<'a, ()>,
+        poll_fn: F,
+    ) -> (std::sync::MutexGuard<'a, ()>, T)
+    where
+        F: FnOnce() -> T,
+    {
+        drop(op_guard);
+        let res = poll_fn();
+        let next_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        (next_guard, res)
     }
 
     /// Starts a new session lease generation (used for hot-reconnect handover so a superseding
@@ -2891,11 +3016,17 @@ impl VirtualDisplayManager {
     }
 
     /// Recovers any orphaned or `PendingRetry` `DisplayLease` entries on disk (skips live active
-    /// devices and defers cleanly when the desktop is locked or isolated).
+    /// devices and defers cleanly when a VDD transition is in flight or the desktop is locked).
     pub fn recover_orphaned_leases(&self) -> LeaseReclaimOutcome {
+        if self.op_in_flight.load(Ordering::Acquire) > 0 {
+            return LeaseReclaimOutcome::Deferred;
+        }
         let Ok(_op_guard) = self.op_lock.try_lock() else {
             return LeaseReclaimOutcome::Deferred;
         };
+        if self.op_in_flight.load(Ordering::Acquire) > 0 {
+            return LeaseReclaimOutcome::Deferred;
+        }
         let exclude = self.active_device_name();
         recover_orphaned_leases_excluding(exclude.as_deref())
     }
@@ -2958,20 +3089,45 @@ impl VirtualDisplayManager {
     /// Ensures the Windows virtual display matches `spec` (resolution, orientation, refresh rate,
     /// placement, and DPI scale), snapshotting original settings before the first mutation.
     ///
-    /// If no virtual display monitor is active and `allow_physical_resize == false`, leaves the
-    /// user's physical display untouched and returns `VirtualDisplayResult::FallbackPhysical`.
+    /// Releases `op_lock` across multi-hundred-ms `poll_until_*` sleep waits while keeping
+    /// `op_in_flight` asserted so concurrent `WM_DISPLAYCHANGE`/recovery queries fail-fast cleanly.
     pub fn ensure_display(&self, spec: VirtualDisplaySpec) -> VirtualDisplayResult {
-        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_display_locked(spec.normalized())
+        let op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let my_gen = self.begin_op_generation();
+        let _in_flight_guard = VddOpInFlightGuard::enter(&self.op_in_flight);
+        self.ensure_display_locked(op_guard, my_gen, spec.normalized())
     }
 
-    fn ensure_display_locked(&self, norm: VirtualDisplaySpec) -> VirtualDisplayResult {
+    /// Non-blocking variant of [`Self::ensure_display`]: fails fast (`None`) when another display
+    /// transition is already in flight instead of freezing the caller OS thread.
+    pub fn try_ensure_display(&self, spec: VirtualDisplaySpec) -> Option<VirtualDisplayResult> {
+        if self.op_in_flight.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        let Ok(op_guard) = self.op_lock.try_lock() else {
+            return None;
+        };
+        if self.op_in_flight.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        let my_gen = self.begin_op_generation();
+        let _in_flight_guard = VddOpInFlightGuard::enter(&self.op_in_flight);
+        Some(self.ensure_display_locked(op_guard, my_gen, spec.normalized()))
+    }
+
+    fn ensure_display_locked<'a>(
+        &'a self,
+        op_guard: std::sync::MutexGuard<'a, ()>,
+        my_gen: u64,
+        norm: VirtualDisplaySpec,
+    ) -> VirtualDisplayResult {
         #[cfg(windows)]
         {
-            self.ensure_display_win32_locked(norm)
+            self.ensure_display_win32_locked(op_guard, my_gen, norm)
         }
         #[cfg(not(windows))]
         {
+            let _ = (op_guard, my_gen);
             let monitors = enumerate_monitors();
             self.ensure_display_simulated_locked(norm, &monitors, &[], || {})
         }
@@ -2979,14 +3135,39 @@ impl VirtualDisplayManager {
 
     /// Updates the placement (`Corner`, `Right`, `Left`) of an already active managed display.
     pub fn set_placement(&self, placement: DisplayPlacement) -> Option<VirtualDisplayResult> {
-        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let next_spec = {
             let guard = self.state.lock().ok()?;
             let mut spec = guard.active_spec?;
             spec.placement = placement;
             spec
         };
-        Some(self.ensure_display_locked(next_spec.normalized()))
+        let my_gen = self.begin_op_generation();
+        let _in_flight_guard = VddOpInFlightGuard::enter(&self.op_in_flight);
+        Some(self.ensure_display_locked(op_guard, my_gen, next_spec.normalized()))
+    }
+
+    /// Non-blocking variant of [`Self::set_placement`]: returns `None` immediately when a display
+    /// operation is already in flight.
+    pub fn try_set_placement(&self, placement: DisplayPlacement) -> Option<VirtualDisplayResult> {
+        if self.op_in_flight.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        let Ok(op_guard) = self.op_lock.try_lock() else {
+            return None;
+        };
+        if self.op_in_flight.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        let next_spec = {
+            let guard = self.state.lock().ok()?;
+            let mut spec = guard.active_spec?;
+            spec.placement = placement;
+            spec
+        };
+        let my_gen = self.begin_op_generation();
+        let _in_flight_guard = VddOpInFlightGuard::enter(&self.op_in_flight);
+        Some(self.ensure_display_locked(op_guard, my_gen, next_spec.normalized()))
     }
 
     /// Pure-Rust simulation of `ensure_display` using caller-supplied monitors and modes.
@@ -3190,7 +3371,10 @@ impl VirtualDisplayManager {
         recovery_path: &Path,
         allow_detach: bool,
     ) -> Option<SnapshotRestoreStatus> {
-        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let my_gen = self.begin_op_generation();
+        let _in_flight_guard = VddOpInFlightGuard::enter(&self.op_in_flight);
         let Ok(mut guard) = self.state.lock() else {
             return None;
         };
@@ -3233,7 +3417,8 @@ impl VirtualDisplayManager {
                 && self.auto_detach_virtual_display()
                 && let Some(ref dev_name) = detach_candidate
             {
-                if self.try_auto_detach_win32(dev_name) {
+                let (_op_guard, detached) = self.try_auto_detach_win32(op_guard, my_gen, dev_name);
+                if detached {
                     remove_display_lease_at(&lease_path, dev_name);
                 } else if let Some(mut lease) = active_lease {
                     lease.status = DisplayLeaseStatus::PendingRetry;
@@ -3267,12 +3452,14 @@ impl VirtualDisplayManager {
         let detached_device_key: Option<String> = if allow_detach
             && self.auto_detach_virtual_display()
             && let Some(ref dev_name) = detach_candidate
-            && self.try_auto_detach_win32(dev_name)
         {
-            Some(normalize_device_key(dev_name))
+            let (next_guard, detached) = self.try_auto_detach_win32(op_guard, my_gen, dev_name);
+            op_guard = next_guard;
+            detached.then(|| normalize_device_key(dev_name))
         } else {
             None
         };
+        let _ = (&op_guard, my_gen);
 
         let mut remaining_snaps = BTreeMap::new();
         #[cfg(windows)]
@@ -3435,7 +3622,12 @@ impl VirtualDisplayManager {
     }
 
     #[cfg(windows)]
-    fn try_auto_detach_win32(&self, dev_name: &str) -> bool {
+    fn try_auto_detach_win32<'a>(
+        &'a self,
+        op_guard: std::sync::MutexGuard<'a, ()>,
+        my_gen: u64,
+        dev_name: &str,
+    ) -> (std::sync::MutexGuard<'a, ()>, bool) {
         let live_monitors = enumerate_monitors();
         if !can_safely_detach_virtual_display(dev_name, &live_monitors) {
             info!(
@@ -3443,7 +3635,7 @@ impl VirtualDisplayManager {
                 dev_name,
                 live_monitors.len()
             );
-            return false;
+            return (op_guard, false);
         }
 
         // Prefer modern CCD SetDisplayConfig detach FIRST so Windows keeps the user's extended
@@ -3494,17 +3686,20 @@ impl VirtualDisplayManager {
         }
 
         if !detached {
-            return false;
+            return (op_guard, false);
         }
 
-        // Verify detach end-state against live OS enumeration so a rapid reconnect never binds to
-        // a half-detached phantom display that disappears 100ms later.
-        let confirmed_gone = poll_until_virtual_monitor_detached(
-            dev_name,
-            DETACH_SETTLE_MAX_WAIT,
-            std::time::Duration::from_millis(40),
-            enumerate_monitors,
-        );
+        // Release `op_lock` across the detach settle sleep wait while keeping `op_in_flight` true
+        // so concurrent callers never freeze for up to DETACH_SETTLE_MAX_WAIT!
+        let (op_guard, confirmed_gone) = self.with_unlocked_poll(op_guard, || {
+            poll_until_virtual_monitor_detached_interruptible(
+                dev_name,
+                DETACH_SETTLE_MAX_WAIT,
+                std::time::Duration::from_millis(40),
+                enumerate_monitors,
+                || self.op_generation.load(Ordering::Acquire) != my_gen,
+            )
+        });
         if !confirmed_gone {
             warn!(
                 "Virtual display '{}' remained visible in EnumDisplayDevicesW after {}ms detach settle wait",
@@ -3516,21 +3711,27 @@ impl VirtualDisplayManager {
             guard.last_detached_virtual_device = Some(dev_name.to_string());
             guard.last_detach_at = Some(std::time::Instant::now());
         }
-        true
+        (op_guard, true)
     }
 
     /// Retries any pending orphaned recovery snapshots upon a `WM_DISPLAYCHANGE` notification
     /// (e.g. a previously detached display just reattached), while skipping any display currently
     /// owned by an active remote session and guarding against re-entrant `WM_DISPLAYCHANGE`.
     ///
-    /// Uses non-blocking `op_lock.try_lock()` so `WM_DISPLAYCHANGE` messages triggered synchronously
-    /// or asynchronously by Vela's own `ensure_display` / `set_placement` / `restore_and_release`
-    /// never deadlock the Win32 GUI thread and NEVER self-sabotage an in-flight display mutation
-    /// before `active_device` is committed.
+    /// Checks `op_in_flight` and uses non-blocking `op_lock.try_lock()` so `WM_DISPLAYCHANGE`
+    /// messages triggered synchronously or asynchronously by Vela's own `ensure_display` /
+    /// `set_placement` / `restore_and_release` (including during unlocked `poll_until_*` sleeps!)
+    /// never deadlock the Win32 GUI thread and NEVER self-sabotage an in-flight display mutation.
     pub fn retry_pending_recovery_on_display_change(&self) -> Option<SnapshotRestoreStatus> {
+        if self.op_in_flight.load(Ordering::Acquire) > 0 {
+            return None;
+        }
         let Ok(_op_guard) = self.op_lock.try_lock() else {
             return None;
         };
+        if self.op_in_flight.load(Ordering::Acquire) > 0 {
+            return None;
+        }
         if self
             .recovery_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -3659,7 +3860,12 @@ impl VirtualDisplayManager {
     }
 
     #[cfg(windows)]
-    fn ensure_display_win32_locked(&self, norm: VirtualDisplaySpec) -> VirtualDisplayResult {
+    fn ensure_display_win32_locked<'a>(
+        &'a self,
+        mut op_guard: std::sync::MutexGuard<'a, ()>,
+        my_gen: u64,
+        norm: VirtualDisplaySpec,
+    ) -> VirtualDisplayResult {
         let mut monitors = enumerate_monitors();
         let driver = detect_installed_vdd_driver();
         let mut primary = find_primary_monitor(&monitors);
@@ -3751,110 +3957,150 @@ impl VirtualDisplayManager {
                 );
             }
 
-            virtual_mon = reconcile_virtual_display_attach(
-                REATTACH_MAX_ATTEMPTS,
-                post_detach_wait,
-                enumerate_monitors,
-                crate::display::is_monitor_capture_ready,
-                |attempt| {
-                    info!(
-                        "VDD attach reconciliation attempt {attempt}/{REATTACH_MAX_ATTEMPTS} (driver={:?}, preferred={:?})",
-                        driver, preferred_dev
-                    );
-
-                    // 1. Modern CCD targeted re-attach FIRST (native WDDM/IddCx path on Win10/11).
-                    match windows_impl::reattach_virtual_display_ccd_win32(preferred_dev.as_deref())
-                    {
-                        Ok(true) => {
-                            if let Some(vm) = poll_until_virtual_monitor_ready_with_check(
-                                std::time::Duration::from_millis(1200),
-                                std::time::Duration::from_millis(50),
-                                enumerate_monitors,
-                                crate::display::is_monitor_capture_ready,
-                            ) {
-                                info!(
-                                    "CCD SetDisplayConfig brought virtual display '{}' online ({}x{}@{}Hz) on attempt {attempt}",
-                                    vm.device_name, vm.width, vm.height, vm.refresh_hz
-                                );
-                                return Some(vm);
-                            }
-                            warn!(
-                                "CCD SetDisplayConfig succeeded on attempt {attempt} but no capture-ready virtual monitor surfaced within 1200ms"
-                            );
+            // Release `op_lock` across the multi-hundred-ms attach reconciliation + poll sleeps!
+            // `op_in_flight` stays true (so WM_DISPLAYCHANGE / try_ensure_display fail-fast) and
+            // `my_gen` cancels polls immediately if a disconnect/restore supersedes this attach.
+            let (next_guard, attached_mon) = self.with_unlocked_poll(op_guard, || {
+                reconcile_virtual_display_attach(
+                    REATTACH_MAX_ATTEMPTS,
+                    post_detach_wait,
+                    enumerate_monitors,
+                    crate::display::is_monitor_capture_ready,
+                    |attempt| {
+                        if self.op_generation.load(Ordering::Acquire) != my_gen {
+                            return None;
                         }
-                        Ok(false) => {
-                            info!(
-                                "CCD SetDisplayConfig found no inactive virtual paths on attempt {attempt}; trying GDI reattach"
-                            );
-                        }
-                        Err(code) => {
-                            warn!(
-                                "CCD SetDisplayConfig re-attach failed on attempt {attempt} with Win32 status {code}; trying GDI reattach"
-                            );
-                        }
-                    }
-
-                    // 2. GDI ChangeDisplaySettingsExW fallback for drivers that expose an inactive
-                    //    GDI adapter node without an active CCD target path.
-                    let live_mons = enumerate_monitors();
-                    let main_bounds =
-                        compute_physical_desktop_bounds(&live_mons).unwrap_or((0, 0, 1920, 1080));
-                    if let Some(detached_dev) =
-                        windows_impl::find_detached_virtual_device_win32(preferred_dev.as_deref())
-                    {
-                        let detached_modes = windows_impl::enumerate_modes_win32(&detached_dev);
-                        let (safe_w, safe_h, safe_hz) =
-                            choose_safe_reattach_dimensions(&detached_modes);
-                        let (attach_x, attach_y) = compute_virtual_placement_origin(
-                            main_bounds,
-                            safe_w,
-                            safe_h,
-                            DisplayPlacement::Right,
-                        );
                         info!(
-                            "Attempting GDI auto-reattach for '{}' at ({}, {}) {}x{}@{}Hz (attempt {attempt})",
-                            detached_dev, attach_x, attach_y, safe_w, safe_h, safe_hz
+                            "VDD attach reconciliation attempt {attempt}/{REATTACH_MAX_ATTEMPTS} (driver={:?}, preferred={:?})",
+                            driver, preferred_dev
                         );
-                        match windows_impl::reattach_virtual_display_win32(
-                            &detached_dev,
-                            safe_w,
-                            safe_h,
-                            safe_hz,
-                            attach_x,
-                            attach_y,
-                        ) {
-                            Ok(()) => {
-                                if let Some(vm) = poll_until_virtual_monitor_ready_with_check(
-                                    std::time::Duration::from_millis(800),
+
+                        // 1. Modern CCD targeted re-attach FIRST (native WDDM/IddCx path on Win10/11).
+                        let ccd_res = {
+                            let _mut_lock = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if self.op_generation.load(Ordering::Acquire) != my_gen {
+                                return None;
+                            }
+                            windows_impl::reattach_virtual_display_ccd_win32(preferred_dev.as_deref())
+                        };
+                        match ccd_res {
+                            Ok(true) => {
+                                if let Some(vm) = poll_until_virtual_monitor_ready_interruptible(
+                                    std::time::Duration::from_millis(1200),
                                     std::time::Duration::from_millis(50),
                                     enumerate_monitors,
                                     crate::display::is_monitor_capture_ready,
+                                    || self.op_generation.load(Ordering::Acquire) != my_gen,
                                 ) {
                                     info!(
-                                        "GDI auto-reattached Windows virtual display '{}' ({}x{}@{}Hz) on attempt {attempt}",
+                                        "CCD SetDisplayConfig brought virtual display '{}' online ({}x{}@{}Hz) on attempt {attempt}",
                                         vm.device_name, vm.width, vm.height, vm.refresh_hz
                                     );
                                     return Some(vm);
                                 }
                                 warn!(
-                                    "GDI auto-reattach returned success for '{}' on attempt {attempt} but monitor was not capture-ready within 800ms",
-                                    detached_dev
+                                    "CCD SetDisplayConfig succeeded on attempt {attempt} but no capture-ready virtual monitor surfaced within 1200ms"
+                                );
+                            }
+                            Ok(false) => {
+                                info!(
+                                    "CCD SetDisplayConfig found no inactive virtual paths on attempt {attempt}; trying GDI reattach"
                                 );
                             }
                             Err(code) => {
                                 warn!(
-                                    "GDI auto-reattach failed for '{}' on attempt {attempt}: ChangeDisplaySettingsExW returned {} ({})",
-                                    detached_dev,
-                                    code,
-                                    disp_change_code_name(code)
+                                    "CCD SetDisplayConfig re-attach failed on attempt {attempt} with Win32 status {code}; trying GDI reattach"
                                 );
                             }
                         }
-                    }
-                    None
-                },
-                std::thread::sleep,
-            );
+
+                        if self.op_generation.load(Ordering::Acquire) != my_gen {
+                            return None;
+                        }
+
+                        // 2. GDI ChangeDisplaySettingsExW fallback for drivers that expose an inactive
+                        //    GDI adapter node without an active CCD target path.
+                        let live_mons = enumerate_monitors();
+                        let main_bounds =
+                            compute_physical_desktop_bounds(&live_mons).unwrap_or((0, 0, 1920, 1080));
+                        if let Some(detached_dev) =
+                            windows_impl::find_detached_virtual_device_win32(preferred_dev.as_deref())
+                        {
+                            let detached_modes = windows_impl::enumerate_modes_win32(&detached_dev);
+                            let (safe_w, safe_h, safe_hz) =
+                                choose_safe_reattach_dimensions(&detached_modes);
+                            let (attach_x, attach_y) = compute_virtual_placement_origin(
+                                main_bounds,
+                                safe_w,
+                                safe_h,
+                                DisplayPlacement::Right,
+                            );
+                            info!(
+                                "Attempting GDI auto-reattach for '{}' at ({}, {}) {}x{}@{}Hz (attempt {attempt})",
+                                detached_dev, attach_x, attach_y, safe_w, safe_h, safe_hz
+                            );
+                            let gdi_res = {
+                                let _mut_lock =
+                                    self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if self.op_generation.load(Ordering::Acquire) != my_gen {
+                                    return None;
+                                }
+                                windows_impl::reattach_virtual_display_win32(
+                                    &detached_dev,
+                                    safe_w,
+                                    safe_h,
+                                    safe_hz,
+                                    attach_x,
+                                    attach_y,
+                                )
+                            };
+                            match gdi_res {
+                                Ok(()) => {
+                                    if let Some(vm) = poll_until_virtual_monitor_ready_interruptible(
+                                        std::time::Duration::from_millis(800),
+                                        std::time::Duration::from_millis(50),
+                                        enumerate_monitors,
+                                        crate::display::is_monitor_capture_ready,
+                                        || self.op_generation.load(Ordering::Acquire) != my_gen,
+                                    ) {
+                                        info!(
+                                            "GDI auto-reattached Windows virtual display '{}' ({}x{}@{}Hz) on attempt {attempt}",
+                                            vm.device_name, vm.width, vm.height, vm.refresh_hz
+                                        );
+                                        return Some(vm);
+                                    }
+                                    warn!(
+                                        "GDI auto-reattach returned success for '{}' on attempt {attempt} but monitor was not capture-ready within 800ms",
+                                        detached_dev
+                                    );
+                                }
+                                Err(code) => {
+                                    warn!(
+                                        "GDI auto-reattach failed for '{}' on attempt {attempt}: ChangeDisplaySettingsExW returned {} ({})",
+                                        detached_dev,
+                                        code,
+                                        disp_change_code_name(code)
+                                    );
+                                }
+                            }
+                        }
+                        None
+                    },
+                    std::thread::sleep,
+                )
+            });
+            op_guard = next_guard;
+            virtual_mon = attached_mon;
+
+            // Abort cleanly if a concurrent restore/disconnect superseded this attach during sleep!
+            if self.op_generation.load(Ordering::Acquire) != my_gen {
+                return VirtualDisplayResult::FallbackPhysical {
+                    driver_detected: driver,
+                    monitor: primary,
+                    reason: "virtual display attach superseded by newer display operation"
+                        .to_string(),
+                };
+            }
 
             if virtual_mon.is_some() {
                 attached_by_vela_now = true;
@@ -4096,38 +4342,54 @@ impl VirtualDisplayManager {
         // Apply per-monitor DPI scaling via CCD `DisplayConfigSetDeviceInfo` (best-effort).
         let dpi_applied = windows_impl::apply_dpi_scale_win32(&target.device_name, norm.scale);
 
-        // Verify LIVE OS end-state after applying changes: NEVER fabricate a phantom VirtualActive
-        // descriptor when the virtual monitor vanished or lost capture readiness mid-transition!
-        let mut final_monitor_opt = if let Some(step) = applied_step {
-            poll_until_monitor_matches_mode(
-                &target.device_name,
-                step.width,
-                step.height,
-                std::time::Duration::from_millis(400),
-                std::time::Duration::from_millis(30),
-                enumerate_monitors,
-            )
-        } else {
-            enumerate_monitors()
-                .into_iter()
-                .find(|m| m.device_name.eq_ignore_ascii_case(&target.device_name))
-        };
-
-        if is_virtual {
-            let target_ready = final_monitor_opt.as_ref().is_some_and(|m| {
-                m.is_virtual
-                    && m.width >= 360
-                    && m.height >= 360
-                    && crate::display::is_monitor_capture_ready(&m.device_name)
-            });
-            if !target_ready {
-                final_monitor_opt = poll_until_virtual_monitor_ready_with_check(
-                    std::time::Duration::from_millis(450),
-                    std::time::Duration::from_millis(45),
+        // Verify LIVE OS end-state after applying changes WITHOUT holding `op_lock` across the
+        // 400-850ms poll sleep wait so concurrent queries/disconnects never freeze OS threads!
+        let (next_guard, final_monitor_opt) = self.with_unlocked_poll(op_guard, || {
+            let mut opt = if let Some(step) = applied_step {
+                poll_until_monitor_matches_mode_interruptible(
+                    &target.device_name,
+                    step.width,
+                    step.height,
+                    std::time::Duration::from_millis(400),
+                    std::time::Duration::from_millis(30),
                     enumerate_monitors,
-                    crate::display::is_monitor_capture_ready,
-                );
+                    || self.op_generation.load(Ordering::Acquire) != my_gen,
+                )
+            } else {
+                enumerate_monitors()
+                    .into_iter()
+                    .find(|m| m.device_name.eq_ignore_ascii_case(&target.device_name))
+            };
+
+            if is_virtual && self.op_generation.load(Ordering::Acquire) == my_gen {
+                let target_ready = opt.as_ref().is_some_and(|m| {
+                    m.is_virtual
+                        && m.width >= 360
+                        && m.height >= 360
+                        && crate::display::is_monitor_capture_ready(&m.device_name)
+                });
+                if !target_ready {
+                    opt = poll_until_virtual_monitor_ready_interruptible(
+                        std::time::Duration::from_millis(450),
+                        std::time::Duration::from_millis(45),
+                        enumerate_monitors,
+                        crate::display::is_monitor_capture_ready,
+                        || self.op_generation.load(Ordering::Acquire) != my_gen,
+                    );
+                }
             }
+            opt
+        });
+        op_guard = next_guard;
+        let _ = &op_guard;
+
+        if self.op_generation.load(Ordering::Acquire) != my_gen {
+            return VirtualDisplayResult::FallbackPhysical {
+                driver_detected: driver,
+                monitor: primary,
+                reason: "virtual display mode verification superseded by newer display operation"
+                    .to_string(),
+            };
         }
 
         let Some(final_monitor) = final_monitor_opt else {
@@ -7963,6 +8225,162 @@ mod tests {
     }
 
     #[test]
+    fn vdd_unlocked_poll_does_not_freeze_op_lock_and_concurrent_queries_fail_fast() {
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        let mgr = Arc::new(VirtualDisplayManager::new());
+        let entered_poll = Arc::new(Barrier::new(2));
+
+        let mgr_poll = Arc::clone(&mgr);
+        let entered_bg = Arc::clone(&entered_poll);
+        let poll_thread = std::thread::spawn(move || {
+            let op_guard = mgr_poll.op_lock.lock().unwrap();
+            let my_gen = mgr_poll.begin_op_generation();
+            let _guard = VddOpInFlightGuard::enter(&mgr_poll.op_in_flight);
+
+            let (_reacquired, matched) = mgr_poll.with_unlocked_poll(op_guard, || {
+                entered_bg.wait();
+                // Simulate a 400ms OS monitor settle wait that MUST abort early once superseded!
+                poll_until_monitor_matches_mode_interruptible(
+                    r"\\.\DISPLAY2",
+                    2560,
+                    1600,
+                    Duration::from_millis(400),
+                    Duration::from_millis(10),
+                    Vec::new,
+                    || mgr_poll.op_generation.load(Ordering::Acquire) != my_gen,
+                )
+            });
+            (
+                matched,
+                mgr_poll.op_generation.load(Ordering::Acquire) != my_gen,
+            )
+        });
+
+        // Wait until poll_thread has released `op_lock` and entered the 400ms poll sleep.
+        entered_poll.wait();
+        let t0 = Instant::now();
+
+        // 1. `op_in_flight` is > 0 so concurrent non-blocking queries fail-fast in <10ms!
+        assert!(mgr.is_operation_in_flight());
+        assert!(mgr.retry_pending_recovery_on_display_change().is_none());
+        assert_eq!(mgr.recover_orphaned_leases(), LeaseReclaimOutcome::Deferred);
+        assert!(
+            mgr.try_ensure_display(VirtualDisplaySpec::default())
+                .is_none()
+        );
+        assert!(mgr.try_set_placement(DisplayPlacement::Right).is_none());
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "concurrent queries must fail-fast instead of blocking across poll sleep"
+        );
+
+        // 2. `op_lock` itself is NOT held during the poll sleep, so a superseding disconnect/restore
+        //    acquires `op_lock` immediately and cancels the stale 400ms poll early!
+        assert!(
+            mgr.op_lock.try_lock().is_ok(),
+            "op_lock must NOT be held across multi-hundred-ms poll_until_* sleeps"
+        );
+        let t_restore = Instant::now();
+        let _ = mgr.restore_and_release();
+        assert!(
+            t_restore.elapsed() < Duration::from_millis(80),
+            "superseding restore_and_release must not wait for 400ms poll sleep"
+        );
+
+        let (matched, was_superseded) = poll_thread.join().unwrap();
+        assert!(matched.is_none());
+        assert!(
+            was_superseded,
+            "stale poll must detect generation bump and exit early"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "superseded poll must exit well before 400ms timeout (took {:?})",
+            t0.elapsed()
+        );
+        assert!(!mgr.is_operation_in_flight());
+    }
+
+    #[test]
+    fn vdd_overlapping_unlocked_polls_refcount_op_in_flight_until_last_exits() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let mgr = Arc::new(VirtualDisplayManager::new());
+        let a_in_poll = Arc::new(Barrier::new(2));
+        let b_in_poll = Arc::new(Barrier::new(2));
+        let release_b = Arc::new(Barrier::new(2));
+
+        // Thread A enters an unlocked poll (e.g. ensure_display settle wait).
+        let mgr_a = Arc::clone(&mgr);
+        let a_in_poll_bg = Arc::clone(&a_in_poll);
+        let thread_a = std::thread::spawn(move || {
+            let op_guard = mgr_a.op_lock.lock().unwrap();
+            let my_gen = mgr_a.begin_op_generation();
+            let _guard = VddOpInFlightGuard::enter(&mgr_a.op_in_flight);
+            let (_reacquired, _) = mgr_a.with_unlocked_poll(op_guard, || {
+                a_in_poll_bg.wait();
+                poll_until_monitor_matches_mode_interruptible(
+                    r"\\.\DISPLAY2",
+                    2560,
+                    1600,
+                    Duration::from_millis(500),
+                    Duration::from_millis(5),
+                    Vec::new,
+                    || mgr_a.op_generation.load(Ordering::Acquire) != my_gen,
+                )
+            });
+            // Thread A now exits and drops its VddOpInFlightGuard while Thread B is still mid-poll!
+            assert_ne!(mgr_a.op_generation.load(Ordering::Acquire), my_gen);
+        });
+
+        a_in_poll.wait();
+        assert!(mgr.is_operation_in_flight());
+
+        // Thread B supersedes Thread A (e.g. disconnect auto-detach), bumps `op_generation`,
+        // acquires its own `VddOpInFlightGuard`, and enters its own unlocked poll.
+        let mgr_b = Arc::clone(&mgr);
+        let b_in_poll_bg = Arc::clone(&b_in_poll);
+        let release_b_bg = Arc::clone(&release_b);
+        let thread_b = std::thread::spawn(move || {
+            let op_guard = mgr_b.op_lock.lock().unwrap();
+            let _my_gen = mgr_b.begin_op_generation();
+            let _guard = VddOpInFlightGuard::enter(&mgr_b.op_in_flight);
+            let (_reacquired, ()) = mgr_b.with_unlocked_poll(op_guard, || {
+                b_in_poll_bg.wait();
+                release_b_bg.wait();
+            });
+        });
+
+        // Wait until Thread B has released `op_lock` and is sleeping inside `with_unlocked_poll`.
+        b_in_poll.wait();
+        // Wait for Thread A to abort on generation change, re-acquire & release `op_lock`, and
+        // DROP its `VddOpInFlightGuard` completely while Thread B is STILL mid-poll!
+        thread_a.join().unwrap();
+
+        // `op_lock` is free during Thread B's unlocked poll, yet refcounted `op_in_flight` MUST
+        // stay > 0 so concurrent WM_DISPLAYCHANGE / recovery / try_* callers still fail-fast!
+        assert!(mgr.op_lock.try_lock().is_ok());
+        assert_eq!(mgr.op_in_flight.load(Ordering::Acquire), 1);
+        assert!(mgr.is_operation_in_flight());
+        assert!(mgr.retry_pending_recovery_on_display_change().is_none());
+        assert_eq!(mgr.recover_orphaned_leases(), LeaseReclaimOutcome::Deferred);
+        assert!(
+            mgr.try_ensure_display(VirtualDisplaySpec::default())
+                .is_none()
+        );
+        assert!(mgr.try_set_placement(DisplayPlacement::Left).is_none());
+
+        // Let Thread B finish and drop the final guard -> `op_in_flight` returns to 0.
+        release_b.wait();
+        thread_b.join().unwrap();
+        assert_eq!(mgr.op_in_flight.load(Ordering::Acquire), 0);
+        assert!(!mgr.is_operation_in_flight());
+    }
+
+    #[test]
     fn no_vdd_preference_short_circuits_background_probes_and_retries() {
         assert_eq!(
             detect_installed_vdd_driver_if_enabled(false),
@@ -7987,5 +8405,96 @@ mod tests {
                 .iter()
                 .any(|e| e == "vdd_probe_skipped:prefer_virtual_display=false")
         );
+    }
+
+    #[test]
+    fn retina_16_10_hidpi_modes_match_exact_aspect_and_200pct_dpi() {
+        let modes = vec![
+            DisplayModeCandidate {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 2560,
+                height: 1440,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 2560,
+                height: 1600,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 2880,
+                height: 1800,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 3200,
+                height: 2000,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 3840,
+                height: 2160,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 3840,
+                height: 2400,
+                refresh_hz: 60,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+        ];
+
+        for (w, h, hz) in [
+            (2560u16, 1600u16, 120u16),
+            (2880, 1800, 120),
+            (3200, 2000, 120),
+            (3840, 2400, 60),
+        ] {
+            assert_eq!(
+                normalize_target_dimensions(w, h, Orientation::Landscape),
+                (w, h),
+                "16:10 Retina resolution {w}x{h} must not be clamped or distorted"
+            );
+            let best = choose_best_display_mode(&modes, w, h, hz).expect("matching 16:10 mode");
+            assert_eq!((best.width, best.height), (w, h));
+            assert_eq!(best.orientation_raw, DMDO_DEFAULT_RAW);
+        }
+
+        // When exact 2880x1800 is absent, 16:10 aspect ratio MUST beat closer 16:9 pixel count.
+        let modes_without_2880: Vec<_> = modes
+            .iter()
+            .copied()
+            .filter(|m| !(m.width == 2880 && m.height == 1800))
+            .collect();
+        let fallback = choose_best_display_mode(&modes_without_2880, 2880, 1800, 120)
+            .expect("16:10 fallback mode");
+        assert!(
+            (fallback.width == 2560 && fallback.height == 1600)
+                || (fallback.width == 3200 && fallback.height == 2000),
+            "expected 16:10 fallback instead of distorted 16:9, got {}x{}",
+            fallback.width,
+            fallback.height
+        );
+
+        // scale = 2 (200% Retina DPI) must resolve to 200% rather than dropping to 150%
+        // across all common Windows CCD recommended baselines (100%, 150%, 200%).
+        for (min_rel, max_rel) in [(0, 4), (-2, 4), (-4, 2)] {
+            let rel = compute_relative_dpi_scale_step(2, min_rel, max_rel);
+            assert_eq!(
+                ccd_relative_dpi_to_percent(min_rel, rel),
+                200,
+                "scale=2 must map to 200% DPI for CCD range ({min_rel}..={max_rel})"
+            );
+        }
     }
 }

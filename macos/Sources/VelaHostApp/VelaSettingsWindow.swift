@@ -398,16 +398,21 @@ private struct VelaGeneralSettingsTab: View {
 
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("空闲时自动更新")
+                            Text(updateStore.isAdHocBuild ? "手动更新" : "空闲时自动更新")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text("无远程连接且本机空闲 1 分钟后自动原位更新并保留权限")
+                            Text(updateStore.isAdHocBuild
+                                ? "此版本需手动下载。更新后若无法看屏或控制，请从菜单栏打开 Vela，重新授权屏幕录制和辅助功能。"
+                                : "无远程连接且本机空闲 1 分钟后，自动安装支持原位更新的版本。"
+                            )
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.inkSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 8)
-                        VelaSwitch(isOn: $updateStore.autoInstallEnabled)
+                        if !updateStore.isAdHocBuild {
+                            VelaSwitch(isOn: $updateStore.autoInstallEnabled)
+                        }
                     }
 
                     VelaHairline()
@@ -515,17 +520,17 @@ private struct VelaGeneralSettingsTab: View {
                             if updateStore.isAdHocBuild {
                                 technicalDetailRow(
                                     label: "签名与更新",
-                                    detail: "当前为社区 Ad-hoc 构建，发现更新将打开 GitHub Releases；运行 scripts/setup-local-signing.sh 绑定本机证书后可原位更新并保留系统权限。"
+                                    detail: "当前使用临时签名。可运行 scripts/setup-local-signing.sh 绑定本机证书，后续可原位更新。首次更换签名可能需要重新授权。"
                                 )
                             } else if updateStore.isLocalSignerBuild {
                                 technicalDetailRow(
                                     label: "签名与更新",
-                                    detail: "已绑定本机签名证书（\(VelaUpdater.localSignerCommonName)），原位更新将自动重签并保留辅助功能与录屏权限。"
+                                    detail: "已绑定本机签名证书（\(VelaUpdater.localSignerCommonName)），原位更新会用同一证书重新签名。"
                                 )
                             } else {
                                 technicalDetailRow(
                                     label: "签名与更新",
-                                    detail: "已签名发布构建支持原位更新并保留系统权限。"
+                                    detail: "当前使用发布签名。原位更新时会验证新版本的签名身份。"
                                 )
                             }
                         }

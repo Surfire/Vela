@@ -11,6 +11,9 @@ on:
         type: string
         default: ''
 
+permissions:
+  contents: read
+
 concurrency:
   group: soak-${{ github.ref }}
   cancel-in-progress: false
@@ -31,7 +34,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: core -> target
-          shared-key: "rust-soak"
+          shared-key: "rust-core"
 
       - name: Run ignored chaos and soak tests
         env:

@@ -89,13 +89,63 @@ class VelaAudioPlayerTest {
     }
 
     @Test
-    fun jitterBufferReordersOutOfOrderPacketsDropsDuplicatesAndClampsDelayTo40To80Ms() {
+    fun jitterBufferReordersOutOfOrderPacketsDropsDuplicatesAndClampsDelayTo12To35Ms() {
         val jb = AudioJitterBuffer()
-        assertTrue(jb.targetDelayMs in 40..80)
+        assertTrue(jb.targetDelayMs in 12..35)
+        assertEquals(AudioJitterBuffer.DEFAULT_TARGET_DELAY_MS, jb.targetDelayMs)
+        assertEquals(15, AudioJitterBuffer.DEFAULT_TARGET_DELAY_MS)
+        assertEquals(5, AudioJitterBuffer.MAX_BUFFERED_PACKETS)
 
-        fun pkt(seq: Int, ptsMs: Long): AudioPacket = AudioPacket(
+        fun pkt(seq: Int, ptsMs: Long, durationMs: Int = 20): AudioPacket = AudioPacket(
             seq = seq,
             ptsUs = ptsMs * 1_000L,
+            sampleRate = 48_000,
+            channels = 2,
+            codec = VelaAudioPlayer.CODEC_OPUS,
+            payload = byteArrayOf(seq.toByte()),
+            durationMs = durationMs
+        )
+
+        // Arrival order: 2, 1, 3 (each 10ms) -> waits until 15ms target is buffered, then emits 1, 2, 3 in order!
+        jb.offer(pkt(2, 20L, durationMs = 10), nowMs = 100L)
+        assertTrue(jb.pollNext(nowMs = 105L) is AudioPlayoutStep.Wait)
+
+        jb.offer(pkt(1, 10L, durationMs = 10), nowMs = 108L)
+        jb.offer(pkt(3, 30L, durationMs = 10), nowMs = 112L)
+
+        val step1 = jb.pollNext(nowMs = 115L)
+        assertTrue(step1 is AudioPlayoutStep.Play)
+        assertEquals(1, (step1 as AudioPlayoutStep.Play).packet.seq)
+
+        // Late duplicate of seq=1 must be dropped silently
+        jb.offer(pkt(1, 10L, durationMs = 10), nowMs = 116L)
+
+        val step2 = jb.pollNext(nowMs = 116L)
+        assertTrue(step2 is AudioPlayoutStep.Play)
+        assertEquals(2, (step2 as AudioPlayoutStep.Play).packet.seq)
+
+        val step3 = jb.pollNext(nowMs = 117L)
+        assertTrue(step3 is AudioPlayoutStep.Play)
+        assertEquals(3, (step3 as AudioPlayoutStep.Play).packet.seq)
+
+        // Heavy network jitter must adapt targetDelayMs upward but stay strictly clamped to [12, 35]ms
+        var t = 200L
+        for (s in 4..40) {
+            t += if (s % 2 == 0) 2L else 55L
+            jb.offer(pkt(s, s * 20L), nowMs = t)
+            assertTrue("Target delay must remain within 12..35ms, got ${jb.targetDelayMs}", jb.targetDelayMs in 12..35)
+        }
+        assertEquals(35, jb.targetDelayMs)
+    }
+
+    @Test
+    fun jitterBufferActiveCatchUpHeadTrimsDesktopBurstWithoutTouchingLiveSpeech() {
+        // 1. Desktop 48kHz stereo: once primed, a burst exceeding targetDelayMs + 40ms must actively
+        //    head-trim oldest packets back down to <= targetDelayMs (or 1 freshest packet) and advance nextExpectedSeq.
+        val desktopJb = AudioJitterBuffer()
+        fun desktopPkt(seq: Int): AudioPacket = AudioPacket(
+            seq = seq,
+            ptsUs = seq * 20_000L,
             sampleRate = 48_000,
             channels = 2,
             codec = VelaAudioPlayer.CODEC_OPUS,
@@ -103,36 +153,46 @@ class VelaAudioPlayerTest {
             durationMs = 20
         )
 
-        // Arrival order: 2, 1, 3 (each 20ms) -> should prime once 40ms buffered and emit 1, 2, 3!
-        jb.offer(pkt(2, 40L), nowMs = 100L)
-        assertTrue(jb.pollNext(nowMs = 105L) is AudioPlayoutStep.Wait)
+        desktopJb.offer(desktopPkt(1), nowMs = 0L)
+        assertEquals(1, (desktopJb.pollNext(nowMs = 20L) as AudioPlayoutStep.Play).packet.seq)
 
-        jb.offer(pkt(1, 20L), nowMs = 110L)
-        jb.offer(pkt(3, 60L), nowMs = 120L)
+        // Simulate Wi-Fi stall releasing a 4-packet (80ms) burst when targetDelayMs is 12..15ms (> target + 40ms)
+        desktopJb.offer(desktopPkt(2), nowMs = 80L)
+        desktopJb.offer(desktopPkt(3), nowMs = 81L)
+        desktopJb.offer(desktopPkt(4), nowMs = 82L)
+        desktopJb.offer(desktopPkt(5), nowMs = 83L)
 
-        val step1 = jb.pollNext(nowMs = 140L)
-        assertTrue(step1 is AudioPlayoutStep.Play)
-        assertEquals(1, (step1 as AudioPlayoutStep.Play).packet.seq)
+        // Active catch-up trim must have dropped stale head packets so only the freshest packet(s) remain!
+        assertTrue("Desktop burst must be catch-up trimmed to <= 2 packets, got ${desktopJb.size}", desktopJb.size <= 2)
+        val freshest = desktopJb.pollNext(nowMs = 84L) as AudioPlayoutStep.Play
+        assertTrue("Catch-up trim must advance cleanly to freshest sequence (>= 4), got ${freshest.packet.seq}", freshest.packet.seq >= 4)
 
-        // Late duplicate of seq=1 must be dropped silently
-        jb.offer(pkt(1, 20L), nowMs = 142L)
+        // 2. Live TTS 24kHz mono: even AFTER priming, large multi-packet bursts must NEVER be catch-up trimmed!
+        val speechJb = AudioJitterBuffer()
+        val chunk40ms = ByteArray(1_920) { 0x11 }
+        fun speechPkt(seq: Int): AudioPacket = AudioPacket(
+            seq = seq,
+            ptsUs = (seq - 1) * 40_000L,
+            sampleRate = 24_000,
+            channels = 1,
+            codec = VelaAudioPlayer.CODEC_PCM16,
+            payload = chunk40ms,
+            durationMs = 40
+        )
 
-        val step2 = jb.pollNext(nowMs = 141L)
-        assertTrue(step2 is AudioPlayoutStep.Play)
-        assertEquals(2, (step2 as AudioPlayoutStep.Play).packet.seq)
+        speechJb.offer(speechPkt(1), nowMs = 0L)
+        assertEquals(1, (speechJb.pollNext(nowMs = 40L) as AudioPlayoutStep.Play).packet.seq)
 
-        val step3 = jb.pollNext(nowMs = 142L)
-        assertTrue(step3 is AudioPlayoutStep.Play)
-        assertEquals(3, (step3 as AudioPlayoutStep.Play).packet.seq)
-
-        // Heavy network jitter must adapt targetDelayMs upward but stay strictly clamped to [40, 80]ms
-        var t = 200L
-        for (s in 4..40) {
-            t += if (s % 2 == 0) 2L else 55L
-            jb.offer(pkt(s, s * 20L), nowMs = t)
-            assertTrue("Target delay must remain within 40..80ms, got ${jb.targetDelayMs}", jb.targetDelayMs in 40..80)
+        for (seq in 2..20) {
+            speechJb.offer(speechPkt(seq), nowMs = 40L + seq * 2L)
         }
-        assertEquals(80, jb.targetDelayMs)
+        assertEquals("Live 24kHz mono speech must NEVER be catch-up trimmed after priming", 19, speechJb.size)
+        val speechPlayed = mutableListOf<Int>()
+        while (true) {
+            val step = speechJb.pollNext(nowMs = 100L)
+            if (step is AudioPlayoutStep.Play) speechPlayed += step.packet.seq else break
+        }
+        assertEquals((2..20).toList(), speechPlayed)
     }
 
     @Test
@@ -199,18 +259,17 @@ class VelaAudioPlayerTest {
             durationMs = 20
         )
 
-        // Prime with seq 10, 11, then skip 12 and deliver 13, 14
+        // Prime and play seq 10, 11 cleanly, then skip 12 and deliver 13
         jb.offer(pkt(10), nowMs = 0L)
+        assertEquals(10, (jb.pollNext(20L) as AudioPlayoutStep.Play).packet.seq)
         jb.offer(pkt(11), nowMs = 20L)
+        assertEquals(11, (jb.pollNext(40L) as AudioPlayoutStep.Play).packet.seq)
         jb.offer(pkt(13), nowMs = 60L)
-        jb.offer(pkt(14), nowMs = 80L)
 
-        assertEquals(10, (jb.pollNext(80L) as AudioPlayoutStep.Play).packet.seq)
-        assertEquals(11, (jb.pollNext(80L) as AudioPlayoutStep.Play).packet.seq)
-
-        // seq 12 is missing while 13, 14 are buffered -> wait briefly for out-of-order arrival,
+        // seq 12 is missing while 13 is buffered (20ms < 2x targetDelayMs) -> wait briefly for out-of-order arrival,
         // then conceal seq 12 once gapAllowMs elapses and continue with 13, 14!
-        assertTrue(jb.pollNext(80L) is AudioPlayoutStep.Wait)
+        assertTrue(jb.pollNext(60L) is AudioPlayoutStep.Wait)
+        jb.offer(pkt(14), nowMs = 80L)
         val conceal = jb.pollNext(160L)
         assertTrue("Missing packet should trigger PLC concealment after wait, got $conceal", conceal is AudioPlayoutStep.Conceal)
         assertEquals(12, (conceal as AudioPlayoutStep.Conceal).missingSeq)
@@ -979,5 +1038,316 @@ class VelaAudioPlayerTest {
         } finally {
             stopExec.shutdownNow()
         }
+    }
+
+    @Test
+    fun directNativeAudioAttachDetachPropagatesMuteAndDetachesOnVariableSpeedOrRelease() {
+        val attachEvents = CopyOnWriteArrayList<Pair<Long, Long>>()
+        val muteEvents = CopyOnWriteArrayList<Boolean>()
+        val closedHandles = CopyOnWriteArrayList<Long>()
+        val bridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long = 707L
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = count
+            override fun setMuted(handle: Long, muted: Boolean) {
+                muteEvents += muted
+            }
+            override fun close(handle: Long) {
+                closedHandles += handle
+            }
+            override fun attachDirectClient(clientHandle: Long, aaudioHandle: Long): Boolean {
+                attachEvents += (clientHandle to aaudioHandle)
+                return true
+            }
+        }
+        val fakeFallback = object : AudioPcmSink {
+            override fun configure(sampleRate: Int, channels: Int): Boolean = true
+            override fun ensurePlaying(): Boolean = true
+            override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean = true
+            override fun pauseAndFlush() {}
+            override fun release() {}
+        }
+
+        val sink = AaudioPcmSink(bridge = bridge, fallbackSink = fakeFallback)
+        val player = VelaAudioPlayer(initialMuted = true, pcmSink = sink)
+        try {
+            // Attach desktop 48kHz stereo direct Rust pipeline -> propagates initial muted=true immediately
+            assertTrue(player.attachDirectNativeClient(clientHandle = 42L))
+            assertTrue(player.isDirectNativeAudioActive)
+            assertEquals(listOf(42L to 707L), attachEvents)
+            assertEquals(listOf(true), muteEvents)
+
+            // Unmute & mute propagate straight to native AAudio without waking Kotlin worker
+            player.setMuted(false)
+            player.setMuted(true)
+            assertEquals(listOf(true, false, true), muteEvents)
+
+            // Switching to variable speed (1.25x) immediately detaches direct Rust pipeline for AudioTrack
+            player.setPlaybackSpeed(1.25f)
+            assertFalse(player.isDirectNativeAudioActive)
+            assertEquals(42L to 0L, attachEvents.last())
+            assertFalse(player.attachDirectNativeClient(clientHandle = 42L))
+
+            // Restoring 1.0x re-enables direct Rust attachment cleanly
+            player.setPlaybackSpeed(1.0f)
+            assertTrue(player.attachDirectNativeClient(clientHandle = 43L))
+            assertTrue(player.isDirectNativeAudioActive)
+            assertEquals(43L to 707L, attachEvents.last())
+        } finally {
+            player.release()
+        }
+        assertFalse(player.isDirectNativeAudioActive)
+        assertEquals(43L to 0L, attachEvents.last())
+        assertTrue(closedHandles.contains(707L))
+    }
+
+    @Test
+    fun aaudioPcmSinkNativeOpusFastPathHandlesPacketsPlcAndFallbackCleanly() {
+        val opusCalls = CopyOnWriteArrayList<ByteArray?>()
+        var opusReturn = 1_920
+        var openCount = 0
+        val closedHandles = mutableListOf<Long>()
+
+        val bridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long {
+                openCount += 1
+                return if (openCount == 1) 701L else 0L
+            }
+
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = count
+
+            override fun writeOpus(handle: Long, opusBytes: ByteArray?, sampleRate: Int, channels: Int): Int {
+                assertEquals(48_000, sampleRate)
+                assertEquals(2, channels)
+                opusCalls.add(opusBytes?.copyOf())
+                return opusReturn
+            }
+
+            override fun setMuted(handle: Long, muted: Boolean) {}
+            override fun close(handle: Long) {
+                closedHandles += handle
+            }
+        }
+
+        val sink = AaudioPcmSink(bridge = bridge, sleepMs = {})
+        assertTrue(sink.configure(48_000, 2))
+        assertTrue(sink.isUsingNativeAaudio)
+        assertTrue("Native AAudio at 1.0x must advertise native Opus support", sink.supportsNativeOpus())
+
+        // 1. Normal 20ms Opus packet + null PLC call go straight through nativeAaudioWriteOpus
+        val opusPayload = byteArrayOf(0x48, 0x01, 0x02, 0x03)
+        assertTrue(sink.writeOpus(opusPayload))
+        assertTrue(sink.writeOpus(null))
+        assertEquals(2, opusCalls.size)
+        assertArrayEquals(opusPayload, opusCalls[0])
+        assertEquals(null, opusCalls[1])
+
+        // 2. Return code -2 (decode/format error) disables native Opus WITHOUT closing AAudio handle!
+        opusReturn = -2
+        assertFalse(sink.writeOpus(opusPayload))
+        assertFalse("Returning -2 must disable native Opus fast-path for MediaCodec fallback", sink.supportsNativeOpus())
+        assertTrue("Returning -2 must keep AAudio handle alive for MediaCodec -> writePcm", sink.isUsingNativeAaudio)
+        assertTrue(closedHandles.isEmpty())
+
+        // 3. Release + reconfigure re-enables native Opus; return code -1 (stream disconnect) closes handle & transitions to fallback
+        sink.release()
+        closedHandles.clear()
+        openCount = 0
+        opusReturn = -1
+        assertTrue(sink.configure(48_000, 2))
+        assertTrue(sink.supportsNativeOpus())
+        assertFalse(sink.writeOpus(opusPayload))
+        assertEquals(listOf(701L), closedHandles)
+        assertFalse(sink.isUsingNativeAaudio)
+        assertTrue(sink.isUsingFallback)
+        assertFalse(sink.supportsNativeOpus())
+        sink.release()
+
+        // 4. Regression: -1 (disconnect) -> reopen succeeds (handle 802L) -> writeOpus returns -2:
+        //    must close ONLY old handle 801L, keep reopened 802L active for MediaCodec -> writePcm(),
+        //    disable native Opus, and NEVER flip usingFallback=true or leak handle 802L!
+        val reopenClosed = mutableListOf<Long>()
+        val reopenPcmWrites = AtomicInteger(0)
+        var reopenOpens = 0
+        val reopenBridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long {
+                reopenOpens += 1
+                return if (reopenOpens == 1) 801L else 802L
+            }
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int {
+                assertEquals("PCM fallback must write to reopened handle 802L", 802L, handle)
+                reopenPcmWrites.incrementAndGet()
+                return count
+            }
+            override fun writeOpus(handle: Long, opusBytes: ByteArray?, sampleRate: Int, channels: Int): Int {
+                return if (handle == 801L) -1 else -2
+            }
+            override fun setMuted(handle: Long, muted: Boolean) {}
+            override fun close(handle: Long) {
+                reopenClosed += handle
+            }
+        }
+        val reopenSink = AaudioPcmSink(bridge = reopenBridge, sleepMs = {})
+        assertTrue(reopenSink.configure(48_000, 2))
+        assertTrue(reopenSink.supportsNativeOpus())
+        assertFalse(reopenSink.writeOpus(opusPayload))
+        assertEquals("Only dead handle 801L must be closed during reopen", listOf(801L), reopenClosed)
+        assertTrue("Reopened AAudio handle 802L must stay active", reopenSink.isUsingNativeAaudio)
+        assertFalse("Must NOT flip to AudioTrack fallback when reopened AAudio only returned -2", reopenSink.isUsingFallback)
+        assertFalse("Native Opus must be disabled after -2", reopenSink.supportsNativeOpus())
+        val pcm = ByteArray(16) { 0x11 }
+        assertTrue(reopenSink.writePcm(pcm, pcm.size))
+        assertEquals(1, reopenPcmWrites.get())
+        reopenSink.release()
+        assertEquals("Release must close reopened handle 802L cleanly (zero leak)", listOf(801L, 802L), reopenClosed)
+    }
+
+    @Test
+    fun audioPlayerRoutesOpusAndPlcDirectlyToNativeOpusSinkWithoutOpeningMediaCodec() {
+        val receivedOpus = CopyOnWriteArrayList<ByteArray?>()
+        val opusWritten = CountDownLatch(2)
+        val plcWritten = CountDownLatch(1)
+
+        val nativeOpusSink = object : AudioPcmSink {
+            override fun configure(sampleRate: Int, channels: Int): Boolean = true
+            override fun ensurePlaying(): Boolean = true
+            override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean = true
+            override fun supportsNativeOpus(): Boolean = true
+            override fun writeOpus(opusBytes: ByteArray?): Boolean {
+                receivedOpus.add(opusBytes?.copyOf())
+                if (opusBytes == null) {
+                    plcWritten.countDown()
+                } else {
+                    opusWritten.countDown()
+                }
+                return true
+            }
+            override fun pauseAndFlush() {}
+            override fun release() {}
+        }
+
+        val nowMs = AtomicLong(0L)
+        val player = VelaAudioPlayer(initialMuted = false, pcmSink = nativeOpusSink, clockMs = { nowMs.get() })
+        try {
+            val pkt1 = byteArrayOf(0x11, 0x22, 0x33)
+            val pkt3 = byteArrayOf(0x44, 0x55, 0x66)
+            // Offer seq 1 -> plays immediately via native writeOpus (no MediaCodec created!)
+            player.enqueueFrame(seq = 1, ptsUs = 20_000L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_OPUS, payload = pkt1)
+            nowMs.set(25L)
+            // Skip seq 2, offer seq 3 -> after gapAllowMs elapses, triggers native Opus PLC writeOpus(null) then seq 3!
+            player.enqueueFrame(seq = 3, ptsUs = 60_000L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_OPUS, payload = pkt3)
+            Thread.sleep(30L)
+            nowMs.set(120L)
+
+            assertTrue("Native Opus packets must play directly without MediaCodec", opusWritten.await(2, TimeUnit.SECONDS))
+            assertTrue("Missing Opus sequence must invoke native Opus PLC writeOpus(null)", plcWritten.await(2, TimeUnit.SECONDS))
+            assertArrayEquals(pkt1, receivedOpus[0])
+            assertTrue("PLC null payload must be sent to native Opus sink", receivedOpus.any { it == null })
+            assertTrue("Post-PLC Opus packet must be delivered", receivedOpus.any { it != null && it.contentEquals(pkt3) })
+            assertTrue("Native Opus fast-path must run jitter buffer in 0ms pass-through mode", player.isJitterBufferPassThrough())
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
+    fun aaudioSinkPauseAndFlushCallsNativeFlushAndNotifiesDirectHandleLifecycle() {
+        val flushedHandles = CopyOnWriteArrayList<Long>()
+        val handleEvents = CopyOnWriteArrayList<Long>()
+        val bridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long = 901L
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = count
+            override fun setMuted(handle: Long, muted: Boolean) {}
+            override fun flush(handle: Long) {
+                flushedHandles.add(handle)
+            }
+            override fun getTelemetry(handle: Long): LongArray = longArrayOf(12L, 0L, 192L, 85L, 0L, 1L)
+            override fun close(handle: Long) {}
+        }
+        val sink = AaudioPcmSink(bridge = bridge, sleepMs = {})
+        sink.setNativeHandleChangedListener { h -> handleEvents.add(h) }
+        assertTrue(sink.configure(48_000, 2))
+        assertEquals(901L, sink.currentNativeHandle())
+        assertEquals(listOf(901L), handleEvents.toList())
+        assertEquals(85L, sink.getNativeTelemetry()?.get(3))
+
+        sink.pauseAndFlush()
+        assertEquals(listOf(901L), flushedHandles.toList())
+
+        sink.release()
+        assertEquals(0L, sink.currentNativeHandle())
+        assertEquals(listOf(901L, 0L), handleEvents.toList())
+    }
+
+    @Test
+    fun audioJitterBufferPassThroughModeDeliversZeroMsDelay() {
+        val jb = AudioJitterBuffer()
+        jb.setPassThroughMode(true)
+        assertEquals(0, jb.targetDelayMs)
+        val p1 = AudioPacket(seq = 1, ptsUs = 0L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_OPUS, payload = byteArrayOf(1))
+        jb.offer(p1, nowMs = 100L)
+        // Immediate Play on first packet with zero priming wait
+        val step = jb.pollNext(nowMs = 100L)
+        assertTrue("Pass-through mode must play first packet immediately", step is AudioPlayoutStep.Play)
+        assertEquals(1, (step as AudioPlayoutStep.Play).packet.seq)
+    }
+
+    @Test
+    fun shouldAllowExclusiveAaudioDisablesExclusiveOnHuaweiHonorAndPreAndroid12() {
+        assertFalse(shouldAllowExclusiveAaudio(manufacturer = "HUAWEI", brand = "HUAWEI", sdkInt = 31))
+        assertFalse(shouldAllowExclusiveAaudio(manufacturer = "HUAWEI", brand = "HUAWEI", sdkInt = 33))
+        assertFalse(shouldAllowExclusiveAaudio(manufacturer = "HONOR", brand = "HONOR", sdkInt = 34))
+        assertFalse(shouldAllowExclusiveAaudio(manufacturer = "vivo", brand = "vivo", sdkInt = 30))
+        assertTrue(shouldAllowExclusiveAaudio(manufacturer = "vivo", brand = "vivo", sdkInt = 35))
+        assertTrue(shouldAllowExclusiveAaudio(manufacturer = "Google", brand = "google", sdkInt = 31))
+    }
+
+    @Test
+    fun prepareDirectAaudioHandleUnmutesAfterPauseAndFlushAndForwardsAllowExclusiveFlag() {
+        val openCalls = mutableListOf<Boolean>()
+        val muteCalls = mutableListOf<Boolean>()
+        val flushCalls = mutableListOf<Long>()
+        val bridge = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long = 700L
+            override fun open(sampleRate: Int, channels: Int, allowExclusive: Boolean): Long {
+                openCalls.add(allowExclusive)
+                return 701L
+            }
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = count
+            override fun setMuted(handle: Long, muted: Boolean) {
+                muteCalls.add(muted)
+            }
+            override fun flush(handle: Long) {
+                flushCalls.add(handle)
+            }
+            override fun close(handle: Long) {}
+        }
+        val sink = AaudioPcmSink(bridge = bridge, sleepMs = {}, allowExclusive = false)
+        assertTrue(sink.configure(48_000, 2))
+        assertEquals(listOf(false), openCalls)
+
+        // Simulate disconnect/reconnect or mute/unmute lifecycle on VelaAudioPlayer:
+        // pauseAndFlush() mutes Rust AAudio, then prepareDirectAaudioHandle() MUST flush any
+        // pending request AND explicitly unmute (`setMuted(false)`) before direct Rust binding.
+        val player = VelaAudioPlayer(pcmSink = sink, initialMuted = false)
+        sink.pauseAndFlush()
+        assertEquals(listOf(true), muteCalls)
+
+        player.resetStream()
+        val handle = player.prepareDirectAaudioHandle()
+        assertEquals(701L, handle)
+        assertEquals(
+            "prepareDirectAaudioHandle must end with setMuted(false) so direct Rust audio is audible",
+            false,
+            muteCalls.last()
+        )
+        assertTrue(flushCalls.isNotEmpty())
+
+        // Mute -> unmute toggle must also synchronously unmute native AAudio.
+        muteCalls.clear()
+        player.setMuted(true)
+        assertEquals(0L, player.prepareDirectAaudioHandle())
+        player.setMuted(false)
+        assertEquals(false, muteCalls.last())
+        player.release()
     }
 }

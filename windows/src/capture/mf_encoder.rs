@@ -609,11 +609,105 @@ impl<S, B> PersistentOutputSampleCache<S, B> {
     }
 }
 
+/// Ordered Media Foundation encoder enumeration tiers used for lazy activation.
+///
+/// `Software` (`MFTEnumEx(sw_all)`) invokes Windows 11 AppX/UWP/DCOM codec activation and can
+/// stall 20–35 seconds under `LocalSystem` service contexts. Lazy tiering ensures `Software`
+/// is NEVER enumerated unless every hardware tier fails.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MftEnumTier {
+    SameAdapterHardware,
+    AnyAdapterHardware,
+    Software,
+}
+
+impl MftEnumTier {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn is_hardware(self) -> bool {
+        !matches!(self, Self::Software)
+    }
+}
+
+/// Returns the ordered MFT enumeration tiers to try lazily.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn mft_enum_tiers(has_preferred_adapter: bool) -> &'static [MftEnumTier] {
+    if has_preferred_adapter {
+        &[
+            MftEnumTier::SameAdapterHardware,
+            MftEnumTier::AnyAdapterHardware,
+            MftEnumTier::Software,
+        ]
+    } else {
+        &[MftEnumTier::AnyAdapterHardware, MftEnumTier::Software]
+    }
+}
+
+/// Outcome of lazy tiered MFT selection.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) enum MftLazyOpenError<E> {
+    Cancelled,
+    NoCandidates,
+    Failed(E),
+}
+
+/// Lazily enumerates and attempts MFT encoder candidates one tier at a time, deduplicating
+/// candidate IDs across tiers, checking `is_cancelled()` before each tier and candidate, and
+/// returning immediately upon the first successful activation/configuration so later tiers
+/// (especially `MftEnumTier::Software`) are never enumerated once hardware succeeds.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn try_open_mft_tiers_lazy<Id, Cand, Out, E, EnumFn, OpenFn, CancelFn>(
+    tiers: &[MftEnumTier],
+    mut enumerate_tier: EnumFn,
+    mut open_candidate: OpenFn,
+    mut is_cancelled: CancelFn,
+) -> std::result::Result<(Out, MftEnumTier), MftLazyOpenError<E>>
+where
+    Id: PartialEq,
+    EnumFn: FnMut(MftEnumTier) -> Vec<(Option<Id>, Cand)>,
+    OpenFn: FnMut(MftEnumTier, Cand) -> std::result::Result<Out, E>,
+    CancelFn: FnMut() -> bool,
+{
+    let mut seen_ids: Vec<(Id, bool)> = Vec::new();
+    let mut last_err: Option<E> = None;
+
+    for &tier in tiers {
+        if is_cancelled() {
+            return Err(MftLazyOpenError::Cancelled);
+        }
+        let is_hw = tier.is_hardware();
+        let candidates = enumerate_tier(tier);
+        for (id_opt, cand) in candidates {
+            if is_cancelled() {
+                return Err(MftLazyOpenError::Cancelled);
+            }
+            if let Some(id) = id_opt {
+                if seen_ids.iter().any(|(g, hw)| g == &id && *hw == is_hw) {
+                    continue;
+                }
+                seen_ids.push((id, is_hw));
+            }
+            match open_candidate(tier, cand) {
+                Ok(out) => return Ok((out, tier)),
+                Err(err) => last_err = Some(err),
+            }
+        }
+    }
+
+    if let Some(err) = last_err {
+        Err(MftLazyOpenError::Failed(err))
+    } else {
+        Err(MftLazyOpenError::NoCandidates)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
     use super::{
-        AsyncMftEventKind, AsyncMftPipelineState, MftPipelineBackend, PersistentDxgiSampleCache,
-        PersistentInputRing, PersistentOutputSampleCache, make_video_header,
+        AsyncMftEventKind, AsyncMftPipelineState, MftEnumTier, MftLazyOpenError,
+        MftPipelineBackend, PersistentDxgiSampleCache, PersistentInputRing,
+        PersistentOutputSampleCache, make_video_header, mft_enum_tiers, try_open_mft_tiers_lazy,
         vui_descriptor_for_profile,
     };
     use crate::capture::gpu_yuv::win32::{GpuYuvConverter, create_d3d11_device};
@@ -642,30 +736,31 @@ pub(crate) mod win32 {
         CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
         CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
         CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxNumRefFrame,
-        CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl,
-        IMFAsyncResult, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEvent,
-        IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
-        METransformHaveOutput, METransformNeedInput, MF_E_BUFFERTOOSMALL,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
-        MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateAttributes,
-        MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255,
-        MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-        MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-        MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFTEnum2, MFTEnumEx,
-        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
-        MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020,
-        MFVideoTransFunc_709, MFVideoTransFunc_2084, MFVideoTransferMatrix_BT709,
-        MFVideoTransferMatrix_BT2020_10, eAVEncCommonRateControlMode_CBR,
-        eAVEncH265VProfile_Main_420_10,
+        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoGradualIntraRefresh,
+        CODECAPI_AVEncVideoLTRBufferControl, CODECAPI_AVEncVideoMaxNumRefFrame,
+        CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI,
+        IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
+        IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType,
+        IMFSample, IMFShutdown, IMFTransform, METransformHaveOutput, METransformNeedInput,
+        MF_E_BUFFERTOOSMALL, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+        MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+        MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+        MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateAttributes, MFCreateDXGIDeviceManager,
+        MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_NOSOCKET,
+        MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
+        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute,
+        MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+        MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+        MFVideoPrimaries_BT2020, MFVideoTransFunc_709, MFVideoTransFunc_2084,
+        MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
+        eAVEncCommonRateControlMode_CBR, eAVEncH265VProfile_Main_420_10,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -967,14 +1062,14 @@ pub(crate) mod win32 {
         out
     }
 
-    /// Enumerates all Media Foundation encoder MFT candidates ordered strictly as:
-    /// `[SameAdapterLUID_HW, AnyAdapter_HW, Software_Sync/Async]` so hybrid Optimus/iGPU+dGPU
-    /// laptops prefer zero-copy same-GPU encoding and NVENC session-limit failures fall through
-    /// cleanly to remaining hardware or software encoders.
-    pub(crate) fn enumerate_video_encoder_candidates(
+    /// Enumerates Media Foundation encoder MFT candidates strictly for ONE tier so hardware
+    /// sessions never pay the Windows 11 AppX/DCOM `MFTEnumEx(sw_all)` stall unless all hardware
+    /// tiers actually fail.
+    pub(crate) fn enumerate_video_encoder_tier(
         codec: VideoCodec,
         preferred_adapter_luid: Option<u64>,
-    ) -> Vec<(IMFActivate, bool)> {
+        tier: MftEnumTier,
+    ) -> Vec<(Option<GUID>, IMFActivate)> {
         let subtype: GUID = match codec {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
@@ -991,57 +1086,73 @@ pub(crate) mod win32 {
             MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
         );
 
-        let mut candidates: Vec<(IMFActivate, bool)> = Vec::new();
-        let mut seen_clsids: Vec<(GUID, bool)> = Vec::new();
-
-        let mut push_dedup = |activates: Vec<IMFActivate>, is_hw: bool| {
-            for act in activates {
-                let clsid = unsafe { act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) }.ok();
-                if let Some(id) = clsid {
-                    if seen_clsids.iter().any(|&(g, hw)| g == id && hw == is_hw) {
-                        continue;
+        let mut raw_activates: Vec<IMFActivate> = Vec::new();
+        match tier {
+            MftEnumTier::SameAdapterHardware => {
+                if let Some(luid) = preferred_adapter_luid {
+                    let mut attrs_opt: Option<IMFAttributes> = None;
+                    if unsafe { MFCreateAttributes(&mut attrs_opt, 1) }.is_ok()
+                        && let Some(attrs) = attrs_opt
+                        && unsafe { attrs.SetUINT64(&MFT_ENUM_ADAPTER_LUID, luid) }.is_ok()
+                    {
+                        raw_activates.extend(collect_mft_activates(
+                            &out_info,
+                            hw_async,
+                            Some(&attrs),
+                        ));
+                        raw_activates.extend(collect_mft_activates(
+                            &out_info,
+                            hw_sync,
+                            Some(&attrs),
+                        ));
                     }
-                    seen_clsids.push((id, is_hw));
                 }
-                candidates.push((act, is_hw));
             }
-        };
-
-        // Pass 1: Hardware MFTs matching the exact capture D3D11 adapter LUID (zero-copy optimal).
-        if let Some(luid) = preferred_adapter_luid {
-            let mut attrs_opt: Option<IMFAttributes> = None;
-            if unsafe { MFCreateAttributes(&mut attrs_opt, 1) }.is_ok()
-                && let Some(attrs) = attrs_opt
-                && unsafe { attrs.SetUINT64(&MFT_ENUM_ADAPTER_LUID, luid) }.is_ok()
-            {
-                push_dedup(
-                    collect_mft_activates(&out_info, hw_async, Some(&attrs)),
-                    true,
-                );
-                push_dedup(
-                    collect_mft_activates(&out_info, hw_sync, Some(&attrs)),
-                    true,
-                );
+            MftEnumTier::AnyAdapterHardware => {
+                raw_activates.extend(collect_mft_activates(&out_info, hw_async, None));
+                raw_activates.extend(collect_mft_activates(&out_info, hw_sync, None));
+            }
+            MftEnumTier::Software => {
+                raw_activates.extend(collect_mft_activates(&out_info, sw_all, None));
             }
         }
 
-        // Pass 2: Any remaining hardware MFTs (secondary GPU fallback).
-        push_dedup(collect_mft_activates(&out_info, hw_async, None), true);
-        push_dedup(collect_mft_activates(&out_info, hw_sync, None), true);
-
-        // Pass 3: Software fallback (when HW sessions are exhausted or driver refuses D3D11).
-        push_dedup(collect_mft_activates(&out_info, sw_all, None), false);
-
-        candidates
+        let mut out: Vec<(Option<GUID>, IMFActivate)> = Vec::with_capacity(raw_activates.len());
+        let mut seen: Vec<GUID> = Vec::new();
+        for act in raw_activates {
+            let clsid = unsafe { act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) }.ok();
+            if let Some(id) = clsid {
+                if seen.contains(&id) {
+                    continue;
+                }
+                seen.push(id);
+            }
+            out.push((clsid, act));
+        }
+        out
     }
 
     pub(crate) fn find_video_encoder_mft(codec: VideoCodec) -> Result<(IMFTransform, bool)> {
-        for (act, is_hw) in enumerate_video_encoder_candidates(codec, None) {
-            if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
-                return Ok((mft, is_hw));
+        match try_open_mft_tiers_lazy(
+            mft_enum_tiers(false),
+            |tier| enumerate_video_encoder_tier(codec, None, tier),
+            |tier, act| {
+                unsafe { act.ActivateObject::<IMFTransform>() }
+                    .map(|mft| (mft, tier.is_hardware()))
+                    .map_err(anyhow::Error::from)
+            },
+            || false,
+        ) {
+            Ok((res, _)) => Ok(res),
+            Err(MftLazyOpenError::Cancelled) => {
+                anyhow::bail!(
+                    "cancelled while searching Media Foundation encoder MFT for {codec:?}"
+                )
+            }
+            Err(MftLazyOpenError::NoCandidates | MftLazyOpenError::Failed(_)) => {
+                anyhow::bail!("no Media Foundation encoder MFT found for {codec:?}")
             }
         }
-        anyhow::bail!("no Media Foundation encoder MFT found for {codec:?}")
     }
 
     #[derive(Clone, Copy, Debug, Default)]
@@ -1053,8 +1164,12 @@ pub(crate) mod win32 {
         max_bitrate: bool,
         buffer_size: bool,
         bframes: bool,
-        max_ref: bool,
-        gop: bool,
+        max_ref_count: u32,
+        ltr_buffer_control: bool,
+        gradual_intra_refresh: bool,
+        min_qp: bool,
+        max_qp: bool,
+        gop_frames_applied: Option<u32>,
     }
 
     impl CodecApiApplyMask {
@@ -1066,8 +1181,8 @@ pub(crate) mod win32 {
                 + u8::from(self.max_bitrate)
                 + u8::from(self.buffer_size)
                 + u8::from(self.bframes)
-                + u8::from(self.max_ref)
-                + u8::from(self.gop)
+                + u8::from(self.max_ref_count > 0)
+                + u8::from(self.gop_frames_applied.is_some())
         }
     }
 
@@ -1080,6 +1195,7 @@ pub(crate) mod win32 {
         let Ok(codec_api) = mft.cast::<ICodecAPI>() else {
             return CodecApiApplyMask::default();
         };
+        let quality_plan = super::plan_mf_quality_tuning(fps, is_wan);
         unsafe {
             let v_low_lat = VARIANT::from(true);
             let low_latency = super::apply_low_latency_with_fallback(
@@ -1098,9 +1214,9 @@ pub(crate) mod win32 {
                 },
             );
 
-            // Balanced-fast low-latency preset (33/100 -> NVENC P2/P3 class) to sustain 4K@60-120fps
-            // under 99% GPU game loads without heavy lookahead/multi-pass stalls.
-            let v_qvs = VARIANT::from(33u32);
+            // Quality-weighted low-latency preset (58/100 -> NVENC P4 class) for crisp 3D game
+            // texture retention while staying low-latency without multi-pass/lookahead stalls.
+            let v_qvs = VARIANT::from(super::MF_ENCODER_QUALITY_VS_SPEED);
             let quality_vs_speed = codec_api
                 .SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs)
                 .is_ok();
@@ -1129,19 +1245,62 @@ pub(crate) mod win32 {
                 .SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bframes)
                 .is_ok();
 
-            let v_max_ref = VARIANT::from(1u32);
-            let max_ref = codec_api
-                .SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v_max_ref)
+            // Lift MaxNumRefFrame from 1 -> 4 (enabling multi-ref / LTR efficiency on static
+            // scrolling UI & desktop text), cleanly falling back to 1 when a driver rejects 4.
+            let max_ref_count = super::apply_max_ref_with_fallback(
+                quality_plan.preferred_max_ref,
+                quality_plan.fallback_max_ref,
+                |n| {
+                    let v = VARIANT::from(n);
+                    codec_api
+                        .SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v)
+                        .is_ok()
+                },
+            )
+            .unwrap_or(0);
+
+            // Set GOP BEFORE optional LTR/GIR properties and cascade gracefully down supported
+            // driver caps when an MFT rejects a large 30s WAN GOP (e.g. 1800/3600 -> 600/300/255)
+            // instead of silently falling back to the MFT's built-in 1-second IDR default.
+            let gop_frames = super::compute_mf_gop_frames(fps, is_wan);
+            let gop_frames_applied = super::apply_gop_with_fallback(gop_frames, |candidate| {
+                let v_gop = VARIANT::from(candidate);
+                codec_api
+                    .SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop)
+                    .is_ok()
+            });
+
+            // Optional LTR buffer control (fail-soft: many consumer MFTs/drivers decline LTR).
+            let v_ltr = VARIANT::from(quality_plan.ltr_buffer_control);
+            let ltr_buffer_control = codec_api
+                .SetValue(&CODECAPI_AVEncVideoLTRBufferControl, &v_ltr)
                 .is_ok();
 
-            // On WAN/cellular (`is_wan == true`), use a 30s GOP (450..=3600 frames) relying on
-            // PLI / RequestKeyframe for loss recovery to eliminate periodic 3s ~100KB IDR bursts;
-            // on LAN/USB keep a compact 3s GOP (60..=360 frames).
-            let gop_frames = super::compute_mf_gop_frames(fps, is_wan);
-            let v_gop = VARIANT::from(gop_frames);
-            let gop = codec_api
-                .SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop)
+            // Optional Gradual Intra-Refresh on WAN (smooths keyframe recovery without 100KB IDR spikes).
+            let gradual_intra_refresh =
+                if let Some(gir_frames) = quality_plan.gradual_intra_refresh_frames {
+                    let v_gir = VARIANT::from(gir_frames);
+                    codec_api
+                        .SetValue(&CODECAPI_AVEncVideoGradualIntraRefresh, &v_gir)
+                        .is_ok()
+                } else {
+                    false
+                };
+
+            // Optional QP floor/ceiling guards (MinQP=18 prevents wasted bits on noise;
+            // MaxQP=48 on WAN honors CBR while avoiding extreme macroblock collapse).
+            let v_min_qp = VARIANT::from(quality_plan.min_qp);
+            let min_qp = codec_api
+                .SetValue(&CODECAPI_AVEncVideoMinQP, &v_min_qp)
                 .is_ok();
+            let max_qp = if let Some(cap_qp) = quality_plan.max_qp {
+                let v_max_qp = VARIANT::from(cap_qp);
+                codec_api
+                    .SetValue(&CODECAPI_AVEncVideoMaxQP, &v_max_qp)
+                    .is_ok()
+            } else {
+                false
+            };
 
             CodecApiApplyMask {
                 low_latency,
@@ -1151,8 +1310,12 @@ pub(crate) mod win32 {
                 max_bitrate,
                 buffer_size,
                 bframes,
-                max_ref,
-                gop,
+                max_ref_count,
+                ltr_buffer_control,
+                gradual_intra_refresh,
+                min_qp,
+                max_qp,
+                gop_frames_applied,
             }
         }
     }
@@ -1289,22 +1452,51 @@ pub(crate) mod win32 {
         let post_api = apply_codec_api_defaults(mft, fps, bitrate_bps, is_wan);
         let (mean_bps, max_bps, vbv_bytes) = super::compute_mf_vbv_caps(bitrate_bps);
         let gop_frames = super::compute_mf_gop_frames(fps, is_wan);
+        let eff_ref = post_api.max_ref_count.max(pre_api.max_ref_count);
+        let eff_gop = post_api
+            .gop_frames_applied
+            .or(pre_api.gop_frames_applied)
+            .unwrap_or(0);
+        let eff_ltr = post_api.ltr_buffer_control || pre_api.ltr_buffer_control;
+        let eff_gir = post_api.gradual_intra_refresh || pre_api.gradual_intra_refresh;
+        let eff_min_qp = post_api.min_qp || pre_api.min_qp;
+        let eff_max_qp = post_api.max_qp || pre_api.max_qp;
         tracing::info!(
-            "[vela-win-capture] MFT ICodecAPI configured (codec={codec:?} wan={is_wan} gop={gop_frames} mean={}kbps max={}kbps vbv={}KiB pre={}/9[rc={} vbv={} ll={} qvs={}] post={}/9[rc={} vbv={} ll={} qvs={}])",
+            "[vela-win-capture] MFT ICodecAPI configured (codec={codec:?} wan={is_wan} gop={gop_frames} gop_eff={eff_gop} mean={}kbps max={}kbps vbv={}KiB ref={eff_ref} ltr={eff_ltr} gir={eff_gir} min_qp={eff_min_qp} max_qp={eff_max_qp} pre={}/9[rc={} mean={} max={} vbv={} ll={} qvs={} bf={} ref={} gop={}] post={}/9[rc={} mean={} max={} vbv={} ll={} qvs={} bf={} ref={} gop={}])",
             mean_bps / 1000,
             max_bps / 1000,
             vbv_bytes / 1024,
             pre_api.accepted_count(),
             pre_api.rate_control,
+            pre_api.mean_bitrate,
+            pre_api.max_bitrate,
             pre_api.buffer_size,
             pre_api.low_latency.label(),
             pre_api.quality_vs_speed,
+            pre_api.bframes,
+            pre_api.max_ref_count,
+            pre_api.gop_frames_applied.unwrap_or(0),
             post_api.accepted_count(),
             post_api.rate_control,
+            post_api.mean_bitrate,
+            post_api.max_bitrate,
             post_api.buffer_size,
             post_api.low_latency.label(),
             post_api.quality_vs_speed,
+            post_api.bframes,
+            post_api.max_ref_count,
+            post_api.gop_frames_applied.unwrap_or(0),
         );
+        if eff_ref < super::MF_PREFERRED_MAX_NUM_REF_FRAMES
+            || !eff_ltr
+            || (is_wan && (!eff_gir || !eff_max_qp))
+            || !eff_min_qp
+        {
+            tracing::debug!(
+                "[vela-win-capture] MFT optional quality properties declined fail-soft by driver (codec={codec:?} wan={is_wan} ref={eff_ref}/{} ltr={eff_ltr} gir={eff_gir} min_qp={eff_min_qp} max_qp={eff_max_qp})",
+                super::MF_PREFERRED_MAX_NUM_REF_FRAMES,
+            );
+        }
 
         unsafe {
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -1476,12 +1668,16 @@ pub(crate) mod win32 {
         pub(crate) enc_width: u16,
         pub(crate) enc_height: u16,
         pub(crate) fps: u32,
+        applied_is_wan: std::sync::atomic::AtomicBool,
+        last_mean_bps: std::sync::atomic::AtomicU32,
+        last_vbv_mean_bps: std::sync::atomic::AtomicU32,
         is_shutdown: bool,
     }
 
     impl MfEncoderSession {
         /// Opens and configures an encoder session with graceful 10-bit HDR PQ -> 8-bit SDR BT.709
-        /// and HEVC -> H.264 fallback.
+        /// and HEVC -> H.264 fallback using lazy tiered MFT enumeration (`SameAdapterHardware` ->
+        /// `AnyAdapterHardware` -> `Software`) and cooperative `stop_flag` cancellation.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn open(
             device: &ID3D11Device,
@@ -1497,15 +1693,28 @@ pub(crate) mod win32 {
             desktop_is_hdr: bool,
             src_is_fp16: bool,
             is_wan: bool,
+            stop_flag: Option<&AtomicBool>,
         ) -> Result<Self> {
+            let is_cancelled = || stop_flag.is_some_and(|f| f.load(Ordering::Relaxed));
+            if is_cancelled() {
+                anyhow::bail!("capture stopped before MfEncoderSession::open");
+            }
+            let open_started = Instant::now();
+            let mut yuv_ms: u64 = 0;
+            let mut enum_ms: u64 = 0;
+            let mut activate_ms: u64 = 0;
+            let mut cfg_ms: u64 = 0;
+
             let dxgi_manager = create_dxgi_device_manager(device);
             let adapter_luid = query_device_adapter_luid(device);
+            let tiers = mft_enum_tiers(adapter_luid.is_some());
             let desired_profile =
                 resolve_capture_color_profile(prefer_codec, requested_color_mode, desktop_is_hdr);
 
             let mut ten_bit_setup = None;
             if desired_profile.is_ten_bit() {
-                match GpuYuvConverter::create(
+                let yuv_t0 = Instant::now();
+                let p010_res = GpuYuvConverter::create(
                     device,
                     context,
                     src_w,
@@ -1514,52 +1723,78 @@ pub(crate) mod win32 {
                     u32::from(enc_height),
                     desired_profile,
                     src_is_fp16,
-                ) {
+                );
+                yuv_ms = yuv_ms.saturating_add(yuv_t0.elapsed().as_millis() as u64);
+                match p010_res {
                     Ok(p010_conv) => {
-                        let candidates =
-                            enumerate_video_encoder_candidates(VideoCodec::Hevc, adapter_luid);
-                        let mut last_10bit_err = None;
-                        for (act, hw_try) in candidates {
-                            let Ok(mft_try) = (unsafe { act.ActivateObject::<IMFTransform>() })
-                            else {
-                                continue;
-                            };
-                            match configure_mft(
-                                &mft_try,
-                                dxgi_manager.as_ref(),
-                                u32::from(enc_width),
-                                u32::from(enc_height),
-                                fps,
-                                bitrate_bps,
-                                VideoCodec::Hevc,
-                                desired_profile,
-                                is_wan,
-                            ) {
-                                Ok((is_async, zc)) => {
-                                    ten_bit_setup = Some((
-                                        Some(p010_conv),
-                                        mft_try,
-                                        VideoCodec::Hevc,
-                                        desired_profile,
-                                        hw_try,
-                                        is_async,
-                                        zc,
-                                    ));
-                                    break;
+                        let open_res = try_open_mft_tiers_lazy(
+                            tiers,
+                            |tier| {
+                                let t0 = Instant::now();
+                                let cands = enumerate_video_encoder_tier(
+                                    VideoCodec::Hevc,
+                                    adapter_luid,
+                                    tier,
+                                );
+                                enum_ms = enum_ms.saturating_add(t0.elapsed().as_millis() as u64);
+                                cands
+                            },
+                            |tier, act| {
+                                let act_t0 = Instant::now();
+                                let mft_try = unsafe { act.ActivateObject::<IMFTransform>() }
+                                    .map_err(anyhow::Error::from)?;
+                                activate_ms =
+                                    activate_ms.saturating_add(act_t0.elapsed().as_millis() as u64);
+                                let cfg_t0 = Instant::now();
+                                let cfg_res = configure_mft(
+                                    &mft_try,
+                                    dxgi_manager.as_ref(),
+                                    u32::from(enc_width),
+                                    u32::from(enc_height),
+                                    fps,
+                                    bitrate_bps,
+                                    VideoCodec::Hevc,
+                                    desired_profile,
+                                    is_wan,
+                                );
+                                cfg_ms = cfg_ms.saturating_add(cfg_t0.elapsed().as_millis() as u64);
+                                match cfg_res {
+                                    Ok((is_async, zc)) => {
+                                        Ok((mft_try, tier.is_hardware(), is_async, zc))
+                                    }
+                                    Err(err) => {
+                                        shutdown_mft_cleanly(&mft_try);
+                                        Err(err)
+                                    }
                                 }
-                                Err(err) => {
-                                    shutdown_mft_cleanly(&mft_try);
-                                    last_10bit_err = Some(err);
-                                }
+                            },
+                            is_cancelled,
+                        );
+                        match open_res {
+                            Ok(((mft_try, hw_try, is_async, zc), tier)) => {
+                                ten_bit_setup = Some((
+                                    Some(p010_conv),
+                                    mft_try,
+                                    VideoCodec::Hevc,
+                                    desired_profile,
+                                    hw_try,
+                                    is_async,
+                                    zc,
+                                    tier,
+                                ));
                             }
-                        }
-                        if ten_bit_setup.is_none() {
-                            if let Some(err) = last_10bit_err {
+                            Err(MftLazyOpenError::Cancelled) => {
+                                anyhow::bail!(
+                                    "capture stopped during 10-bit MfEncoderSession::open"
+                                );
+                            }
+                            Err(MftLazyOpenError::Failed(err)) => {
                                 tracing::warn!(
                                     "[vela-win-capture] 10-bit P010 HEVC ({}) MFT candidates rejected ({err:#}); falling back to 8-bit BT.709 NV12",
                                     desired_profile.label()
                                 );
-                            } else {
+                            }
+                            Err(MftLazyOpenError::NoCandidates) => {
                                 tracing::warn!(
                                     "[vela-win-capture] HEVC MFT unavailable for 10-bit P010; falling back to 8-bit BT.709 NV12"
                                 );
@@ -1574,52 +1809,64 @@ pub(crate) mod win32 {
                 }
             }
 
-            let (gpu_conv, mft, active_codec, color_profile, is_hw_encoder, is_async_mft, zc_raw) =
-                if let Some(s) = ten_bit_setup {
-                    s
-                } else {
-                    let sdr_profile = CaptureColorProfile::Sdr8Bit420Bt709;
-                    let gpu_conv = GpuYuvConverter::create(
-                        device,
-                        context,
-                        src_w,
-                        src_h,
-                        u32::from(enc_width),
-                        u32::from(enc_height),
-                        sdr_profile,
-                        src_is_fp16,
-                    )
-                    .ok();
+            let (
+                gpu_conv,
+                mft,
+                active_codec,
+                color_profile,
+                is_hw_encoder,
+                is_async_mft,
+                zc_raw,
+                selected_tier,
+            ) = if let Some(s) = ten_bit_setup {
+                s
+            } else {
+                if is_cancelled() {
+                    anyhow::bail!("capture stopped before 8-bit MfEncoderSession::open");
+                }
+                let sdr_profile = CaptureColorProfile::Sdr8Bit420Bt709;
+                let yuv_t0 = Instant::now();
+                let gpu_conv = GpuYuvConverter::create(
+                    device,
+                    context,
+                    src_w,
+                    src_h,
+                    u32::from(enc_width),
+                    u32::from(enc_height),
+                    sdr_profile,
+                    src_is_fp16,
+                )
+                .ok();
+                yuv_ms = yuv_ms.saturating_add(yuv_t0.elapsed().as_millis() as u64);
 
-                    let mut attempt_codecs = vec![prefer_codec];
-                    if prefer_codec != VideoCodec::H264 {
-                        attempt_codecs.push(VideoCodec::H264);
-                    }
-                    let mut selected = None;
-                    let mut last_err = None;
-                    'codec_loop: for codec_try in attempt_codecs {
-                        let candidates =
-                            enumerate_video_encoder_candidates(codec_try, adapter_luid);
-                        if candidates.is_empty() {
-                            last_err = Some(anyhow!(
-                                "no Media Foundation encoder MFT found for {codec_try:?}"
-                            ));
-                            continue;
-                        }
-                        let mgr_arg = if gpu_conv.is_some() {
-                            dxgi_manager.as_ref()
-                        } else {
-                            None
-                        };
-                        for (act, hw_try) in candidates {
-                            let mft_try = match unsafe { act.ActivateObject::<IMFTransform>() } {
-                                Ok(m) => m,
-                                Err(e) => {
-                                    last_err = Some(e.into());
-                                    continue;
-                                }
-                            };
-                            match configure_mft(
+                let mut attempt_codecs = vec![prefer_codec];
+                if prefer_codec != VideoCodec::H264 {
+                    attempt_codecs.push(VideoCodec::H264);
+                }
+                let mut selected = None;
+                let mut last_err = None;
+                let mgr_arg = if gpu_conv.is_some() {
+                    dxgi_manager.as_ref()
+                } else {
+                    None
+                };
+                for codec_try in attempt_codecs {
+                    let open_res = try_open_mft_tiers_lazy(
+                        tiers,
+                        |tier| {
+                            let t0 = Instant::now();
+                            let cands = enumerate_video_encoder_tier(codec_try, adapter_luid, tier);
+                            enum_ms = enum_ms.saturating_add(t0.elapsed().as_millis() as u64);
+                            cands
+                        },
+                        |tier, act| {
+                            let act_t0 = Instant::now();
+                            let mft_try = unsafe { act.ActivateObject::<IMFTransform>() }
+                                .map_err(anyhow::Error::from)?;
+                            activate_ms =
+                                activate_ms.saturating_add(act_t0.elapsed().as_millis() as u64);
+                            let cfg_t0 = Instant::now();
+                            let cfg_res = configure_mft(
                                 &mft_try,
                                 mgr_arg,
                                 u32::from(enc_width),
@@ -1629,32 +1876,73 @@ pub(crate) mod win32 {
                                 codec_try,
                                 sdr_profile,
                                 is_wan,
-                            ) {
+                            );
+                            cfg_ms = cfg_ms.saturating_add(cfg_t0.elapsed().as_millis() as u64);
+                            match cfg_res {
                                 Ok((is_async, zc)) => {
-                                    selected = Some((mft_try, codec_try, hw_try, is_async, zc));
-                                    break 'codec_loop;
+                                    Ok((mft_try, tier.is_hardware(), is_async, zc))
                                 }
                                 Err(e) => {
                                     shutdown_mft_cleanly(&mft_try);
                                     tracing::debug!(
-                                        "[vela-win-capture] candidate {codec_try:?} (hw={hw_try}) configure_mft failed ({e:#}); trying next candidate"
+                                        "[vela-win-capture] candidate {codec_try:?} (tier={tier:?}) configure_mft failed ({e:#}); trying next candidate"
                                     );
-                                    last_err = Some(e);
+                                    Err(e)
                                 }
                             }
+                        },
+                        is_cancelled,
+                    );
+                    match open_res {
+                        Ok(((mft_try, hw_try, is_async, zc), tier)) => {
+                            selected = Some((mft_try, codec_try, hw_try, is_async, zc, tier));
+                            break;
+                        }
+                        Err(MftLazyOpenError::Cancelled) => {
+                            anyhow::bail!("capture stopped during MfEncoderSession::open");
+                        }
+                        Err(MftLazyOpenError::NoCandidates) => {
+                            last_err = Some(anyhow!(
+                                "no Media Foundation encoder MFT found for {codec_try:?}"
+                            ));
+                        }
+                        Err(MftLazyOpenError::Failed(e)) => {
+                            last_err = Some(e);
                         }
                     }
-                    match selected {
-                        Some((mft_s, codec_s, hw_s, async_s, zc_s)) => {
-                            (gpu_conv, mft_s, codec_s, sdr_profile, hw_s, async_s, zc_s)
-                        }
-                        None => {
-                            return Err(last_err.unwrap_or_else(|| {
-                                anyhow!("no usable Media Foundation encoder MFT")
-                            }));
-                        }
+                }
+                match selected {
+                    Some((mft_s, codec_s, hw_s, async_s, zc_s, tier_s)) => (
+                        gpu_conv,
+                        mft_s,
+                        codec_s,
+                        sdr_profile,
+                        hw_s,
+                        async_s,
+                        zc_s,
+                        tier_s,
+                    ),
+                    None => {
+                        return Err(last_err
+                            .unwrap_or_else(|| anyhow!("no usable Media Foundation encoder MFT")));
                     }
-                };
+                }
+            };
+
+            let total_open_ms = open_started.elapsed().as_millis() as u64;
+            if total_open_ms >= 500 {
+                tracing::warn!(
+                    "[vela-win-capture] slow MfEncoderSession::open: total={}ms (yuv={}ms enum={}ms activate={}ms cfg={}ms tier={:?} codec={:?} hw={})",
+                    total_open_ms,
+                    yuv_ms,
+                    enum_ms,
+                    activate_ms,
+                    cfg_ms,
+                    selected_tier,
+                    active_codec,
+                    is_hw_encoder
+                );
+            }
 
             let event_waiter = if is_async_mft {
                 let ev_gen = mft
@@ -1682,21 +1970,102 @@ pub(crate) mod win32 {
                 enc_width,
                 enc_height,
                 fps,
+                applied_is_wan: std::sync::atomic::AtomicBool::new(is_wan),
+                last_mean_bps: std::sync::atomic::AtomicU32::new(
+                    super::compute_mf_vbv_caps(bitrate_bps).0,
+                ),
+                last_vbv_mean_bps: std::sync::atomic::AtomicU32::new(
+                    super::compute_mf_vbv_caps(bitrate_bps).0,
+                ),
                 is_shutdown: false,
             })
         }
 
+        /// Live-updates `CODECAPI_AVEncMPVGOPSize` (and fail-soft WAN QP / Gradual Intra-Refresh)
+        /// whenever the session roams between LAN/USB (3s GOP) and WAN/cellular (30s GOP) without
+        /// tearing down the active MFT encoder.
+        pub(crate) fn set_is_wan(&self, is_wan: bool) {
+            let prev = self
+                .applied_is_wan
+                .load(std::sync::atomic::Ordering::Acquire);
+            if let Some(gop_frames) = super::compute_live_gop_update(prev, is_wan, self.fps) {
+                self.applied_is_wan
+                    .store(is_wan, std::sync::atomic::Ordering::Release);
+                if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
+                    let plan = super::plan_mf_quality_tuning(self.fps, is_wan);
+                    let applied_gop = super::apply_gop_with_fallback(gop_frames, |candidate| {
+                        let v_gop = VARIANT::from(candidate);
+                        unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop) }.is_ok()
+                    });
+                    let ok = applied_gop.is_some();
+                    let max_qp_val = plan.max_qp.unwrap_or(51);
+                    let max_qp_ok = unsafe {
+                        codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp_val))
+                    }
+                    .is_ok();
+                    let gir_val = plan.gradual_intra_refresh_frames.unwrap_or(0);
+                    let gir_ok = unsafe {
+                        codec_api.SetValue(
+                            &CODECAPI_AVEncVideoGradualIntraRefresh,
+                            &VARIANT::from(gir_val),
+                        )
+                    }
+                    .is_ok();
+                    tracing::info!(
+                        "[vela-win-capture] Live MFT roam update: wan={}->{} gop={} gop_eff={} fps={} ok={} max_qp={}({}) gir={}({})",
+                        prev,
+                        is_wan,
+                        gop_frames,
+                        applied_gop.unwrap_or(0),
+                        self.fps,
+                        ok,
+                        max_qp_val,
+                        max_qp_ok,
+                        gir_val,
+                        gir_ok,
+                    );
+                }
+            }
+        }
+
         pub(crate) fn set_bitrate_kbps(&self, kbps: u32) {
+            self.set_is_wan(crate::capture::session_wan_hint());
             if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
                 let bps = kbps.saturating_mul(1000).clamp(500_000, 60_000_000);
                 let (mean_bps, max_bps, vbv_bytes) = super::compute_mf_vbv_caps(bps);
-                let v = VARIANT::from(mean_bps);
-                let v_max = VARIANT::from(max_bps);
-                let v_vbv = VARIANT::from(vbv_bytes);
-                unsafe {
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
+                let prev_mean = self
+                    .last_mean_bps
+                    .swap(mean_bps, std::sync::atomic::Ordering::AcqRel);
+                let prev_vbv_mean = self
+                    .last_vbv_mean_bps
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let update_vbv = super::should_update_mf_vbv_buffer_size(prev_vbv_mean, mean_bps);
+                let order = super::mf_bitrate_update_order(prev_mean, mean_bps);
+                for key in order {
+                    if key == super::BitrateParamKey::BufferSize && !update_vbv {
+                        continue;
+                    }
+                    let (guid, val) = match key {
+                        super::BitrateParamKey::MeanBitRate => {
+                            (&CODECAPI_AVEncCommonMeanBitRate, mean_bps)
+                        }
+                        super::BitrateParamKey::MaxBitRate => {
+                            (&CODECAPI_AVEncCommonMaxBitRate, max_bps)
+                        }
+                        super::BitrateParamKey::BufferSize => {
+                            (&CODECAPI_AVEncCommonBufferSize, vbv_bytes)
+                        }
+                    };
+                    let v = VARIANT::from(val);
+                    if let Err(err) = unsafe { codec_api.SetValue(guid, &v) } {
+                        tracing::warn!(
+                            "[vela-win-capture] MFT ICodecAPI::SetValue({key:?}={val}) failed (hr=0x{:08x}): {err}",
+                            err.code().0 as u32
+                        );
+                    } else if key == super::BitrateParamKey::BufferSize {
+                        self.last_vbv_mean_bps
+                            .store(mean_bps, std::sync::atomic::Ordering::Release);
+                    }
                 }
             }
         }
@@ -1834,6 +2203,7 @@ pub(crate) mod win32 {
             input_pts_us: u64,
             async_timeout_ms: u32,
         ) -> Result<Option<(Bytes, u64)>> {
+            self.set_is_wan(crate::capture::session_wan_hint());
             self.pipeline
                 .submit_and_poll(&mut self.backend, sample, input_pts_us, async_timeout_ms)
         }
@@ -2018,6 +2388,7 @@ pub(crate) mod win32 {
                 hdr_desktop,
                 use_fp16,
                 false,
+                None,
             )?;
             if !encoder.dxgi_zero_copy {
                 anyhow::bail!("DXGI zero-copy rejected by MFT");
@@ -2168,6 +2539,80 @@ where
     }
 }
 
+/// Preferred multi-reference frame count (`4`, lifted from `1`) enabling LTR/multi-ref savings
+/// on scrolling UI & desktop text when supported by the hardware MFT.
+pub const MF_PREFERRED_MAX_NUM_REF_FRAMES: u32 = 4;
+/// Fallback single-reference count if an older MFT rejects `4`.
+pub const MF_FALLBACK_MAX_NUM_REF_FRAMES: u32 = 1;
+/// Automatic LTR buffer control value (upper 16 bits = 1 automatic mode, lower 16 bits = 2 LTR slots).
+pub const MF_LTR_BUFFER_CONTROL_AUTO_2: u32 = (1 << 16) | 2;
+/// Minimum QP floor (`18`) avoiding wasteful over-allocation on flat/noisy surfaces.
+pub const MF_MIN_QP: u32 = 18;
+/// Maximum QP ceiling (`48`) on WAN: relaxed from `38` so hardware NVENC strictly honors
+/// CBR `MeanBitRate` on complex 3D motion (instead of overriding CBR and blasting 10+ Mbps
+/// into a 6.8 Mbps policer) while still preventing extreme QP 51 macroblock collapse.
+pub const MF_MAX_QP_WAN: u32 = 48;
+/// Minimum relative `MeanBitRate` change (`25%`) before reconfiguring `CODECAPI_AVEncCommonBufferSize`
+/// in-place, preventing unnecessary NVENC RC resets during routine ABR tracking.
+pub const MF_VBV_RECONFIG_MIN_DELTA_PCT: u32 = 25;
+
+/// Returns `true` when `next_mean_bps` differs from `last_vbv_mean_bps` by at least `25%`
+/// (or on initial configuration), gating `CODECAPI_AVEncCommonBufferSize` updates.
+pub const fn should_update_mf_vbv_buffer_size(last_vbv_mean_bps: u32, next_mean_bps: u32) -> bool {
+    if last_vbv_mean_bps == 0 {
+        return true;
+    }
+    let delta = next_mean_bps.abs_diff(last_vbv_mean_bps);
+    (delta as u64).saturating_mul(100)
+        >= (last_vbv_mean_bps as u64).saturating_mul(MF_VBV_RECONFIG_MIN_DELTA_PCT as u64)
+}
+
+/// Pure-Rust Media Foundation encoder quality & resilience property plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MfQualityTuningPlan {
+    pub preferred_max_ref: u32,
+    pub fallback_max_ref: u32,
+    pub ltr_buffer_control: u32,
+    pub gradual_intra_refresh_frames: Option<u32>,
+    pub min_qp: u32,
+    pub max_qp: Option<u32>,
+}
+
+/// Builds the Media Foundation multi-ref, LTR, Gradual Intra-Refresh, and Min/Max QP plan.
+pub const fn plan_mf_quality_tuning(fps: u32, is_wan: bool) -> MfQualityTuningPlan {
+    let clamped_fps = if fps < 15 {
+        15
+    } else if fps > 60 {
+        60
+    } else {
+        fps
+    };
+    MfQualityTuningPlan {
+        preferred_max_ref: MF_PREFERRED_MAX_NUM_REF_FRAMES,
+        fallback_max_ref: MF_FALLBACK_MAX_NUM_REF_FRAMES,
+        ltr_buffer_control: MF_LTR_BUFFER_CONTROL_AUTO_2,
+        gradual_intra_refresh_frames: if is_wan { Some(clamped_fps) } else { None },
+        min_qp: MF_MIN_QP,
+        max_qp: if is_wan { Some(MF_MAX_QP_WAN) } else { None },
+    }
+}
+
+/// Attempts to apply `preferred` `CODECAPI_AVEncVideoMaxNumRefFrame`, falling back cleanly to
+/// `fallback` (`1`) when a driver/MFT rejects multi-ref.
+pub fn apply_max_ref_with_fallback<F: FnMut(u32) -> bool>(
+    preferred: u32,
+    fallback: u32,
+    mut try_set: F,
+) -> Option<u32> {
+    if try_set(preferred) {
+        Some(preferred)
+    } else if fallback != preferred && try_set(fallback) {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
 /// Computes Media Foundation `CODECAPI_AVEncMPVGOPSize` (in frames) for `fps` and path class.
 ///
 /// - **WAN / non-LAN (`is_wan == true`)**: `fps * 30` (`450..=3600` frames = 30s GOP), relying
@@ -2182,19 +2627,103 @@ pub fn compute_mf_gop_frames(fps: u32, is_wan: bool) -> u32 {
     }
 }
 
+/// Strictly descending driver-compatibility GOP fallback ladder (frames) tried when a hardware
+/// MFT (e.g. NVENC / AMD AMF / Intel QSV) rejects a large 30s WAN `CODECAPI_AVEncMPVGOPSize`
+/// with out-of-range, preventing silent fallback to the MFT's default 1-second (30/60 frame) GOP.
+/// Never passes `0` (which signals "encoder default = 1s" in Media Foundation).
+const MF_GOP_FALLBACK_LADDER: [u32; 8] = [1_200, 600, 300, 255, 250, 240, 180, 120];
+
+/// Applies `desired_gop` to `CODECAPI_AVEncMPVGOPSize`, gracefully cascading down
+/// [`MF_GOP_FALLBACK_LADDER`] whenever a hardware driver caps GOP size below `desired_gop`.
+/// Returns `Some(applied_gop)` for the largest candidate accepted by `try_set`, or `None` if the
+/// MFT rejects `CODECAPI_AVEncMPVGOPSize` completely.
+pub fn apply_gop_with_fallback<F: FnMut(u32) -> bool>(
+    desired_gop: u32,
+    mut try_set: F,
+) -> Option<u32> {
+    let target = desired_gop.max(60);
+    if try_set(target) {
+        return Some(target);
+    }
+    MF_GOP_FALLBACK_LADDER
+        .iter()
+        .copied()
+        .find(|&fallback| fallback < target && try_set(fallback))
+}
+
+/// Target maximum size for a single low-bitrate desktop IDR frame (~120 KiB) so VBV sizing
+/// preserves `1.5x` headroom (`180 KiB` floor) instead of crushing single IDRs at 64 KiB.
+pub const MF_TARGET_MAX_IDR_BYTES: u32 = 120 * 1024;
+/// Minimum Media Foundation VBV buffer size (`1.5 * MF_TARGET_MAX_IDR_BYTES = 180 KiB`).
+pub const MF_MIN_VBV_BUFFER_BYTES: u32 = MF_TARGET_MAX_IDR_BYTES * 3 / 2;
+/// Maximum Media Foundation VBV buffer size (`2 MiB`).
+pub const MF_MAX_VBV_BUFFER_BYTES: u32 = 2 * 1024 * 1024;
+
+/// Returns `Some(new_gop_frames)` when the live path class (`LAN/USB <-> WAN`) changed since
+/// the last applied `CODECAPI_AVEncMPVGOPSize`, or `None` when unchanged.
+pub fn compute_live_gop_update(applied_is_wan: bool, live_is_wan: bool, fps: u32) -> Option<u32> {
+    if applied_is_wan == live_is_wan {
+        None
+    } else {
+        Some(compute_mf_gop_frames(fps, live_is_wan))
+    }
+}
+
+/// Hardware Media Foundation `CODECAPI_AVEncCommonQualityVsSpeed` value (`58/100`, NVENC P4
+/// class): noticeably crisper 3D game texture retention while remaining low-latency without
+/// multi-pass or lookahead stalls.
+pub const MF_ENCODER_QUALITY_VS_SPEED: u32 = 58;
+
+/// Bitrate/VBV `ICodecAPI` parameters updated during in-place [`MfEncoderSession::set_bitrate_kbps`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitrateParamKey {
+    MeanBitRate,
+    MaxBitRate,
+    BufferSize,
+}
+
+/// Computes the required `ICodecAPI::SetValue` update order so hardware MFTs never reject
+/// `MeanBitRate > MaxBitRate`:
+/// - Increasing (or unchanged): raise `MaxBitRate` & `BufferSize` BEFORE `MeanBitRate`.
+/// - Decreasing: lower `MeanBitRate` BEFORE `MaxBitRate` & `BufferSize`.
+pub const fn mf_bitrate_update_order(
+    prev_mean_bps: u32,
+    next_mean_bps: u32,
+) -> [BitrateParamKey; 3] {
+    if next_mean_bps >= prev_mean_bps {
+        [
+            BitrateParamKey::MaxBitRate,
+            BitrateParamKey::BufferSize,
+            BitrateParamKey::MeanBitRate,
+        ]
+    } else {
+        [
+            BitrateParamKey::MeanBitRate,
+            BitrateParamKey::MaxBitRate,
+            BitrateParamKey::BufferSize,
+        ]
+    }
+}
+
 /// Computes bounded Media Foundation bitrate + VBV caps `(mean_bps, max_bps, vbv_buffer_bytes)`
-/// to prevent unguarded IDR/scene-change bursts from flooding LAN Wi-Fi AP rings or WAN links.
+/// to prevent unguarded IDR/scene-change bursts from flooding LAN Wi-Fi AP rings or WAN links
+/// while preserving `>= 1.5 * target_max_idr_bytes` (`180 KiB`) VBV headroom on 2 Mbps WAN links.
 pub fn compute_mf_vbv_caps(bitrate_bps: u32) -> (u32, u32, u32) {
     let mean_bps = bitrate_bps.clamp(500_000, 60_000_000);
-    // 1.15x peak cap (capped at 55 Mbps for <=55 Mbps targets, or mean_bps above) leaves clean
-    // headroom for 4K IDRs while preventing 80-220 Mbps Wi-Fi burst loss spikes.
-    let max_cap = mean_bps.max(55_000_000);
+    // For >= 10 Mbps targets, relax peak cap to 1.35x (capped at 75 Mbps) so rapid 3D camera pans
+    // and complex textures do not macroblock; below 10 Mbps keep a tight 1.15x peak cap to avoid
+    // bursting narrow WAN/cellular queues.
+    let (num, max_cap) = if mean_bps >= 10_000_000 {
+        (27u32, mean_bps.max(75_000_000))
+    } else {
+        (23u32, mean_bps.max(55_000_000))
+    };
     let max_bps = mean_bps
-        .saturating_mul(23)
+        .saturating_mul(num)
         .saturating_div(20)
         .clamp(mean_bps, max_cap);
-    // 0.25 s VBV buffer in bytes (mean_bps / 32), bounded to [64 KiB, 2 MiB].
-    let vbv_bytes = (mean_bps / 32).clamp(64 * 1024, 2 * 1024 * 1024);
+    // max(0.25s VBV = mean_bps / 32, 1.5 * target_max_idr_bytes = 180 KiB), capped at 2 MiB.
+    let vbv_bytes = (mean_bps / 32).clamp(MF_MIN_VBV_BUFFER_BYTES, MF_MAX_VBV_BUFFER_BYTES);
     (mean_bps, max_bps, vbv_bytes)
 }
 
@@ -2220,25 +2749,93 @@ mod tests {
 
     #[test]
     fn compute_mf_vbv_caps_bounds_mean_max_and_vbv_buffer() {
+        assert_eq!(MF_ENCODER_QUALITY_VS_SPEED, 58);
+
+        // < 10 Mbps: tight 1.15x headroom
         let (mean_low, max_low, vbv_low) = compute_mf_vbv_caps(100_000);
         assert_eq!(mean_low, 500_000);
         assert_eq!(max_low, 575_000);
-        assert_eq!(vbv_low, 64 * 1024);
+        assert_eq!(vbv_low, MF_MIN_VBV_BUFFER_BYTES);
+        assert_eq!(vbv_low, 180 * 1024);
+
+        // 2 Mbps WAN must preserve >= 1.5 * 120 KiB (180 KiB) instead of crushing single IDRs at 64 KiB.
+        let (mean_2m, max_2m, vbv_2m) = compute_mf_vbv_caps(2_000_000);
+        assert_eq!(mean_2m, 2_000_000);
+        assert_eq!(max_2m, 2_300_000);
+        assert_eq!(vbv_2m, 180 * 1024);
+
+        // 6 Mbps smoothly exceeds the 180 KiB floor using 0.25s = 187,500 B.
+        let (_, _, vbv_6m) = compute_mf_vbv_caps(6_000_000);
+        assert_eq!(vbv_6m, 187_500);
+
+        let (mean_8m, max_8m, vbv_8m) = compute_mf_vbv_caps(8_000_000);
+        assert_eq!(mean_8m, 8_000_000);
+        assert_eq!(max_8m, 9_200_000);
+        assert_eq!(vbv_8m, 250_000);
+
+        // >= 10 Mbps: relaxed 1.35x headroom for rapid camera pans
+        let (mean_10m, max_10m, vbv_10m) = compute_mf_vbv_caps(10_000_000);
+        assert_eq!(mean_10m, 10_000_000);
+        assert_eq!(max_10m, 13_500_000);
+        assert_eq!(vbv_10m, 312_500);
 
         let (mean_mid, max_mid, vbv_mid) = compute_mf_vbv_caps(16_000_000);
         assert_eq!(mean_mid, 16_000_000);
-        assert_eq!(max_mid, 18_400_000);
+        assert_eq!(max_mid, 21_600_000);
         assert_eq!(vbv_mid, 500_000);
 
         let (mean_50m, max_50m, vbv_50m) = compute_mf_vbv_caps(50_000_000);
         assert_eq!(mean_50m, 50_000_000);
-        assert_eq!(max_50m, 55_000_000);
+        assert_eq!(max_50m, 67_500_000);
         assert_eq!(vbv_50m, 1_562_500);
 
         let (mean_high, max_high, vbv_high) = compute_mf_vbv_caps(120_000_000);
         assert_eq!(mean_high, 60_000_000);
-        assert_eq!(max_high, 60_000_000);
+        assert_eq!(max_high, 75_000_000);
         assert_eq!(vbv_high, 1_875_000);
+    }
+
+    #[test]
+    fn compute_live_gop_update_triggers_on_lan_wan_roam_and_skips_steady_state() {
+        assert_eq!(compute_live_gop_update(false, false, 60), None);
+        assert_eq!(compute_live_gop_update(true, true, 60), None);
+        // LAN -> WAN roam switches 3s GOP (180) to 30s GOP (1800) live.
+        assert_eq!(compute_live_gop_update(false, true, 60), Some(1_800));
+        // WAN -> LAN roam switches 30s GOP (1800) back to 3s GOP (180) live.
+        assert_eq!(compute_live_gop_update(true, false, 60), Some(180));
+        assert_eq!(compute_live_gop_update(false, true, 120), Some(3_600));
+        assert_eq!(compute_live_gop_update(true, false, 30), Some(90));
+    }
+
+    #[test]
+    fn mf_bitrate_update_order_prevents_mean_exceeding_max() {
+        // Raising bitrate must raise MaxBitRate & BufferSize before MeanBitRate.
+        assert_eq!(
+            mf_bitrate_update_order(10_000_000, 25_000_000),
+            [
+                BitrateParamKey::MaxBitRate,
+                BitrateParamKey::BufferSize,
+                BitrateParamKey::MeanBitRate,
+            ]
+        );
+        // Unchanged bitrate also uses the safe raise-first order.
+        assert_eq!(
+            mf_bitrate_update_order(16_000_000, 16_000_000),
+            [
+                BitrateParamKey::MaxBitRate,
+                BitrateParamKey::BufferSize,
+                BitrateParamKey::MeanBitRate,
+            ]
+        );
+        // Lowering bitrate must lower MeanBitRate before MaxBitRate & BufferSize.
+        assert_eq!(
+            mf_bitrate_update_order(25_000_000, 10_000_000),
+            [
+                BitrateParamKey::MeanBitRate,
+                BitrateParamKey::MaxBitRate,
+                BitrateParamKey::BufferSize,
+            ]
+        );
     }
 
     #[test]
@@ -2269,6 +2866,63 @@ mod tests {
     }
 
     #[test]
+    fn quality_tuning_lifts_max_ref_to_4_with_fail_soft_fallback_and_wan_qp_gir() {
+        let lan = plan_mf_quality_tuning(60, false);
+        assert_eq!(lan.preferred_max_ref, 4);
+        assert_eq!(lan.fallback_max_ref, 1);
+        assert_eq!(lan.ltr_buffer_control, MF_LTR_BUFFER_CONTROL_AUTO_2);
+        assert_eq!(lan.min_qp, 18);
+        assert_eq!(lan.max_qp, None);
+        assert_eq!(lan.gradual_intra_refresh_frames, None);
+
+        let wan = plan_mf_quality_tuning(60, true);
+        assert_eq!(wan.preferred_max_ref, 4);
+        assert_eq!(wan.min_qp, 18);
+        assert_eq!(wan.max_qp, Some(MF_MAX_QP_WAN));
+        assert_eq!(MF_MAX_QP_WAN, 48);
+        assert_eq!(wan.gradual_intra_refresh_frames, Some(60));
+        // Routine <25% bitrate adjustments must not rewrite CODECAPI_AVEncCommonBufferSize.
+        assert!(!should_update_mf_vbv_buffer_size(6_000_000, 6_600_000));
+        assert!(!should_update_mf_vbv_buffer_size(6_000_000, 5_000_000));
+        assert!(should_update_mf_vbv_buffer_size(6_000_000, 7_500_000));
+        assert!(should_update_mf_vbv_buffer_size(6_000_000, 4_500_000));
+        assert!(should_update_mf_vbv_buffer_size(0, 4_000_000));
+        assert_eq!(
+            plan_mf_quality_tuning(120, true).gradual_intra_refresh_frames,
+            Some(60)
+        );
+        assert_eq!(
+            plan_mf_quality_tuning(10, true).gradual_intra_refresh_frames,
+            Some(15)
+        );
+
+        // Accepts 4 immediately when supported.
+        let mut seen = Vec::new();
+        assert_eq!(
+            apply_max_ref_with_fallback(4, 1, |n| {
+                seen.push(n);
+                n == 4
+            }),
+            Some(4)
+        );
+        assert_eq!(seen, vec![4]);
+
+        // Falls back cleanly to 1 when driver rejects 4.
+        seen.clear();
+        assert_eq!(
+            apply_max_ref_with_fallback(4, 1, |n| {
+                seen.push(n);
+                n == 1
+            }),
+            Some(1)
+        );
+        assert_eq!(seen, vec![4, 1]);
+
+        // Returns None cleanly when both are rejected.
+        assert_eq!(apply_max_ref_with_fallback(4, 1, |_| false), None);
+    }
+
+    #[test]
     fn vui_descriptor_maps_hdr10_pq_bt2020_and_sdr_bt709_cleanly() {
         let hdr =
             vui_descriptor_for_profile(VideoCodec::Hevc, CaptureColorProfile::Hdr10Bit420PqBt2020);
@@ -2276,6 +2930,13 @@ mod tests {
         assert!(hdr.bt2020_pq);
         assert!(hdr.studio_range);
         assert!(hdr.hevc_main10_profile);
+
+        let sdr10 =
+            vui_descriptor_for_profile(VideoCodec::Hevc, CaptureColorProfile::Sdr10Bit420Bt709);
+        assert!(sdr10.is_p010);
+        assert!(!sdr10.bt2020_pq);
+        assert!(sdr10.studio_range);
+        assert!(sdr10.hevc_main10_profile);
 
         let sdr =
             vui_descriptor_for_profile(VideoCodec::Hevc, CaptureColorProfile::Sdr8Bit420Bt709);
@@ -2690,5 +3351,141 @@ mod tests {
             "post-submit waits must never exceed ASYNC_MFT_POST_SUBMIT_WAIT_MS: {:?}",
             mft.event_wait_calls
         );
+    }
+
+    #[test]
+    fn apply_gop_with_fallback_cascades_cleanly_when_driver_caps_wan_gop() {
+        // 1. Driver accepts full 30s WAN GOP (1800 @ 60fps).
+        let mut tried = Vec::new();
+        assert_eq!(
+            apply_gop_with_fallback(1_800, |v| {
+                tried.push(v);
+                v <= 1_800
+            }),
+            Some(1_800)
+        );
+        assert_eq!(tried, vec![1_800]);
+
+        // 2. Driver caps GOP <= 300 (5s @ 60fps) -> cascades cleanly instead of silent 1s default!
+        let mut tried_300 = Vec::new();
+        assert_eq!(
+            apply_gop_with_fallback(1_800, |v| {
+                tried_300.push(v);
+                v <= 300
+            }),
+            Some(300)
+        );
+        assert_eq!(tried_300, vec![1_800, 1_200, 600, 300]);
+
+        // 3. Driver caps GOP <= 255 (8-bit driver register cap).
+        assert_eq!(apply_gop_with_fallback(3_600, |v| v <= 255), Some(255));
+
+        // 4. Driver rejects CODECAPI_AVEncMPVGOPSize altogether -> returns None, NEVER passes 0.
+        let mut tried_all = Vec::new();
+        assert_eq!(
+            apply_gop_with_fallback(1_800, |v| {
+                tried_all.push(v);
+                false
+            }),
+            None
+        );
+        assert!(
+            tried_all.iter().all(|&v| v >= 120),
+            "must never pass 0 (MF 1-second default) to CODECAPI_AVEncMPVGOPSize: {tried_all:?}"
+        );
+    }
+
+    #[test]
+    fn exam_rc5_mft_lazy_tiered_enum_skips_software_pass_when_hw_succeeds() {
+        // Reproduces v0.9.0-rc.5 field log (2026-12-30T09:17:19Z..09:17:51Z = 31.8s and
+        // 09:21:11Z..09:21:33Z = 21.3s inside MfEncoderSession::open): eager Pass 3
+        // MFTEnumEx(sw_all) triggered Windows 11 AppX/DCOM stalls even though Pass 1 NVENC
+        // succeeded immediately!
+
+        // 1. When SameAdapterHardware succeeds, AnyAdapterHardware & Software MUST NEVER be enumerated!
+        let mut enumerated = Vec::new();
+        let res = try_open_mft_tiers_lazy(
+            mft_enum_tiers(true),
+            |tier| {
+                enumerated.push(tier);
+                match tier {
+                    MftEnumTier::SameAdapterHardware => vec![(Some(1u32), "nvenc-primary")],
+                    MftEnumTier::AnyAdapterHardware => vec![(Some(2u32), "igpu-secondary")],
+                    MftEnumTier::Software => {
+                        panic!("Software tier MUST NOT be enumerated when HW succeeds")
+                    }
+                }
+            },
+            |_tier, cand| Ok::<&str, &str>(cand),
+            || false,
+        );
+        let (picked, tier) = res.expect("Pass 1 HW should succeed");
+        assert_eq!(picked, "nvenc-primary");
+        assert_eq!(tier, MftEnumTier::SameAdapterHardware);
+        assert_eq!(enumerated, vec![MftEnumTier::SameAdapterHardware]);
+
+        // 2. When SameAdapterHardware fails (e.g. NVENC session limit), deduplicates CLSID and
+        //    falls through cleanly to AnyAdapterHardware without touching Software if Tier 2 works.
+        let mut enumerated_t2 = Vec::new();
+        let mut tried_cands = Vec::new();
+        let res2 = try_open_mft_tiers_lazy(
+            mft_enum_tiers(true),
+            |tier| {
+                enumerated_t2.push(tier);
+                match tier {
+                    MftEnumTier::SameAdapterHardware => vec![(Some(1u32), "nvenc-busy")],
+                    MftEnumTier::AnyAdapterHardware => {
+                        vec![(Some(1u32), "nvenc-dup"), (Some(2u32), "qsv-hw")]
+                    }
+                    MftEnumTier::Software => {
+                        panic!("Software tier MUST NOT be enumerated when AnyAdapter HW succeeds")
+                    }
+                }
+            },
+            |_tier, cand| {
+                tried_cands.push(cand);
+                if cand == "qsv-hw" {
+                    Ok(cand)
+                } else {
+                    Err("busy")
+                }
+            },
+            || false,
+        );
+        let (picked2, tier2) = res2.expect("Tier 2 HW should succeed");
+        assert_eq!(picked2, "qsv-hw");
+        assert_eq!(tier2, MftEnumTier::AnyAdapterHardware);
+        assert_eq!(
+            enumerated_t2,
+            vec![
+                MftEnumTier::SameAdapterHardware,
+                MftEnumTier::AnyAdapterHardware
+            ]
+        );
+        assert_eq!(
+            tried_cands,
+            vec!["nvenc-busy", "qsv-hw"],
+            "duplicate CLSID from Tier 1 must be skipped in Tier 2"
+        );
+
+        // 3. Cooperative cancellation aborts BEFORE touching later tiers or remaining candidates.
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let mut enumerated_cancel = Vec::new();
+        let res3 = try_open_mft_tiers_lazy(
+            mft_enum_tiers(true),
+            |tier| {
+                enumerated_cancel.push(tier);
+                vec![(Some(1u32), "c1"), (Some(2u32), "c2")]
+            },
+            |_tier, cand| {
+                if cand == "c1" {
+                    cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Err::<(), _>("failed")
+            },
+            || cancelled.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        assert!(matches!(res3, Err(MftLazyOpenError::Cancelled)));
+        assert_eq!(enumerated_cancel, vec![MftEnumTier::SameAdapterHardware]);
     }
 }

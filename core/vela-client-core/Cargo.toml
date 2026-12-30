@@ -1,0 +1,11 @@
+[package]
+name = "vela-client-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure headless Rust client state machines shared across Vela desktop/mobile viewers (display planning, reconnect/health/still-overlay gates, Annex-B & IPPP GOP continuity guard)"
+
+[dependencies]
+serde.workspace = true
+vela-protocol = { path = "../vela-protocol" }

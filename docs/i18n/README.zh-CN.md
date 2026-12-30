@@ -103,7 +103,7 @@
 - **暂不支持 iOS / iPadOS 客户端** — 如需 iPad 或 iPhone 观看端，可选 TailRemote（浏览器）、Moonlight、RustDesk 或 AnyDesk。
 - **暂不支持 Linux 宿主** — 当前支持 Apple Silicon macOS 15+ 与 Windows 10 (2004+) / 11 (x64)。
 - **Windows 虚拟副屏与手柄震动需免费开源驱动** — 分别使用 [MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) / SudoVDA 与 `ViGEmBus`。
-- **社区 macOS 构建采用 Ad-hoc 签名** — 手动 DMG 安装首次需执行一次解除隔离命令，运行 `./scripts/setup-local-signing.sh` 可在更新后保留权限。
+- **社区 macOS 构建采用 ad-hoc 签名** — 手动升级后可能需要重新授予辅助功能与录屏权限。
 
 ---
 
@@ -125,12 +125,15 @@ Read https://surfire.github.io/Vela/SKILL.md and set up Vela on this machine.
 | **Windows**（宿主 + 桌面 Viewer） | Windows 10 (2004+) / 11 (x64) | [`Vela-0.8.4-win64-setup.exe`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-0.8.4-win64-setup.exe) · [`便携版 .zip`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-windows-x64-portable.zip) | [`最新稳定版发布页`](https://github.com/Surfire/Vela/releases/latest) · [`便携版 .zip`](https://github.com/Surfire/Vela/releases/latest/download/Vela-windows-x64-portable.zip) |
 | **Android**（手机 / 平板 / 折叠屏） | Android 10+ (`arm64-v8a`) | [`Vela-android-arm64.apk`](https://github.com/Surfire/Vela/releases/download/v0.8.4/Vela-android-arm64.apk) | [`最新稳定版 (.apk)`](https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk) |
 
-> **macOS 首次启动与持久权限说明**：  
+> **macOS 安装与升级权限**
 > 从 `.dmg` 拖入 `/Applications` 后首次打开前请执行一次：
 > ```sh
 > xattr -dr com.apple.quarantine /Applications/VelaHost.app
 > ```
-> 运行一次 `./scripts/setup-local-signing.sh` 可在后续应用内更新后自动保留「屏幕录制」与「辅助功能」权限。
+>
+> 社区构建采用 ad-hoc 签名，请在能直接操作 Mac 时升级。如果 Vela 显示「核心权限待开启」，在「系统设置 → 隐私与安全性」中为新版 VelaHost 开启「辅助功能」和「录屏与系统录音」。若旧条目已开启但仍提示缺少权限，在对应列表中移除旧条目，再添加 `/Applications/VelaHost.app` 并开启权限。退出并重新打开 Vela。
+>
+> 如需使用基于本机签名的应用内更新，可在 Mac 上从仓库目录运行 `./scripts/setup-local-signing.sh`。首次切换到本机签名后可能需要重新授权。
 
 **3 步连上电脑**：
 1. 在 Mac 或 Windows 启动 **Vela** 并授予屏幕录制/辅助功能权限（Windows 如需锁屏/UAC 解锁可勾选 `VelaHostService`；如需虚拟副屏请安装 [MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 或 SudoVDA）。

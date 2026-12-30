@@ -24,6 +24,8 @@ pub struct SavedHost {
     pub lan_ip: String,
     #[serde(default)]
     pub tailscale_ip: String,
+    #[serde(default)]
+    pub global_ipv6s: Vec<String>,
     #[serde(default = "default_port")]
     pub port: u16,
     #[serde(default)]
@@ -101,12 +103,41 @@ impl SavedHost {
     }
 
     pub fn normalize(&mut self) {
+        self.lan_ip = strip_ip_brackets(self.lan_ip.trim());
+        self.tailscale_ip = strip_ip_brackets(self.tailscale_ip.trim());
+        self.global_ipv6s = sanitize_global_ipv6_list(&self.global_ipv6s);
+        // Migrate any bare/bracketed global IPv6 previously saved in `lan_ip` or `tailscale_ip`
+        // while keeping IPv4 slots clean for LAN / Tailscale.
+        if crate::pairing::is_global_unicast_ipv6_str(&self.lan_ip) {
+            let moved = std::mem::take(&mut self.lan_ip);
+            let canonical = moved
+                .parse::<std::net::Ipv6Addr>()
+                .map(|ip| ip.to_string())
+                .unwrap_or(moved);
+            if !self.global_ipv6s.contains(&canonical) {
+                self.global_ipv6s.insert(0, canonical);
+                self.global_ipv6s.truncate(8);
+            }
+        }
+        if crate::pairing::is_global_unicast_ipv6_str(&self.tailscale_ip) {
+            let moved = std::mem::take(&mut self.tailscale_ip);
+            let canonical = moved
+                .parse::<std::net::Ipv6Addr>()
+                .map(|ip| ip.to_string())
+                .unwrap_or(moved);
+            if !self.global_ipv6s.contains(&canonical) {
+                self.global_ipv6s.push(canonical);
+                self.global_ipv6s.truncate(8);
+            }
+        }
         self.name = self.name.trim().to_string();
         if self.name.is_empty() {
-            if !self.lan_ip.trim().is_empty() {
-                self.name = self.lan_ip.trim().to_string();
-            } else if !self.tailscale_ip.trim().is_empty() {
-                self.name = self.tailscale_ip.trim().to_string();
+            if !self.lan_ip.is_empty() {
+                self.name = self.lan_ip.clone();
+            } else if !self.tailscale_ip.is_empty() {
+                self.name = self.tailscale_ip.clone();
+            } else if let Some(first_v6) = self.global_ipv6s.first() {
+                self.name = first_v6.clone();
             } else {
                 self.name = "Remote PC".to_string();
             }
@@ -119,8 +150,6 @@ impl SavedHost {
                 norm
             }
         };
-        self.lan_ip = self.lan_ip.trim().to_string();
-        self.tailscale_ip = self.tailscale_ip.trim().to_string();
         if self.port == 0 {
             self.port = 47890;
         }
@@ -160,49 +189,83 @@ impl SavedHost {
             .unwrap_or("primary")
     }
 
-    /// Returns deduplicated `SocketAddr` candidates (`lan_ip:port`, `tailscale_ip:port`).
+    /// Applies live `ControlMessage::HostDirectEndpoints` updates onto this saved host record.
+    /// Returns `true` when any endpoint field changed.
+    pub fn apply_direct_endpoints(
+        &mut self,
+        lan_ipv4: &str,
+        tailscale_ip: &str,
+        global_ipv6s: &[String],
+        port: u16,
+    ) -> bool {
+        let before = (
+            self.lan_ip.clone(),
+            self.tailscale_ip.clone(),
+            self.global_ipv6s.clone(),
+            self.port,
+        );
+        let clean_lan = strip_ip_brackets(lan_ipv4.trim());
+        if !clean_lan.is_empty() {
+            self.lan_ip = clean_lan;
+        }
+        let clean_ts = strip_ip_brackets(tailscale_ip.trim());
+        if !clean_ts.is_empty() {
+            self.tailscale_ip = clean_ts;
+        }
+        let clean_v6 = sanitize_global_ipv6_list(global_ipv6s);
+        if !clean_v6.is_empty() {
+            self.global_ipv6s = clean_v6;
+        }
+        if port > 0 {
+            self.port = port;
+        }
+        self.normalize();
+        before
+            != (
+                self.lan_ip.clone(),
+                self.tailscale_ip.clone(),
+                self.global_ipv6s.clone(),
+                self.port,
+            )
+    }
+
+    /// Returns deduplicated `SocketAddr` candidates (`lan_ip:port`, `[global_ipv6]:port`,
+    /// `tailscale_ip:port`) formatted safely for both IPv4 and IPv6.
     pub fn candidate_socket_addrs(&self) -> Vec<std::net::SocketAddr> {
         let mut out = Vec::new();
-        for raw in [&self.lan_ip, &self.tailscale_ip] {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
+        let mut push_raw = |raw: &str| {
+            let entry = format_endpoint(raw, self.port);
+            if entry.is_empty() {
+                return;
             }
-            let addr_str = if trimmed.starts_with('[')
-                || (trimmed.contains(':') && trimmed.matches(':').count() == 1)
-            {
-                trimmed.to_string()
-            } else if trimmed.contains(':') {
-                format!("[{trimmed}]:{}", self.port)
-            } else {
-                format!("{trimmed}:{}", self.port)
-            };
-            if let Ok(sock) = addr_str.parse::<std::net::SocketAddr>()
+            if let Ok(sock) = entry.parse::<std::net::SocketAddr>()
                 && !out.contains(&sock)
             {
                 out.push(sock);
             }
+        };
+        push_raw(&self.lan_ip);
+        for v6 in &self.global_ipv6s {
+            push_raw(v6);
         }
+        push_raw(&self.tailscale_ip);
         out
     }
 
-    /// Builds a comma-separated `"ip:port"` display/connection string.
+    /// Builds a comma-separated `"ip:port"` / `"[ipv6]:port"` display/connection string.
     pub fn candidates_csv(&self) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
-        for raw in [&self.lan_ip, &self.tailscale_ip] {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let entry = if trimmed.contains(':') {
-                trimmed.to_string()
-            } else {
-                format!("{trimmed}:{}", self.port)
-            };
-            if !parts.contains(&entry) {
+        let mut push_raw = |raw: &str| {
+            let entry = format_endpoint(raw, self.port);
+            if !entry.is_empty() && !parts.contains(&entry) {
                 parts.push(entry);
             }
+        };
+        push_raw(&self.lan_ip);
+        for v6 in &self.global_ipv6s {
+            push_raw(v6);
         }
+        push_raw(&self.tailscale_ip);
         (!parts.is_empty()).then(|| parts.join(","))
     }
 
@@ -210,9 +273,11 @@ impl SavedHost {
     pub fn subtitle(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if !self.lan_ip.is_empty() {
-            parts.push(format!("{}:{}", self.lan_ip, self.port));
+            parts.push(format_endpoint(&self.lan_ip, self.port));
+        } else if let Some(v6) = self.global_ipv6s.first() {
+            parts.push(format_endpoint(v6, self.port));
         } else if !self.tailscale_ip.is_empty() {
-            parts.push(format!("{}:{}", self.tailscale_ip, self.port));
+            parts.push(format_endpoint(&self.tailscale_ip, self.port));
         }
         if !self.p2p_endpoint_id.is_empty() {
             parts.push("P2P".to_string());
@@ -228,7 +293,8 @@ impl SavedHost {
         }
     }
 
-    /// Parses a manual address string (e.g. `"192.168.1.62:47890"` or `"192.168.1.62, 100.95.127.57:47890"`).
+    /// Parses a manual address string (e.g. `"192.168.1.62:47890"`, `"[240e:390::1]:47890"`,
+    /// or `"192.168.1.62, [240e:390::1]:47890, 100.95.127.57:47890"`).
     #[allow(clippy::too_many_arguments)]
     pub fn from_manual_form(
         id: Option<String>,
@@ -243,6 +309,7 @@ impl SavedHost {
     ) -> Self {
         let mut lan_ip = String::new();
         let mut ts_ip = String::new();
+        let mut global_ipv6s = Vec::new();
         let mut port = 47890u16;
         let mut saw_port = false;
 
@@ -251,15 +318,19 @@ impl SavedHost {
             if part.is_empty() {
                 continue;
             }
-            let (host, p) = split_host_port(part);
-            if !saw_port && p != 0 {
+            let (host, parsed_port) = split_host_port_opt(part);
+            if !saw_port && let Some(p) = parsed_port {
                 port = p;
                 saw_port = true;
             }
             if host.is_empty() {
                 continue;
             }
-            if host.starts_with("100.") && ts_ip.is_empty() {
+            if crate::pairing::is_global_unicast_ipv6_str(&host) {
+                if !global_ipv6s.contains(&host) && global_ipv6s.len() < 8 {
+                    global_ipv6s.push(host);
+                }
+            } else if is_tailscale_host_str(&host) && ts_ip.is_empty() {
                 ts_ip = host;
             } else if lan_ip.is_empty() {
                 lan_ip = host;
@@ -274,6 +345,7 @@ impl SavedHost {
             host_os: "unknown".to_string(),
             lan_ip,
             tailscale_ip: ts_ip,
+            global_ipv6s,
             port,
             fingerprint: fingerprint.to_string(),
             p2p_endpoint_id: p2p_endpoint_id.to_string(),
@@ -294,17 +366,22 @@ impl SavedHost {
             .map_err(|e| anyhow::anyhow!("invalid Vela pairing JSON: {e}"))?;
         let mut lan_ip = String::new();
         let mut ts_ip = String::new();
+        let mut global_ipv6s = Vec::new();
         for ip in &payload.ips {
-            let trimmed = ip.trim();
+            let trimmed = strip_ip_brackets(ip.trim());
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.starts_with("100.") && ts_ip.is_empty() {
-                ts_ip = trimmed.to_string();
+            if crate::pairing::is_global_unicast_ipv6_str(&trimmed) {
+                if !global_ipv6s.contains(&trimmed) && global_ipv6s.len() < 8 {
+                    global_ipv6s.push(trimmed);
+                }
+            } else if is_tailscale_host_str(&trimmed) && ts_ip.is_empty() {
+                ts_ip = trimmed;
             } else if lan_ip.is_empty() {
-                lan_ip = trimmed.to_string();
+                lan_ip = trimmed;
             } else if ts_ip.is_empty() {
-                ts_ip = trimmed.to_string();
+                ts_ip = trimmed;
             }
         }
         let mut host = Self {
@@ -313,6 +390,7 @@ impl SavedHost {
             host_os: payload.os.unwrap_or_else(|| "unknown".to_string()),
             lan_ip,
             tailscale_ip: ts_ip,
+            global_ipv6s,
             port: payload.port,
             fingerprint: payload.fp,
             p2p_endpoint_id: payload.p2p.unwrap_or_default(),
@@ -328,24 +406,92 @@ impl SavedHost {
     }
 }
 
-fn split_host_port(raw: &str) -> (String, u16) {
+fn is_tailscale_host_str(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("100.") || lower.starts_with("fd7a:115c:a1e0:")
+}
+
+fn strip_ip_brackets(raw: &str) -> String {
+    raw.trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw.trim())
+        .trim()
+        .to_string()
+}
+
+fn sanitize_global_ipv6_list(raw_list: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in raw_list {
+        let clean = strip_ip_brackets(raw);
+        if crate::pairing::is_global_unicast_ipv6_str(&clean) {
+            let normalized = clean
+                .parse::<std::net::Ipv6Addr>()
+                .map(|ip| ip.to_string())
+                .unwrap_or(clean);
+            if !out.contains(&normalized) {
+                out.push(normalized);
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Formats an IPv4/IPv6/hostname + port safely as `ip:port` or `[ipv6]:port`.
+/// Preserves an explicit port already attached to `raw` (e.g. `192.168.1.42:47891` or `[240e::1]:47891`).
+pub fn format_endpoint(raw: &str, default_port: u16) -> String {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (host, parsed_port) = split_host_port_opt(trimmed);
+    if host.is_empty() {
+        return String::new();
+    }
+    let port = parsed_port.unwrap_or(if default_port == 0 {
+        47890
+    } else {
+        default_port
+    });
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Splits `"ip:port"`, `"[ipv6]:port"`, `"[ipv6]"`, bare `"ipv6"`, or bare `"ip"` into `(host, Option<port>)`.
+pub fn split_host_port_opt(raw: &str) -> (String, Option<u16>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
     if let Some(rest) = trimmed.strip_prefix('[')
         && let Some((ipv6, tail)) = rest.split_once(']')
     {
         let port = tail
             .strip_prefix(':')
             .and_then(|p| p.trim().parse::<u16>().ok())
-            .unwrap_or(47890);
+            .filter(|&p| p > 0);
         return (ipv6.trim().to_string(), port);
     }
-    if let Some((host, p)) = trimmed.rsplit_once(':')
-        && !host.contains(':')
+    if trimmed.matches(':').count() == 1
+        && let Some((host, p)) = trimmed.rsplit_once(':')
         && let Ok(parsed_port) = p.trim().parse::<u16>()
+        && parsed_port > 0
     {
-        return (host.trim().to_string(), parsed_port);
+        return (host.trim().to_string(), Some(parsed_port));
     }
-    (trimmed.to_string(), 47890)
+    (trimmed.to_string(), None)
+}
+
+/// Splits `"ip:port"`, `"[ipv6]:port"`, bare `"ipv6"`, or bare `"ip"` into `(host, port)` with default `47890`.
+pub fn split_host_port(raw: &str) -> (String, u16) {
+    let (host, port) = split_host_port_opt(raw);
+    (host, port.unwrap_or(47890))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -466,6 +612,11 @@ impl SavedHostsStore {
                 } else {
                     incoming.tailscale_ip.clone()
                 },
+                global_ipv6s: if incoming.global_ipv6s.is_empty() {
+                    prev.global_ipv6s.clone()
+                } else {
+                    incoming.global_ipv6s.clone()
+                },
                 port: if incoming.port == 0 {
                     prev.port
                 } else {
@@ -568,10 +719,11 @@ fn load_from_disk(path: &Path) -> Vec<SavedHost> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut hosts = if let Ok(env) = serde_json::from_str::<SavedHostsEnvelope>(&raw) {
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let mut hosts = if let Ok(env) = serde_json::from_str::<SavedHostsEnvelope>(clean) {
         env.hosts
     } else {
-        serde_json::from_str::<Vec<SavedHost>>(&raw).unwrap_or_default()
+        serde_json::from_str::<Vec<SavedHost>>(clean).unwrap_or_default()
     };
     for h in &mut hosts {
         h.normalize();
@@ -686,6 +838,7 @@ mod tests {
             host_os: "windows".into(),
             lan_ip: String::new(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: 47890,
             fingerprint: corrupted_67,
             p2p_endpoint_id: String::new(),
@@ -835,6 +988,7 @@ mod tests {
             host_os: "windows".into(),
             lan_ip: "192.168.1.90".into(),
             tailscale_ip: String::new(),
+            global_ipv6s: Vec::new(),
             port: 47890,
             fingerprint: learned_tls_fp.clone(),
             p2p_endpoint_id: p2p_legacy_67.clone(),
@@ -903,5 +1057,99 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formats_parses_and_persists_global_ipv6_endpoints_safely() {
+        // Bracketed and bare IPv6 formatting/splitting
+        assert_eq!(format_endpoint("240e:390::1", 47890), "[240e:390::1]:47890");
+        assert_eq!(
+            format_endpoint("[240e:390::1]:47899", 47890),
+            "[240e:390::1]:47899"
+        );
+        assert_eq!(
+            format_endpoint("[240e:390::1]", 47890),
+            "[240e:390::1]:47890"
+        );
+        assert_eq!(format_endpoint("192.168.1.42", 47890), "192.168.1.42:47890");
+        assert_eq!(
+            split_host_port("[240e:390::1]:47899"),
+            ("240e:390::1".to_string(), 47899)
+        );
+        assert_eq!(
+            split_host_port("240e:390::1"),
+            ("240e:390::1".to_string(), 47890)
+        );
+
+        // Manual form with mixed LAN + bracketed IPv6 + bare IPv6 + Tailscale
+        let mut host = SavedHost::from_manual_form(
+            None,
+            "SURFIRE-SERVER",
+            "192.168.1.42:47890, [240e:390::1]:47890, 240e:390::2, 100.88.1.2:47890",
+            "",
+            "",
+            "",
+            ViewerDisplayMode::Auto,
+            0,
+            true,
+        );
+        assert_eq!(host.lan_ip, "192.168.1.42");
+        assert_eq!(host.tailscale_ip, "100.88.1.2");
+        assert_eq!(host.global_ipv6s, vec!["240e:390::1", "240e:390::2"]);
+        assert_eq!(
+            host.candidates_csv().as_deref(),
+            Some("192.168.1.42:47890,[240e:390::1]:47890,[240e:390::2]:47890,100.88.1.2:47890")
+        );
+        let addrs = host.candidate_socket_addrs();
+        assert_eq!(addrs.len(), 4);
+        assert!(addrs.contains(&"[240e:390::1]:47890".parse().unwrap()));
+        assert!(addrs.contains(&"[240e:390::2]:47890".parse().unwrap()));
+
+        // apply_direct_endpoints filters non-global IPv6 (fe80::, fd7a::, ::1) and updates cleanly.
+        assert!(host.apply_direct_endpoints(
+            "192.168.1.50",
+            "100.88.1.9",
+            &[
+                "fe80::1".into(),
+                "fd7a:115c:a1e0::5".into(),
+                "::1".into(),
+                "240e:390::99".into(),
+            ],
+            47895,
+        ));
+        assert_eq!(host.lan_ip, "192.168.1.50");
+        assert_eq!(host.tailscale_ip, "100.88.1.9");
+        assert_eq!(host.global_ipv6s, vec!["240e:390::99"]);
+        assert_eq!(host.port, 47895);
+
+        // Store persistence round-trip preserves global_ipv6s.
+        let dir = std::env::temp_dir().join(format!(
+            "vela-saved-hosts-ipv6-test-{}-{}",
+            now_unix_secs(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SavedHostsStore::open(dir.join("saved-hosts.json"));
+        let saved = store.upsert(host);
+        let reloaded = SavedHostsStore::open(dir.join("saved-hosts.json"));
+        let loaded = reloaded.get(&saved.id).expect("persisted IPv6 host");
+        assert_eq!(loaded.global_ipv6s, vec!["240e:390::99"]);
+        assert_eq!(loaded.port, 47895);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // macOS QR JSON with `ipv6` imports global IPv6 into `global_ipv6s` and keeps Tailscale
+        // IPv6 (`fd7a:115c:a1e0::`) out of `lan_ip`.
+        let qr = format!(
+            r#"{{"v":1,"name":"MacHost","os":"macos","lan":"192.168.1.10","ipv6":"240E:390::0042","ts":"fd7a:115c:a1e0::5","port":47890,"fp":"{}"}}"#,
+            "ab".repeat(32)
+        );
+        let imported = SavedHost::from_pairing_json(&qr).expect("import macOS IPv6 QR");
+        assert_eq!(imported.lan_ip, "192.168.1.10");
+        assert_eq!(imported.global_ipv6s, vec!["240e:390::42"]);
+        assert_eq!(imported.tailscale_ip, "fd7a:115c:a1e0::5");
+        assert_eq!(
+            imported.candidates_csv().as_deref(),
+            Some("192.168.1.10:47890,[240e:390::42]:47890,[fd7a:115c:a1e0::5]:47890")
+        );
     }
 }

@@ -54,15 +54,41 @@ internal class RttWindowBuffer(capacity: Int = 32) {
 /**
  * Pure JVM-testable unidirectional state store for [SessionActivity].
  *
- * Owns all connection, reconnect, HUD/dock, thermal, telemetry, incoming file-offer, and
- * AX inspection transitions behind a single [StateFlow] source of truth.
+ * Splits low-frequency structural/UI state ([state]) from high-frequency telemetry ([telemetryState]:
+ * FPS, 250ms live QUIC RTT, bitrate, packet-loss, Pong/input timestamps) so 4-6Hz telemetry ticks
+ * emit ONLY on [telemetryState] (collected inside the opt-in Telemetry HUD leaf composable) and
+ * cause ZERO full-overlay recomposition when the HUD is hidden.
+ *
+ * [current] returns the merged snapshot (`state.value.withTelemetry(telemetryState.value)`) so
+ * imperative readers and existing control-vector tests always observe consistent live telemetry.
  */
 class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     private val _state = MutableStateFlow(initialState)
     val state: StateFlow<SessionUiState> = _state.asStateFlow()
 
+    private val _telemetryState = MutableStateFlow(
+        SessionTelemetryState(
+            liveFps = initialState.liveFps,
+            hostFps = initialState.telemetry.hostFps,
+            liveStillActive = initialState.liveStillActive,
+            hasReceivedFpsSample = initialState.hasReceivedFpsSample,
+            rttMs = initialState.telemetry.rttMs,
+            p95RttMs = initialState.telemetry.p95RttMs,
+            bitrateKbps = initialState.telemetry.bitrateKbps,
+            lossPct = initialState.telemetry.lossPct,
+            thermalThrottled = initialState.thermalThrottled || initialState.telemetry.thermalThrottled,
+            sampleCount = initialState.telemetry.sampleCount,
+            lastPongAtMs = initialState.lastPongAtMs,
+            lastRemoteInputAtMs = initialState.lastRemoteInputAtMs
+        )
+    )
+    val telemetryState: StateFlow<SessionTelemetryState> = _telemetryState.asStateFlow()
+
+    val currentTelemetry: SessionTelemetryState
+        get() = _telemetryState.value
+
     val current: SessionUiState
-        get() = _state.value
+        get() = _state.value.withTelemetry(_telemetryState.value)
 
     private val rttWindow = RttWindowBuffer(capacity = 32)
 
@@ -77,7 +103,6 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         clientCursorEnabled: Boolean,
         videoColorMode: String,
         swapCtrlAndCmd: Boolean,
-        sessionAutoAcceptFiles: Boolean,
         telemetryHudEnabled: Boolean,
         isPortrait: Boolean,
         touchpadConfig: TouchpadTuningConfig = TouchpadTuningConfig(),
@@ -109,7 +134,6 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 clientCursorEnabled = clientCursorEnabled,
                 videoColorMode = videoColorMode,
                 swapCtrlAndCmd = swapCtrlAndCmd,
-                sessionAutoAcceptFiles = sessionAutoAcceptFiles,
                 telemetryHudEnabled = telemetryHudEnabled,
                 isPortrait = isPortrait,
                 touchpadConfig = touchpadConfig.sanitized(),
@@ -199,6 +223,19 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
 
     fun onConnected(remoteAddr: String, connectedLabel: String) {
         rttWindow.reset()
+        _telemetryState.update {
+            it.copy(
+                liveFps = 0,
+                liveStillActive = false,
+                hasReceivedFpsSample = false,
+                rttMs = 0f,
+                p95RttMs = 0f,
+                lossPct = 0f,
+                sampleCount = 0,
+                lastPongAtMs = 0L,
+                lastRemoteInputAtMs = 0L
+            )
+        }
         _state.update {
             it.copy(
                 isConnected = true,
@@ -222,6 +259,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 telemetry = it.telemetry.copy(
                     rttMs = 0f,
                     p95RttMs = 0f,
+                    lossPct = 0f,
                     sampleCount = 0
                 )
             )
@@ -279,6 +317,15 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     }
 
     fun onDisconnected(preserveFrameForHandoff: Boolean = false) {
+        _telemetryState.update {
+            it.copy(
+                liveFps = 0,
+                liveStillActive = false,
+                hasReceivedFpsSample = false,
+                lastPongAtMs = 0L,
+                lastRemoteInputAtMs = 0L
+            )
+        }
         _state.update {
             it.copy(
                 isConnected = false,
@@ -316,6 +363,15 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     }
 
     fun onConnectionError(error: String) {
+        _telemetryState.update {
+            it.copy(
+                liveFps = 0,
+                liveStillActive = false,
+                hasReceivedFpsSample = false,
+                lastPongAtMs = 0L,
+                lastRemoteInputAtMs = 0L
+            )
+        }
         _state.update {
             it.copy(
                 isConnected = false,
@@ -342,6 +398,15 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     }
 
     fun onAuthRejected(message: String) {
+        _telemetryState.update {
+            it.copy(
+                liveFps = 0,
+                liveStillActive = false,
+                hasReceivedFpsSample = false,
+                lastPongAtMs = 0L,
+                lastRemoteInputAtMs = 0L
+            )
+        }
         _state.update {
             it.copy(
                 isConnected = false,
@@ -429,6 +494,13 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     }
 
     fun onNetworkOffline(message: String = "网络已断开，等待网络恢复…") {
+        _telemetryState.update {
+            it.copy(
+                liveFps = 0,
+                liveStillActive = false,
+                lastPongAtMs = 0L
+            )
+        }
         _state.update {
             it.copy(
                 isConnected = false,
@@ -460,21 +532,28 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
+    /**
+     * High-frequency video FPS/still tick: mutates ONLY [telemetryState] so [state] never emits
+     * and `SessionOverlayLayer` performs ZERO recomposition when the Telemetry HUD is hidden.
+     */
     fun onVideoStatsUpdated(fps: Int, stillActive: Boolean) {
-        _state.update {
-            it.copy(
-                liveFps = fps,
-                liveStillActive = stillActive,
-                hasReceivedFpsSample = true,
-                telemetry = it.telemetry.copy(
-                    clientFps = fps,
-                    stillActive = stillActive
+        _telemetryState.update {
+            if (it.liveFps == fps && it.liveStillActive == stillActive && it.hasReceivedFpsSample) {
+                it
+            } else {
+                it.copy(
+                    liveFps = fps,
+                    liveStillActive = stillActive,
+                    hasReceivedFpsSample = true
                 )
-            )
+            }
         }
     }
 
     fun onThermalThrottleChanged(throttled: Boolean) {
+        _telemetryState.update {
+            if (it.thermalThrottled == throttled) it else it.copy(thermalThrottled = throttled)
+        }
         _state.update {
             if (it.thermalThrottled == throttled) {
                 it
@@ -514,8 +593,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     }
 
     /**
-     * Records a `ControlMessage::Pong` sample. Prefers client-measured round-trip latency
-     * `(nowUs - sample.tsUs)` when `tsUs > 0 && nowUs >= tsUs`, falling back to `sample.hostRttUs`.
+     * Records a `ControlMessage::Pong` sample on [telemetryState] ONLY (zero [state] emissions).
+     * Prefers client-measured round-trip latency `(nowUs - sample.tsUs)` when
+     * `tsUs > 0 && nowUs >= tsUs`, falling back to `sample.hostRttUs`.
      */
     fun onPongReceived(sample: PongTelemetrySample, nowUs: Long, receivedAtMs: Long = 0L) {
         val measuredUs = when {
@@ -526,23 +606,59 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
         val rttMs = measuredUs / 1000f
         val p95Ms = if (measuredUs > 0L) rttWindow.record(rttMs) else rttWindow.currentP95Ms()
-        _state.update {
+        _telemetryState.update {
             it.copy(
                 lastPongAtMs = if (measuredUs > 0L && receivedAtMs > 0L) receivedAtMs else it.lastPongAtMs,
-                telemetry = it.telemetry.copy(
-                    rttMs = if (measuredUs > 0L) rttMs else it.telemetry.rttMs,
-                    p95RttMs = p95Ms,
-                    hostFps = if (sample.hostFps > 0) sample.hostFps else it.telemetry.hostFps,
-                    bitrateKbps = if (sample.bitrateKbps > 0) sample.bitrateKbps else it.telemetry.bitrateKbps,
-                    sampleCount = it.telemetry.sampleCount + 1
-                )
+                rttMs = if (measuredUs > 0L) rttMs else it.rttMs,
+                p95RttMs = p95Ms,
+                hostFps = if (sample.hostFps > 0) sample.hostFps else it.hostFps,
+                bitrateKbps = if (sample.bitrateKbps > 0) sample.bitrateKbps else it.bitrateKbps,
+                sampleCount = it.sampleCount + 1
             )
+        }
+    }
+
+    /**
+     * Records a 250ms live QUIC transport SRTT sample (`nativeGetTransportRttMs`) on
+     * [telemetryState] ONLY — zero [state] emissions, zero full-overlay recomposition.
+     */
+    fun onTransportRttSample(rttMs: Float, sampleAtMs: Long = 0L) {
+        if (!rttMs.isFinite() || rttMs <= 0f) return
+        val p95Ms = rttWindow.record(rttMs)
+        _telemetryState.update {
+            val nextSampleCount = maxOf(1, it.sampleCount)
+            val nextLastPong = if (sampleAtMs > it.lastPongAtMs) sampleAtMs else it.lastPongAtMs
+            if (it.rttMs == rttMs &&
+                it.p95RttMs == p95Ms &&
+                it.sampleCount == nextSampleCount &&
+                it.lastPongAtMs == nextLastPong
+            ) {
+                it
+            } else {
+                it.copy(
+                    rttMs = rttMs,
+                    p95RttMs = p95Ms,
+                    sampleCount = nextSampleCount,
+                    lastPongAtMs = nextLastPong
+                )
+            }
+        }
+    }
+
+    /**
+     * Records transport packet-loss percentage on [telemetryState] ONLY.
+     */
+    fun onLossPctUpdated(lossPct: Float) {
+        if (!lossPct.isFinite()) return
+        val clamped = lossPct.coerceIn(0f, 100f)
+        _telemetryState.update {
+            if (it.lossPct == clamped) it else it.copy(lossPct = clamped)
         }
     }
 
     fun onRemoteInputSent(nowMs: Long) {
         if (nowMs <= 0L) return
-        _state.update {
+        _telemetryState.update {
             if (it.lastRemoteInputAtMs >= nowMs) it else it.copy(lastRemoteInputAtMs = nowMs)
         }
     }
@@ -715,10 +831,6 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
 
     fun setSwapCtrlAndCmd(enabled: Boolean) {
         _state.update { it.copy(swapCtrlAndCmd = enabled) }
-    }
-
-    fun setSessionAutoAcceptFiles(enabled: Boolean) {
-        _state.update { it.copy(sessionAutoAcceptFiles = enabled) }
     }
 
     fun setRemoteAudioEnabled(enabled: Boolean) {
@@ -966,6 +1078,21 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         if (rttMs > 0f) {
             rttWindow.record(rttMs)
         }
+        val p95Now = rttWindow.currentP95Ms()
+        _telemetryState.update {
+            it.copy(
+                liveFps = 0,
+                hostFps = 0,
+                liveStillActive = false,
+                hasReceivedFpsSample = false,
+                rttMs = rttMs,
+                p95RttMs = p95Now,
+                lossPct = 0f,
+                sampleCount = if (rttMs > 0f) 1 else 0,
+                lastPongAtMs = lastPongAtMs,
+                lastRemoteInputAtMs = 0L
+            )
+        }
         _state.update {
             it.copy(
                 activeHostId = hostId,
@@ -1010,9 +1137,10 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 lastRemoteInputAtMs = 0L,
                 telemetry = it.telemetry.copy(
                     rttMs = rttMs,
-                    p95RttMs = rttWindow.currentP95Ms(),
+                    p95RttMs = p95Now,
                     clientFps = 0,
                     hostFps = 0,
+                    lossPct = 0f,
                     stillActive = false,
                     sampleCount = if (rttMs > 0f) 1 else 0
                 )
@@ -1027,6 +1155,14 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     }
 }
 
+/** A sticky first-frame flag and changes to input metadata are not output events.
+ * Old native libraries can report cold-start progress but cannot date the decoded GOP.
+ */
+internal fun ndkRenderedGopStartNs(stats: LongArray, lastDecoded: Long): Long? {
+    if (stats[0] <= lastDecoded) return null
+    return stats.getOrNull(7) ?: 0L
+}
+
 enum class SwitchTransitionKind {
     HOST_SWITCH,
     DISPLAY_SWITCH
@@ -1038,8 +1174,8 @@ data class SwitchTransitionSnapshot(
     val targetConnectGeneration: Int,
     val kind: SwitchTransitionKind,
     val armedAtMs: Long,
-    val baselineGopId: Int,
-    val baselineFrameId: Int,
+    val outputAfterNs: Long,
+    val awaitingDisplayId: String?,
     val baselineWidth: Int,
     val baselineHeight: Int,
     val active: Boolean,
@@ -1057,7 +1193,8 @@ data class SwitchTransitionSnapshot(
  * - Every switch transition receives a strictly monotonic `token`.
  * - A rendered-frame callback clears the transition ONLY when `helloAcked == true`,
  *   `hostId == targetHostId`, `connectGeneration == targetConnectGeneration`, AND
- *   `(callbackToken == null || callbackToken == activeToken)`.
+ *   `callbackToken == activeToken`. The rendered GOP must have entered the decoder after the switch
+ *   (and, for an explicit display request, after HostDisplaysUpdate confirms its target).
  * - On timeout, transitions into an explicit `timedOut = true` recovery state while keeping
  *   remote input blocked (never auto-clearing to operable or faking first-frame rendered).
  */
@@ -1088,8 +1225,8 @@ class SwitchTransitionCoordinator {
         targetConnectGeneration: Int,
         kind: SwitchTransitionKind,
         nowMs: Long,
-        baselineGopId: Int = -1,
-        baselineFrameId: Int = -1,
+        outputAfterNs: Long = System.nanoTime(),
+        awaitingDisplayId: String? = null,
         baselineWidth: Int = 0,
         baselineHeight: Int = 0
     ): SwitchTransitionSnapshot {
@@ -1100,8 +1237,8 @@ class SwitchTransitionCoordinator {
             targetConnectGeneration = targetConnectGeneration,
             kind = kind,
             armedAtMs = nowMs,
-            baselineGopId = baselineGopId,
-            baselineFrameId = baselineFrameId,
+            outputAfterNs = outputAfterNs,
+            awaitingDisplayId = awaitingDisplayId,
             baselineWidth = baselineWidth,
             baselineHeight = baselineHeight,
             active = true,
@@ -1123,44 +1260,38 @@ class SwitchTransitionCoordinator {
         return true
     }
 
-    /**
-     * Evaluates whether a real rendered output frame clears the active switch transition.
-     * Returns `true` ONLY when the frame matches the active `(hostId, connectGeneration, token)`
-     * AND `helloAcked == true` AND (for same-host display switches) represents post-switch output.
+    fun isWaitingForDisplayOutput(token: Long): Boolean {
+        val snap = current ?: return false
+        return snap.token == token && snap.kind == SwitchTransitionKind.DISPLAY_SWITCH &&
+            snap.awaitingDisplayId == null && !snap.timedOut
+    }
+
+    @Synchronized
+    fun confirmDisplay(hostId: String, generation: Int, displayId: String, nowNs: Long = System.nanoTime()): Boolean {
+        val snap = current ?: return false
+        if (hostId != snap.targetHostId || generation != snap.targetConnectGeneration ||
+            snap.awaitingDisplayId != displayId
+        ) return false
+        current = snap.copy(awaitingDisplayId = null, outputAfterNs = nowNs)
+        return true
+    }
+
+    /** CLOCK_MONOTONIC at keyframe ingress fences the feeder backlog, delayed codec output and
+     * outgoing P-frames arriving after HostDisplaysUpdate but before the host switches capture.
+     * A display switch can reuse resolution, GOP, frame ID and even the host's presentation time.
      */
     @Synchronized
     fun onRenderedFrame(
         hostId: String,
         connectGeneration: Int,
         helloAcked: Boolean,
-        nowMs: Long,
-        gopId: Int = -1,
-        frameId: Int = -1,
-        width: Int = 0,
-        height: Int = 0,
-        isFirstFrameEvent: Boolean = false,
-        isKeyframe: Boolean = false,
-        callbackToken: Long? = null
+        gopStartNs: Long,
+        callbackToken: Long
     ): Boolean {
         val snap = current ?: return false
-        if (!snap.active && !snap.timedOut) return false
-        if (!helloAcked) return false
-        if (hostId != snap.targetHostId) return false
-        if (connectGeneration != snap.targetConnectGeneration) return false
-        if (callbackToken != null && callbackToken != snap.token) return false
-
-        val qualifies = when (snap.kind) {
-            SwitchTransitionKind.HOST_SWITCH -> true
-            SwitchTransitionKind.DISPLAY_SWITCH -> {
-                val elapsedMs = nowMs - snap.armedAtMs
-                val gopOrSizeChanged =
-                    (gopId > 0 && gopId != snap.baselineGopId) ||
-                        (width > 0 && height > 0 && (width != snap.baselineWidth || height != snap.baselineHeight))
-                val progressedFrame = frameId >= 0 && frameId != snap.baselineFrameId && elapsedMs >= 80L
-                isFirstFrameEvent || isKeyframe || gopOrSizeChanged || progressedFrame
-            }
-        }
-        if (!qualifies) return false
+        if (!helloAcked || hostId != snap.targetHostId || connectGeneration != snap.targetConnectGeneration ||
+            callbackToken != snap.token || snap.awaitingDisplayId != null || gopStartNs <= snap.outputAfterNs
+        ) return false
         current = null
         return true
     }
@@ -1182,11 +1313,12 @@ class SwitchTransitionCoordinator {
      * Mints a fresh monotonic token for a user-initiated retry while keeping input frozen.
      */
     @Synchronized
-    fun onRetry(nowMs: Long): SwitchTransitionSnapshot? {
+    fun onRetry(nowMs: Long, nowNs: Long = System.nanoTime()): SwitchTransitionSnapshot? {
         val snap = current ?: return null
         val retried = snap.copy(
             token = ++nextToken,
             armedAtMs = nowMs,
+            outputAfterNs = nowNs,
             active = true,
             timedOut = false
         )

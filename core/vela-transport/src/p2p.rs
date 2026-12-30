@@ -271,8 +271,12 @@ impl Controller for P2pDelayBoundedCubic {
             lost_bytes,
             largest_lost_pn,
         );
-        self.state
-            .on_congestion_event(self.inner.window(), is_persistent_congestion);
+        self.state.on_congestion_event(
+            now,
+            self.inner.window(),
+            is_persistent_congestion,
+            if is_ecn { 0 } else { lost_bytes },
+        );
     }
 
     fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {
@@ -343,6 +347,8 @@ pub(crate) fn build_p2p_transport_config_with_rtc_floor(
             rtc_cwnd_floor,
         )))
         .initial_rtt(crate::QUIC_INITIAL_RTT)
+        .packet_threshold(10)
+        .time_threshold(1.625)
         .send_window(crate::QUIC_SEND_WINDOW_BYTES)
         .receive_window(VarInt::from_u32(crate::QUIC_RECEIVE_WINDOW_BYTES))
         .stream_receive_window(VarInt::from_u32(crate::QUIC_STREAM_RECEIVE_WINDOW_BYTES))

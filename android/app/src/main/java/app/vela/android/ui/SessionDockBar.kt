@@ -234,15 +234,21 @@ fun BoxScope.SessionBottomDockBar(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Empty Virtual Desktop Smart Prompt (auto-hides once any window is pulled or IME/virtual pad is open)
+            // Empty Virtual Desktop Smart Prompt (only on virtual display; auto-hides once any window is pulled or IME/virtual pad is open)
+            val isVirtualDisplay = WindowSwitcherDisplayPolicy.isVirtualDisplayActive(
+                activeDisplayId = uiState.activeDisplayId,
+                hostSupportsDisplaySwitch = uiState.hostSupportsDisplaySwitch
+            )
             AnimatedVisibility(
-                visible = uiState.isConnected &&
-                    windowsList.isNotEmpty() &&
-                    windowsList.none { it.onVirtual } &&
-                    uiState.dockExpanded &&
-                    !uiState.showShortcutStrip &&
-                    !imeVisible &&
-                    !uiState.virtualGamepadVisible,
+                visible = WindowSwitcherDisplayPolicy.shouldShowEmptyVirtualDesktopPrompt(
+                    isVirtualDisplay = isVirtualDisplay,
+                    isConnected = uiState.isConnected,
+                    windowsList = windowsList,
+                    dockExpanded = uiState.dockExpanded,
+                    showShortcutStrip = uiState.showShortcutStrip,
+                    imeVisible = imeVisible,
+                    virtualGamepadVisible = uiState.virtualGamepadVisible
+                ),
                 enter = fadeIn() + slideInVertically { it / 2 },
                 exit = fadeOut() + slideOutVertically { it / 2 }
             ) {
@@ -553,6 +559,7 @@ fun BoxScope.SessionBottomDockBar(
                                             appIcons = appIcons,
                                             activeAppBundleId = uiState.activeAppBundleId,
                                             activeAppName = uiState.activeAppName,
+                                            isVirtualDisplay = isVirtualDisplay,
                                             visualSize = dockButtonSize,
                                             onClick = {
                                                 VelaHaptics.tick(composeView)

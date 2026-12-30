@@ -94,6 +94,15 @@ class ReconnectBackoffTest {
     }
 
     @Test
+    fun endpointPortIsNotAnAuthCode() {
+        val timeout = "all candidate endpoints failed: 127.0.0.1:54010: TLS error: QUIC handshake timed out"
+        assertEquals(SessionDisconnectClassifier.DisconnectReasonKind.STANDARD, SessionDisconnectClassifier.classify(timeout))
+        for (reason in listOf("error 401", "401 unauthorized", "closed by peer: revoked (code 401)")) {
+            assertEquals(reason, SessionDisconnectClassifier.DisconnectReasonKind.AUTH_REJECTED, SessionDisconnectClassifier.classify(reason))
+        }
+    }
+
+    @Test
     fun sessionHandoffDisconnectClassifierAndFastBackoffSchedule() {
         assertEquals(
             SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF,
@@ -104,6 +113,10 @@ class ReconnectBackoffTest {
             SessionDisconnectClassifier.classify("ApplicationClose: server shutdown (code 0)")
         )
         assertEquals(
+            SessionDisconnectClassifier.DisconnectReasonKind.SESSION_HANDOFF,
+            SessionDisconnectClassifier.classify("control closed: server shutdown")
+        )
+        assertEquals(
             SessionDisconnectClassifier.DisconnectReasonKind.AUTH_REJECTED,
             SessionDisconnectClassifier.classify("401 unauthorized")
         )
@@ -111,6 +124,15 @@ class ReconnectBackoffTest {
             SessionDisconnectClassifier.DisconnectReasonKind.STANDARD,
             SessionDisconnectClassifier.classify("connection timed out")
         )
+
+        assertTrue(SessionDisconnectClassifier.isSessionHandoff("control closed: closed by peer: session handoff (code 0)"))
+        for (reason in listOf(
+            "control closed: closed by peer: session handoff (code 503)",
+            "control closed: QUIC read error: connection lost (closed by peer: session handoff failed (code 0))",
+            "server shutdown cancelled"
+        )) {
+            assertFalse(reason, SessionDisconnectClassifier.isSessionHandoff(reason))
+        }
 
         val backoff = ReconnectBackoff()
         backoff.resetForMode(ReconnectBackoff.ReconnectMode.SESSION_HANDOFF)

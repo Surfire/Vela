@@ -684,16 +684,13 @@ pub fn is_rdp_session() -> bool {
 /// valid `HMONITOR` and non-zero bounds (`>= 360x360`) so WGC/DXGI capture can bind immediately.
 pub fn is_monitor_capture_ready(device_name: &str) -> bool {
     let needle = device_name.trim();
-    if needle.is_empty() {
-        return false;
-    }
     #[cfg(windows)]
     {
-        windows_impl::monitor_is_capture_ready_win32(needle)
+        !needle.is_empty() && windows_impl::monitor_is_capture_ready_win32(needle)
     }
     #[cfg(not(windows))]
     {
-        true
+        !needle.is_empty()
     }
 }
 

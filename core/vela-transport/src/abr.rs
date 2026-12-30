@@ -106,6 +106,7 @@ pub struct AbrController {
     consecutive_high_inflation_ticks: u32,
     prev_inflation_ms: f64,
     in_startup_ramp: bool,
+    awaiting_media: bool,
     cold_start_cwnd_grace_remaining: u8,
     last_had_loss: bool,
 }
@@ -136,6 +137,7 @@ impl AbrController {
             consecutive_high_inflation_ticks: 0,
             prev_inflation_ms: 0.0,
             in_startup_ramp: true,
+            awaiting_media: true,
             cold_start_cwnd_grace_remaining: ABR_COLD_START_CWND_GRACE_TICKS,
             last_had_loss: false,
         }
@@ -206,6 +208,7 @@ impl AbrController {
     pub fn seed_rate(&mut self, kbps: u32, fps: u8) {
         self.current_kbps = kbps.clamp(self.min_kbps, self.max_kbps);
         self.current_fps = fps.clamp(ABR_MIN_FPS, self.max_fps);
+        self.awaiting_media = false;
         self.in_startup_ramp = false;
         self.stable_ticks = 0;
         self.consecutive_high_inflation_ticks = 0;
@@ -224,6 +227,7 @@ impl AbrController {
         self.consecutive_high_inflation_ticks = 0;
         self.prev_inflation_ms = 0.0;
         self.in_startup_ramp = true;
+        self.awaiting_media = true;
         self.cold_start_cwnd_grace_remaining = ABR_COLD_START_CWND_GRACE_TICKS;
         self.last_had_loss = false;
     }
@@ -280,7 +284,7 @@ impl AbrController {
         }
     }
 
-    /// Feed a periodic (e.g. 250ms) RTT sample and whether a reference frame stalled.
+    /// RTT-only samples can trigger backoff, but cannot prove capacity for an increase.
     pub fn on_sample(&mut self, rtt: Duration, ref_stalled: bool) -> AbrAction {
         self.on_network_sample_at(
             Instant::now(),
@@ -309,6 +313,12 @@ impl AbrController {
         ref_stalled: bool,
     ) -> AbrAction {
         let rtt_ms = (sample.rtt.as_secs_f64() * 1000.0).max(0.5);
+        let zero_loss = sample.lost_packets_delta == 0 && sample.congestion_events_delta == 0;
+        // Zero-send idle background state (`actual_send_kbps == Some(0)` with zero loss):
+        // Wi-Fi power-save (PS-Poll / DTIM beacon sleep) or cellular DRX can inflate idle ping
+        // RTT without any active video queue; never cascade bitrate down or pollute `ewma_rtt_ms`
+        // upward while sending 0 kbps on an established session.
+        let is_zero_send_idle = zero_loss && sample.actual_send_kbps == Some(0);
 
         // Maintain a 20-second sliding-window min-RTT baseline so roaming from 2ms Wi-Fi to 45ms
         // 5G re-anchors smoothly instead of sticking forever at the old lifetime minimum.
@@ -332,18 +342,20 @@ impl AbrController {
             self.ewma_rtt_ms = self.baseline_rtt_ms;
         } else {
             self.baseline_rtt_ms = window_min.max(1.0);
-            self.ewma_rtt_ms = 0.75 * self.ewma_rtt_ms + 0.25 * rtt_ms;
+            if !is_zero_send_idle || self.awaiting_media || rtt_ms < self.ewma_rtt_ms {
+                self.ewma_rtt_ms = 0.75 * self.ewma_rtt_ms + 0.25 * rtt_ms;
+            }
         }
 
         let inflation = (self.ewma_rtt_ms - self.baseline_rtt_ms).max(0.0);
         let raw_inflation = (rtt_ms - self.baseline_rtt_ms).max(0.0);
         let non_lan_path = self.baseline_rtt_ms >= ABR_APP_LIMITED_MIN_RTT_MS;
-        let zero_loss = sample.lost_packets_delta == 0 && sample.congestion_events_delta == 0;
         let is_keepalive_idle_non_lan = non_lan_path
             && zero_loss
             && sample
                 .actual_send_kbps
                 .is_some_and(|send_kbps| send_kbps < ABR_KEEPALIVE_IDLE_MAX_KBPS);
+        let suppress_idle_rtt_inflation = is_keepalive_idle_non_lan || is_zero_send_idle;
         // Idle audio/keepalive streams (< 500 kbps actual send on non-LAN, e.g. 50Hz Opus audio =
         // 12–18 small packets/tick) do not saturate QUIC cwnd or link bandwidth.
         let is_idle_audio_or_keepalive_non_lan = non_lan_path
@@ -351,7 +363,7 @@ impl AbrController {
                 .actual_send_kbps
                 .is_some_and(|send_kbps| send_kbps < ABR_KEEPALIVE_IDLE_MAX_KBPS * 2);
 
-        if !is_keepalive_idle_non_lan
+        if !suppress_idle_rtt_inflation
             && inflation > ABR_HIGH_INFLATION_MS
             && raw_inflation > ABR_HIGH_INFLATION_MS
             && (inflation >= self.prev_inflation_ms
@@ -363,9 +375,10 @@ impl AbrController {
             self.consecutive_high_inflation_ticks = 0;
         }
         self.prev_inflation_ms = inflation;
-        let sustained_high_inflation = !is_keepalive_idle_non_lan
+        let sustained_high_inflation = !suppress_idle_rtt_inflation
             && self.consecutive_high_inflation_ticks >= ABR_SUSTAINED_HIGH_INFLATION_TICKS;
-        let extreme_inflation = !is_keepalive_idle_non_lan && inflation > ABR_EXTREME_INFLATION_MS;
+        let extreme_inflation =
+            !suppress_idle_rtt_inflation && inflation > ABR_EXTREME_INFLATION_MS;
 
         let loss_rate = if sample.sent_packets_delta >= 10 {
             sample.lost_packets_delta as f64 / sample.sent_packets_delta as f64
@@ -374,6 +387,8 @@ impl AbrController {
         };
         let low_rtt_flat_active =
             non_lan_path && rtt_ms < 80.0 && inflation < 15.0 && sample.sent_packets_delta >= 20;
+        let lan_flat_active =
+            !non_lan_path && rtt_ms < 25.0 && inflation < 15.0 && sample.sent_packets_delta >= 200;
         let idle_audio_isolated_drop = is_idle_audio_or_keepalive_non_lan
             && inflation < 15.0
             && sample.lost_packets_delta <= 2;
@@ -386,19 +401,20 @@ impl AbrController {
             loss_rate > 0.04
                 || (loss_rate > 0.02 && sample.congestion_events_delta >= 2)
                 || (sample.congestion_events_delta >= 3 && loss_rate > 0.015)
+        } else if lan_flat_active {
+            // On active flat-delay LAN/Wi-Fi (< 25ms RTT, >= 200 pkts per 250ms tick = ~100 RTT
+            // rounds at 2ms), 2 scattered air drops (0.2% loss) produce `congestion_events_delta == 2`
+            // and must NOT trigger a 0.70x collapse. Require genuine > 2% loss or > 1.5% with >= 3
+            // congestion events.
+            loss_rate > 0.02 || (sample.congestion_events_delta >= 3 && loss_rate > 0.015)
         } else {
             loss_rate > 0.02 || sample.congestion_events_delta >= 2
         };
-        let lan_isolated_single_drop = !non_lan_path
-            && rtt_ms < 25.0
-            && inflation < 15.0
-            && sample.sent_packets_delta >= 200
-            && sample.congestion_events_delta == 1
-            && sample.lost_packets_delta <= 1
-            && loss_rate < 0.005;
+        let lan_micro_drop_noise =
+            lan_flat_active && sample.lost_packets_delta <= 4 && loss_rate < 0.005;
         let mild_loss = !severe_loss
-            && !lan_isolated_single_drop
-            && if low_rtt_flat_active {
+            && !lan_micro_drop_noise
+            && if low_rtt_flat_active || lan_flat_active {
                 (loss_rate > 0.008 && sample.lost_packets_delta >= 2)
                     || (sample.congestion_events_delta >= 1 && loss_rate >= 0.005)
             } else {
@@ -437,6 +453,26 @@ impl AbrController {
         });
         let app_limited_non_lan = rtt_ms >= ABR_APP_LIMITED_MIN_RTT_MS && is_app_limited;
 
+        // An empty send interval cannot prove headroom. WAN ACKs and idle audio also
+        // count towards QUIC bytes while capture is waiting for the first display.
+        let traffic = sample.sent_packets_delta > 0
+            && sample.actual_send_kbps != Some(0)
+            && !is_idle_audio_or_keepalive_non_lan;
+        if self.awaiting_media {
+            if traffic {
+                self.awaiting_media = false;
+            } else if sample.rtt >= crate::rate_control::STARTUP_HIGH_RTT_THRESHOLD
+                || (1..=ABR_COLD_START_CWND_GRACE_MAX_BYTES).contains(&sample.cwnd_bytes)
+            {
+                // The handshake can overestimate a path. Use the existing weak-path
+                // seed until capture starts, without lowering an established session.
+                self.current_kbps = self
+                    .current_kbps
+                    .min(crate::rate_control::STARTUP_RELAY_OR_UNKNOWN_KBPS);
+                self.current_fps = ABR_MIN_FPS;
+            }
+        }
+
         let urgent_congestion = ref_stalled || sustained_high_inflation || extreme_inflation;
         let mut did_loss_or_congestion_backoff = false;
         if urgent_congestion || (severe_loss && !in_loss_backoff_cooldown) {
@@ -469,7 +505,7 @@ impl AbrController {
             // Still draining previous backoff inside VideoToolbox's 0.5s VBV window: hold steady.
             self.in_startup_ramp = false;
             self.stable_ticks = 0;
-        } else if inflation < 12.0 && zero_loss {
+        } else if traffic && inflation < 12.0 && zero_loss {
             self.stable_ticks += 1;
             let ramp_ticks = if self.in_startup_ramp && inflation < 8.0 {
                 2
@@ -522,7 +558,7 @@ impl AbrController {
                         }
                     } else {
                         let step = if !app_limited_guarded
-                            && active_ceiling.is_none()
+                            && (active_ceiling.is_none() || !non_lan_path)
                             && self.max_kbps > ABR_DEFAULT_MAX_KBPS
                             && inflation < 5.0
                         {
@@ -573,14 +609,16 @@ impl AbrController {
             // count) on non-LAN paths do not exercise QUIC cwnd; exempt them from the hard cwnd
             // cliff so an isolated 1/13 or 2/14 audio drop never slams 60fps down to 2 Mbps / 30fps.
             let skip_idle_cwnd_cap = (app_limited_non_lan && zero_loss && inflation < 15.0)
+                || (!non_lan_path && is_app_limited && zero_loss && inflation < 20.0)
                 || is_keepalive_idle_non_lan
-                || is_idle_audio_or_keepalive_non_lan;
+                || is_idle_audio_or_keepalive_non_lan
+                || (is_zero_send_idle && !self.awaiting_media);
             let skip_cold_start_cwnd_cliff = self.in_startup_ramp
                 && zero_loss
                 && non_lan_path
                 && sample.cwnd_bytes <= ABR_COLD_START_CWND_GRACE_MAX_BYTES
                 && self.cold_start_cwnd_grace_remaining > 0;
-            if skip_cold_start_cwnd_cliff {
+            if skip_cold_start_cwnd_cliff && traffic {
                 self.cold_start_cwnd_grace_remaining =
                     self.cold_start_cwnd_grace_remaining.saturating_sub(1);
             } else if !skip_idle_cwnd_cap {
@@ -605,7 +643,17 @@ impl AbrController {
                     sample.cwnd_bytes
                 };
 
-                let effective_rtt_ms = self.ewma_rtt_ms.max(self.baseline_rtt_ms).max(0.5);
+                // On flat-delay LAN (`!non_lan_path`), a tiny 1ms-BDP cwnd (16–24 KB) divided by a
+                // transient 14–16ms Wi-Fi jitter `ewma_rtt_ms` underestimates link capacity by 10x
+                // (`50,000 -> 5,000 kbps`). Anchor zero-loss / micro-drop LAN CWND pacing to
+                // `baseline_rtt_ms` while inflation stays below 25ms, keeping genuine lossy/WAN
+                // paths untouched.
+                let effective_rtt_ms =
+                    if !non_lan_path && (zero_loss || lan_micro_drop_noise) && inflation < 25.0 {
+                        self.baseline_rtt_ms.max(1.0)
+                    } else {
+                        self.ewma_rtt_ms.max(self.baseline_rtt_ms).max(0.5)
+                    };
                 let rtt_sec = (effective_rtt_ms / 1000.0).max(0.0005);
                 let cwnd_pacing_kbps = ((effective_cwnd_bytes as f64) * 8.0 / rtt_sec) / 1000.0;
                 let cwnd_cap_kbps = (cwnd_pacing_kbps * ABR_CWND_VIDEO_HEADROOM_RATIO)
@@ -672,6 +720,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cold_start_capture_wait_cannot_prime_either_ramp() {
+        let start = Instant::now();
+        let mut abr = AbrController::new(4_000);
+        abr.reset_for_path(4_000, 30);
+        let idle = TransportStatsSample {
+            rtt: Duration::from_millis(170),
+            cwnd_bytes: 33 * 1024,
+            actual_send_kbps: Some(0),
+            ..Default::default()
+        };
+        for tick in 1..=16 {
+            let action =
+                abr.on_network_sample_at(start + Duration::from_millis(tick * 250), idle, false);
+            assert_eq!(
+                action.target_bitrate_kbps, 4_000,
+                "capture stalled at tick {tick}"
+            );
+            assert_eq!(action.target_fps, 30);
+        }
+        let active = TransportStatsSample {
+            sent_packets_delta: 110,
+            actual_send_kbps: Some(3_900),
+            cwnd_bytes: 512 * 1024,
+            ..idle
+        };
+        let first = abr.on_network_sample_at(start + Duration::from_millis(4250), active, false);
+        assert_eq!(first.target_bitrate_kbps, 4_000);
+        let next = abr.on_network_sample_at(start + Duration::from_millis(4500), active, false);
+        assert!(next.target_bitrate_kbps > 4_000);
+
+        abr.seed_rate(6_000, 60);
+        for tick in 19..=35 {
+            let sample = TransportStatsSample {
+                sent_packets_delta: 12,
+                actual_send_kbps: Some(if tick % 2 == 0 { 0 } else { 96 }),
+                ..idle
+            };
+            let action =
+                abr.on_network_sample_at(start + Duration::from_millis(tick * 250), sample, false);
+            assert_eq!(
+                action.target_bitrate_kbps, 6_000,
+                "idle audio after handoff"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_start_restricts_weak_path_before_first_video_only() {
+        let mut abr = AbrController::new(20_000);
+        for (rtt, cwnd) in [(120, 256), (45, 16)] {
+            abr.reset_for_path(20_000, 60);
+            let action = abr.on_network_sample(
+                TransportStatsSample {
+                    rtt: Duration::from_millis(rtt),
+                    cwnd_bytes: cwnd * 1024,
+                    actual_send_kbps: Some(0),
+                    ..Default::default()
+                },
+                false,
+            );
+            assert_eq!(action.target_bitrate_kbps, 4_000);
+            assert_eq!(action.target_fps, 30);
+        }
+    }
+
+    #[test]
+    fn no_packets_do_not_count_as_positive_bandwidth_samples() {
+        let mut abr = AbrController::new(4_000);
+        for rate in [None, Some(0), Some(4_000)] {
+            for _ in 0..5 {
+                let action = abr.on_network_sample(
+                    TransportStatsSample {
+                        rtt: Duration::from_millis(2),
+                        actual_send_kbps: rate,
+                        ..Default::default()
+                    },
+                    false,
+                );
+                assert_eq!(action.target_bitrate_kbps, 4_000);
+            }
+        }
+    }
+
+    fn active_sample(rtt_ms: u64) -> TransportStatsSample {
+        TransportStatsSample {
+            rtt: Duration::from_millis(rtt_ms),
+            sent_packets_delta: 600,
+            actual_send_kbps: Some(20_000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
     fn abr_steps_down_on_rtt_spike_and_recovers() {
         let mut abr = AbrController::new(12_000);
         let a0 = abr.on_sample(Duration::from_millis(10), false);
@@ -687,7 +828,7 @@ mod tests {
         // Recover smoothly on stable low RTT
         let mut latest = degraded;
         for _ in 0..16 {
-            latest = abr.on_sample(Duration::from_millis(12), false);
+            latest = abr.on_network_sample(active_sample(12), false);
         }
         assert!(latest.target_bitrate_kbps > degraded.target_bitrate_kbps);
     }
@@ -702,7 +843,7 @@ mod tests {
         // Stable LAN climbs up to 25_000 kbps cap
         let mut latest = a0;
         for _ in 0..24 {
-            latest = abr.on_sample(Duration::from_millis(2), false);
+            latest = abr.on_network_sample(active_sample(2), false);
         }
         assert_eq!(latest.target_bitrate_kbps, 25_000);
         assert_eq!(latest.target_fps, 60);
@@ -718,12 +859,12 @@ mod tests {
     #[test]
     fn abr_with_caps_and_set_caps_scales_to_120fps_50mbps_on_wired_lan() {
         let mut abr = AbrController::with_caps(20_000, 50_000, 120);
-        let mut latest = abr.on_sample(Duration::from_millis(1), false);
+        let mut latest = abr.on_network_sample(active_sample(1), false);
         assert_eq!(latest.target_bitrate_kbps, 20_000);
 
         // Low-RTT LAN/USB-C climbs smoothly to 50_000 kbps & 120 fps
         for _ in 0..80 {
-            latest = abr.on_sample(Duration::from_millis(1), false);
+            latest = abr.on_network_sample(active_sample(1), false);
         }
         assert_eq!(latest.target_bitrate_kbps, 50_000);
         assert_eq!(latest.target_fps, 120);
@@ -781,14 +922,7 @@ mod tests {
         };
         for _ in 0..100 {
             t += Duration::from_millis(250);
-            recovered = abr.on_network_sample_at(
-                t,
-                TransportStatsSample {
-                    rtt: Duration::from_millis(55),
-                    ..Default::default()
-                },
-                false,
-            );
+            recovered = abr.on_network_sample_at(t, active_sample(55), false);
         }
         assert!(
             (abr.baseline_rtt_ms() - 55.0).abs() < 1.0,
@@ -1924,6 +2058,223 @@ mod tests {
         assert_eq!(
             persisted.target_bitrate_kbps, ABR_MIN_KBPS,
             "genuine persistent tiny cwnd past cold-start grace must still enforce cwnd ceiling"
+        );
+    }
+
+    #[test]
+    fn zero_send_idle_background_rtt_inflation_never_cascades_bitrate_down() {
+        let mut abr = AbrController::with_caps(35_000, 50_000, 120);
+        let t0 = Instant::now();
+        // Establish active LAN baseline at 5ms / 35 Mbps / 120fps.
+        let active = abr.on_network_sample_at(
+            t0,
+            TransportStatsSample {
+                rtt: Duration::from_millis(5),
+                sent_packets_delta: 400,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 512 * 1024,
+                actual_send_kbps: Some(32_000),
+            },
+            false,
+        );
+        assert_eq!(active.target_bitrate_kbps, 35_000);
+
+        // Desktop goes completely idle (`actual_send_kbps == Some(0)`, `0%` loss) while Wi-Fi
+        // power-save / DTIM beacon sleep inflates ping RTT to 180ms across 10 consecutive ticks.
+        let mut t = t0;
+        for _ in 0..10 {
+            t += Duration::from_millis(250);
+            let idle = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(180),
+                    sent_packets_delta: 2,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 16 * 1024,
+                    actual_send_kbps: Some(0),
+                },
+                false,
+            );
+            assert_eq!(
+                idle.target_bitrate_kbps, 35_000,
+                "idle zero-send Wi-Fi power-save RTT inflation must never cascade bitrate down"
+            );
+        }
+
+        // Immediate active resume on clean 6ms LAN must NOT suffer a false extreme-inflation
+        // 0.70x slash from stale idle power-save RTT polluting `ewma_rtt_ms`.
+        t += Duration::from_millis(250);
+        let resumed = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(6),
+                sent_packets_delta: 300,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 512 * 1024,
+                actual_send_kbps: Some(15_000),
+            },
+            false,
+        );
+        assert_eq!(
+            resumed.target_bitrate_kbps, 35_000,
+            "resuming active video at 6ms after idle power-save pings must hold 35 Mbps"
+        );
+    }
+
+    #[test]
+    fn zero_loss_lan_50mbps_survives_wifi_jitter_with_small_1ms_bdp_cwnd() {
+        let mut abr = AbrController::with_caps(50_000, 50_000, 120);
+        let t0 = Instant::now();
+
+        // Establish 1ms LAN baseline at 50 Mbps / 120fps.
+        let mut t = t0;
+        let seeded = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(1),
+                sent_packets_delta: 600,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                cwnd_bytes: 24 * 1024,
+                actual_send_kbps: Some(42_000),
+            },
+            false,
+        );
+        assert_eq!(seeded.target_bitrate_kbps, 50_000);
+
+        // Transient 14–16ms zero-loss Wi-Fi jitter with 1ms-BDP cwnd (16–24 KB) on BOTH active
+        // high-motion (42 Mbps) and app-limited (8 Mbps) LAN ticks MUST hold 50,000 kbps
+        // (never crashing to ~5,000 kbps)!
+        for &(ms, cwnd_kb, send_kbps) in &[
+            (14u64, 16u64, 42_000u32),
+            (16, 20, 40_000),
+            (15, 16, 8_000),
+            (16, 18, 45_000),
+            (14, 24, 38_000),
+        ] {
+            t += Duration::from_millis(250);
+            let act = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(ms),
+                    sent_packets_delta: 400,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: cwnd_kb * 1024,
+                    actual_send_kbps: Some(send_kbps),
+                },
+                false,
+            );
+            assert_eq!(
+                act.target_bitrate_kbps, 50_000,
+                "zero-loss LAN {ms}ms Wi-Fi jitter with {cwnd_kb} KB cwnd (send={send_kbps}) must not crash 50 Mbps"
+            );
+        }
+
+        // Genuine packet loss on the same 16ms / 16 KB cwnd MUST still back off & enforce CWND cap!
+        t += Duration::from_millis(250);
+        let lossy = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(16),
+                sent_packets_delta: 200,
+                lost_packets_delta: 10,
+                congestion_events_delta: 2,
+                cwnd_bytes: 16 * 1024,
+                actual_send_kbps: Some(40_000),
+            },
+            false,
+        );
+        assert!(
+            lossy.target_bitrate_kbps < 35_000,
+            "genuine loss on LAN must still back off bitrate, got {}",
+            lossy.target_bitrate_kbps
+        );
+    }
+
+    #[test]
+    fn lan_flat_micro_drop_noise_holds_50mbps_and_active_recovery_uses_fast_step() {
+        let mut abr = AbrController::with_caps(50_000, 50_000, 60);
+        let mut t = Instant::now();
+        // Establish 2ms Wi-Fi LAN baseline at 50 Mbps.
+        for _ in 0..4 {
+            t += Duration::from_millis(250);
+            abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(2),
+                    sent_packets_delta: 950,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 1024 * 1024,
+                    actual_send_kbps: Some(46_000),
+                },
+                false,
+            );
+        }
+
+        // 2 scattered air drops across 100 RTT rounds (0.21% loss, cong=2) and 4-packet A-MPDU
+        // burst (0.42% loss, cong=2) at flat 2–4ms RTT MUST hold 50,000 kbps.
+        for &(lost, cong, rtt_ms) in &[(2u64, 2u64, 2u64), (3, 2, 4), (4, 2, 3)] {
+            t += Duration::from_millis(250);
+            let act = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(rtt_ms),
+                    sent_packets_delta: 950,
+                    lost_packets_delta: lost,
+                    congestion_events_delta: cong,
+                    cwnd_bytes: 1024 * 1024,
+                    actual_send_kbps: Some(46_000),
+                },
+                false,
+            );
+            assert_eq!(
+                act.target_bitrate_kbps, 50_000,
+                "LAN micro-drop ({lost}/950, cong={cong}, rtt={rtt_ms}ms) must hold 50 Mbps"
+            );
+        }
+
+        // Genuine 2.5% burst loss DOES back off to 35 Mbps (0.70x) and records ceiling.
+        t += Duration::from_millis(250);
+        let dropped = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(4),
+                sent_packets_delta: 800,
+                lost_packets_delta: 20,
+                congestion_events_delta: 2,
+                cwnd_bytes: 1024 * 1024,
+                actual_send_kbps: Some(44_000),
+            },
+            false,
+        );
+        assert_eq!(dropped.target_bitrate_kbps, 35_000);
+
+        // Active zero-loss LAN gameplay (`actual_send_kbps = 34_000`, not app-limited) recovers at
+        // the full +3_000 kbps/s step rather than crawling at +1_250 kbps/s for 120s.
+        let mut recovered = dropped;
+        for _ in 0..4 {
+            t += Duration::from_millis(250);
+            recovered = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(2),
+                    sent_packets_delta: 800,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 1024 * 1024,
+                    actual_send_kbps: Some(34_000),
+                },
+                false,
+            );
+        }
+        assert_eq!(
+            recovered.target_bitrate_kbps, 38_000,
+            "active zero-loss LAN recovery should step +3_000 kbps/s instead of +1_250"
         );
     }
 }

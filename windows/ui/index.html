@@ -38,23 +38,30 @@
         </div>
       </div>
 
-      <nav class="sidebar-nav" role="tablist">
-        <button class="nav-item active" data-tab="pair" type="button">
+      <nav class="sidebar-nav" role="tablist" aria-orientation="vertical">
+        <button id="tab-pair" class="nav-item active" data-tab="pair" type="button" role="tab" aria-selected="true" aria-controls="panel-pair" tabindex="0">
           <span class="nav-title" data-zh="配对与连接" data-en="Pairing & Status">配对与连接</span>
           <span class="nav-sub" data-zh="二维码、网络与显示器" data-en="QR, network & display">二维码、网络与显示器</span>
         </button>
-        <button class="nav-item" data-tab="viewer" type="button">
+        <button id="tab-viewer" class="nav-item" data-tab="viewer" type="button" role="tab" aria-selected="false" aria-controls="panel-viewer" tabindex="-1">
           <span class="nav-title-row">
             <span class="nav-title" data-zh="控制其他电脑" data-en="Remote Viewer">控制其他电脑</span>
             <span id="nav-viewer-badge" class="nav-update-badge" hidden>0</span>
           </span>
-          <span class="nav-sub" data-zh="直连 Windows / Mac 桌面" data-en="Control Windows & Mac">直连 Windows / Mac 桌面</span>
+          <span class="nav-sub" data-zh="直连 Windows / Mac 桌面" data-en="Control Windows &amp; Mac">直连 Windows / Mac 桌面</span>
         </button>
-        <button class="nav-item" data-tab="settings" type="button">
+        <button id="tab-drivers" class="nav-item" data-tab="drivers" type="button" role="tab" aria-selected="false" aria-controls="panel-drivers" tabindex="-1">
+          <span class="nav-title-row">
+            <span class="nav-title" data-zh="驱动与健康" data-en="Drivers &amp; Health">驱动与健康</span>
+            <span id="nav-drivers-badge" class="nav-update-badge is-warn" hidden data-zh="注意" data-en="Alert">注意</span>
+          </span>
+          <span class="nav-sub" data-zh="USB、虚拟副屏与手柄" data-en="USB, virtual display &amp; gamepad">USB、虚拟副屏与手柄</span>
+        </button>
+        <button id="tab-settings" class="nav-item" data-tab="settings" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" tabindex="-1">
           <span class="nav-title" data-zh="偏好设置" data-en="Settings">偏好设置</span>
-          <span class="nav-sub" data-zh="自启动、剪贴板与中继" data-en="Startup, clipboard & relay">自启动、剪贴板与中继</span>
+          <span class="nav-sub" data-zh="自启动、剪贴板与授权" data-en="Startup, clipboard &amp; authorization">自启动、剪贴板与授权</span>
         </button>
-        <button class="nav-item" data-tab="about" type="button">
+        <button id="tab-about" class="nav-item" data-tab="about" type="button" role="tab" aria-selected="false" aria-controls="panel-about" tabindex="-1">
           <span class="nav-title-row">
             <span class="nav-title" data-zh="更新与关于" data-en="Updates & About">更新与关于</span>
             <span id="nav-update-badge" class="nav-update-badge" hidden>NEW</span>
@@ -73,14 +80,14 @@
           <span id="update-pill-text"></span>
         </button>
         <div id="service-mode-pill" class="service-meta" data-zh="桌面模式" data-en="Desktop Mode">桌面模式</div>
-        <div id="version-meta" class="version-meta">v0.8.4 · AGPL-3.0-or-later</div>
+        <div id="version-meta" class="version-meta">v0.9.0 · AGPL-3.0-or-later</div>
       </div>
     </aside>
 
     <!-- Main Editorial Canvas -->
     <main class="vela-canvas">
       <!-- Panel 1: Pairing & Virtual Display -->
-      <section id="panel-pair" class="panel">
+      <section id="panel-pair" class="panel" role="tabpanel" aria-labelledby="tab-pair">
         <header class="section-header">
           <div class="section-kicker" data-zh="ANDROID / PC → WINDOWS 远程桌面" data-en="ANDROID / PC → WINDOWS REMOTE DESKTOP">ANDROID / PC → WINDOWS 远程桌面</div>
           <h1 id="pair-page-title" data-zh="连接状态与配对" data-en="Connection &amp; Pairing">连接状态与配对</h1>
@@ -106,6 +113,7 @@
               <button id="btn-disconnect-session" class="btn primary" type="button" data-zh="停止控制 · 断开当前连接" data-en="Stop Control · Disconnect">停止控制 · 断开当前连接</button>
               <button id="btn-return-windows" class="btn secondary" type="button" hidden data-zh="归还所有窗口" data-en="Return All Windows">归还所有窗口</button>
             </div>
+            <button id="btn-repair-service" class="btn primary" type="button" hidden data-zh="修复后台服务" data-en="Repair Background Service">修复后台服务</button>
           </div>
           <div id="live-telemetry-row" class="display-meta-row" hidden>
             <span id="tel-path-kind" class="badge subtle">—</span>
@@ -192,8 +200,112 @@
           </div>
         </details>
 
+        <!-- Compact System Readiness Summary Bar -->
+        <article id="readiness-summary-card" class="card pair-section readiness-bar" data-degraded="false">
+          <div class="readiness-pills">
+            <span id="readiness-warning-badge" class="badge amber" hidden data-zh="需要关注" data-en="Attention Needed">需要关注</span>
+            <span id="readiness-service-pill" class="badge subtle" data-zh="桌面模式" data-en="Desktop Mode">桌面模式</span>
+            <span id="readiness-display-pill" class="badge green">主显示器 1920 × 1080</span>
+            <span id="readiness-usb-pill" class="badge subtle" data-zh="未连接 USB" data-en="No USB Device">未连接 USB</span>
+          </div>
+          <button id="btn-open-drivers-health" class="btn ghost readiness-action" type="button" data-zh="打开驱动与健康 →" data-en="Open Drivers &amp; Health →">打开驱动与健康 →</button>
+        </article>
+      </section>
+
+      <!-- Panel 1.5: Remote Desktop Viewer (PC -> Windows / Mac) -->
+      <section id="panel-viewer" class="panel" role="tabpanel" aria-labelledby="tab-viewer" hidden>
+        <header class="section-header viewer-header">
+          <div>
+            <div class="section-kicker" data-zh="WINDOWS → WINDOWS / MAC 桌面控制" data-en="WINDOWS → WINDOWS / MAC REMOTE DESKTOP">WINDOWS → WINDOWS / MAC 桌面控制</div>
+            <h1 data-zh="控制其他电脑" data-en="Control Remote Computers">控制其他电脑</h1>
+            <p data-zh="原生硬件低延迟解码 · 支持原生全屏 (F11 / Ctrl+Alt+F) · 最多同时温备 4 台主机瞬切。" data-en="Native hardware video decode · Full screen (F11 / Ctrl+Alt+F) · Up to 4 warm-standby hosts.">原生硬件低延迟解码 · 支持原生全屏 (F11 / Ctrl+Alt+F) · 最多同时温备 4 台主机瞬切。</p>
+          </div>
+          <div class="viewer-header-actions">
+            <button id="btn-viewer-open-win" class="btn secondary" type="button" hidden data-zh="打开远程窗口" data-en="Open Viewer Window">打开远程窗口</button>
+            <button id="btn-viewer-paste-connect" class="btn primary" type="button" data-zh="粘贴配对码并连接" data-en="Paste Pairing &amp; Connect">粘贴配对码并连接</button>
+            <button id="btn-viewer-toggle-manual" class="btn ghost" type="button" data-zh="手动添加" data-en="Add Manually">手动添加</button>
+          </div>
+        </header>
+
+        <div id="viewer-active-card" class="card viewer-section" hidden>
+          <div class="card-head">
+            <span class="card-title" data-zh="正在连接的主机" data-en="ACTIVE SESSIONS">正在连接的主机</span>
+            <span id="viewer-active-count" class="badge green">0 台活跃</span>
+          </div>
+          <div id="viewer-active-list" class="viewer-list"></div>
+        </div>
+
+        <article class="card viewer-section">
+          <div class="card-head">
+            <span class="card-title" data-zh="已保存的电脑" data-en="SAVED COMPUTERS">已保存的电脑</span>
+            <span id="viewer-saved-count" class="badge subtle">0 台</span>
+          </div>
+          <div id="viewer-saved-empty" class="viewer-empty" data-zh="在另一台 Windows 或 Mac 的 Vela 中点击「复制配对 JSON」，再点右上角「粘贴配对码并连接」，连接后会自动保存。" data-en="Copy Pairing JSON on another Windows or Mac running Vela, then click Paste Pairing &amp; Connect above.">在另一台 Windows 或 Mac 的 Vela 中点击「复制配对 JSON」，再点右上角「粘贴配对码并连接」，连接后会自动保存。</div>
+          <div id="viewer-saved-grid" class="viewer-host-grid" hidden></div>
+        </article>
+
+        <article class="card viewer-section">
+          <div class="card-head">
+            <span class="card-title" data-zh="局域网发现 (mDNS)" data-en="LAN DISCOVERY (mDNS)">局域网发现 (mDNS)</span>
+            <span id="viewer-mdns-badge" class="badge subtle" data-zh="扫描中" data-en="Scanning">扫描中</span>
+          </div>
+          <div id="viewer-mdns-empty" class="viewer-empty" data-zh="正在自动监听同一局域网内运行的 Vela Windows / macOS 主机…" data-en="Listening for Windows and macOS Vela hosts on your local network…">正在自动监听同一局域网内运行的 Vela Windows / macOS 主机…</div>
+          <div id="viewer-mdns-list" class="viewer-list" hidden></div>
+        </article>
+
+        <article id="viewer-manual-card" class="card viewer-section" hidden>
+          <div class="card-head">
+            <span id="viewer-manual-title" class="card-title" data-zh="手动连接与保存" data-en="MANUAL CONNECTION">手动连接与保存</span>
+          </div>
+          <div class="viewer-form-grid">
+            <div class="field-row">
+              <label for="v-name" class="row-title" data-zh="备注名称" data-en="Display Name">备注名称</label>
+              <input id="v-name" type="text" class="text-input" placeholder="例如：办公室 Windows / MacBook Pro" data-placeholder-zh="例如：办公室 Windows / MacBook Pro" data-placeholder-en="e.g., Office Windows / MacBook Pro" />
+            </div>
+            <div class="field-row">
+              <label for="v-addr" class="row-title" data-zh="地址 (IP:端口)" data-en="Address (IP:Port)">地址 (IP:端口)</label>
+              <input id="v-addr" type="text" class="text-input mono-input" placeholder="192.168.1.86:47890" />
+            </div>
+            <div class="field-row">
+              <label for="v-token" class="row-title" data-zh="配对码（首次配对必填，已配对可留空）" data-en="Pairing Token (First-time only)">配对码（首次配对必填，已配对可留空）</label>
+              <input id="v-token" type="password" class="text-input mono-input" placeholder="粘贴目标电脑的一次性配对码" data-placeholder-zh="粘贴目标电脑的一次性配对码" data-placeholder-en="Paste one-time pairing token" />
+            </div>
+            <div class="field-row">
+              <label for="v-p2p" class="row-title" data-zh="P2P Endpoint ID（可选）" data-en="P2P Endpoint ID (Optional)">P2P Endpoint ID（可选）</label>
+              <input id="v-p2p" type="text" class="text-input mono-input" placeholder="跨网直连 ID" data-placeholder-zh="跨网直连 ID" data-placeholder-en="Cross-network Endpoint ID" />
+            </div>
+          </div>
+          <div class="viewer-form-footer">
+            <div class="field-row">
+              <label for="v-mode" class="row-title" data-zh="虚拟副屏分辨率策略" data-en="Display Scale Mode">虚拟副屏分辨率策略</label>
+              <select id="v-mode" class="text-input short">
+                <option value="auto" data-zh="匹配本机比例（推荐）" data-en="Match Display Aspect (Recommended)">匹配本机比例（推荐）</option>
+                <option value="hd1080p" data-zh="1080p · 100%" data-en="1080p · 100%">1080p · 100%</option>
+                <option value="uhd4k" data-zh="4K 高清 · 200%" data-en="4K Sharp · 200%">4K 高清 · 200%</option>
+                <option value="qhd1440p" data-zh="2K (1440p) · 100%" data-en="2K (1440p) · 100%">2K (1440p) · 100%</option>
+                <option value="native1x" data-zh="自适应 · 100%" data-en="Adaptive · 100%">自适应 · 100%</option>
+                <option value="retina2x" data-zh="自适应高清 · 200%" data-en="Adaptive Sharp · 200%">自适应高清 · 200%</option>
+              </select>
+            </div>
+            <div class="inline-actions">
+              <button id="btn-viewer-cancel-manual" class="btn ghost" type="button" data-zh="取消" data-en="Cancel">取消</button>
+              <button id="btn-viewer-save-only" class="btn ghost" type="button" data-zh="仅保存" data-en="Save Only">仅保存</button>
+              <button id="btn-viewer-save-connect" class="btn primary" type="button" data-zh="保存并连接" data-en="Save &amp; Connect">保存并连接</button>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- Panel 2: Drivers & Health -->
+      <section id="panel-drivers" class="panel" role="tabpanel" aria-labelledby="tab-drivers" hidden>
+        <header class="section-header">
+          <div class="section-kicker" data-zh="服务健康与可选驱动" data-en="SYSTEM HEALTH &amp; OPTIONAL DRIVERS">服务健康与可选驱动</div>
+          <h1 data-zh="驱动与健康" data-en="Drivers &amp; Health">驱动与健康</h1>
+          <p data-zh="核验后台服务、USB 有线桥接、可选虚拟副屏驱动 (MTT VDD) 与虚拟手柄驱动 (ViGEmBus)。" data-en="Inspect background service status, USB wired transport, optional MTT Virtual Display Driver, and ViGEmBus gamepad driver.">核验后台服务、USB 有线桥接、可选虚拟副屏驱动 (MTT VDD) 与虚拟手柄驱动 (ViGEmBus)。</p>
+        </header>
+
         <!-- Unified Service & USB Transport Health Card -->
-        <article id="system-health-card" class="card pair-section" data-service-state="unknown" data-usb-state="no-device">
+        <article id="system-health-card" class="card" data-service-state="unknown" data-usb-state="no-device">
           <div class="card-head">
             <span class="card-title" data-zh="服务与 USB 传输健康" data-en="SERVICE &amp; USB HEALTH">服务与 USB 传输健康</span>
             <div class="hero-badges">
@@ -248,12 +360,12 @@
         </article>
 
         <!-- Virtual Gamepad Driver (ViGEmBus) Card -->
-        <article class="card pair-section">
+        <article id="vigem-driver-card" class="card pair-section">
           <div class="card-head">
             <span class="card-title" data-zh="虚拟手柄驱动 (ViGEmBus)" data-en="VIRTUAL GAMEPAD DRIVER (VIGEMBUS)">虚拟手柄驱动 (ViGEmBus)</span>
             <span id="vigem-badge" class="badge subtle" data-zh="未安装（可选）" data-en="Not Installed (Optional)">未安装（可选）</span>
           </div>
-          <div class="display-meta-row">
+          <div id="vigem-active-row" class="display-meta-row" hidden>
             <span id="vigem-active-pill" class="badge green" hidden>0 个虚拟手柄</span>
           </div>
           <p id="vigem-hint" class="card-desc" data-zh="未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。" data-en="ViGEmBus driver not detected (optional). Install ViGEmBus to emulate Xbox 360 / DualShock 4 controllers with rumble feedback from Android.">未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。</p>
@@ -262,115 +374,14 @@
             <button id="btn-vigem-download" class="btn ghost" type="button" data-zh="下载驱动" data-en="Download Driver">下载驱动</button>
           </div>
         </article>
-
-        <!-- Action Safety Separation: Destructive Revoke-All Danger Zone -->
-        <article id="danger-zone-card" class="card danger-zone pair-section" hidden>
-          <div class="card-head">
-            <span class="card-title danger-title" data-zh="高风险操作 · 设备授权管理" data-en="DANGER ZONE · DEVICE AUTHORIZATION">高风险操作 · 设备授权管理</span>
-            <span id="kv-peer-count" class="badge subtle">0 台</span>
-          </div>
-          <div class="danger-zone-row">
-            <div class="danger-zone-copy">
-              <div class="row-title" data-zh="撤销全部已授权设备" data-en="Revoke All Authorized Devices">撤销全部已授权设备</div>
-              <p class="card-desc compact-desc" data-zh="此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。" data-en="Immediately disconnects any active session, clears all paired devices, and rotates the pairing code. All devices must pair again.">此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。</p>
-            </div>
-            <div class="inline-actions">
-              <button id="btn-revoke-cancel" class="btn ghost btn-xs" type="button" hidden data-zh="取消" data-en="Cancel">取消</button>
-              <button id="btn-revoke-all" class="btn danger" type="button" data-zh="撤销全部授权" data-en="Revoke All">撤销全部授权</button>
-            </div>
-          </div>
-        </article>
       </section>
 
-      <!-- Panel 1.5: Remote Desktop Viewer (PC -> Windows / Mac) -->
-      <section id="panel-viewer" class="panel" hidden>
-        <header class="section-header viewer-header">
-          <div>
-            <div class="section-kicker" data-zh="WINDOWS → WINDOWS / MAC 桌面控制" data-en="WINDOWS → WINDOWS / MAC REMOTE DESKTOP">WINDOWS → WINDOWS / MAC 桌面控制</div>
-            <h1 data-zh="控制其他电脑" data-en="Control Remote Computers">控制其他电脑</h1>
-            <p data-zh="原生硬件低延迟解码 · 支持原生全屏 (F11 / Ctrl+Alt+F) · 最多同时温备 4 台主机瞬切。" data-en="Native hardware video decode · Full screen (F11 / Ctrl+Alt+F) · Up to 4 warm-standby hosts.">原生硬件低延迟解码 · 支持原生全屏 (F11 / Ctrl+Alt+F) · 最多同时温备 4 台主机瞬切。</p>
-          </div>
-          <div class="viewer-header-actions">
-            <button id="btn-viewer-open-win" class="btn secondary" type="button" hidden data-zh="打开远程窗口" data-en="Open Viewer Window">打开远程窗口</button>
-            <button id="btn-viewer-paste-connect" class="btn primary" type="button" data-zh="粘贴配对码并连接" data-en="Paste Pairing &amp; Connect">粘贴配对码并连接</button>
-            <button id="btn-viewer-toggle-manual" class="btn ghost" type="button" data-zh="手动添加" data-en="Add Manually">手动添加</button>
-          </div>
-        </header>
-
-        <div id="viewer-active-card" class="card viewer-section" hidden>
-          <div class="card-head">
-            <span class="card-title" data-zh="正在连接的主机" data-en="ACTIVE SESSIONS">正在连接的主机</span>
-            <span id="viewer-active-count" class="badge green">0 台活跃</span>
-          </div>
-          <div id="viewer-active-list" class="viewer-list"></div>
-        </div>
-
-        <article class="card viewer-section">
-          <div class="card-head">
-            <span class="card-title" data-zh="已保存的电脑" data-en="SAVED COMPUTERS">已保存的电脑</span>
-            <span id="viewer-saved-count" class="badge subtle">0 台</span>
-          </div>
-          <div id="viewer-saved-empty" class="viewer-empty" data-zh="在另一台 Windows 或 Mac 的 Vela 中点击「复制配对 JSON」，再点右上角「粘贴配对码并连接」，连接后会自动保存。" data-en="Copy Pairing JSON on another Windows or Mac running Vela, then click Paste Pairing &amp; Connect above.">在另一台 Windows 或 Mac 的 Vela 中点击「复制配对 JSON」，再点右上角「粘贴配对码并连接」，连接后会自动保存。</div>
-          <div id="viewer-saved-grid" class="viewer-host-grid" hidden></div>
-        </article>
-
-        <article class="card viewer-section">
-          <div class="card-head">
-            <span class="card-title" data-zh="局域网发现 (mDNS)" data-en="LAN DISCOVERY (mDNS)">局域网发现 (mDNS)</span>
-            <span id="viewer-mdns-badge" class="badge subtle" data-zh="扫描中" data-en="Scanning">扫描中</span>
-          </div>
-          <div id="viewer-mdns-empty" class="viewer-empty" data-zh="正在自动监听同一局域网内运行的 Vela Windows / macOS 主机…" data-en="Listening for Windows and macOS Vela hosts on your local network…">正在自动监听同一局域网内运行的 Vela Windows / macOS 主机…</div>
-          <div id="viewer-mdns-list" class="viewer-list" hidden></div>
-        </article>
-
-        <article id="viewer-manual-card" class="card viewer-section" hidden>
-          <div class="card-head">
-            <span class="card-title" data-zh="手动连接与保存" data-en="MANUAL CONNECTION">手动连接与保存</span>
-          </div>
-          <div class="viewer-form-grid">
-            <div class="field-row">
-              <label for="v-name" class="row-title" data-zh="备注名称" data-en="Display Name">备注名称</label>
-              <input id="v-name" type="text" class="text-input" placeholder="例如：办公室 Windows / MacBook Pro" />
-            </div>
-            <div class="field-row">
-              <label for="v-addr" class="row-title" data-zh="地址 (IP:端口)" data-en="Address (IP:Port)">地址 (IP:端口)</label>
-              <input id="v-addr" type="text" class="text-input mono-input" placeholder="192.168.1.86:47890" />
-            </div>
-            <div class="field-row">
-              <label for="v-token" class="row-title" data-zh="配对码（首次配对必填，已配对可留空）" data-en="Pairing Token (First-time only)">配对码（首次配对必填，已配对可留空）</label>
-              <input id="v-token" type="password" class="text-input mono-input" placeholder="粘贴目标电脑的一次性配对码" />
-            </div>
-            <div class="field-row">
-              <label for="v-p2p" class="row-title" data-zh="P2P Endpoint ID（可选）" data-en="P2P Endpoint ID (Optional)">P2P Endpoint ID（可选）</label>
-              <input id="v-p2p" type="text" class="text-input mono-input" placeholder="跨网直连 ID" />
-            </div>
-          </div>
-          <div class="viewer-form-footer">
-            <div class="field-row">
-              <label for="v-mode" class="row-title" data-zh="虚拟副屏分辨率策略" data-en="Display Scale Mode">虚拟副屏分辨率策略</label>
-              <select id="v-mode" class="text-input short">
-                <option value="auto">匹配本机比例（推荐）</option>
-                <option value="hd1080p">1080p · 100%</option>
-                <option value="uhd4k">4K 高清 · 200%</option>
-                <option value="qhd1440p">2K (1440p) · 100%</option>
-                <option value="native1x">自适应 · 100%</option>
-                <option value="retina2x">自适应高清 · 200%</option>
-              </select>
-            </div>
-            <div class="inline-actions">
-              <button id="btn-viewer-save-only" class="btn ghost" type="button" data-zh="仅保存" data-en="Save Only">仅保存</button>
-              <button id="btn-viewer-save-connect" class="btn primary" type="button" data-zh="保存并连接" data-en="Save &amp; Connect">保存并连接</button>
-            </div>
-          </div>
-        </article>
-      </section>
-
-      <!-- Panel 2: Settings -->
-      <section id="panel-settings" class="panel" hidden>
+      <!-- Panel 3: Settings -->
+      <section id="panel-settings" class="panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
         <header class="section-header">
           <div class="section-kicker" data-zh="宿主机配置" data-en="HOST PREFERENCES">宿主机配置</div>
           <h1 data-zh="偏好设置" data-en="Preferences">偏好设置</h1>
-          <p data-zh="偏好设置会自动保存并在本机立即生效。" data-en="Preferences are saved automatically on this PC and applied immediately.">偏好设置会自动保存并在本机立即生效。</p>
+          <p data-zh="更改会自动保存到本机。" data-en="Changes are saved automatically on this PC.">更改会自动保存到本机。</p>
         </header>
 
         <article class="card settings-card">
@@ -424,15 +435,18 @@
 
           <div class="field-row">
             <label for="opt-relay" class="row-title" data-zh="自定义 Relay URL（可选，须 https://）" data-en="Custom Relay URL (Optional, https://)">自定义 Relay URL（可选，须 https://）</label>
-            <input id="opt-relay" type="url" class="text-input" placeholder="https://relay.example.com" />
+            <input id="opt-relay" type="url" class="text-input" placeholder="https://relay.example.com" aria-describedby="opt-relay-error" />
+            <div id="opt-relay-error" class="field-error" role="alert" hidden></div>
           </div>
 
           <div class="field-row split">
-            <div>
+            <div class="field-col">
               <label for="opt-port" class="row-title" data-zh="QUIC 监听端口" data-en="QUIC Listen Port">QUIC 监听端口</label>
-              <input id="opt-port" type="number" min="1024" max="65535" class="text-input short" value="47890" />
+              <input id="opt-port" type="number" min="1024" max="65535" class="text-input short" value="47890" aria-describedby="opt-port-error port-activation" />
+              <div id="port-activation" class="row-desc" hidden></div>
+              <div id="opt-port-error" class="field-error" role="alert" hidden></div>
             </div>
-            <div>
+            <div class="field-col">
               <label for="opt-lang" class="row-title" data-zh="界面语言" data-en="Interface Language">界面语言</label>
               <select id="opt-lang" class="text-input short">
                 <option value="zh-Hans">简体中文</option>
@@ -441,13 +455,10 @@
             </div>
           </div>
 
-          <div class="save-bar">
-            <button id="btn-save-config" class="btn primary" type="button" data-zh="保存设置" data-en="Save Settings">保存设置</button>
-          </div>
         </article>
 
-        <article class="card settings-card">
-          <div class="toggle-row">
+        <article class="card settings-card pair-section">
+          <div class="action-row">
             <div>
               <div class="row-title" data-zh="问题排查与诊断日志" data-en="Troubleshooting &amp; Diagnostics">问题排查与诊断日志</div>
               <div class="row-desc" data-zh="导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、配对码与密钥），方便反馈排查" data-en="Exports a redacted bundle with logs, display topology, and VDD status (IPs, tokens, and secrets are automatically stripped)">导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、配对码与密钥），方便反馈排查</div>
@@ -455,10 +466,28 @@
             <button id="btn-export-diagnostics" class="btn secondary" type="button" data-zh="导出诊断日志" data-en="Export Diagnostics Log">导出诊断日志</button>
           </div>
         </article>
+
+        <!-- Action Safety Separation: Dedicated Device Authorization Card -->
+        <article id="danger-zone-card" class="card danger-zone pair-section" hidden>
+          <div class="card-head">
+            <span class="card-title danger-title" data-zh="高风险操作 · 设备授权管理" data-en="DANGER ZONE · DEVICE AUTHORIZATION">高风险操作 · 设备授权管理</span>
+            <span id="kv-peer-count" class="badge subtle">0 台</span>
+          </div>
+          <div class="danger-zone-row">
+            <div class="danger-zone-copy">
+              <div class="row-title" data-zh="撤销全部已授权设备" data-en="Revoke All Authorized Devices">撤销全部已授权设备</div>
+              <p class="card-desc compact-desc" data-zh="此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。" data-en="Immediately disconnects any active session, clears all paired devices, and rotates the pairing code. All devices must pair again.">此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。</p>
+            </div>
+            <div class="inline-actions">
+              <button id="btn-revoke-cancel" class="btn ghost btn-xs" type="button" hidden data-zh="取消" data-en="Cancel">取消</button>
+              <button id="btn-revoke-all" class="btn danger" type="button" data-zh="撤销全部授权" data-en="Revoke All">撤销全部授权</button>
+            </div>
+          </div>
+        </article>
       </section>
 
       <!-- Panel 3: Updates & About -->
-      <section id="panel-about" class="panel" hidden>
+      <section id="panel-about" class="panel" role="tabpanel" aria-labelledby="tab-about" hidden>
         <header class="section-header">
           <div class="section-kicker" data-zh="版本与开源" data-en="RELEASES & ABOUT">版本与开源</div>
           <h1 data-zh="更新与关于" data-en="Updates & About">更新与关于</h1>
@@ -470,7 +499,7 @@
             <span class="card-title" data-zh="检查更新" data-en="SOFTWARE UPDATES">检查更新</span>
             <div class="hero-badges">
               <span id="update-phase-badge" class="badge subtle" hidden></span>
-              <span id="about-version-pill" class="badge">v0.8.4</span>
+              <span id="about-version-pill" class="badge">v0.9.0</span>
             </div>
           </div>
           <label class="toggle-row">
@@ -481,12 +510,12 @@
             <input id="opt-auto-update" type="checkbox" class="switch" checked />
           </label>
           <div class="hairline"></div>
-          <div class="field-row split">
-            <div>
+          <div class="field-row split update-channel-row">
+            <div class="field-col update-channel-col">
               <label for="opt-channel" class="row-title" data-zh="更新通道" data-en="Update Channel">更新通道</label>
               <select id="opt-channel" class="text-input short">
-                <option value="stable">正式版 Stable</option>
-                <option value="prerelease">抢先测试版 RC</option>
+                <option value="stable" data-zh="正式版 Stable" data-en="Stable Release">正式版 Stable</option>
+                <option value="prerelease" data-zh="抢先测试版 RC" data-en="Prerelease (RC)">抢先测试版 RC</option>
               </select>
             </div>
             <div class="align-end update-actions">
@@ -517,6 +546,10 @@
     </main>
   </div>
 
+  <div class="settings-status-row">
+    <span id="settings-save-status" class="settings-save-status" role="status" aria-live="polite" hidden></span>
+    <button id="btn-retry-settings" class="btn secondary" type="button" data-zh="重试" data-en="Retry" hidden>重试</button>
+  </div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="app.js"></script>
 </body>
