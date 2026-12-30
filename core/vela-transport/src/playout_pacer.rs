@@ -29,15 +29,22 @@ pub const PLAYOUT_ULL_MAX_DELAY_NS: i64 = 20_000_000;
 /// past 24ms ahead of arrival.
 pub const PLAYOUT_ULL_MAX_SCHEDULE_AHEAD_NS: i64 = 24_000_000;
 /// Adaptive audio ring target bounds (ms): keeps LAN/USB ultra-tight (`8..=12ms`) while giving
-/// jittery WAN links receiving `20ms` WASAPI bursts enough cushion (`up to 70ms`) for 0 underruns.
+/// jittery WAN/5G links receiving `20ms` WASAPI bursts + 35–55ms radio spikes enough cushion
+/// (`up to 85ms`) for 0 repeated underruns.
 pub const AUDIO_ADAPTIVE_MIN_TARGET_MS: usize = 8;
-pub const AUDIO_ADAPTIVE_MAX_TARGET_MS: usize = 70;
+pub const AUDIO_ADAPTIVE_MAX_TARGET_MS: usize = 85;
+/// Wall-clock exponential half-life (20s) for WAN peak arrival jitter and underrun cushion decay:
+/// prevents 100 pkt/s 1/16 EWMA (~160ms tau) from forgetting 5G scheduling spikes within <1s and
+/// trimming ring cushion back down to ~25ms between spikes.
+pub const AUDIO_PEAK_JITTER_HALF_LIFE_MS: f32 = 20_000.0;
+/// Sustained zero-underrun dwell (15s) required before decaying underrun-induced ring cushion.
+pub const AUDIO_UNDERRUN_HOLD_MS: u64 = 15_000;
 
 /// Single-source-of-truth adaptive audio ring target watermark (ms) shared across Android AAudio
 /// and closed-loop simulation tests:
 /// - Clean LAN/USB (`jitter <= 2ms`, `10ms` cadence): `8..=12ms` (zero added latency tax).
 /// - WAN/5G with `20ms` host WASAPI bursts + arrival jitter: scales smoothly with
-///   `burst_cadence_ms + 2.4 * ewma_jitter_ms` up to `70ms`, preventing underrun storms.
+///   `burst_cadence_ms + 2.4 * effective_jitter_ms` up to `85ms`, preventing underrun storms.
 pub fn compute_adaptive_audio_target_ms(ewma_jitter_ms: f32, burst_cadence_ms: f32) -> usize {
     let jitter = if ewma_jitter_ms.is_finite() {
         ewma_jitter_ms.max(0.0)
@@ -82,7 +89,197 @@ pub fn compute_adaptive_audio_soft_catchup_extra_ms(
     if jitter < 3.0 {
         return 25;
     }
-    (cadence + jitter * 2.0).round().clamp(25.0, 65.0) as usize
+    // Cap at 55ms so `soft_ms = target + soft_extra` ALWAYS stays >= 20ms below
+    // `HARD_TRIM_EXTRA_MS = 75ms`, preserving smooth 3% linear-decimation catchup before hard-trim.
+    (cadence + jitter * 1.8).round().clamp(28.0, 55.0) as usize
+}
+
+/// Shared wall-clock adaptive audio jitter & burst tracker used by BOTH Android `NativeAudioPipeline`
+/// (`core/vela-ffi/src/android_aaudio.rs`) and closed-loop exam simulations so production and tests
+/// never drift.
+///
+/// Design invariants:
+/// - Clean LAN/USB (`transit_var <= 2ms`, `0` underruns): zero added latency (`8..=12ms` target).
+/// - 5G/WAN with `20ms` WASAPI bursts (`2x10ms`) + intermittent `35–55ms` scheduling spikes every
+///   2–5s: fast-attack, slow wall-clock decay (`20s` half-life) `peak_late_ms` envelope + `15s`-held
+///   `underrun_cushion_ms` hold `target_ms` steady across spike intervals instead of forgetting in
+///   `160ms` and decimating the ring back down to `25ms`.
+#[derive(Debug, Clone)]
+pub struct AdaptiveAudioJitterTracker {
+    has_timing: bool,
+    last_arrival_ms: u64,
+    last_pts_us: u64,
+    ewma_jitter_ms: f32,
+    peak_late_ms: f32,
+    underrun_cushion_ms: f32,
+    last_underrun_at_ms: Option<u64>,
+    burst_cadence_ms: f32,
+    had_intra_burst_zero_gap: bool,
+}
+
+impl Default for AdaptiveAudioJitterTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdaptiveAudioJitterTracker {
+    pub fn new() -> Self {
+        Self {
+            has_timing: false,
+            last_arrival_ms: 0,
+            last_pts_us: 0,
+            ewma_jitter_ms: 0.0,
+            peak_late_ms: 0.0,
+            underrun_cushion_ms: 0.0,
+            last_underrun_at_ms: None,
+            burst_cadence_ms: 10.0,
+            had_intra_burst_zero_gap: false,
+        }
+    }
+
+    /// Resets per-stream PTS/arrival anchors across mid-session host audio endpoint switches
+    /// while preserving learned network jitter envelopes for the active transport path.
+    pub fn reset_stream(&mut self) {
+        self.has_timing = false;
+        self.last_arrival_ms = 0;
+        self.last_pts_us = 0;
+        self.had_intra_burst_zero_gap = false;
+    }
+
+    /// Fully resets both stream timing and network jitter/underrun envelopes on explicit
+    /// transport disconnect, host switch, or path roam so a clean LAN/USB session never inherits
+    /// stale 5G/WAN audio cushions.
+    pub fn reset_all(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn ewma_jitter_ms(&self) -> f32 {
+        self.ewma_jitter_ms
+    }
+
+    pub fn peak_late_ms(&self) -> f32 {
+        self.peak_late_ms
+    }
+
+    pub fn underrun_cushion_ms(&self) -> f32 {
+        self.underrun_cushion_ms
+    }
+
+    pub fn burst_cadence_ms(&self) -> f32 {
+        self.burst_cadence_ms
+    }
+
+    /// Computes `(target_ms, soft_catchup_extra_ms)` from the combined short-term EWMA,
+    /// slow-decay wall-clock peak late envelope, and underrun cushion.
+    pub fn watermarks_ms(&self) -> (usize, usize) {
+        // Convert peak late spike + underrun cushion into effective jitter scale for the shared
+        // formula (`target = 8 + burst_floor + 2.4 * eff_jitter`):
+        // - Clean LAN (`ewma <= 2`, `peak == 0`, `underrun == 0`): `eff = ewma` -> `8..=12ms`.
+        // - 5G 45ms late spike (`peak ~ 36ms`): `36 * 0.55 = 20ms` -> `8 + 23 + 48 = 79ms`!
+        let peak_equiv_jitter = self.peak_late_ms * 0.55;
+        let underrun_equiv_jitter = self.underrun_cushion_ms * 0.50;
+        let effective_jitter = self
+            .ewma_jitter_ms
+            .max(peak_equiv_jitter)
+            .max(underrun_equiv_jitter)
+            + (self.underrun_cushion_ms * 0.25);
+        let target_ms = compute_adaptive_audio_target_ms(effective_jitter, self.burst_cadence_ms);
+        let soft_extra_ms =
+            compute_adaptive_audio_soft_catchup_extra_ms(effective_jitter, self.burst_cadence_ms);
+        (target_ms, soft_extra_ms)
+    }
+
+    /// Observes one arriving audio frame and any fresh real-time underrun callbacks, returning
+    /// the updated `(target_ms, soft_catchup_extra_ms)` watermarks.
+    pub fn observe(
+        &mut self,
+        pts_us: u64,
+        now_ms: u64,
+        is_silence_pause: bool,
+        underrun_delta: u64,
+    ) -> (usize, usize) {
+        if is_silence_pause {
+            if self.has_timing {
+                let dt_wall = now_ms.saturating_sub(self.last_arrival_ms) as f32;
+                self.decay_envelopes(now_ms, dt_wall.min(60_000.0));
+            }
+            self.last_arrival_ms = now_ms;
+            self.last_pts_us = pts_us;
+            self.has_timing = true;
+            return self.watermarks_ms();
+        }
+
+        if self.has_timing && pts_us > self.last_pts_us {
+            let expected_delta_ms = ((pts_us - self.last_pts_us) as f32 / 1000.0).clamp(1.0, 100.0);
+            let actual_delta_ms = now_ms.saturating_sub(self.last_arrival_ms) as f32;
+            self.decay_envelopes(now_ms, actual_delta_ms);
+
+            // Ignore intra-burst sub-4ms spacing (e.g. two 10ms WASAPI frames crossing a 1ms
+            // integer clock tick) so 20ms host bursts never collapse `burst_cadence_ms` below 15ms.
+            let min_burst_sample_ms = (expected_delta_ms * 0.5).max(4.0);
+            if actual_delta_ms >= min_burst_sample_ms {
+                self.burst_cadence_ms =
+                    self.burst_cadence_ms * 0.85 + actual_delta_ms.min(40.0) * 0.15;
+            } else {
+                self.had_intra_burst_zero_gap = true;
+            }
+            let transit_var = (actual_delta_ms - expected_delta_ms).abs().min(80.0);
+            self.ewma_jitter_ms += (transit_var - self.ewma_jitter_ms) / 16.0;
+
+            // Measure late arrival excess strictly above normal inter-burst cadence so clean
+            // 20ms WASAPI bursts on LAN (`actual == 20ms`, even on startup bursts 1..4 before
+            // `burst_cadence_ms` crosses 15ms!) register `0ms` late excess while real 5G
+            // scheduling spikes (`actual == 55..70ms`) immediately lift the slow-decay envelope.
+            let nominal_gap_ms = if self.burst_cadence_ms >= 15.0 {
+                expected_delta_ms.max(self.burst_cadence_ms)
+            } else if self.had_intra_burst_zero_gap {
+                (expected_delta_ms * 2.0).max(self.burst_cadence_ms)
+            } else {
+                expected_delta_ms
+            };
+            let late_excess_ms = (actual_delta_ms - nominal_gap_ms).clamp(0.0, 75.0);
+            if late_excess_ms >= 6.0 && late_excess_ms > self.peak_late_ms {
+                self.peak_late_ms = self.peak_late_ms * 0.20 + late_excess_ms * 0.80;
+            }
+        }
+
+        self.last_arrival_ms = now_ms;
+        self.last_pts_us = pts_us;
+        self.has_timing = true;
+
+        if underrun_delta > 0 {
+            let delta = underrun_delta.min(4) as f32;
+            self.ewma_jitter_ms = (self.ewma_jitter_ms + delta * 3.0).min(30.0);
+            self.underrun_cushion_ms = (self.underrun_cushion_ms + delta * 8.0).min(48.0);
+            self.last_underrun_at_ms = Some(now_ms);
+        }
+
+        self.watermarks_ms()
+    }
+
+    fn decay_envelopes(&mut self, now_ms: u64, dt_wall_ms: f32) {
+        if dt_wall_ms <= 0.0 {
+            return;
+        }
+        let decay = 0.5f32.powf(dt_wall_ms / AUDIO_PEAK_JITTER_HALF_LIFE_MS);
+        if self.peak_late_ms > 0.0 {
+            self.peak_late_ms *= decay;
+            if self.peak_late_ms < 0.5 {
+                self.peak_late_ms = 0.0;
+            }
+        }
+        if self.underrun_cushion_ms > 0.0
+            && self
+                .last_underrun_at_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= AUDIO_UNDERRUN_HOLD_MS)
+        {
+            self.underrun_cushion_ms *= decay;
+            if self.underrun_cushion_ms < 0.5 {
+                self.underrun_cushion_ms = 0.0;
+            }
+        }
+    }
 }
 /// Maximum lookahead horizon (80ms) ahead of `now_ns` when scheduling burst presentations.
 pub const PLAYOUT_MAX_SCHEDULE_AHEAD_NS: i64 = 80_000_000;
@@ -603,5 +800,95 @@ mod tests {
             max_tail <= 9.0,
             "ULL playout remained ratcheted after single +40ms late spike: max tail delay = {max_tail:.1}ms (> 9.0ms)"
         );
+    }
+
+    #[test]
+    fn adaptive_audio_jitter_tracker_holds_5g_spike_cushion_without_lan_tax() {
+        // 1. Clean LAN/USB (10ms regular frames, 0ms jitter): strictly 8..=12ms target, 25ms soft extra.
+        let mut lan = AdaptiveAudioJitterTracker::new();
+        let mut target_lan = 0usize;
+        let mut soft_lan = 0usize;
+        for i in 0..100u64 {
+            let (t, s) = lan.observe(i * 10_000, 1_000 + i * 10, false, 0);
+            target_lan = t;
+            soft_lan = s;
+        }
+        assert!(
+            (AUDIO_ADAPTIVE_MIN_TARGET_MS..=12).contains(&target_lan),
+            "clean LAN audio target must stay in 8..=12ms, got {target_lan}ms"
+        );
+        assert_eq!(soft_lan, 25, "clean LAN soft extra must stay 25ms");
+
+        // 2. 5G WAN: 20ms WASAPI bursts (2x10ms) with a 45ms scheduling spike every 3.0s.
+        //    Old 1/16 packet-count EWMA forgot spikes in <1s and collapsed target back down;
+        //    wall-clock slow-decay peak envelope must hold target >= 50ms across the 3s quiet gap!
+        let mut wan = AdaptiveAudioJitterTracker::new();
+        let mut pts_us = 0u64;
+        let mut min_target_after_first_spike = usize::MAX;
+        for burst in 0..450u64 {
+            // 450 * 20ms = 9.0s (3 spikes at burst 50, 200, 350)
+            let base_ms = 1_000 + burst * 20;
+            let spike_ms = if burst == 50 || burst == 200 || burst == 350 {
+                45
+            } else {
+                0
+            };
+            let arr_ms = base_ms + spike_ms;
+            for _ in 0..2 {
+                let (t, _) = wan.observe(pts_us, arr_ms, false, 0);
+                if burst > 50 {
+                    min_target_after_first_spike = min_target_after_first_spike.min(t);
+                }
+                pts_us += 10_000;
+            }
+        }
+        assert!(
+            min_target_after_first_spike >= 50,
+            "5G 45ms periodic spikes must hold >= 50ms cushion across 3s quiet gaps, dropped to {min_target_after_first_spike}ms"
+        );
+
+        // 3. After roaming back to clean 10ms LAN for 90s with zero underruns, cushion decays cleanly.
+        let mut clean_now_ms = 20_000u64;
+        for _ in 0..9_000u64 {
+            pts_us += 10_000;
+            clean_now_ms += 10;
+            let _ = wan.observe(pts_us, clean_now_ms, false, 0);
+        }
+        let (recovered_target, _) = wan.watermarks_ms();
+        assert!(
+            recovered_target <= 15,
+            "after 90s clean LAN recovery, target must decay back near LAN baseline (<= 15ms), got {recovered_target}ms"
+        );
+
+        // 4. Clean 20ms WASAPI dual-10ms LAN startup MUST keep peak_late_ms == 0.0 (no startup
+        //    false pollution before burst_cadence_ms crosses 15ms).
+        let mut wasapi_lan = AdaptiveAudioJitterTracker::new();
+        let mut p_us = 0u64;
+        for burst in 0..20u64 {
+            let arr_ms = 1_000 + burst * 20;
+            for _ in 0..2 {
+                let (_, soft_ex) = wasapi_lan.observe(p_us, arr_ms, false, 0);
+                assert!(
+                    soft_ex <= 55,
+                    "soft_catchup_extra_ms ({soft_ex}) must stay <= 55ms to keep >= 20ms band below HARD_TRIM_EXTRA_MS=75ms"
+                );
+                p_us += 10_000;
+            }
+        }
+        assert_eq!(
+            wasapi_lan.peak_late_ms(),
+            0.0,
+            "clean 0ms-jitter 20ms WASAPI startup must not pollute peak_late_ms"
+        );
+
+        // 5. Explicit reset_all() on roam/flush clears 5G cushions immediately back to LAN baseline.
+        let mut roam = AdaptiveAudioJitterTracker::new();
+        let _ = roam.observe(0, 1_000, false, 0);
+        let _ = roam.observe(10_000, 1_060, false, 2);
+        assert!(roam.watermarks_ms().0 >= 50);
+        roam.reset_all();
+        assert_eq!(roam.peak_late_ms(), 0.0);
+        assert_eq!(roam.underrun_cushion_ms(), 0.0);
+        assert_eq!(roam.watermarks_ms().0, AUDIO_ADAPTIVE_MIN_TARGET_MS);
     }
 }

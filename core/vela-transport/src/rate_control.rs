@@ -906,11 +906,12 @@ impl UnifiedRateController {
         )
     }
 
-    /// Strict Layer-2 byte-conservation partitioner with causal sender-side post-cut loss override
-    /// and unified `800 kbps` host encoder floor (matching Windows `CaptureControl`, macOS
-    /// `CapturePipeline`, and `FramePacer`).
+    /// Steps ONLY Layer-1 BBR-Media / GCC (`wire_budget_kbps`, `BbrPhase`, `ceiling_kbps`, FPS)
+    /// without computing Layer-2 media budget yet, allowing `RtcSenderEngine` to evaluate
+    /// `fec_ratio` from the **post-transition** `BbrPhase` before calling
+    /// [`Self::partition_rtc_media_budget`] (eliminating 1-tick stale FEC cliffs).
     #[allow(clippy::too_many_arguments)]
-    pub fn on_rtc_feedback_with_conservation_and_causal_loss(
+    pub fn step_rtc_gcc_with_causal_loss(
         &mut self,
         feedback: &VideoFeedbackDatagram,
         now: Instant,
@@ -918,13 +919,9 @@ impl UnifiedRateController {
         send_kbps: u32,
         effective_acked_kbps: Option<u32>,
         last_acked_packet_sent_at: Option<Instant>,
-        fec_ratio: f64,
-        observed_loss_rate: f64,
-        rtx_kbps: u32,
-        enc_gain_ewma: f64,
         causal_loss_override: Option<f64>,
     ) -> AbrAction {
-        let gcc_action = self.gcc.on_feedback_with_causal_loss(
+        self.gcc.on_feedback_with_causal_loss(
             feedback,
             now,
             rtt,
@@ -932,7 +929,19 @@ impl UnifiedRateController {
             effective_acked_kbps,
             last_acked_packet_sent_at,
             causal_loss_override,
-        );
+        )
+    }
+
+    /// Strict Layer-2 byte-conservation partitioner operating on the already-updated Layer-1
+    /// `gcc_action` and **phase-consistent** post-transition `fec_ratio`.
+    pub fn partition_rtc_media_budget(
+        &mut self,
+        gcc_action: AbrAction,
+        fec_ratio: f64,
+        observed_loss_rate: f64,
+        rtx_kbps: u32,
+        enc_gain_ewma: f64,
+    ) -> AbrAction {
         let wire_budget_kbps = f64::from(gcc_action.target_bitrate_kbps);
         let audio_reserve = f64::from(self.audio_bitrate_kbps);
         let rtx_reserve = f64::from(rtx_kbps).min(wire_budget_kbps * 0.20);
@@ -943,29 +952,35 @@ impl UnifiedRateController {
         let conservation_active = safe_enc_gain > 1.03 || fec > 0.0 || rtx_kbps > 0;
         let pacer_wire = (wire_budget_kbps - audio_reserve - rtx_reserve).max(800.0);
         let media_kbps = if conservation_active {
-            // Keep actual wire output (`video * enc_gain * (1 + fec + 0.045) + rtx + audio`)
-            // cleanly below FramePacer's drain rate (`vbv_margin = 0.91` in Cruise so VBV
-            // ripples never trigger capture ingress skips; `0.99` in ProbeUp so bandwidth
-            // breakthroughs genuinely fill the 500ms acked window!).
+            // Keep actual wire output (`video * enc_gain * (1 + fec + framing) + rtx + audio`)
+            // cleanly below FramePacer's drain rate WITHOUT a discontinuous -16%/+19% step cliff
+            // whenever `enc_gain` crosses `1.03 -> 1.04`:
+            // - Real/burst loss (`> 1.0%`), heavy FEC (`> 13%`), or sustained MFT overshoot
+            //   (`enc_gain >= 1.15`) gets full VBV + 4.5% shard-framing guard (`0.91` in Cruise).
+            // - Mild VBV ripples (`1.03 < enc_gain < 1.15`) ramp smoothly (`0.0 -> 1.0`) so
+            //   `target_bitrate_kbps` stays C0-continuous across `enc_gain = 1.03`.
+            let gain_ramp = ((safe_enc_gain - 1.03) / 0.12).clamp(0.0, 1.0);
+            let loss_or_fec_heavy = observed_loss_rate > 0.010 || fec > 0.13;
+            let guard_weight = if loss_or_fec_heavy { 1.0 } else { gain_ramp };
+            let framing_overhead = 0.045 * guard_weight;
+            let light_margin = if fec > 0.0 || rtx_kbps > 0 {
+                0.98
+            } else {
+                1.00
+            };
             let vbv_margin = match self.gcc.phase() {
                 BbrPhase::ProbeUp => 0.99,
                 BbrPhase::Drain => 0.88,
-                BbrPhase::Cruise => {
-                    if safe_enc_gain > 1.03 || fec > 0.0 {
-                        0.91
-                    } else {
-                        0.97
-                    }
-                }
+                BbrPhase::Cruise => light_margin - (light_margin - 0.91) * guard_weight,
                 BbrPhase::Startup => {
                     if observed_loss_rate > 0.015 || safe_enc_gain > 1.15 {
                         0.93
                     } else {
-                        0.97
+                        light_margin - (light_margin - 0.93) * guard_weight
                     }
                 }
             };
-            let video_budget = (pacer_wire * vbv_margin) / (1.0 + fec + 0.045);
+            let video_budget = (pacer_wire * vbv_margin) / (1.0 + fec + framing_overhead);
             let cmd = (video_budget / safe_enc_gain).round();
             cmd.clamp(800.0, f64::from(self.stream.max_kbps())) as u32
         } else if audio_reserve > 0.0 {
@@ -986,6 +1001,42 @@ impl UnifiedRateController {
         };
         self.rtc_media_action = Some(action);
         action
+    }
+
+    /// Strict Layer-2 byte-conservation partitioner with causal sender-side post-cut loss override
+    /// and unified `800 kbps` host encoder floor (matching Windows `CaptureControl`, macOS
+    /// `CapturePipeline`, and `FramePacer`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_rtc_feedback_with_conservation_and_causal_loss(
+        &mut self,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+        send_kbps: u32,
+        effective_acked_kbps: Option<u32>,
+        last_acked_packet_sent_at: Option<Instant>,
+        fec_ratio: f64,
+        observed_loss_rate: f64,
+        rtx_kbps: u32,
+        enc_gain_ewma: f64,
+        causal_loss_override: Option<f64>,
+    ) -> AbrAction {
+        let gcc_action = self.step_rtc_gcc_with_causal_loss(
+            feedback,
+            now,
+            rtt,
+            send_kbps,
+            effective_acked_kbps,
+            last_acked_packet_sent_at,
+            causal_loss_override,
+        );
+        self.partition_rtc_media_budget(
+            gcc_action,
+            fec_ratio,
+            observed_loss_rate,
+            rtx_kbps,
+            enc_gain_ewma,
+        )
     }
 
     /// Returns the Layer-1 total wire budget (kbps) estimated by BBR-Media, useful for
@@ -1460,5 +1511,72 @@ mod tests {
             0.0,
         );
         assert_eq!(act_muted.target_bitrate_kbps, 3_800);
+    }
+
+    #[test]
+    fn partition_rtc_media_budget_avoids_discontinuous_cliff_across_enc_gain_103() {
+        let mut ctrl = UnifiedRateController::new(4_197, 50_000, 60);
+        ctrl.set_audio_bitrate_kbps(128);
+        let t0 = Instant::now();
+        // Enter Cruise at ~4_197 kbps wire budget.
+        let loss_fb = VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: 1,
+            echo_send_ts_us: 0,
+            hold_time_us: 0,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: 1,
+            pli_gop_id: 0,
+            loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(0.15),
+            twcc_samples: Vec::new(),
+            nack_entries: Vec::new(),
+        };
+        let _ = ctrl.step_rtc_gcc_with_causal_loss(
+            &loss_fb,
+            t0,
+            Duration::from_millis(28),
+            6_000,
+            Some(4_465),
+            None,
+            None,
+        );
+        let clean_fb = VideoFeedbackDatagram {
+            loss_rate_q16: 0,
+            feedback_seq: 2,
+            ..loss_fb
+        };
+        let gcc_cruise = ctrl.step_rtc_gcc_with_causal_loss(
+            &clean_fb,
+            t0 + Duration::from_millis(500),
+            Duration::from_millis(28),
+            3_500,
+            Some(3_500),
+            None,
+            None,
+        );
+        assert_eq!(ctrl.gcc().phase(), BbrPhase::Cruise);
+
+        let at_103 = ctrl
+            .partition_rtc_media_budget(gcc_cruise, 0.0, 0.0, 0, 1.03)
+            .target_bitrate_kbps;
+        let at_104 = ctrl
+            .partition_rtc_media_budget(gcc_cruise, 0.0, 0.0, 0, 1.04)
+            .target_bitrate_kbps;
+        let jump_pct = (at_103.abs_diff(at_104) as f64 / f64::from(at_103)) * 100.0;
+        assert!(
+            jump_pct < 6.0,
+            "crossing enc_gain 1.03 -> 1.04 must stay smooth (< 6%), got {at_103}k -> {at_104}k ({jump_pct:.1}%)"
+        );
+
+        // Sustained 1.35x hardware MFT overshoot still receives full 0.91/(1.045 * 1.35) guard.
+        let at_135 = ctrl
+            .partition_rtc_media_budget(gcc_cruise, 0.0, 0.0, 0, 1.35)
+            .target_bitrate_kbps;
+        let pacer_wire = f64::from(gcc_cruise.target_bitrate_kbps - 128);
+        let expected_135 = ((pacer_wire * 0.91) / (1.045 * 1.35)).round() as u32;
+        assert_eq!(
+            at_135, expected_135,
+            "sustained 1.35x overshoot must keep full strict wire byte conservation"
+        );
     }
 }
