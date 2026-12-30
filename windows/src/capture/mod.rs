@@ -141,6 +141,30 @@ pub fn compute_next_frame_wait(
     Some(remain.min(std::time::Duration::from_millis(8)))
 }
 
+/// Resolves the true capture/submission anchor instant for frame pacing.
+///
+/// When `frame_acquired_at_hint` is `Some(submitted_at)` (populated by pipelined Async MFT
+/// encoders from the exact capture/submission instant), returns `submitted_at` directly (clamped
+/// `<= emit_done`) WITHOUT clamping forward to `tick_now`: a frame submitted on tick N and
+/// drained on tick N+1 (`NoFrame`) genuinely has `submitted_at < tick_now`, so clamping forward
+/// to `tick_now` would push `next_frame_deadline` past the next VSync and cause 60fps phase
+/// drift. When `None`, falls back to `(emit_done - encode_us).max(tick_now)`.
+pub(crate) fn resolve_frame_pacing_anchor(
+    tick_now: std::time::Instant,
+    emit_done: std::time::Instant,
+    encode_us: u64,
+    frame_acquired_at_hint: Option<std::time::Instant>,
+) -> std::time::Instant {
+    if let Some(submitted_at) = frame_acquired_at_hint {
+        submitted_at.min(emit_done)
+    } else {
+        emit_done
+            .checked_sub(std::time::Duration::from_micros(encode_us))
+            .unwrap_or(emit_done)
+            .max(tick_now)
+    }
+}
+
 /// Advances the frame pacing deadline after a frame acquired at `frame_acquired_at` has been
 /// encoded and enqueued.
 ///
@@ -639,12 +663,15 @@ pub struct CaptureBackendStatus {
 }
 
 /// Encoded video access unit ready for `VelaSession::send_video_frame`, carrying observed
-/// capture+encode latency (`encode_us`) for opt-in Glass-to-Glass telemetry.
+/// capture+encode latency (`encode_us`) for opt-in Glass-to-Glass telemetry and an optional
+/// capture/submission timestamp (`acquired_at`) so pipelined Async MFT drains anchor pacing
+/// to the true capture instant rather than the late drain tick.
 #[derive(Clone, Debug)]
 pub struct EncodedVideoFrame {
     pub header: VideoFrameHeader,
     pub payload: Bytes,
     pub encode_us: u64,
+    pub acquired_at: Option<std::time::Instant>,
 }
 
 /// Computes aspect-preserving even encode dimensions from the physical/virtual monitor size and
@@ -2459,6 +2486,60 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 since_last_encoded,
                 target_fps,
             ) {
+                // Never leave a Phase 1 still staging readback wedged while ingress skips.
+                if pending_still_readback.take().is_some() {
+                    pipeline.cancel_still_readback();
+                }
+                // Drain any already-encoded / ready MFT outputs non-blockingly so skipping raw
+                // capture ingress never starves or backs up a pipelined Async MFT.
+                let mut skip_channel_closed = false;
+                while let Ok(Some(mut frame)) = pipeline.poll_queued_encoded_frame() {
+                    let frame_encoded_now = std::time::Instant::now();
+                    let (mapped_gop, mapped_frame) = id_tracker.map_video_header(&mut frame.header);
+                    still_debouncer.on_motion_frame(mapped_gop, mapped_frame, frame_encoded_now);
+                    sent_frames += 1;
+                    stats_frames += 1;
+                    info_stats_frames += 1;
+                    info_encode_us_sum = info_encode_us_sum.saturating_add(frame.encode_us);
+                    info_encode_us_max = info_encode_us_max.max(frame.encode_us);
+                    if frame.header.is_keyframe() {
+                        info_keyframes += 1;
+                    }
+                    info_max_frame_bytes = info_max_frame_bytes.max(frame.payload.len());
+                    match try_enqueue_capture_frame(
+                        &video_tx,
+                        &control,
+                        frame,
+                        std::time::Duration::from_millis(16),
+                    ) {
+                        CaptureEnqueueOutcome::Sent => {
+                            last_encoded_at = Some(frame_encoded_now);
+                        }
+                        CaptureEnqueueOutcome::DroppedDisposable => {
+                            control.record_dropped_disposable();
+                            info_dropped_disp += 1;
+                        }
+                        CaptureEnqueueOutcome::DroppedReferenceNeedsIdr => {
+                            control.record_dropped_reference();
+                            info_dropped_ref += 1;
+                            resume_force_kf = true;
+                        }
+                        CaptureEnqueueOutcome::InterruptedByControl => {
+                            resume_force_kf = true;
+                            break;
+                        }
+                        CaptureEnqueueOutcome::ChannelClosed => {
+                            skip_channel_closed = true;
+                            break;
+                        }
+                    }
+                }
+                if skip_channel_closed {
+                    break;
+                }
+                if resume_force_kf {
+                    continue;
+                }
                 if last_ingress_skip_counted_at
                     .is_none_or(|prev| tick_now.saturating_duration_since(prev) >= frame_budget)
                 {
@@ -2472,7 +2553,11 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             }
             last_ingress_skip_counted_at = None;
 
-            let mut first_frame_timing: Option<(std::time::Instant, u64)> = None;
+            let mut first_frame_timing: Option<(
+                std::time::Instant,
+                u64,
+                Option<std::time::Instant>,
+            )> = None;
             let mut waited_in_kernel_empty = false;
             let mut had_error = false;
             match pipeline.poll_encoded_frame_with_wait_info(force_kf) {
@@ -2481,14 +2566,17 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                         pipeline.cancel_still_readback();
                     }
                     let encoded_now = std::time::Instant::now();
-                    last_encoded_at = Some(encoded_now);
-                    first_frame_timing = Some((encoded_now, first_frame.encode_us));
+                    first_frame_timing =
+                        Some((encoded_now, first_frame.encode_us, first_frame.acquired_at));
                     consecutive_errors = 0;
                     consecutive_reopens = 0;
                     let mut next_ready = Some(first_frame);
                     let mut pending_forced_kf = force_kf;
                     let mut channel_closed = false;
                     while let Some(mut frame) = next_ready {
+                        let frame_encoded_now = std::time::Instant::now();
+                        let frame_encode_us = frame.encode_us;
+                        let frame_acquired_hint = frame.acquired_at;
                         let frame_was_forced_kf = pending_forced_kf && frame.header.is_keyframe();
                         if frame_was_forced_kf {
                             last_kf_gen = cur_kf_gen;
@@ -2500,13 +2588,13 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                         still_debouncer.on_motion_frame(
                             mapped_gop,
                             mapped_frame,
-                            std::time::Instant::now(),
+                            frame_encoded_now,
                         );
                         sent_frames += 1;
                         stats_frames += 1;
                         info_stats_frames += 1;
-                        info_encode_us_sum = info_encode_us_sum.saturating_add(frame.encode_us);
-                        info_encode_us_max = info_encode_us_max.max(frame.encode_us);
+                        info_encode_us_sum = info_encode_us_sum.saturating_add(frame_encode_us);
+                        info_encode_us_max = info_encode_us_max.max(frame_encode_us);
                         if frame.header.is_keyframe() {
                             info_keyframes += 1;
                             if frame_was_forced_kf {
@@ -2521,7 +2609,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                                 frame.header.frame_id,
                                 frame.header.is_keyframe(),
                                 frame.header.is_ten_bit(),
-                                frame.encode_us,
+                                frame_encode_us,
                                 frame.payload.len()
                             );
                         }
@@ -2531,7 +2619,11 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                             frame,
                             std::time::Duration::from_millis(16),
                         ) {
-                            CaptureEnqueueOutcome::Sent => {}
+                            CaptureEnqueueOutcome::Sent => {
+                                last_encoded_at = Some(frame_encoded_now);
+                                first_frame_timing =
+                                    Some((frame_encoded_now, frame_encode_us, frame_acquired_hint));
+                            }
                             CaptureEnqueueOutcome::DroppedDisposable => {
                                 control.record_dropped_disposable();
                                 info_dropped_disp += 1;
@@ -2733,11 +2825,15 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 info_dropped_ref = 0;
             }
 
-            if let Some((first_emit_done, first_encode_us)) = first_frame_timing {
-                let frame_acquired_at = first_emit_done
-                    .checked_sub(std::time::Duration::from_micros(first_encode_us))
-                    .unwrap_or(first_emit_done)
-                    .max(tick_now);
+            if let Some((first_emit_done, first_encode_us, first_acquired_hint)) =
+                first_frame_timing
+            {
+                let frame_acquired_at = resolve_frame_pacing_anchor(
+                    tick_now,
+                    first_emit_done,
+                    first_encode_us,
+                    first_acquired_hint,
+                );
                 let acquire_wait = frame_acquired_at.saturating_duration_since(tick_now);
                 let waited_for_frame =
                     waited_since_last_emit || acquire_wait > std::time::Duration::from_millis(1);
@@ -2858,7 +2954,9 @@ mod windows_pipeline {
         CaptureColorProfile, bgra_to_nv12_bt709_studio, wants_fp16_surface_capture,
     };
     use super::mf_encoder::win32::{MfEncoderSession, ensure_mf_platform_started};
-    use super::mf_encoder::{apply_video_color_flags, make_video_header};
+    use super::mf_encoder::{
+        ASYNC_MFT_IDLE_DRAIN_WAIT_MS, apply_video_color_flags, make_video_header,
+    };
     use super::sources::DirtyRect;
     use super::sources::win32::{
         AcquireTextureOutcome, CaptureSource, open_capture_source,
@@ -2873,7 +2971,7 @@ mod windows_pipeline {
     use bytes::Bytes;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use vela_protocol::VideoCodec;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
@@ -3308,7 +3406,7 @@ mod windows_pipeline {
             &mut self,
             payload: Bytes,
             out_pts_us: u64,
-            work_start: Instant,
+            submitted_at: Instant,
         ) -> EncodedVideoFrame {
             let mut header = make_video_header(
                 &mut self.gop_id,
@@ -3324,29 +3422,31 @@ mod windows_pipeline {
                 self.color_profile.is_ten_bit(),
                 self.color_profile.is_chroma_444(),
             );
-            let encode_us = work_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            let encode_us = submitted_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             EncodedVideoFrame {
                 header,
                 payload,
                 encode_us,
+                acquired_at: Some(submitted_at),
             }
         }
 
         pub fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
-            let work_start = Instant::now();
-            let queued = {
+            let ready = {
                 let res = self.res_mut()?;
-                res.encoder.pop_queued_output()
+                res.encoder.poll_ready_output()?
             };
-            let Some((payload, out_pts_us)) = queued else {
+            let Some(out) = ready else {
                 return Ok(None);
             };
-            if payload.is_empty() {
+            if out.payload.is_empty() {
                 return Ok(None);
             }
-            Ok(Some(
-                self.build_encoded_frame(payload, out_pts_us, work_start),
-            ))
+            Ok(Some(self.build_encoded_frame(
+                out.payload,
+                out.pts_us,
+                out.submitted_at,
+            )))
         }
 
         pub fn poll_encoded_frame_with_wait_info(
@@ -3377,44 +3477,70 @@ mod windows_pipeline {
 
             if !got_new_frame && !(force_keyframe && self.has_valid_frame) {
                 // Always drain any pipelined Async MFT outputs that completed after the last tick.
-                let ready = {
+                // When `NoFrame` occurs while an Async MFT still has in-flight frames and an empty
+                // output queue, wait up to `ASYNC_MFT_IDLE_DRAIN_WAIT_MS` (2ms) on its kernel event
+                // waiter so NVENC wakes us in <0.1ms instead of falling into a blind 4ms sleep.
+                let (ready, waited_in_mft) = {
                     let res = self.res_mut()?;
-                    res.encoder.poll_ready_output()?
+                    let should_wait_mft = !waited_in_kernel
+                        && res.encoder.is_async_mft
+                        && res.encoder.in_flight_count() > 0
+                        && !res.encoder.has_queued_output();
+                    if should_wait_mft {
+                        let wait_started = Instant::now();
+                        let out = res
+                            .encoder
+                            .poll_ready_output_wait(ASYNC_MFT_IDLE_DRAIN_WAIT_MS)?;
+                        let waited =
+                            out.is_none() && wait_started.elapsed() >= Duration::from_millis(1);
+                        (out, waited)
+                    } else {
+                        (res.encoder.poll_ready_output()?, false)
+                    }
                 };
-                if let Some((payload, out_pts_us)) = ready
-                    && !payload.is_empty()
+                if let Some(out) = ready
+                    && !out.payload.is_empty()
                 {
                     return Ok((
-                        Some(self.build_encoded_frame(payload, out_pts_us, work_start)),
+                        Some(self.build_encoded_frame(out.payload, out.pts_us, out.submitted_at)),
                         false,
                     ));
                 }
-                return Ok((None, waited_in_kernel));
+                return Ok((None, waited_in_kernel || waited_in_mft));
             }
 
             let pts_us = self.started_at.elapsed().as_micros() as u64;
-            let encoded_payload = {
+            let submit_started = Instant::now();
+            let (encoded_payload, waited_in_mft) = {
                 let cpu_yuv = &self.yuv_buf;
                 let res = self
                     .resources
                     .as_mut()
                     .ok_or_else(|| anyhow!("WgcMfPipeline resources already released"))?;
                 let sample = res.encoder.build_input_sample(pts_us, cpu_yuv)?;
-                if force_keyframe {
-                    res.encoder.force_keyframe();
-                }
-                res.encoder.encode_sample_with_pts(&sample, pts_us, 80)?
+                let out = res.encoder.encode_sample_with_pts(
+                    &sample,
+                    pts_us,
+                    work_start,
+                    force_keyframe,
+                    80,
+                )?;
+                let waited = out.is_none()
+                    && res.encoder.is_async_mft
+                    && res.encoder.in_flight_count() > 0
+                    && submit_started.elapsed() >= Duration::from_millis(1);
+                (out, waited)
             };
 
-            let Some((payload, out_pts_us)) = encoded_payload else {
-                return Ok((None, false));
+            let Some(out) = encoded_payload else {
+                return Ok((None, waited_in_mft));
             };
-            if payload.is_empty() {
+            if out.payload.is_empty() {
                 return Ok((None, false));
             }
 
             Ok((
-                Some(self.build_encoded_frame(payload, out_pts_us, work_start)),
+                Some(self.build_encoded_frame(out.payload, out.pts_us, out.submitted_at)),
                 false,
             ))
         }
@@ -4438,6 +4564,7 @@ mod tests {
                             header,
                             payload,
                             encode_us: 100,
+                            acquired_at: None,
                         }));
                     }
                     anyhow::bail!(
@@ -4467,6 +4594,7 @@ mod tests {
                         header,
                         payload,
                         encode_us: 120,
+                        acquired_at: None,
                     }));
                 }
                 if self.step == 2 {
@@ -4485,6 +4613,7 @@ mod tests {
                         header,
                         payload,
                         encode_us: 90,
+                        acquired_at: None,
                     }));
                 }
                 // Idle so StillFrameDebouncer triggers on the recovered anchor.
@@ -4660,6 +4789,7 @@ mod tests {
             },
             payload: Bytes::from_static(b"nal"),
             encode_us: 100,
+            acquired_at: None,
         };
 
         let control = CaptureControl::new(120, 20_000, false);
@@ -4802,6 +4932,7 @@ mod tests {
                             header,
                             payload,
                             encode_us: 100,
+                            acquired_at: None,
                         }));
                     }
                     // Single ContentSize change error (historically wiped by subsequent Ok(None) polls!).
@@ -4824,6 +4955,7 @@ mod tests {
                         header,
                         payload,
                         encode_us: 100,
+                        acquired_at: None,
                     }));
                 }
                 Ok(None)
@@ -5049,6 +5181,7 @@ mod tests {
                     header,
                     payload,
                     encode_us: 100,
+                    acquired_at: None,
                 }))
             }
             fn capture_still_raw_into(
@@ -5342,6 +5475,7 @@ mod tests {
                         header,
                         payload,
                         encode_us,
+                        acquired_at: None,
                     }),
                     false,
                 ))
@@ -5616,6 +5750,7 @@ mod tests {
                         header,
                         payload,
                         encode_us: 100,
+                        acquired_at: None,
                     }));
                 }
                 match self.phase {
@@ -6104,6 +6239,7 @@ mod tests {
                     header: hdr,
                     payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
                     encode_us: 1_000,
+                    acquired_at: None,
                 }))
             }
             fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
@@ -6335,6 +6471,7 @@ mod tests {
                         },
                         payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
                         encode_us: 100,
+                        acquired_at: None,
                     }));
                 }
                 Ok(None)
@@ -6483,6 +6620,7 @@ mod tests {
                         },
                         payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
                         encode_us: 100,
+                        acquired_at: None,
                     }));
                 }
                 Ok(None)
@@ -7255,5 +7393,456 @@ mod tests {
             0,
             "ZERO zombie capture pipelines may open once CaptureControl::stop() has been signaled"
         );
+    }
+
+    #[test]
+    fn exam_rc7_delayed_async_mft_drain_anchors_to_submission_without_vsync_skip() {
+        use std::time::{Duration, Instant};
+
+        // Part 1: `resolve_frame_pacing_anchor` MUST preserve `Some(submitted_at)` even when
+        // `submitted_at < tick_now` (a pipelined Async MFT frame submitted on tick N and drained
+        // on tick N+1 `NoFrame`), instead of clamping forward to `tick_now`!
+        let t0 = Instant::now();
+        let tick_next = t0 + Duration::from_micros(4_200);
+        let emit_done = t0 + Duration::from_micros(5_400);
+        let anchored = resolve_frame_pacing_anchor(tick_next, emit_done, 5_400, Some(t0));
+        assert_eq!(
+            anchored, t0,
+            "pipelined Async MFT drain MUST anchor pacing to true submission Instant, not tick_now"
+        );
+        // Legacy callers without `acquired_at` keep `(emit_done - encode_us).max(tick_now)` fallback.
+        let legacy = resolve_frame_pacing_anchor(tick_next, emit_done, 5_400, None);
+        assert_eq!(legacy, tick_next);
+
+        // Part 2: Deterministic 60Hz VSync simulation where 25% of frames take 5.5ms in NVENC
+        // (draining on a subsequent `NoFrame` tick after a bounded kernel wait, NOT a 4ms blind
+        // sleep). Anchoring to submission time MUST capture all 60/60 VSync frames without
+        // pushing `next_frame_deadline` past the next 16.67ms VSync!
+        let budget_60 = Duration::from_micros(16_667);
+        let vsync_us = 16_667u64;
+        let present_us: Vec<u64> = (1..=60).map(|i| i * vsync_us).collect();
+
+        let run_sim = |use_submission_anchor: bool| -> usize {
+            let mut sim_now_us = 0u64;
+            let mut next_deadline_us = 0u64;
+            let mut last_captured_idx: Option<usize> = None;
+            let mut captured = 0usize;
+            let mut waited_since_emit = false;
+            let mut in_flight: Option<(u64, u64)> = None; // (submitted_us, ready_us)
+            let end_us = *present_us.last().unwrap() + 25_000;
+
+            while sim_now_us < end_us {
+                let tick_us = sim_now_us;
+                let max_dl = tick_us + budget_60.as_micros() as u64;
+                if next_deadline_us > max_dl {
+                    next_deadline_us = max_dl;
+                }
+
+                if let Some((submitted_us, ready_us)) = in_flight {
+                    // Tick after 4ms post-submit timeout: `skip_acquire_wait = true`, NoFrame ->
+                    // bounded `poll_ready_output_wait(2ms)` wakes at `ready_us`!
+                    if ready_us <= tick_us + 2_000 {
+                        sim_now_us = ready_us.max(tick_us);
+                        in_flight = None;
+                        captured += 1;
+                        let emit_done = t0 + Duration::from_micros(sim_now_us);
+                        let hint = use_submission_anchor
+                            .then_some(t0 + Duration::from_micros(submitted_us));
+                        let frame_acquired = resolve_frame_pacing_anchor(
+                            t0 + Duration::from_micros(tick_us),
+                            emit_done,
+                            sim_now_us.saturating_sub(submitted_us),
+                            hint,
+                        );
+                        let waited = waited_since_emit;
+                        waited_since_emit = false;
+                        let nd = advance_deadline_after_frame_emit(
+                            t0 + Duration::from_micros(next_deadline_us),
+                            frame_acquired,
+                            budget_60,
+                            waited,
+                        );
+                        next_deadline_us = nd.saturating_duration_since(t0).as_micros() as u64;
+                        sim_now_us = sim_now_us.max(next_deadline_us);
+                    } else {
+                        sim_now_us = tick_us + 2_000;
+                        waited_since_emit = true;
+                    }
+                    continue;
+                }
+
+                let next_start = last_captured_idx.map_or(0, |i| i + 1);
+                let wait_end_us = tick_us + 8_000;
+                let acquired = if let Some(idx) = (next_start..present_us.len())
+                    .rev()
+                    .find(|&i| present_us[i] <= tick_us)
+                {
+                    Some((idx, tick_us, false))
+                } else {
+                    (next_start..present_us.len())
+                        .find(|&i| present_us[i] <= wait_end_us)
+                        .map(|idx| (idx, present_us[idx], (present_us[idx] - tick_us) > 1_000))
+                };
+
+                if let Some((idx, acquired_us, acquire_waited)) = acquired {
+                    last_captured_idx = Some(idx);
+                    // Every 4th frame hits a 5.5ms NVENC spike (exceeding 4ms post-submit wait).
+                    let encode_us = if idx % 4 == 0 { 5_500 } else { 1_800 };
+                    if encode_us > 4_000 {
+                        // Post-submit 4ms wait expires -> `Ok((None, true))` (no blind 4ms sleep!).
+                        in_flight = Some((acquired_us, acquired_us + encode_us));
+                        sim_now_us = acquired_us + 4_000;
+                        waited_since_emit = true;
+                    } else {
+                        captured += 1;
+                        let emit_done_us = acquired_us + encode_us;
+                        let waited = waited_since_emit || acquire_waited;
+                        waited_since_emit = false;
+                        let frame_acquired = resolve_frame_pacing_anchor(
+                            t0 + Duration::from_micros(tick_us),
+                            t0 + Duration::from_micros(emit_done_us),
+                            encode_us,
+                            Some(t0 + Duration::from_micros(acquired_us)),
+                        );
+                        let nd = advance_deadline_after_frame_emit(
+                            t0 + Duration::from_micros(next_deadline_us),
+                            frame_acquired,
+                            budget_60,
+                            waited,
+                        );
+                        next_deadline_us = nd.saturating_duration_since(t0).as_micros() as u64;
+                        sim_now_us = emit_done_us.max(next_deadline_us);
+                    }
+                } else {
+                    sim_now_us = wait_end_us;
+                    waited_since_emit = true;
+                }
+            }
+            captured
+        };
+
+        let captured_anchored = run_sim(true);
+        assert_eq!(
+            captured_anchored, 60,
+            "submission-anchored delayed Async MFT drain must hold exact 60/60 VSync cadence, got {captured_anchored}/60"
+        );
+    }
+
+    #[tokio::test]
+    async fn exam_rc7_ingress_skip_drains_ready_mft_and_drops_do_not_refresh_last_encoded_at() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        // Part 1: While `pacer_delay_ms > 38ms` skips raw capture ingress, ready/queued MFT
+        // outputs MUST still drain cleanly AND any pending still readback MUST be cancelled.
+        struct IngressDrainMockPipeline {
+            raw_polls: Arc<AtomicUsize>,
+            queued_ready: Arc<std::sync::Mutex<std::collections::VecDeque<EncodedVideoFrame>>>,
+            still_started: Arc<AtomicBool>,
+            cancel_still_calls: Arc<AtomicUsize>,
+            started_still: bool,
+            frame_id: u32,
+        }
+
+        impl CapturePipelineOps for IngressDrainMockPipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (1920, 1080)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::Hevc
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_encoded_frame(
+                &mut self,
+                _force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                let n = self.raw_polls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    self.frame_id += 1;
+                    return Ok(Some(EncodedVideoFrame {
+                        header: VideoFrameHeader {
+                            gop_id: 1,
+                            frame_id: self.frame_id,
+                            pts_us: 16_667,
+                            width: 1920,
+                            height: 1080,
+                            codec: VideoCodec::Hevc,
+                            flags: vela_protocol::VIDEO_FLAG_KEYFRAME,
+                        },
+                        payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
+                        encode_us: 800,
+                        acquired_at: Some(Instant::now()),
+                    }));
+                }
+                Ok(None)
+            }
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(self.queued_ready.lock().unwrap().pop_front())
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+            fn begin_still_readback(&mut self) -> Result<bool> {
+                self.started_still = true;
+                self.still_started.store(true, Ordering::SeqCst);
+                Ok(true)
+            }
+            fn poll_still_readback_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<StillReadbackPoll> {
+                Ok(StillReadbackPoll::Pending)
+            }
+            fn cancel_still_readback(&mut self) {
+                if self.started_still {
+                    self.started_still = false;
+                    self.cancel_still_calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let pacer_delay = Arc::new(AtomicU64::new(0));
+        let control = CaptureControl::new(60, 35_000, false);
+        control.set_still_overlay_enabled(true);
+        {
+            let d = Arc::clone(&pacer_delay);
+            control.set_pacer_queue_delay_provider(Arc::new(move || d.load(Ordering::Relaxed)));
+        }
+        let raw_polls = Arc::new(AtomicUsize::new(0));
+        let queued_ready = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let still_started = Arc::new(AtomicBool::new(false));
+        let cancel_still_calls = Arc::new(AtomicUsize::new(0));
+        let (v_tx, mut v_rx) = tokio::sync::mpsc::channel::<EncodedVideoFrame>(8);
+        let (s_tx, _s_rx) = tokio::sync::mpsc::channel::<EncodedStillFrame>(2);
+
+        let ctrl_bg = Arc::clone(&control);
+        let polls_bg = Arc::clone(&raw_polls);
+        let queued_bg = Arc::clone(&queued_ready);
+        let still_started_bg = Arc::clone(&still_started);
+        let cancel_bg = Arc::clone(&cancel_still_calls);
+        let handle = std::thread::spawn(move || {
+            run_capture_loop_with_factory(
+                CaptureConfig {
+                    fps: 60,
+                    ..CaptureConfig::default()
+                },
+                CaptureExtras::default(),
+                ctrl_bg,
+                v_tx,
+                Some(s_tx),
+                Duration::from_millis(5),
+                Duration::from_millis(10),
+                move |_cfg, _ext| {
+                    Ok(IngressDrainMockPipeline {
+                        raw_polls: Arc::clone(&polls_bg),
+                        queued_ready: Arc::clone(&queued_bg),
+                        still_started: Arc::clone(&still_started_bg),
+                        cancel_still_calls: Arc::clone(&cancel_bg),
+                        started_still: false,
+                        frame_id: 0,
+                    })
+                },
+            );
+        });
+
+        // Receive initial IDR -> sets `last_encoded_at`.
+        let first = tokio::time::timeout(Duration::from_secs(2), v_rx.recv())
+            .await
+            .unwrap()
+            .expect("initial IDR");
+        assert_eq!(first.header.frame_id, 1);
+
+        // Wait deterministically until Phase 1 still readback is actually armed (~17ms < 67ms
+        // max-skip window), then spike pacer delay to 80ms (> 38ms) AND place a ready MFT output
+        // into `queued_ready`!
+        let still_deadline = Instant::now() + Duration::from_secs(1);
+        while !still_started.load(Ordering::SeqCst) && Instant::now() < still_deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            still_started.load(Ordering::SeqCst),
+            "still readback should arm before ingress skip"
+        );
+        pacer_delay.store(80, Ordering::SeqCst);
+        let polls_before = raw_polls.load(Ordering::SeqCst);
+        queued_ready.lock().unwrap().push_back(EncodedVideoFrame {
+            header: VideoFrameHeader {
+                gop_id: 1,
+                frame_id: 2,
+                pts_us: 33_334,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                flags: 0,
+            },
+            payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x02]),
+            encode_us: 900,
+            acquired_at: Some(Instant::now()),
+        });
+
+        // Queued MFT output MUST drain promptly during ingress skip without invoking raw capture!
+        let drained = tokio::time::timeout(Duration::from_millis(250), v_rx.recv())
+            .await
+            .expect("ready MFT frame must drain during ingress skip without stalling")
+            .expect("drained frame");
+        assert_eq!(drained.header.frame_id, 2);
+        let polls_after = raw_polls.load(Ordering::SeqCst);
+        assert!(
+            polls_after <= polls_before + 1,
+            "raw capture ingress should remain skipped while pacer_delay=80ms (polls {polls_before} -> {polls_after})"
+        );
+        assert!(
+            cancel_still_calls.load(Ordering::SeqCst) >= 1,
+            "pending still readback must be cancelled instead of wedged during ingress skip"
+        );
+        control.stop();
+        handle.join().unwrap();
+
+        // Part 2: `DroppedDisposable` MUST NOT refresh `last_encoded_at`!
+        struct DisposableDropPipeline {
+            polls: Arc<AtomicUsize>,
+            emit_disposable: Arc<AtomicBool>,
+            frame_id: u32,
+        }
+        impl CapturePipelineOps for DisposableDropPipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (1920, 1080)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::Hevc
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_encoded_frame(
+                &mut self,
+                force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                self.frame_id += 1;
+                let flags = if force_keyframe || self.frame_id == 1 {
+                    vela_protocol::VIDEO_FLAG_KEYFRAME
+                } else if self.emit_disposable.load(Ordering::SeqCst) {
+                    vela_protocol::VIDEO_FLAG_DISPOSABLE
+                } else {
+                    0
+                };
+                Ok(Some(EncodedVideoFrame {
+                    header: VideoFrameHeader {
+                        gop_id: 1,
+                        frame_id: self.frame_id,
+                        pts_us: u64::from(self.frame_id) * 16_667,
+                        width: 1920,
+                        height: 1080,
+                        codec: VideoCodec::Hevc,
+                        flags,
+                    },
+                    payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x02]),
+                    encode_us: 500,
+                    acquired_at: Some(Instant::now()),
+                }))
+            }
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let delay2 = Arc::new(AtomicU64::new(80));
+        let ctrl2 = CaptureControl::new(60, 4_000, false);
+        {
+            let d = Arc::clone(&delay2);
+            ctrl2.set_pacer_queue_delay_provider(Arc::new(move || d.load(Ordering::Relaxed)));
+        }
+        let polls2 = Arc::new(AtomicUsize::new(0));
+        let emit_disp = Arc::new(AtomicBool::new(true));
+        // Capacity 1: initial IDR sits unread in channel -> next unskipped disposable frame hits
+        // `CaptureEnqueueOutcome::DroppedDisposable`!
+        let (v_tx2, mut v_rx2) = tokio::sync::mpsc::channel::<EncodedVideoFrame>(1);
+        let ctrl2_bg = Arc::clone(&ctrl2);
+        let polls2_bg = Arc::clone(&polls2);
+        let emit_disp_bg = Arc::clone(&emit_disp);
+        let h2 = std::thread::spawn(move || {
+            run_capture_loop_with_factory(
+                CaptureConfig {
+                    fps: 60,
+                    ..CaptureConfig::default()
+                },
+                CaptureExtras::default(),
+                ctrl2_bg,
+                v_tx2,
+                None,
+                Duration::from_secs(60),
+                Duration::from_millis(10),
+                move |_cfg, _ext| {
+                    Ok(DisposableDropPipeline {
+                        polls: Arc::clone(&polls2_bg),
+                        emit_disposable: Arc::clone(&emit_disp_bg),
+                        frame_id: 0,
+                    })
+                },
+            );
+        });
+
+        // Wait until the initial IDR is enqueued AND >=1 disposable frame has been dropped once
+        // the 67ms max-skip window elapsed (polls >= 2 while frame 1 still fills channel cap=1).
+        let wait_drop = Instant::now() + Duration::from_secs(2);
+        while polls2.load(Ordering::SeqCst) < 2 && Instant::now() < wait_drop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            polls2.load(Ordering::SeqCst) >= 2,
+            "expected at least one DroppedDisposable attempt after max-skip window"
+        );
+        // Drain frame 1 now while pacer_delay is STILL 80ms: because DroppedDisposable did NOT
+        // falsely refresh `last_encoded_at`, the next frame MUST arrive in << 67ms!
+        let _f1 = v_rx2.recv().await.expect("frame 1");
+        let drain_t0 = Instant::now();
+        let f_next = tokio::time::timeout(Duration::from_millis(45), v_rx2.recv())
+            .await
+            .expect(
+                "DroppedDisposable must NOT falsely reset last_encoded_at for another 67ms skip!",
+            )
+            .expect("next frame after drain");
+        assert!(
+            drain_t0.elapsed() < Duration::from_millis(45),
+            "next frame arrived too slowly ({:?}), indicating last_encoded_at was refreshed on drop",
+            drain_t0.elapsed()
+        );
+        assert!(f_next.header.frame_id >= 2);
+        ctrl2.stop();
+        h2.join().unwrap();
     }
 }

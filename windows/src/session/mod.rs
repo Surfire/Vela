@@ -546,8 +546,19 @@ pub(crate) fn compute_keyframe_request_cooldown(rtt: Duration) -> Duration {
     Duration::from_millis(KEYFRAME_REQUEST_MIN_COOLDOWN_MS).max(rtt.saturating_mul(2))
 }
 
+/// Minimum cooldown between transport-congestion-triggered IDR requests in `video_pump`
+/// (`1.5s`), preventing sustained congestion from sparking back-to-back IDR storms while
+/// preserving clean recovery once the path drains.
+pub(crate) const VIDEO_PUMP_CONGESTION_KEYFRAME_COOLDOWN_MS: u64 = 1_500;
+
+/// Computes the `video_pump` congestion keyframe cooldown: `max(1500ms, 2 * rtt)`.
+pub(crate) fn compute_congestion_keyframe_cooldown(rtt: Duration) -> Duration {
+    Duration::from_millis(VIDEO_PUMP_CONGESTION_KEYFRAME_COOLDOWN_MS).max(rtt.saturating_mul(2))
+}
+
 /// Server-side `RequestKeyframe` deduplicator enforcing `max(400ms, 2 * rtt)` between
-/// client-initiated IDR requests so bursts cannot trigger IDR storms on WAN links.
+/// client-initiated IDR requests (and `max(1500ms, 2 * rtt)` for `video_pump` congestion
+/// recovery) so bursts cannot trigger IDR storms.
 #[derive(Debug, Default)]
 pub(crate) struct KeyframeRequestDedup {
     last_accepted_at: Option<Instant>,
@@ -560,8 +571,7 @@ impl KeyframeRequestDedup {
         }
     }
 
-    pub(crate) fn should_accept(&mut self, now: Instant, rtt: Duration) -> bool {
-        let cooldown = compute_keyframe_request_cooldown(rtt);
+    fn should_accept_with_cooldown(&mut self, now: Instant, cooldown: Duration) -> bool {
         if let Some(prev) = self.last_accepted_at
             && now.saturating_duration_since(prev) < cooldown
         {
@@ -569,6 +579,14 @@ impl KeyframeRequestDedup {
         }
         self.last_accepted_at = Some(now);
         true
+    }
+
+    pub(crate) fn should_accept(&mut self, now: Instant, rtt: Duration) -> bool {
+        self.should_accept_with_cooldown(now, compute_keyframe_request_cooldown(rtt))
+    }
+
+    pub(crate) fn should_accept_congestion(&mut self, now: Instant, rtt: Duration) -> bool {
+        self.should_accept_with_cooldown(now, compute_congestion_keyframe_cooldown(rtt))
     }
 
     pub(crate) fn reset(&mut self) {
@@ -2128,6 +2146,7 @@ impl ActiveVideoHandles {
             let mut awaiting_post_switch_idr =
                 base_gop > 0 || coord_v.awaiting_interactive_keyframe();
             self.video_pump = Some(tokio::spawn(async move {
+                let mut congestion_kf_dedup = KeyframeRequestDedup::new();
                 while let Some(mut frame) = v_rx.recv().await {
                     if paused_v.load(Ordering::Acquire) {
                         continue;
@@ -2235,6 +2254,7 @@ impl ActiveVideoHandles {
                         continue;
                     }
                     let frame_was_keyframe = frame.header.is_keyframe();
+                    let send_epoch = sess_v.path_epoch();
                     match sess_v.send_video_frame(frame.header, frame.payload).await {
                         Ok(congested) => {
                             if frame_was_keyframe
@@ -2243,19 +2263,24 @@ impl ActiveVideoHandles {
                                 let _ = kf_unfrozen_tx.try_send(capture_epoch);
                             }
                             if congested {
+                                let rtt = sess_v.rtt();
                                 let cur_stats = sess_v.connection_abr_stats_snapshot();
                                 let sample = TransportStatsSample {
-                                    rtt: sess_v.rtt(),
+                                    rtt,
                                     cwnd_bytes: cur_stats.cwnd_bytes,
                                     ..TransportStatsSample::default()
                                 };
-                                let action = sess_v.on_stream_abr_sample(sample, true);
+                                let action =
+                                    sess_v.on_stream_abr_sample_for_epoch(send_epoch, sample, true);
                                 if let Ok(mut slot) = latest_abr.lock() {
                                     *slot = action;
                                 }
                                 ctrl_v.set_target_bitrate_kbps(action.target_bitrate_kbps);
                                 ctrl_v.set_target_fps(action.target_fps);
-                                ctrl_v.request_keyframe();
+                                if congestion_kf_dedup.should_accept_congestion(Instant::now(), rtt)
+                                {
+                                    ctrl_v.request_keyframe();
+                                }
                             }
                         }
                         Err(err) => {
@@ -7506,6 +7531,7 @@ mod tests {
                     },
                     payload: Bytes::from_static(b"\x00\x00\x00\x01\x41stray-p"),
                     encode_us: 1_000,
+                    acquired_at: None,
                 });
             }
             if !(call_num > 1
@@ -7533,6 +7559,7 @@ mod tests {
                     },
                     payload: Bytes::from_static(b"\x00\x00\x00\x01\x65mock-idr"),
                     encode_us: 3_250,
+                    acquired_at: None,
                 });
             }
             if self.emit_synthetic_still.load(Ordering::SeqCst)
@@ -7579,6 +7606,7 @@ mod tests {
                                 },
                                 payload: Bytes::from_static(b"\x00\x00\x00\x01\x65mock-warm-idr"),
                                 encode_us: 2_100,
+                                acquired_at: None,
                             });
                         }
                         std::thread::sleep(Duration::from_millis(5));
@@ -11743,6 +11771,7 @@ mod tests {
             },
             payload: Bytes::from_static(b"\x00\x00\x00\x01\x65portrait-idr"),
             encode_us: 2_500,
+            acquired_at: None,
         })
         .await
         .unwrap();
@@ -11785,6 +11814,7 @@ mod tests {
             },
             payload: Bytes::from_static(b"\x00\x00\x00\x01\x01portrait-p"),
             encode_us: 1_200,
+            acquired_at: None,
         })
         .await
         .unwrap();
@@ -11821,6 +11851,7 @@ mod tests {
             },
             payload: Bytes::from_static(b"\x00\x00\x00\x01\x65landscape-idr"),
             encode_us: 2_400,
+            acquired_at: None,
         })
         .await
         .unwrap();
@@ -13667,6 +13698,7 @@ mod tests {
             },
             payload: Bytes::from_static(&[0, 0, 0, 1]),
             encode_us: 1_000,
+            acquired_at: None,
         })
         .await
         .unwrap();
@@ -13699,6 +13731,7 @@ mod tests {
             },
             payload: Bytes::from_static(&[0, 0, 0, 1]),
             encode_us: 1_000,
+            acquired_at: None,
         })
         .await
         .unwrap();
@@ -14352,6 +14385,7 @@ mod tests {
             },
             payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x26]),
             encode_us: 800,
+            acquired_at: None,
         })
         .await
         .unwrap();
@@ -15907,5 +15941,55 @@ mod tests {
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[test]
+    fn exam_rc7_video_pump_congestion_keyframe_dedup_suppresses_idr_storm() {
+        // Reproduces sustained transport congestion where `send_video_frame(...) -> Ok(true)`
+        // fires on every frame: `video_pump` MUST throttle congestion-triggered IDR requests to
+        // `max(1500ms, 2 * rtt)` instead of requesting back-to-back IDRs on every frame.
+        assert_eq!(
+            compute_congestion_keyframe_cooldown(Duration::from_millis(2)),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            compute_congestion_keyframe_cooldown(Duration::from_millis(750)),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            compute_congestion_keyframe_cooldown(Duration::from_millis(900)),
+            Duration::from_millis(1_800)
+        );
+
+        let mut dedup = KeyframeRequestDedup::new();
+        let t0 = Instant::now();
+        let lan_rtt = Duration::from_millis(2);
+
+        // First congestion signal triggers one recovery IDR.
+        assert!(dedup.should_accept_congestion(t0, lan_rtt));
+
+        // 90 consecutive congested frames over 1,488ms MUST ALL be suppressed (zero IDR storm!).
+        let mut accepted_during_burst = 0u32;
+        for frame_idx in 1..=90u64 {
+            let now = t0 + Duration::from_millis(frame_idx * 16);
+            if dedup.should_accept_congestion(now, lan_rtt) {
+                accepted_during_burst += 1;
+            }
+        }
+        assert_eq!(
+            accepted_during_burst, 0,
+            "sustained congestion within 1.5s cooldown must suppress back-to-back IDR storm"
+        );
+        assert!(!dedup.should_accept_congestion(t0 + Duration::from_millis(1_499), lan_rtt));
+
+        // Once the >= 1.5s cooldown expires, recovery IDR is accepted cleanly.
+        let t1 = t0 + Duration::from_millis(1_500);
+        assert!(dedup.should_accept_congestion(t1, lan_rtt));
+
+        // High-RTT path (900ms -> 2 * RTT = 1800ms > 1500ms): honors 2 * RTT floor cleanly.
+        let high_rtt = Duration::from_millis(900);
+        assert!(!dedup.should_accept_congestion(t1 + Duration::from_millis(1_500), high_rtt));
+        assert!(!dedup.should_accept_congestion(t1 + Duration::from_millis(1_799), high_rtt));
+        assert!(dedup.should_accept_congestion(t1 + Duration::from_millis(1_800), high_rtt));
     }
 }
