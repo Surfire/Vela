@@ -9767,11 +9767,15 @@ class SessionActivity : FragmentActivity() {
                 markRemoteInputActivity()
                 if (down) {
                     if (!cur) {
-                        val seq = nextPointerInputSeq()
                         trackedCursorXNorm = x.coerceIn(0f, 1f)
                         trackedCursorYNorm = y.coerceIn(0f, 1f)
                         lastFocusYNorm = trackedCursorYNorm
-                        videoCursorOverlay?.applyLocalPosition(x, y, seq)
+                        videoCursorOverlay?.applyLocalPosition(
+                            x,
+                            y,
+                            inputSeq = 0,
+                            expectCausalSeq = false
+                        )
                     } else {
                         // Touchpad Mode click: anchor smart IME pan to the live cursor Y!
                         lastFocusYNorm = trackedCursorYNorm
@@ -9953,11 +9957,15 @@ class SessionActivity : FragmentActivity() {
                     root.requestFocus()
                     root.requestPointerCapture()
                 }
-                val seq = nextPointerInputSeq()
                 trackedCursorXNorm = nx.coerceIn(0f, 1f)
                 trackedCursorYNorm = ny.coerceIn(0f, 1f)
                 lastFocusYNorm = trackedCursorYNorm
-                videoCursorOverlay?.applyLocalPosition(nx, ny, seq)
+                videoCursorOverlay?.applyLocalPosition(
+                    nx,
+                    ny,
+                    inputSeq = 0,
+                    expectCausalSeq = false
+                )
                 inputDispatcher?.flushNow()
                 val btnState = ev.buttonState
                 val btn = when {
@@ -10263,11 +10271,15 @@ class SessionActivity : FragmentActivity() {
                                 inputDispatcher?.flushNow()
                                 val down = event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
                                 if (down) {
-                                    val seq = nextPointerInputSeq()
                                     trackedCursorXNorm = nx.coerceIn(0f, 1f)
                                     trackedCursorYNorm = ny.coerceIn(0f, 1f)
                                     lastFocusYNorm = trackedCursorYNorm
-                                    videoCursorOverlay?.applyLocalPosition(nx, ny, seq)
+                                    videoCursorOverlay?.applyLocalPosition(
+                                        nx,
+                                        ny,
+                                        inputSeq = 0,
+                                        expectCausalSeq = false
+                                    )
                                 }
                                 heldHardwareInput.onMouseButtonEvent(button, down = down, useCurrentPos = false)
                                 markRemoteInputActivity()
@@ -11632,19 +11644,15 @@ class SessionActivity : FragmentActivity() {
                         }
                         if (isActive) {
                             val nextScale = dc.scale.coerceIn(1, 4)
-                            videoCursorOverlay?.resetLocalPredictionHold()
+                            val prevVideoWidth = remoteVideoWidth
+                            val prevVideoHeight = remoteVideoHeight
                             val switchSnap = switchTransitionCoordinator.activeSnapshot
                             val isLiveAutoFollowing = false
-                            if (switchSnap != null && switchSnap.active &&
+                            val isExistingDisplaySwitch = switchSnap != null && switchSnap.active &&
                                 switchSnap.kind == SwitchTransitionKind.DISPLAY_SWITCH &&
                                 dc.width > 0 && dc.height > 0
-                            ) {
-                                // Defer SurfaceView resize and Retina scale commit until the first
-                                // post-switch decoded frame lands so the outgoing screen never
-                                // stretches or mismatches cursor scale prematurely.
-                                pendingSwitchVideoSize = dc.width to dc.height
-                                pendingSwitchVideoScale = nextScale
-                            } else if (HostDisplaySwitchTransitionPolicy.shouldArmForHostDisplayChanged(
+                            val shouldArmDisplaySwitch = !isExistingDisplaySwitch &&
+                                HostDisplaySwitchTransitionPolicy.shouldArmForHostDisplayChanged(
                                     isActiveSlot = true,
                                     isConnected = slot.isConnected,
                                     hasFirstFrame = slot.hasFirstFrame,
@@ -11658,7 +11666,27 @@ class SessionActivity : FragmentActivity() {
                                     transitionAlreadyActive = switchTransitionCoordinator.isActive,
                                     activeDisplayIsVirtual = slot.displays.firstOrNull { it.id == slot.activeDisplayId }?.isVirtual == true
                                 )
+                            val isRotationTransition = !isExistingDisplaySwitch && !shouldArmDisplaySwitch &&
+                                dc.width > 0 && dc.height > 0 &&
+                                rotationTransitionCoordinator.onDisplayChanged(dc.width, dc.height, nextScale)
+                            if (RemoteCursorOverlayView.shouldResetPredictionOnDisplayChanged(
+                                    prevWidth = prevVideoWidth,
+                                    prevHeight = prevVideoHeight,
+                                    incomingWidth = dc.width,
+                                    incomingHeight = dc.height,
+                                    isDisplaySwitchTransition = isExistingDisplaySwitch || shouldArmDisplaySwitch,
+                                    isRotationTransition = isRotationTransition
+                                )
                             ) {
+                                videoCursorOverlay?.resetLocalPredictionHold()
+                            }
+                            if (isExistingDisplaySwitch) {
+                                // Defer SurfaceView resize and Retina scale commit until the first
+                                // post-switch decoded frame lands so the outgoing screen never
+                                // stretches or mismatches cursor scale prematurely.
+                                pendingSwitchVideoSize = dc.width to dc.height
+                                pendingSwitchVideoScale = nextScale
+                            } else if (shouldArmDisplaySwitch) {
                                 val currentDisplayKey = slot.activeDisplayId.takeIf { it.isNotBlank() }?.let {
                                     "display:$hostId:$it"
                                 } ?: "host:$hostId"
@@ -11674,7 +11702,7 @@ class SessionActivity : FragmentActivity() {
                                 )
                                 pendingSwitchVideoSize = dc.width to dc.height
                                 pendingSwitchVideoScale = nextScale
-                            } else if (dc.width > 0 && dc.height > 0 && rotationTransitionCoordinator.onDisplayChanged(dc.width, dc.height, nextScale)) {
+                            } else if (isRotationTransition) {
                                 // Defer SurfaceView resize and scale commit until the matching-orientation frame renders.
                             } else {
                                 pendingSwitchVideoSize = null
@@ -11693,6 +11721,7 @@ class SessionActivity : FragmentActivity() {
                     }
                     root.has("FocusRequiredNotice") -> {
                         if (!isActive) return
+                        videoCursorOverlay?.onFocusRequiredNotice()
                         val o = root.getJSONObject("FocusRequiredNotice")
                         val notice = FocusBorrowNotice(
                             reason = o.optString("reason"),

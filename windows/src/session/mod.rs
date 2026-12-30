@@ -779,6 +779,10 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn stop_audio_stream(&self) {}
     fn start_cursor_tracker(&self, _tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {}
     fn stop_cursor_tracker(&self) {}
+    /// Echoes the authoritative OS cursor coordinate with `input_seq` when a `FastInput` pointer
+    /// event is suppressed (e.g. genuine physical HID `RequireBorrow`) so clients reconcile
+    /// immediately instead of waiting on a blind fallback timeout.
+    fn echo_suppressed_cursor_seq(&self, _input_seq: u16) {}
 
     // --- T2 Dynamic Virtual Display & v0.6 Target Switching ---
     fn prefers_virtual_display(&self) -> bool {

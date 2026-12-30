@@ -63,6 +63,9 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         const val PRE_MOTION_STALE_HOST_EXTRA_MS = 120L
         const val CAUSAL_ECHO_FALLBACK_MIN_MS = 500L
         const val CAUSAL_ECHO_FALLBACK_MARGIN_MS = 180L
+        const val CAUSAL_IN_FLIGHT_FALLBACK_MIN_MS = 2_500L
+        const val CAUSAL_IN_FLIGHT_FALLBACK_MAX_MS = 5_000L
+        const val CAUSAL_IN_FLIGHT_FALLBACK_MARGIN_MS = 500L
         const val RECONCILE_STATIC_DEADZONE_DP = 3f
         const val RECONCILE_STATIC_DEADZONE_NORM = 0.006f
         private const val TARGET_CURSOR_DP = 20f
@@ -101,12 +104,50 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         }
 
         /**
-         * Emergency fallback timeout when exact causal `input_echo_seq` is active but the host
-         * intentionally suppressed input (e.g. Mac physical HID active).
+         * Emergency fallback timeout when exact causal `input_echo_seq` is active:
+         * - When `hostMovedAfterPrediction == true` (physical host mouse moved independently after
+         *   our swipe), keeps the responsive `max(500ms, 3 * RTT + 180ms)` reconcile window.
+         * - When `hostMovedAfterPrediction == false` (no post-prediction physical host motion — the
+         *   causal echo is merely in flight across a 5G/cellular RTT spike such as `31ms -> 958ms`),
+         *   uses `max(2500ms, 4 * RTT + 500ms).coerceAtMost(5000ms)` so the cursor NEVER snaps
+         *   backward to pre-swipe stale coordinates at `500ms`.
          */
-        fun computeCausalFallbackHoldMs(liveRttMs: Long): Long {
+        fun computeCausalFallbackHoldMs(
+            liveRttMs: Long,
+            hostMovedAfterPrediction: Boolean = true
+        ): Long {
             val clampedRtt = liveRttMs.coerceIn(0L, MAX_RTT_FOR_HOLD_MS)
-            return maxOf(CAUSAL_ECHO_FALLBACK_MIN_MS, clampedRtt * 3L + CAUSAL_ECHO_FALLBACK_MARGIN_MS)
+            if (hostMovedAfterPrediction) {
+                return maxOf(CAUSAL_ECHO_FALLBACK_MIN_MS, clampedRtt * 3L + CAUSAL_ECHO_FALLBACK_MARGIN_MS)
+            }
+            return maxOf(
+                CAUSAL_IN_FLIGHT_FALLBACK_MIN_MS,
+                clampedRtt * 4L + CAUSAL_IN_FLIGHT_FALLBACK_MARGIN_MS
+            ).coerceAtMost(CAUSAL_IN_FLIGHT_FALLBACK_MAX_MS)
+        }
+
+        /**
+         * Returns `true` only when a `DisplayChanged` event represents a coordinate-space
+         * discontinuity (display switch or portrait <-> landscape orientation change) where local
+         * cursor prediction must be reset. Same-monitor, same-orientation DRS scaling (e.g.
+         * `2600x1200 -> 1920x886 -> 1280x590`) keeps normalized `[0, 1]` coordinates invariant and
+         * MUST preserve the active cursor prediction hold.
+         */
+        fun shouldResetPredictionOnDisplayChanged(
+            prevWidth: Int,
+            prevHeight: Int,
+            incomingWidth: Int,
+            incomingHeight: Int,
+            isDisplaySwitchTransition: Boolean,
+            isRotationTransition: Boolean
+        ): Boolean {
+            if (isDisplaySwitchTransition || isRotationTransition) return true
+            if (prevWidth <= 0 || prevHeight <= 0 || incomingWidth <= 0 || incomingHeight <= 0) {
+                return false
+            }
+            val prevPortrait = prevHeight > prevWidth
+            val nextPortrait = incomingHeight > incomingWidth
+            return prevPortrait != nextPortrait
         }
 
         /**
@@ -120,13 +161,14 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             lastLocalPredictionMs: Long,
             hostUpdateAtMs: Long,
             localInputSeq: Int = 0,
-            hostEchoSeq: Int = 0
+            hostEchoSeq: Int = 0,
+            hostMovedAfterPrediction: Boolean = false
         ): Long {
             if (localInputSeq != 0 && hostEchoSeq != 0) {
                 return if (isSeqAtLeast(hostEchoSeq, localInputSeq)) {
                     0L
                 } else {
-                    computeCausalFallbackHoldMs(liveRttMs)
+                    computeCausalFallbackHoldMs(liveRttMs, hostMovedAfterPrediction)
                 }
             }
             val baseHoldMs = computePredictionHoldMs(liveRttMs)
@@ -164,7 +206,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             deadzoneYNorm: Float = RECONCILE_STATIC_DEADZONE_NORM,
             hostUpdateAtMs: Long = nowMs,
             localInputSeq: Int = 0,
-            hostEchoSeq: Int = 0
+            hostEchoSeq: Int = 0,
+            hostMovedAfterPrediction: Boolean = false
         ): CursorReconcileState {
             val clampedX = if (hostXNorm.isFinite()) hostXNorm.coerceIn(0f, 1f) else currentXNorm
             val clampedY = if (hostYNorm.isFinite()) hostYNorm.coerceIn(0f, 1f) else currentYNorm
@@ -173,7 +216,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
                 lastLocalPredictionMs = lastLocalPredictionMs,
                 hostUpdateAtMs = hostUpdateAtMs,
                 localInputSeq = localInputSeq,
-                hostEchoSeq = hostEchoSeq
+                hostEchoSeq = hostEchoSeq,
+                hostMovedAfterPrediction = hostMovedAfterPrediction
             )
             val hasLocalPrediction = lastLocalPredictionMs > 0L
             val elapsedLocalMs = if (hasLocalPrediction) {
@@ -226,7 +270,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             deadzoneYNorm: Float = RECONCILE_STATIC_DEADZONE_NORM,
             hostUpdateAtMs: Long = nowMs,
             localInputSeq: Int = 0,
-            hostEchoSeq: Int = 0
+            hostEchoSeq: Int = 0,
+            hostMovedAfterPrediction: Boolean = false
         ): DeferredReconcileStep {
             val state = reconcileHostUpdate(
                 currentXNorm = currentXNorm,
@@ -242,7 +287,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
                 deadzoneYNorm = deadzoneYNorm,
                 hostUpdateAtMs = hostUpdateAtMs,
                 localInputSeq = localInputSeq,
-                hostEchoSeq = hostEchoSeq
+                hostEchoSeq = hostEchoSeq,
+                hostMovedAfterPrediction = hostMovedAfterPrediction
             )
             val hasLocalPrediction = lastLocalPredictionMs > 0L
             if (!hasLocalPrediction) {
@@ -253,7 +299,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
                 lastLocalPredictionMs = lastLocalPredictionMs,
                 hostUpdateAtMs = hostUpdateAtMs,
                 localInputSeq = localInputSeq,
-                hostEchoSeq = hostEchoSeq
+                hostEchoSeq = hostEchoSeq,
+                hostMovedAfterPrediction = hostMovedAfterPrediction
             )
             val elapsedLocalMs = (nowMs - lastLocalPredictionMs).coerceAtLeast(0L)
             val remainingToHold = holdMs - elapsedLocalMs
@@ -444,6 +491,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
     private var hasKnownInBoundsPosition = false
     private var hasEverHadInBoundsPosition = false
     private var hasUnflushedLocalInput = false
+    private var hostMovedAfterPrediction = false
     private var lastLocalInputSeq = 0
     private var lastEchoedInputSeq = 0
     private var deferredReconcileScheduled = false
@@ -567,6 +615,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         }
         val nowMs = SystemClock.uptimeMillis()
         lastLocalPredictionMs = nowMs
+        hostMovedAfterPrediction = false
         if (cursorVisible) {
             onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
         }
@@ -578,7 +627,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
                     lastLocalPredictionMs = lastLocalPredictionMs,
                     hostUpdateAtMs = latestHostUpdateAtMs,
                     localInputSeq = lastLocalInputSeq,
-                    hostEchoSeq = effectiveEchoSeq
+                    hostEchoSeq = effectiveEchoSeq,
+                    hostMovedAfterPrediction = hostMovedAfterPrediction
                 ),
                 nowMs = nowMs
             )
@@ -590,8 +640,16 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
 
     /**
      * Immediate zero-latency local prediction for absolute pointer / mouse / stylus position.
+     * Pass `expectCausalSeq = false` when the outgoing wire packet does NOT carry an `input_seq`
+     * (e.g. `PointerButton` clicks) so `lastLocalInputSeq` is never poisoned with a phantom seq
+     * that the host cannot echo.
      */
-    fun applyLocalPosition(xNorm: Float, yNorm: Float, inputSeq: Int = 0) {
+    fun applyLocalPosition(
+        xNorm: Float,
+        yNorm: Float,
+        inputSeq: Int = 0,
+        expectCausalSeq: Boolean = true
+    ) {
         if (!overlayEnabled) return
         if (!xNorm.isFinite() || !yNorm.isFinite()) return
         cursorXNorm = xNorm.coerceIn(0f, 1f)
@@ -599,15 +657,21 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         cursorVisible = !relativeMouseForced
         hasKnownInBoundsPosition = true
         hasEverHadInBoundsPosition = true
-        val maskedSeq = inputSeq and 0xFFFF
-        if (maskedSeq != 0) {
-            lastLocalInputSeq = maskedSeq
+        if (!expectCausalSeq) {
+            lastLocalInputSeq = 0
             hasUnflushedLocalInput = false
         } else {
-            hasUnflushedLocalInput = true
+            val maskedSeq = inputSeq and 0xFFFF
+            if (maskedSeq != 0) {
+                lastLocalInputSeq = maskedSeq
+                hasUnflushedLocalInput = false
+            } else {
+                hasUnflushedLocalInput = true
+            }
         }
         val nowMs = SystemClock.uptimeMillis()
         lastLocalPredictionMs = nowMs
+        hostMovedAfterPrediction = false
         if (cursorVisible) {
             onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
         }
@@ -619,7 +683,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
                     lastLocalPredictionMs = lastLocalPredictionMs,
                     hostUpdateAtMs = latestHostUpdateAtMs,
                     localInputSeq = lastLocalInputSeq,
-                    hostEchoSeq = effectiveEchoSeq
+                    hostEchoSeq = effectiveEchoSeq,
+                    hostMovedAfterPrediction = hostMovedAfterPrediction
                 ),
                 nowMs = nowMs
             )
@@ -646,10 +711,35 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
                     lastLocalPredictionMs = lastLocalPredictionMs,
                     hostUpdateAtMs = latestHostUpdateAtMs,
                     localInputSeq = lastLocalInputSeq,
-                    hostEchoSeq = lastEchoedInputSeq
+                    hostEchoSeq = lastEchoedInputSeq,
+                    hostMovedAfterPrediction = hostMovedAfterPrediction
                 ),
                 nowMs = nowMs
             )
+        }
+    }
+
+    /**
+     * Immediately releases any in-flight local prediction hold and snaps to the authoritative host
+     * cursor when the host explicitly reports `FocusRequiredNotice` (physical host mouse/keyboard
+     * genuinely active), eliminating blind waiting on host-suppressed input.
+     */
+    fun onFocusRequiredNotice() {
+        lastLocalPredictionMs = 0L
+        lastLocalInputSeq = 0
+        hasUnflushedLocalInput = false
+        hostMovedAfterPrediction = false
+        cancelDeferredReconcile()
+        if (hasAuthoritativeHostState && !relativeMouseForced) {
+            cursorXNorm = latestHostXNorm
+            cursorYNorm = latestHostYNorm
+            cursorVisible = latestHostVisible
+            if (cursorVisible || hasKnownInBoundsPosition) {
+                onCursorPositionChanged?.invoke(cursorXNorm, cursorYNorm)
+            }
+            if (overlayEnabled) {
+                invalidateCursorDirty()
+            }
         }
     }
 
@@ -665,6 +755,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         hasKnownInBoundsPosition = false
         hasEverHadInBoundsPosition = false
         hasUnflushedLocalInput = false
+        hostMovedAfterPrediction = false
         lastLocalInputSeq = 0
         lastEchoedInputSeq = 0
         cancelDeferredReconcile()
@@ -727,6 +818,10 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         }
 
         val nowMs = SystemClock.uptimeMillis()
+        val prevHadHost = hasAuthoritativeHostState
+        val prevHostX = latestHostXNorm
+        val prevHostY = latestHostYNorm
+        val prevEchoSeq = lastEchoedInputSeq
         val effectiveInBounds = visible || inBounds
         hasAuthoritativeHostState = true
         latestHostVisible = visible
@@ -740,11 +835,24 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         } else {
             0
         }
+        val deadzoneX = currentDeadzoneXNorm()
+        val deadzoneY = currentDeadzoneYNorm()
         val hasValidCoords = effectiveInBounds && xNorm.isFinite() && yNorm.isFinite()
         if (hasValidCoords) {
+            val clampedHostX = xNorm.coerceIn(0f, 1f)
+            val clampedHostY = yNorm.coerceIn(0f, 1f)
+            if (lastLocalPredictionMs > 0L && nowMs > lastLocalPredictionMs) {
+                val isAdvancingCausalEcho = maskedEchoSeq != 0 && maskedEchoSeq != prevEchoSeq
+                val coordsMoved = !prevHadHost ||
+                    kotlin.math.abs(clampedHostX - prevHostX) > deadzoneX ||
+                    kotlin.math.abs(clampedHostY - prevHostY) > deadzoneY
+                if (!isAdvancingCausalEcho && coordsMoved) {
+                    hostMovedAfterPrediction = true
+                }
+            }
             hasEverHadInBoundsPosition = true
-            latestHostXNorm = xNorm.coerceIn(0f, 1f)
-            latestHostYNorm = yNorm.coerceIn(0f, 1f)
+            latestHostXNorm = clampedHostX
+            latestHostYNorm = clampedHostY
             // Keep internal coordinate anchored while hidden-in-bounds (e.g. macOS typing auto-hide)
             // so the next trackpad swipe resumes seamlessly without warping to screen center.
             if (!visible && (lastLocalPredictionMs == 0L || (lastLocalInputSeq != 0 && effectiveHostEchoSeq != 0 && isSeqAtLeast(effectiveHostEchoSeq, lastLocalInputSeq)))) {
@@ -752,9 +860,10 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
                 cursorYNorm = latestHostYNorm
             }
         }
+        if (lastLocalInputSeq != 0 && effectiveHostEchoSeq != 0 && isSeqAtLeast(effectiveHostEchoSeq, lastLocalInputSeq)) {
+            hostMovedAfterPrediction = false
+        }
 
-        val deadzoneX = currentDeadzoneXNorm()
-        val deadzoneY = currentDeadzoneYNorm()
         val step = stepDeferredReconcile(
             currentXNorm = cursorXNorm,
             currentYNorm = cursorYNorm,
@@ -769,7 +878,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             deadzoneYNorm = deadzoneY,
             hostUpdateAtMs = latestHostUpdateAtMs,
             localInputSeq = lastLocalInputSeq,
-            hostEchoSeq = effectiveHostEchoSeq
+            hostEchoSeq = effectiveHostEchoSeq,
+            hostMovedAfterPrediction = hostMovedAfterPrediction
         )
         cursorXNorm = step.xNorm
         cursorYNorm = step.yNorm
@@ -801,6 +911,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         hasKnownInBoundsPosition = false
         hasEverHadInBoundsPosition = false
         hasUnflushedLocalInput = false
+        hostMovedAfterPrediction = false
         lastLocalInputSeq = 0
         lastEchoedInputSeq = 0
         invalidateCursorDirty(forceShapeDirty = true)
@@ -982,7 +1093,8 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
             deadzoneYNorm = currentDeadzoneYNorm(),
             hostUpdateAtMs = latestHostUpdateAtMs,
             localInputSeq = lastLocalInputSeq,
-            hostEchoSeq = if (hasUnflushedLocalInput) 0 else lastEchoedInputSeq
+            hostEchoSeq = if (hasUnflushedLocalInput) 0 else lastEchoedInputSeq,
+            hostMovedAfterPrediction = hostMovedAfterPrediction
         )
         cursorXNorm = step.xNorm
         cursorYNorm = step.yNorm

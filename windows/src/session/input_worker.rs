@@ -775,6 +775,7 @@ pub(crate) fn spawn_fast_input_task_with_hooks(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stylus_gate = FastInputStylusGate::new();
+        let mut last_fast_focus_notice_at: Option<Instant> = None;
         while let Ok(pkt) = session.recv_fast_input().await {
             if let Some(ref auth) = host_auth
                 && let Some(peer_id) = session.peer_auth_id()
@@ -845,6 +846,37 @@ pub(crate) fn spawn_fast_input_task_with_hooks(
             if !stylus_gate.should_forward(&pkt, false, decision) {
                 if decision == FocusDecision::RequireBorrow {
                     record_input_focus_drop();
+                    if matches!(
+                        pkt.op_kind(),
+                        Ok(FastInputOp::PointerDelta
+                            | FastInputOp::PointerMove
+                            | FastInputOp::Stylus)
+                    ) {
+                        if pkt.aux != 0 {
+                            platform.echo_suppressed_cursor_seq(pkt.aux);
+                        }
+                        let should_notify = last_fast_focus_notice_at.is_none_or(|prev| {
+                            prev.elapsed()
+                                >= std::time::Duration::from_millis(
+                                    crate::windows_mgr::interaction::LOCAL_HID_PROTECT_MS,
+                                )
+                        });
+                        if should_notify {
+                            last_fast_focus_notice_at = Some(Instant::now());
+                            let bounds = platform.target_monitor_bounds();
+                            let (notice_x, notice_y) = platform
+                                .current_cursor_screen_pos()
+                                .map(|(sx, sy)| screen_px_to_norm(sx, sy, bounds))
+                                .unwrap_or((0.5, 0.5));
+                            let _ = session
+                                .send_control(&ControlMessage::FocusRequiredNotice {
+                                    reason: "Windows 物理键鼠活跃中，点此临时借用焦点".into(),
+                                    x_norm: notice_x,
+                                    y_norm: notice_y,
+                                })
+                                .await;
+                        }
+                    }
                 }
                 continue;
             }
@@ -1947,6 +1979,149 @@ mod tests {
         );
 
         auth_task.abort();
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn exam_rc5_genuine_borrow_notifies_client_instead_of_silent_pointer_delta_drop() {
+        // Reproduces v0.9.0-rc.5: when FocusDecision::RequireBorrow genuinely drops FastInput
+        // PointerDelta packets, silently continuing without FocusRequiredNotice or causal cursor
+        // echo leaves Android predicting forward blindly before snapping back 500ms later.
+        struct BorrowNoticeMockPlatform {
+            require_borrow: AtomicBool,
+            echoed_seqs: Mutex<Vec<u16>>,
+            fast_inputs: Mutex<Vec<FastInputPacket>>,
+        }
+        impl HostPlatform for BorrowNoticeMockPlatform {
+            fn host_name(&self) -> String {
+                "BorrowNoticeHost".into()
+            }
+            fn p2p_endpoint_id(&self) -> String {
+                String::new()
+            }
+            fn downloads_dir(&self) -> PathBuf {
+                PathBuf::new()
+            }
+            fn display_status(&self) -> DisplayModeStatus {
+                DisplayModeStatus::default()
+            }
+            fn clipboard_sync_enabled(&self) -> bool {
+                false
+            }
+            fn inject_input(&self, _event: &InputEvent) {}
+            fn inject_fast_input(&self, pkt: &FastInputPacket) {
+                self.fast_inputs.lock().unwrap().push(*pkt);
+            }
+            fn switch_space(&self, _direction: i8) {}
+            fn pinch_zoom(&self, _scale_delta: f32, _x_norm: f32, _y_norm: f32) {}
+            fn list_windows(&self) -> Vec<WindowInfo> {
+                Vec::new()
+            }
+            fn pull_window(&self, _window_id: u32) {}
+            fn return_window(&self, _window_id: u32) {}
+            fn return_all_windows(&self) {}
+            fn focus_window(&self, _window_id: u32) {}
+            fn set_clipboard_text(&self, _text: &str) {}
+            fn set_clipboard_image(&self, _mime: &str, _bytes: &[u8]) {}
+            fn target_monitor_bounds(&self) -> (i32, i32, i32, i32) {
+                (0, 0, 1920, 1080)
+            }
+            fn current_cursor_screen_pos(&self) -> Option<(i32, i32)> {
+                Some((960, 540))
+            }
+            fn check_focus_click(&self, _force_borrow: bool) -> FocusDecision {
+                if self.require_borrow.load(Ordering::SeqCst) {
+                    FocusDecision::RequireBorrow
+                } else {
+                    FocusDecision::Allow
+                }
+            }
+            fn echo_suppressed_cursor_seq(&self, input_seq: u16) {
+                self.echoed_seqs.lock().unwrap().push(input_seq);
+            }
+        }
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let accept_task = tokio::spawn({
+            let srv = Arc::clone(&server);
+            async move { Arc::new(srv.accept().await.unwrap()) }
+        });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::ProtocolExtensionCapabilities {
+                version: vela_protocol::PROTOCOL_EXTENSION_VERSION_V3,
+                supports_desktop_state_v2: true,
+                supports_display_geometry_v2: true,
+            })
+            .await
+            .expect("open control stream");
+        let server_session = accept_task.await.unwrap();
+        let _ = server_session.recv_control().await.unwrap();
+        client.set_peer_ext_version(vela_protocol::PROTOCOL_EXTENSION_VERSION_V3);
+
+        let platform = Arc::new(BorrowNoticeMockPlatform {
+            require_borrow: AtomicBool::new(true),
+            echoed_seqs: Mutex::new(Vec::new()),
+            fast_inputs: Mutex::new(Vec::new()),
+        });
+        let desktop_coord = Arc::new(DesktopCoordinator::new(
+            1,
+            &crate::lock_screen::LockStateSnapshot::default(),
+            crate::lock_screen::DesktopCapabilities::default(),
+        ));
+        let last_remote = Arc::new(AtomicU64::new(0));
+        let task = spawn_fast_input_task(
+            Arc::clone(&server_session),
+            Arc::clone(&platform) as Arc<dyn HostPlatform>,
+            Instant::now(),
+            desktop_coord,
+            last_remote,
+            None,
+        );
+
+        // Send 3 rapid PointerDelta packets with seqs 41, 42, 43 while RequireBorrow is active.
+        for seq in [41u16, 42, 43] {
+            client
+                .send_fast_input(FastInputPacket {
+                    op: FastInputOp::PointerDelta as u8,
+                    flags: 0,
+                    aux: seq,
+                    f0: 12.0,
+                    f1: -4.0,
+                    f2: 0.0,
+                    f3: 0.0,
+                    f4: 0.0,
+                })
+                .await
+                .unwrap();
+        }
+
+        // 1. Client MUST receive exactly ONE rate-limited FocusRequiredNotice (not silent drop, not 3x spam).
+        let notice = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("FocusRequiredNotice must arrive on PointerDelta RequireBorrow")
+            .expect("recv FocusRequiredNotice");
+        assert!(matches!(notice, ControlMessage::FocusRequiredNotice { .. }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), client.recv_control())
+                .await
+                .is_err(),
+            "FocusRequiredNotice must be rate-limited across rapid 120Hz PointerDelta bursts"
+        );
+
+        // 2. Host MUST NOT inject the blocked PointerDelta packets, AND MUST causally echo every seq!
+        assert!(platform.fast_inputs.lock().unwrap().is_empty());
+        assert_eq!(
+            platform.echoed_seqs.lock().unwrap().as_slice(),
+            &[41, 42, 43],
+            "each suppressed PointerDelta must echo its causal input_seq so client reconciles cleanly"
+        );
+
+        task.abort();
         drop(client);
     }
 }

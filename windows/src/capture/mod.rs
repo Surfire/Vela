@@ -443,6 +443,10 @@ impl CaptureControl {
         self.stop.load(Ordering::Relaxed)
     }
 
+    pub fn stop_flag(&self) -> &AtomicBool {
+        &self.stop
+    }
+
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
     }
@@ -1638,6 +1642,28 @@ fn capture_region_or_window_bgra_win32(
     }
 }
 
+/// Acquires `lock` and invokes `op` ONLY if `stop_flag` is still clear both BEFORE and AFTER
+/// waiting on the lifecycle mutex. Prevents detached zombie capture threads (queued behind a slow
+/// `MfEncoderSession::open` or teardown) from spawning dead pipelines after disconnect.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn run_with_lifecycle_lock_if_not_stopped<T, F>(
+    lock: &std::sync::Mutex<()>,
+    stop_flag: Option<&AtomicBool>,
+    op: F,
+) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    if stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        anyhow::bail!("capture stopped before acquiring pipeline lifecycle lock");
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        anyhow::bail!("capture stopped while waiting for pipeline lifecycle lock");
+    }
+    op()
+}
+
 /// Native WGC/DXGI + D3D11 VideoProcessor + Media Foundation capture session wrapper.
 pub struct CapturePipeline {
     #[cfg(windows)]
@@ -1654,14 +1680,23 @@ impl CapturePipeline {
     }
 
     pub fn start_with_extras(config: CaptureConfig, extras: CaptureExtras) -> Result<Self> {
+        Self::start_with_extras_and_stop(config, extras, None)
+    }
+
+    pub fn start_with_extras_and_stop(
+        config: CaptureConfig,
+        extras: CaptureExtras,
+        stop_flag: Option<&AtomicBool>,
+    ) -> Result<Self> {
         #[cfg(windows)]
         {
-            let inner = windows_pipeline::WgcMfPipeline::start(config, extras)?;
+            let inner =
+                windows_pipeline::WgcMfPipeline::start_with_stop(config, extras, stop_flag)?;
             Ok(Self { inner })
         }
         #[cfg(not(windows))]
         {
-            let _ = (&config, &extras);
+            let _ = (&config, &extras, stop_flag);
             anyhow::bail!("WGC + Media Foundation capture is only supported on Windows 10/11")
         }
     }
@@ -2243,6 +2278,9 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 p
             }
             Err(err) => {
+                if control.is_stopped() || video_tx.is_closed() {
+                    break;
+                }
                 start_failures = start_failures.saturating_add(1);
                 let retry_delay = capture_start_retry_delay(start_failures);
                 if should_log_capture_retry(start_failures) {
@@ -2334,6 +2372,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
         let mut info_encode_us_sum: u64 = 0;
         let mut info_encode_us_max: u64 = 0;
         let mut info_keyframes: u64 = 0;
+        let mut info_forced_keyframes: u64 = 0;
         let mut info_max_frame_bytes: usize = 0;
         let mut info_dropped_disp: u64 = 0;
         let mut info_dropped_ref: u64 = 0;
@@ -2369,6 +2408,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 info_encode_us_sum = 0;
                 info_encode_us_max = 0;
                 info_keyframes = 0;
+                info_forced_keyframes = 0;
                 info_max_frame_bytes = 0;
                 info_dropped_disp = 0;
                 info_dropped_ref = 0;
@@ -2446,11 +2486,14 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                     consecutive_errors = 0;
                     consecutive_reopens = 0;
                     let mut next_ready = Some(first_frame);
+                    let mut pending_forced_kf = force_kf;
                     let mut channel_closed = false;
                     while let Some(mut frame) = next_ready {
-                        if force_kf && frame.header.is_keyframe() {
+                        let frame_was_forced_kf = pending_forced_kf && frame.header.is_keyframe();
+                        if frame_was_forced_kf {
                             last_kf_gen = cur_kf_gen;
                             resume_force_kf = false;
+                            pending_forced_kf = false;
                         }
                         let (mapped_gop, mapped_frame) =
                             id_tracker.map_video_header(&mut frame.header);
@@ -2466,6 +2509,9 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                         info_encode_us_max = info_encode_us_max.max(frame.encode_us);
                         if frame.header.is_keyframe() {
                             info_keyframes += 1;
+                            if frame_was_forced_kf {
+                                info_forced_keyframes += 1;
+                            }
                         }
                         info_max_frame_bytes = info_max_frame_bytes.max(frame.payload.len());
                         if sent_frames == 1 {
@@ -2661,13 +2707,14 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                     let measured_fps = info_stats_frames as f64 / secs;
                     let enc_avg_us = info_encode_us_sum / info_stats_frames;
                     tracing::info!(
-                        "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps enc_avg={}us enc_max={}us kf={} max_kb={} drops=disp:{}/ref:{} total={} stills={})",
+                        "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps enc_avg={}us enc_max={}us kf={}(req={}) max_kb={} drops=disp:{}/ref:{} total={} stills={})",
                         measured_fps,
                         target_fps,
                         last_bitrate_kbps,
                         enc_avg_us,
                         info_encode_us_max,
                         info_keyframes,
+                        info_forced_keyframes,
                         info_max_frame_bytes / 1024,
                         info_dropped_disp,
                         info_dropped_ref,
@@ -2680,6 +2727,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 info_encode_us_sum = 0;
                 info_encode_us_max = 0;
                 info_keyframes = 0;
+                info_forced_keyframes = 0;
                 info_max_frame_bytes = 0;
                 info_dropped_disp = 0;
                 info_dropped_ref = 0;
@@ -2781,6 +2829,7 @@ pub fn spawn_capture_loop_with_events(
                     windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
                 );
             }
+            let stop_ctrl = Arc::clone(&control);
             run_capture_loop_with_factory_and_events(
                 config,
                 extras,
@@ -2790,7 +2839,13 @@ pub fn spawn_capture_loop_with_events(
                 target_event_tx,
                 still_worker::STILL_IDLE_DELAY,
                 CAPTURE_RECOVER_DELAY,
-                CapturePipeline::start_with_extras,
+                move |cfg, ext| {
+                    CapturePipeline::start_with_extras_and_stop(
+                        cfg,
+                        ext,
+                        Some(stop_ctrl.stop_flag()),
+                    )
+                },
             );
         })
         .expect("spawn vela-win-capture thread")
@@ -2817,6 +2872,7 @@ mod windows_pipeline {
     use anyhow::{Context, Result, anyhow};
     use bytes::Bytes;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
     use vela_protocol::VideoCodec;
     use windows::Win32::Graphics::Direct3D11::{
@@ -2978,166 +3034,203 @@ mod windows_pipeline {
     }
 
     impl WgcMfPipeline {
-        pub fn start(config: CaptureConfig, extras: CaptureExtras) -> Result<Self> {
-            let _lifecycle_guard = PIPELINE_LIFECYCLE_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let is_system = crate::service::is_running_as_system();
-            super::ensure_capture_thread_desktop_for_start(
-                is_system,
-                crate::lock_screen::switch_current_thread_to_input_desktop_result,
-            )?;
-            let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            struct ShutdownGuard {
-                com_initialized: bool,
-            }
-            impl Drop for ShutdownGuard {
-                fn drop(&mut self) {
-                    unsafe {
-                        if self.com_initialized {
-                            CoUninitialize();
+        pub fn start_with_stop(
+            config: CaptureConfig,
+            extras: CaptureExtras,
+            stop_flag: Option<&AtomicBool>,
+        ) -> Result<Self> {
+            super::run_with_lifecycle_lock_if_not_stopped(
+                &PIPELINE_LIFECYCLE_LOCK,
+                stop_flag,
+                || {
+                    let is_stopped = || stop_flag.is_some_and(|f| f.load(Ordering::Relaxed));
+                    let is_system = crate::service::is_running_as_system();
+                    super::ensure_capture_thread_desktop_for_start(
+                        is_system,
+                        crate::lock_screen::switch_current_thread_to_input_desktop_result,
+                    )?;
+                    let com_initialized =
+                        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+                    struct ShutdownGuard {
+                        com_initialized: bool,
+                    }
+                    impl Drop for ShutdownGuard {
+                        fn drop(&mut self) {
+                            unsafe {
+                                if self.com_initialized {
+                                    CoUninitialize();
+                                }
+                            }
                         }
                     }
-                }
-            }
-            let mut shutdown_guard = ShutdownGuard { com_initialized };
+                    let mut shutdown_guard = ShutdownGuard { com_initialized };
 
-            let (hmonitor, resolved_device_name, resolved_is_virtual) =
-                resolve_target_hmonitor_with_rebind(
-                    config.prefer_virtual_display,
-                    extras.target_device_name.as_deref(),
-                    extras.allow_virtual_rebind,
-                    extras.allow_physical_fallback,
-                )
-                .ok_or_else(|| anyhow!("no active target monitor found for capture"))?;
-
-            let want_fp16 = wants_fp16_surface_capture(config.codec, extras.color_mode, false);
-            let opened = open_capture_source(hmonitor, is_system, config.hide_cursor, want_fp16)
-                .context(
-                    "WGC/DXGI capture start failed (if this Windows host is in a disconnected RDP session 'WinDisc', re-attach the desktop/console or install an IddCx Virtual Display Driver)",
-                )?;
-            let monitor_bounds = {
-                let mut mi = MONITORINFOEXW::default();
-                mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-                if unsafe {
-                    GetMonitorInfoW(hmonitor, &mut mi.monitorInfo as *mut _ as *mut _).as_bool()
-                } {
-                    let r = mi.monitorInfo.rcMonitor;
-                    (
-                        r.left,
-                        r.top,
-                        (r.right - r.left).max(2),
-                        (r.bottom - r.top).max(2),
-                    )
-                } else {
-                    (0, 0, i32::from(opened.mon_w), i32::from(opened.mon_h))
-                }
-            };
-
-            let (mut enc_width, mut enc_height) =
-                compute_encode_dimensions(opened.mon_w, opened.mon_h, config.width, config.height);
-
-            ensure_mf_platform_started()?;
-
-            let fps = u32::from(config.fps.clamp(15, 120));
-            let bitrate_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
-            let is_wan = extras.is_wan.unwrap_or(false);
-            let encoder = match MfEncoderSession::open(
-                &opened.device,
-                &opened.context,
-                u32::from(opened.mon_w),
-                u32::from(opened.mon_h),
-                enc_width,
-                enc_height,
-                fps,
-                bitrate_bps,
-                config.codec,
-                extras.color_mode,
-                opened.desktop_is_hdr,
-                opened.is_fp16,
-                is_wan,
-            ) {
-                Ok(enc) => enc,
-                Err(first_err) => {
-                    if let Some((fb_w, fb_h)) =
-                        fallback_mft_encode_dimensions(enc_width, enc_height)
-                    {
-                        tracing::warn!(
-                            "[vela-win-capture] MfEncoderSession::open rejected {}x{} ({first_err:#}); retrying aspect-preserving fallback {}x{}",
-                            enc_width,
-                            enc_height,
-                            fb_w,
-                            fb_h
-                        );
-                        enc_width = fb_w;
-                        enc_height = fb_h;
-                        MfEncoderSession::open(
-                            &opened.device,
-                            &opened.context,
-                            u32::from(opened.mon_w),
-                            u32::from(opened.mon_h),
-                            enc_width,
-                            enc_height,
-                            fps,
-                            bitrate_bps,
-                            config.codec,
-                            extras.color_mode,
-                            opened.desktop_is_hdr,
-                            opened.is_fp16,
-                            is_wan,
-                        )?
-                    } else {
-                        return Err(first_err);
+                    if is_stopped() {
+                        anyhow::bail!("capture stopped before resolving capture monitor");
                     }
-                }
-            };
 
-            let is_hw_encoder = encoder.is_hw_encoder;
-            let dxgi_zero_copy = encoder.dxgi_zero_copy;
-            let color_profile = encoder.color_profile;
-            let active_codec = encoder.codec;
+                    let (hmonitor, resolved_device_name, resolved_is_virtual) =
+                        resolve_target_hmonitor_with_rebind(
+                            config.prefer_virtual_display,
+                            extras.target_device_name.as_deref(),
+                            extras.allow_virtual_rebind,
+                            extras.allow_physical_fallback,
+                        )
+                        .ok_or_else(|| anyhow!("no active target monitor found for capture"))?;
 
-            if let Ok(mut slot) = ACTIVE_GPU_SNAPSHOT.lock() {
-                *slot = Some(ActiveGpuSnapshotAnchor {
-                    device: opened.device.clone(),
-                    context: opened.context.clone(),
-                    monitor_bounds,
-                    latest_tex: None,
-                });
-            }
+                    if is_stopped() {
+                        anyhow::bail!("capture stopped before open_capture_source");
+                    }
 
-            let resources = WgcMfResources {
-                encoder,
-                still_scaler: None,
-                staging_yuv: None,
-                staging_bgra: None,
-                still_staging_bgra: None,
-                pending_still: None,
-                source: opened.source,
-                context: opened.context,
-                device: opened.device,
-            };
+                    let want_fp16 =
+                        wants_fp16_surface_capture(config.codec, extras.color_mode, false);
+                    let opened = open_capture_source(
+                        hmonitor,
+                        is_system,
+                        config.hide_cursor,
+                        want_fp16,
+                    )
+                    .context(
+                        "WGC/DXGI capture start failed (if this Windows host is in a disconnected RDP session 'WinDisc', re-attach the desktop/console or install an IddCx Virtual Display Driver)",
+                    )?;
+                    let monitor_bounds = {
+                        let mut mi = MONITORINFOEXW::default();
+                        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                        if unsafe {
+                            GetMonitorInfoW(hmonitor, &mut mi.monitorInfo as *mut _ as *mut _)
+                                .as_bool()
+                        } {
+                            let r = mi.monitorInfo.rcMonitor;
+                            (
+                                r.left,
+                                r.top,
+                                (r.right - r.left).max(2),
+                                (r.bottom - r.top).max(2),
+                            )
+                        } else {
+                            (0, 0, i32::from(opened.mon_w), i32::from(opened.mon_h))
+                        }
+                    };
 
-            let com_initialized = shutdown_guard.com_initialized;
-            shutdown_guard.com_initialized = false;
+                    if is_stopped() {
+                        anyhow::bail!("capture stopped before MfEncoderSession::open");
+                    }
 
-            Ok(Self {
-                resources: Some(resources),
-                is_hw_encoder,
-                dxgi_zero_copy,
-                color_profile,
-                yuv_buf: Vec::new(),
-                has_valid_frame: false,
-                enc_width,
-                enc_height,
-                codec: active_codec,
-                resolved_device_name,
-                resolved_is_virtual,
-                started_at: Instant::now(),
-                gop_id: 0,
-                frame_id: 0,
-                com_initialized,
-            })
+                    let (mut enc_width, mut enc_height) = compute_encode_dimensions(
+                        opened.mon_w,
+                        opened.mon_h,
+                        config.width,
+                        config.height,
+                    );
+
+                    ensure_mf_platform_started()?;
+
+                    let fps = u32::from(config.fps.clamp(15, 120));
+                    let bitrate_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
+                    let is_wan = extras.is_wan.unwrap_or(false);
+                    let encoder = match MfEncoderSession::open(
+                        &opened.device,
+                        &opened.context,
+                        u32::from(opened.mon_w),
+                        u32::from(opened.mon_h),
+                        enc_width,
+                        enc_height,
+                        fps,
+                        bitrate_bps,
+                        config.codec,
+                        extras.color_mode,
+                        opened.desktop_is_hdr,
+                        opened.is_fp16,
+                        is_wan,
+                        stop_flag,
+                    ) {
+                        Ok(enc) => enc,
+                        Err(first_err) => {
+                            if is_stopped() {
+                                return Err(first_err);
+                            }
+                            if let Some((fb_w, fb_h)) =
+                                fallback_mft_encode_dimensions(enc_width, enc_height)
+                            {
+                                tracing::warn!(
+                                    "[vela-win-capture] MfEncoderSession::open rejected {}x{} ({first_err:#}); retrying aspect-preserving fallback {}x{}",
+                                    enc_width,
+                                    enc_height,
+                                    fb_w,
+                                    fb_h
+                                );
+                                enc_width = fb_w;
+                                enc_height = fb_h;
+                                MfEncoderSession::open(
+                                    &opened.device,
+                                    &opened.context,
+                                    u32::from(opened.mon_w),
+                                    u32::from(opened.mon_h),
+                                    enc_width,
+                                    enc_height,
+                                    fps,
+                                    bitrate_bps,
+                                    config.codec,
+                                    extras.color_mode,
+                                    opened.desktop_is_hdr,
+                                    opened.is_fp16,
+                                    is_wan,
+                                    stop_flag,
+                                )?
+                            } else {
+                                return Err(first_err);
+                            }
+                        }
+                    };
+
+                    let is_hw_encoder = encoder.is_hw_encoder;
+                    let dxgi_zero_copy = encoder.dxgi_zero_copy;
+                    let color_profile = encoder.color_profile;
+                    let active_codec = encoder.codec;
+
+                    if let Ok(mut slot) = ACTIVE_GPU_SNAPSHOT.lock() {
+                        *slot = Some(ActiveGpuSnapshotAnchor {
+                            device: opened.device.clone(),
+                            context: opened.context.clone(),
+                            monitor_bounds,
+                            latest_tex: None,
+                        });
+                    }
+
+                    let resources = WgcMfResources {
+                        encoder,
+                        still_scaler: None,
+                        staging_yuv: None,
+                        staging_bgra: None,
+                        still_staging_bgra: None,
+                        pending_still: None,
+                        source: opened.source,
+                        context: opened.context,
+                        device: opened.device,
+                    };
+
+                    let com_initialized = shutdown_guard.com_initialized;
+                    shutdown_guard.com_initialized = false;
+
+                    Ok(Self {
+                        resources: Some(resources),
+                        is_hw_encoder,
+                        dxgi_zero_copy,
+                        color_profile,
+                        yuv_buf: Vec::new(),
+                        has_valid_frame: false,
+                        enc_width,
+                        enc_height,
+                        codec: active_codec,
+                        resolved_device_name,
+                        resolved_is_virtual,
+                        started_at: Instant::now(),
+                        gop_id: 0,
+                        frame_id: 0,
+                        com_initialized,
+                    })
+                },
+            )
         }
 
         fn res_mut(&mut self) -> Result<&mut WgcMfResources> {
@@ -7112,6 +7205,55 @@ mod tests {
         assert!(
             upscaled,
             "sustained 12 Mbps must recover resolution cleanly"
+        );
+    }
+
+    #[test]
+    fn exam_rc5_cancelled_capture_aborts_after_lifecycle_lock_zero_zombie_cascade() {
+        // Reproduces v0.9.0-rc.5 field log (2026-12-30T09:21:11Z..09:22:09Z):
+        // Thread 1 stalled inside MfEncoderSession::open while holding PIPELINE_LIFECYCLE_LOCK.
+        // Client reconnected/restarted 3 times; each detached thread waited on the lock and then
+        // sequentially created 3 zombie NVENC pipelines AFTER control.stop() was already set!
+        let lock = Arc::new(std::sync::Mutex::new(()));
+        let opened_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Simulate Thread 1 holding PIPELINE_LIFECYCLE_LOCK during slow encoder open.
+        let holder_guard = lock.lock().unwrap();
+
+        let mut handles = Vec::new();
+        let mut controls = Vec::new();
+        for _ in 0..3 {
+            let ctrl = CaptureControl::new(60, 8_000, false);
+            controls.push(Arc::clone(&ctrl));
+            let lock_bg = Arc::clone(&lock);
+            let opened_bg = Arc::clone(&opened_count);
+            handles.push(std::thread::spawn(move || {
+                run_with_lifecycle_lock_if_not_stopped(&lock_bg, Some(ctrl.stop_flag()), || {
+                    opened_bg.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }));
+        }
+
+        // Wait briefly so zombie threads are genuinely parked on `lock`, then stop them all
+        // before releasing Thread 1's lock!
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        for ctrl in &controls {
+            ctrl.stop();
+        }
+        drop(holder_guard);
+
+        for h in handles {
+            let res = h.join().expect("thread join");
+            assert!(
+                res.is_err(),
+                "stopped thread must abort cleanly upon acquiring lifecycle lock"
+            );
+        }
+        assert_eq!(
+            opened_count.load(Ordering::SeqCst),
+            0,
+            "ZERO zombie capture pipelines may open once CaptureControl::stop() has been signaled"
         );
     }
 }

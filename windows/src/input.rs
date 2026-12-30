@@ -1019,6 +1019,7 @@ enum ClipboardWorkerCmd {
         mime: String,
         bytes: Vec<u8>,
     },
+    SetFocusArbitrator(Option<Arc<FocusArbitrator>>),
     #[cfg_attr(not(windows), allow(dead_code))]
     TransientPaste {
         text: String,
@@ -1105,6 +1106,7 @@ impl ClipboardWorker {
             .name("vela-win-clipboard".to_string())
             .spawn(move || {
                 let mut pending_restore: Option<PendingClipboardRestore<B::Snapshot>> = None;
+                let mut focus_arbitrator: Option<Arc<FocusArbitrator>> = None;
                 let epoch_matches = |cmd_epoch: Option<u64>| -> bool {
                     match cmd_epoch {
                         None => true,
@@ -1157,6 +1159,9 @@ impl ClipboardWorker {
                             pending_restore = None;
                             backend.write_image(&mime, &bytes);
                         }
+                        Some(ClipboardWorkerCmd::SetFocusArbitrator(arb)) => {
+                            focus_arbitrator = arb;
+                        }
                         Some(ClipboardWorkerCmd::TransientPaste {
                             text,
                             shortcut,
@@ -1180,7 +1185,12 @@ impl ClipboardWorker {
                                 pending_restore = preserved;
                                 continue;
                             };
-                            backend.send_paste_chord(shortcut);
+                            {
+                                let _send_guard = focus_arbitrator
+                                    .as_deref()
+                                    .map(FocusArbitrator::remote_send_guard);
+                                backend.send_paste_chord(shortcut);
+                            }
                             let snapshot = preserved
                                 .map(|prev| prev.snapshot)
                                 .unwrap_or(fresh_snapshot);
@@ -1247,6 +1257,10 @@ impl ClipboardWorker {
 
     fn send_image(&self, mime: String, bytes: Vec<u8>) {
         self.enqueue(ClipboardWorkerCmd::WriteImage { mime, bytes });
+    }
+
+    fn set_focus_arbitrator(&self, arbitrator: Option<Arc<FocusArbitrator>>) {
+        self.enqueue(ClipboardWorkerCmd::SetFocusArbitrator(arbitrator));
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -1808,9 +1822,9 @@ impl Win32InputWorker {
                                 #[cfg(windows)]
                                 windows_impl::set_relative_mode_active_win32(false);
                             }
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
-                            }
+                            let _send_guard = focus_arbitrator
+                                .as_deref()
+                                .map(FocusArbitrator::remote_send_guard);
                             #[cfg(windows)]
                             let offloaded_paste = if let InputEvent::TextCommit {
                                 ref text,
@@ -1859,9 +1873,7 @@ impl Win32InputWorker {
                                     logical_mode,
                                 )
                             };
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
-                            }
+                            drop(_send_guard);
                             if let Some(ref cb) = post_send_cb {
                                 cb();
                             }
@@ -1899,21 +1911,20 @@ impl Win32InputWorker {
                                 #[cfg(windows)]
                                 windows_impl::set_relative_mode_active_win32(false);
                             }
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
-                            }
-                            let logical_mode = logical_bg.load(Ordering::Acquire);
-                            let target_px = dispatch_fast_input_with_state_and_geometry(
-                                &pkt,
-                                monitor_bounds,
-                                &mut virtual_cursor,
-                                &mut relative_acc,
-                                geometry.as_deref(),
-                                logical_mode,
-                            );
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
-                            }
+                            let target_px = {
+                                let _send_guard = focus_arbitrator
+                                    .as_deref()
+                                    .map(FocusArbitrator::remote_send_guard);
+                                let logical_mode = logical_bg.load(Ordering::Acquire);
+                                dispatch_fast_input_with_state_and_geometry(
+                                    &pkt,
+                                    monitor_bounds,
+                                    &mut virtual_cursor,
+                                    &mut relative_acc,
+                                    geometry.as_deref(),
+                                    logical_mode,
+                                )
+                            };
                             if let Some(ref cb) = post_send_cb {
                                 cb();
                             }
@@ -1952,24 +1963,23 @@ impl Win32InputWorker {
                                 .as_ref()
                                 .map(|f| f.load(Ordering::Relaxed))
                                 .unwrap_or_else(crate::cursor::last_observed_os_cursor_hidden);
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
-                            }
-                            let logical_mode = logical_bg.load(Ordering::Acquire);
-                            let (target_px, mode) = dispatch_pointer_delta_dual_mode_with_logical(
-                                dx,
-                                dy,
-                                raw_relative,
-                                os_cursor_hidden,
-                                monitor_bounds,
-                                &mut virtual_cursor,
-                                &mut relative_acc,
-                                geometry.as_deref(),
-                                logical_mode,
-                            );
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
-                            }
+                            let (target_px, mode) = {
+                                let _send_guard = focus_arbitrator
+                                    .as_deref()
+                                    .map(FocusArbitrator::remote_send_guard);
+                                let logical_mode = logical_bg.load(Ordering::Acquire);
+                                dispatch_pointer_delta_dual_mode_with_logical(
+                                    dx,
+                                    dy,
+                                    raw_relative,
+                                    os_cursor_hidden,
+                                    monitor_bounds,
+                                    &mut virtual_cursor,
+                                    &mut relative_acc,
+                                    geometry.as_deref(),
+                                    logical_mode,
+                                )
+                            };
                             if let Some(ref cb) = post_send_cb {
                                 cb();
                             }
@@ -2021,20 +2031,19 @@ impl Win32InputWorker {
                                 dy: dy as f32,
                                 phase: ScrollPhase::Changed,
                             };
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
-                            }
-                            let logical_mode = logical_bg.load(Ordering::Acquire);
-                            let _ = dispatch_input_event_with_state_and_geometry(
-                                &event,
-                                monitor_bounds,
-                                &mut virtual_cursor,
-                                &mut relative_acc,
-                                geometry.as_deref(),
-                                logical_mode,
-                            );
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
+                            {
+                                let _send_guard = focus_arbitrator
+                                    .as_deref()
+                                    .map(FocusArbitrator::remote_send_guard);
+                                let logical_mode = logical_bg.load(Ordering::Acquire);
+                                let _ = dispatch_input_event_with_state_and_geometry(
+                                    &event,
+                                    monitor_bounds,
+                                    &mut virtual_cursor,
+                                    &mut relative_acc,
+                                    geometry.as_deref(),
+                                    logical_mode,
+                                );
                             }
                             if let Some(ref cb) = post_send_cb {
                                 cb();
@@ -2078,12 +2087,11 @@ impl Win32InputWorker {
                                 desktop_policy,
                             );
                             let _ = desktop_policy;
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
-                            }
-                            dispatch_switch_space(direction);
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
+                            {
+                                let _send_guard = focus_arbitrator
+                                    .as_deref()
+                                    .map(FocusArbitrator::remote_send_guard);
+                                dispatch_switch_space(direction);
                             }
                             if let Some(ref cb) = post_send_cb {
                                 cb();
@@ -2103,12 +2111,11 @@ impl Win32InputWorker {
                                 desktop_policy,
                             );
                             let _ = desktop_policy;
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
-                            }
-                            dispatch_pinch_zoom(scale_delta);
-                            if let Some(ref arb) = focus_arbitrator {
-                                arb.record_remote_send_complete_now();
+                            {
+                                let _send_guard = focus_arbitrator
+                                    .as_deref()
+                                    .map(FocusArbitrator::remote_send_guard);
+                                dispatch_pinch_zoom(scale_delta);
                             }
                             if let Some(ref cb) = post_send_cb {
                                 cb();
@@ -2189,6 +2196,8 @@ impl Win32InputWorker {
     /// worker thread without re-sampling `GetLastInputInfo()` against queued/concurrent synthetic
     /// events (ingress already latches true local physical HID before enqueueing).
     pub fn set_focus_arbitrator(&self, arbitrator: Option<Arc<FocusArbitrator>>) {
+        self.clipboard_worker
+            .set_focus_arbitrator(arbitrator.clone());
         self.enqueue(InputWorkerCmd::SetFocusArbitrator(arbitrator));
     }
 
