@@ -289,13 +289,24 @@ impl AdaptivePlayoutPacer {
             .and_then(|us| us.checked_mul(1_000))
             .and_then(|ns| i64::try_from(ns).ok())
             .unwrap_or(0);
+        // True min-transit anchor tracking: pull `anchor_arrival_ns` down immediately whenever an
+        // on-time/early frame proves a lower transit baseline, preventing a single late spike from
+        // permanently ratcheting playout delay to the 24ms/80ms ceiling!
+        let min_transit_anchor_ns = now_ns.saturating_sub(pts_offset_ns);
+        if min_transit_anchor_ns < self.anchor_arrival_ns {
+            self.anchor_arrival_ns = min_transit_anchor_ns;
+        }
         let mut pts_target_ns = self
             .anchor_arrival_ns
             .saturating_add(pts_offset_ns)
             .saturating_add(playout_delay_ns);
         if pts_target_ns < now_ns {
-            // Re-anchor cleanly when a late burst arrives past its prior target so drift never accumulates.
-            self.anchor_arrival_ns = now_ns.saturating_sub(pts_offset_ns);
+            // Render late frame immediately while nudging `anchor_arrival_ns` up by at most 1.5ms
+            // (absorbing gradual clock skew without snapping the baseline up by +40ms on one stall).
+            let late_by_ns = now_ns.saturating_sub(pts_target_ns);
+            self.anchor_arrival_ns = self
+                .anchor_arrival_ns
+                .saturating_add(late_by_ns.min(1_500_000));
             pts_target_ns = now_ns;
         }
 
@@ -537,5 +548,60 @@ mod tests {
         pacer.reset();
         assert_eq!(pacer.peak_jitter_ms(), 0.0);
         assert_eq!(pacer.estimated_cadence_fps(), 60);
+    }
+
+    #[test]
+    fn playout_pacer_ull_recovers_from_single_40ms_late_spike_without_24ms_ratchet_peg() {
+        let mut pacer = AdaptivePlayoutPacer::new(60);
+        let base_ns = 10_000_000_000i64;
+        let step_us = 16_667u64;
+        let step_ns = 16_667_000i64;
+
+        // Warm 10 clean 60fps frames.
+        for i in 0..10i64 {
+            let now_ns = base_ns + i * step_ns;
+            let _ = pacer.compute_render_timestamp_ns_with_mode(
+                now_ns,
+                (i as u64) * step_us,
+                60,
+                true,
+                now_ns,
+            );
+        }
+
+        // Inject ONE +40ms late frame followed by monotonic burst catch-up (e.g. +26ms, +12ms, then
+        // on-time with ±3.5ms WAN jitter) so wall clock `now_ns` stays strictly monotonic.
+        let spike_i = 10i64;
+        let mut last_now = base_ns + 9 * step_ns;
+        let mut tail_delays_ms = Vec::new();
+        for k in 0..=60i64 {
+            let idx = spike_i + k;
+            let lateness_ns = match k {
+                0 => 40_000_000,
+                1 => 26_000_000,
+                2 => 12_000_000,
+                _ if k % 2 == 0 => 3_500_000,
+                _ => -3_500_000,
+            };
+            let now_ns = (base_ns + idx * step_ns + lateness_ns).max(last_now + 1_000_000);
+            last_now = now_ns;
+            let scheduled = pacer
+                .compute_render_timestamp_ns_with_mode(
+                    now_ns,
+                    (idx as u64) * step_us,
+                    60,
+                    true,
+                    now_ns,
+                )
+                .unwrap_or(now_ns);
+            if k >= 45 {
+                tail_delays_ms.push((scheduled - now_ns).max(0) as f64 / 1_000_000.0);
+            }
+        }
+        let max_tail = tail_delays_ms.iter().copied().fold(0.0f64, f64::max);
+        assert!(
+            max_tail <= 9.0,
+            "ULL playout remained ratcheted after single +40ms late spike: max tail delay = {max_tail:.1}ms (> 9.0ms)"
+        );
     }
 }

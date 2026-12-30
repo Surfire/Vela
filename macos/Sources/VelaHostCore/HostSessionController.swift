@@ -1628,7 +1628,14 @@ public final class HostSessionController: @unchecked Sendable {
                 if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let kbps = (obj["target_bitrate_kbps"] as? NSNumber)?.uint32Value,
                    let fps = (obj["target_fps"] as? NSNumber)?.uint8Value {
-                    let changed = self.capturePipeline?.updateBitrate(kbps: kbps, fps: fps) ?? false
+                    let wireBudgetKbps = (obj["wire_budget_kbps"] as? NSNumber)?.uint32Value
+                    let audioBitrateKbps = (obj["audio_bitrate_kbps"] as? NSNumber)?.uint32Value ?? 0
+                    let changed = self.capturePipeline?.updateBitrate(
+                        kbps: kbps,
+                        fps: fps,
+                        wireBudgetKbps: wireBudgetKbps,
+                        audioBitrateKbps: audioBitrateKbps
+                    ) ?? false
                     let mode = (obj["mode"] as? String) ?? "stream"
                     let path = (obj["path"] as? String) ?? ""
                     let rttMs = (obj["rtt_ms"] as? NSNumber)?.doubleValue ?? 0.0
@@ -1661,8 +1668,10 @@ public final class HostSessionController: @unchecked Sendable {
                             let rtcRtx = (obj["rtc_rtx"] as? NSNumber)?.uint64Value ?? 0
                             let rtcPli = (obj["rtc_pli"] as? NSNumber)?.uint64Value ?? 0
                             let rtcLocked = (obj["rtc_locked"] as? NSNumber)?.boolValue ?? false
+                            let wireStr = wireBudgetKbps.map { " wire=\($0)k" } ?? ""
+                            let gainStr = (obj["enc_gain_ewma"] as? NSNumber).map { String(format: " gain=%.2fx", $0.doubleValue) } ?? ""
                             extras.append(
-                                "rtc(loss=\(String(format: "%.2f", rtcLossPct))% acked=\(rtcAcked)k fec=\(rtcFec)% rtx=\(rtcRtx) pli=\(rtcPli) locked=\(rtcLocked))"
+                                "rtc(loss=\(String(format: "%.2f", rtcLossPct))% acked=\(rtcAcked)k fec=\(rtcFec)% rtx=\(rtcRtx) pli=\(rtcPli) locked=\(rtcLocked)\(wireStr)\(gainStr))"
                             )
                         }
                         let extraSuffix = extras.isEmpty ? "" : " " + extras.joined(separator: " ")

@@ -1183,8 +1183,11 @@ pub unsafe extern "C" fn vela_server_start_ex(
                                 {
                                     let tele = abr_sess.rtc_sender_telemetry();
                                     format!(
-                                        "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1},\"cwnd_bytes\":{},\"actual_send_kbps\":{},\"lost_delta\":{},\"sent_delta\":{},\"cong_delta\":{},\"path\":\"{}\",\"mode\":\"{}\",\"rtc_loss_pct\":{:.2},\"rtc_acked_kbps\":{},\"rtc_fec_pct\":{},\"rtc_rtx\":{},\"rtc_pli\":{},\"rtc_locked\":{}}}",
+                                        "{{\"target_bitrate_kbps\":{},\"wire_budget_kbps\":{},\"audio_bitrate_kbps\":{},\"enc_gain_ewma\":{:.2},\"target_fps\":{},\"rtt_ms\":{:.1},\"cwnd_bytes\":{},\"actual_send_kbps\":{},\"lost_delta\":{},\"sent_delta\":{},\"cong_delta\":{},\"path\":\"{}\",\"mode\":\"{}\",\"rtc_loss_pct\":{:.2},\"rtc_acked_kbps\":{},\"rtc_fec_pct\":{},\"rtc_rtx\":{},\"rtc_pli\":{},\"rtc_locked\":{}}}",
                                         action.target_bitrate_kbps,
+                                        tele.wire_budget_kbps,
+                                        abr_sess.audio_bitrate_kbps(),
+                                        tele.enc_gain_ewma,
                                         action.target_fps,
                                         rtt.as_secs_f64() * 1000.0,
                                         cur_stats.cwnd_bytes,

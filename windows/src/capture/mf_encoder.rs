@@ -1544,6 +1544,7 @@ pub(crate) mod win32 {
         pub(crate) fps: u32,
         applied_is_wan: std::sync::atomic::AtomicBool,
         last_mean_bps: std::sync::atomic::AtomicU32,
+        last_vbv_mean_bps: std::sync::atomic::AtomicU32,
         is_shutdown: bool,
     }
 
@@ -1754,6 +1755,9 @@ pub(crate) mod win32 {
                 last_mean_bps: std::sync::atomic::AtomicU32::new(
                     super::compute_mf_vbv_caps(bitrate_bps).0,
                 ),
+                last_vbv_mean_bps: std::sync::atomic::AtomicU32::new(
+                    super::compute_mf_vbv_caps(bitrate_bps).0,
+                ),
                 is_shutdown: false,
             })
         }
@@ -1810,8 +1814,15 @@ pub(crate) mod win32 {
                 let prev_mean = self
                     .last_mean_bps
                     .swap(mean_bps, std::sync::atomic::Ordering::AcqRel);
+                let prev_vbv_mean = self
+                    .last_vbv_mean_bps
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let update_vbv = super::should_update_mf_vbv_buffer_size(prev_vbv_mean, mean_bps);
                 let order = super::mf_bitrate_update_order(prev_mean, mean_bps);
                 for key in order {
+                    if key == super::BitrateParamKey::BufferSize && !update_vbv {
+                        continue;
+                    }
                     let (guid, val) = match key {
                         super::BitrateParamKey::MeanBitRate => {
                             (&CODECAPI_AVEncCommonMeanBitRate, mean_bps)
@@ -1829,6 +1840,9 @@ pub(crate) mod win32 {
                             "[vela-win-capture] MFT ICodecAPI::SetValue({key:?}={val}) failed (hr=0x{:08x}): {err}",
                             err.code().0 as u32
                         );
+                    } else if key == super::BitrateParamKey::BufferSize {
+                        self.last_vbv_mean_bps
+                            .store(mean_bps, std::sync::atomic::Ordering::Release);
                     }
                 }
             }
@@ -2311,8 +2325,24 @@ pub const MF_FALLBACK_MAX_NUM_REF_FRAMES: u32 = 1;
 pub const MF_LTR_BUFFER_CONTROL_AUTO_2: u32 = (1 << 16) | 2;
 /// Minimum QP floor (`18`) avoiding wasteful over-allocation on flat/noisy surfaces.
 pub const MF_MIN_QP: u32 = 18;
-/// Maximum QP ceiling (`38`) on WAN/text so small UI typography never turns into blocky mush.
-pub const MF_MAX_QP_WAN: u32 = 38;
+/// Maximum QP ceiling (`48`) on WAN: relaxed from `38` so hardware NVENC strictly honors
+/// CBR `MeanBitRate` on complex 3D motion (instead of overriding CBR and blasting 10+ Mbps
+/// into a 6.8 Mbps policer) while still preventing extreme QP 51 macroblock collapse.
+pub const MF_MAX_QP_WAN: u32 = 48;
+/// Minimum relative `MeanBitRate` change (`25%`) before reconfiguring `CODECAPI_AVEncCommonBufferSize`
+/// in-place, preventing unnecessary NVENC RC resets during routine ABR tracking.
+pub const MF_VBV_RECONFIG_MIN_DELTA_PCT: u32 = 25;
+
+/// Returns `true` when `next_mean_bps` differs from `last_vbv_mean_bps` by at least `25%`
+/// (or on initial configuration), gating `CODECAPI_AVEncCommonBufferSize` updates.
+pub const fn should_update_mf_vbv_buffer_size(last_vbv_mean_bps: u32, next_mean_bps: u32) -> bool {
+    if last_vbv_mean_bps == 0 {
+        return true;
+    }
+    let delta = next_mean_bps.abs_diff(last_vbv_mean_bps);
+    (delta as u64).saturating_mul(100)
+        >= (last_vbv_mean_bps as u64).saturating_mul(MF_VBV_RECONFIG_MIN_DELTA_PCT as u64)
+}
 
 /// Pure-Rust Media Foundation encoder quality & resilience property plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2601,8 +2631,15 @@ mod tests {
         let wan = plan_mf_quality_tuning(60, true);
         assert_eq!(wan.preferred_max_ref, 4);
         assert_eq!(wan.min_qp, 18);
-        assert_eq!(wan.max_qp, Some(38));
+        assert_eq!(wan.max_qp, Some(MF_MAX_QP_WAN));
+        assert_eq!(MF_MAX_QP_WAN, 48);
         assert_eq!(wan.gradual_intra_refresh_frames, Some(60));
+        // Routine <25% bitrate adjustments must not rewrite CODECAPI_AVEncCommonBufferSize.
+        assert!(!should_update_mf_vbv_buffer_size(6_000_000, 6_600_000));
+        assert!(!should_update_mf_vbv_buffer_size(6_000_000, 5_000_000));
+        assert!(should_update_mf_vbv_buffer_size(6_000_000, 7_500_000));
+        assert!(should_update_mf_vbv_buffer_size(6_000_000, 4_500_000));
+        assert!(should_update_mf_vbv_buffer_size(0, 4_000_000));
         assert_eq!(
             plan_mf_quality_tuning(120, true).gradual_intra_refresh_frames,
             Some(60)
