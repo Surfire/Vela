@@ -5,6 +5,38 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0-rc.4] - 2026-12-30
+
+> **Vela v0.9.0-rc.4 候选版（build 62）：彻底根除 `rc.3` 实测 WAN 零缓冲限速（6.8 Mbps）与 120Hz VDD + 60fps 游戏串流卡顿的 7 项核心根因（发送端因果丢包剥离 + 单调 ProbeUp 天花板推进 + 滞后包络墙钟编码器超发伺服 + 全端统一 800 kbps 下限 + Windows 120Hz VDD 60fps 相位锁 / NVENC `MF_MAX_QP_WAN=48` / VBV 25% 门控 / 旋转重启 FPS 继承 + ULL 播放端防单向棘轮 + Android AAudio 20ms WASAPI 节拍保护与 WAN 探测期主动 RED + macOS SmoothMotion 与真实像素预算 DRS 对齐），新增 E20 实景 85s 闭环考题与 5 项必现回归测试全绿**
+
+### 核心更新（简体中文）
+
+- **BBR-Media 因果丢包与单调天花板推进（根除 10–15 秒周期性撞墙爆冲）**
+  - 发送端按 `last_backoff_cut_seq` 剥离接收端 1s 粘性 `LossTracker` 的历史丢包（并以实时 `feedback_loss_rate` 封顶避免 >9 Mbps 48 样本 TWCC 截断伪造丢包），根除单次限速撞墙引发的连续三连砍。
+  - `ProbeUp` 突破不再清空 `ceiling_kbps` 退回无保护 `Startup` 爆冲 `11M/120fps`，改为单调推进天花板并保留低估天花板的实测峰值；WAN 路径 `< 9.5 Mbps` 禁止切入 `120fps`；修复 5G `Startup` 抖动误停与 `Cruise` 零排队微降棘轮。
+- **滞后包络墙钟编码器超发伺服与全端统一 800 kbps 下限**
+  - 以 500ms 墙钟 + `[win_start-300ms, win_end]` 命令滞后包络取代按 `target_fps` 除帧长的估算，彻底免疫 60/35fps 游戏在 120fps 上限下及 250–400ms VBV 滞后导致的伪 2.25x 锁定；仅在非 `Drain` 连续 2 拍积压时启动防卡死微调。
+  - 统一 Rust `UnifiedRateController`、Windows `CaptureControl` / `session` 与 macOS `CapturePipeline` 的最低码率下限为 `800 kbps`（消除 `600k` vs `2000k` 死锁）。
+- **Windows 120Hz VDD 60fps 采集节拍、NVENC CBR/VBV 与旋转重启修复**
+  - 修复 `advance_deadline_after_frame_emit` 等待后的相位锁为 `72% * frame_budget`（60fps 约 `12ms`），既过滤 120Hz 8.33ms 倍帧又不再睡过 60fps 补帧 VSync（避免掉至 35–50fps）。
+  - `MF_MAX_QP_WAN` 放宽至 `48` 使 NVENC 在复杂 3D 运动下严格遵守 CBR；`CODECAPI_AVEncCommonBufferSize` 仅在码率变动 ≥25% 时更新、上调限频 ≥500ms、`drops=disp` 改为按帧周期计数；`SetOrientation` 等重启路径继承当前 ABR FPS（不再硬灌 `120fps`）。
+- **ULL 播放端防棘轮、Android AAudio 20ms WASAPI 节拍保护与 macOS 对齐**
+  - 修复 `AdaptivePlayoutPacer` 的 `anchor_arrival_ns` 单向棘轮（允许早到帧即时回调并限幅晚帧上拉 ≤1.5ms），单次 40ms 抖动不再将 ULL 永久钉死在 `24.0ms`。
+  - Android AAudio 过滤 `< max(0.5*expected, 4ms)` 组内间隔，防止双 10ms WASAPI 跨 1ms 时钟沿拉垮 `burst_cadence_ms`；WAN `Startup`/`ProbeUp` 主动开启 `1x` 音频 RED。
+  - macOS `VELA_EVENT_ABR_UPDATE` 下发真实 `wire_budget_kbps` / `audio_bitrate_kbps` / `enc_gain_ewma` 供 DRS 独立决策，并补齐 `VelaBppDrsPriority.smoothMotion` 与 Xcode 16.4 / 26+ Swift 6 兼容。
+- **回归测试与仿真考场**
+  - 新增 `E20`（85s 6.8 Mbps 零缓冲限速 + 120Hz VDD 60fps 游戏，`pli` `12 -> 0`、`util` `41% -> 79%`、`p95_playout` `24.0ms -> 3.0ms`、`aud_under` `40 -> 0`）及 5 项定向单测，全量 21/21 考题（含 `E18` 24/24 随机盲测与 `E14` 真实 QUIC `0/5153` 尾丢包）与 14/14 Chaos Gate 全部通过。
+
+### Highlights (English)
+
+- **Causal Post-Cut Loss & Monotonic `ProbeUp` Ceiling**: Eliminates triple-cut spirals caused by the receiver's 1.0s sticky `LossTracker` (capped by live `feedback_loss_rate` against 48-sample TWCC truncation), advances `ceiling_kbps` monotonically instead of wiping into blind `11M/120fps` `Startup`, blocks WAN `< 9.5 Mbps` `120fps` flips, and fixes 5G `Startup` `Underusing` stalls and `Cruise` zero-queue ratchets.
+- **Lag-Bracketed Wall-Clock `enc_gain` Servo & Unified `800 kbps` Floor**: Replaces `target_fps`-divided per-frame gain estimation with lag-bracketed 500ms wall-clock identification (immune to 60/35fps games under a 120fps cap and 250–400ms VBV lag) and unifies the `800 kbps` floor across Rust, Windows, and macOS.
+- **Windows Capture Pacing, MFT CBR Compliance & Orientation Restart FPS**: Updates post-wait pacing to `72% * frame_budget` for 120Hz VDD + 60fps games, relaxes `MF_MAX_QP_WAN` (`38 -> 48`), gates `AVEncCommonBufferSize` updates to `>= 25%` deltas, rate-limits upward bitrate raises (`>= 500ms`), fixes `drops=disp` accounting, and preserves active ABR FPS across `SetOrientation` and pipeline restarts.
+- **ULL Playout Anti-Ratchet, AAudio 20ms WASAPI Cadence & macOS Parity**: Fixes `AdaptivePlayoutPacer`'s one-way anchor ratchet (`24.0ms` peg), filters intra-burst `< 4ms` dual-10ms WASAPI spacing in `android_aaudio.rs` with proactive WAN `Startup`/`ProbeUp` 1x audio RED, and aligns macOS with `800 kbps` floor, decoupled wire-budget DRS, and `SmoothMotion` priority.
+- **Regression Coverage**: Added `E20` (85s live `rc.3` 6.8 Mbps zero-buffer clone: `pli` `12 -> 0`, `util` `41% -> 79%`, `p95_playout` `24.0ms -> 3.0ms`, `aud_under` `40 -> 0`) plus 5 targeted unit tests; full 21/21 exam suite (`E18` 24/24 holdout) and 14/14 chaos gates pass.
+
+---
+
 ## [0.9.0-rc.3] - 2026-12-29
 
 > **Vela v0.9.0-rc.3 候选版（build 61）：弱网拥塞控制四层正交重构（4 状态 BBR-Media 线速预算 + 严格字节守恒与免跳帧污染编码器超发伺服 + 零 PLI 探测轻盾 + 单一权威 QUIC CWND + Windows Host SmoothMotion BPP DRS 接线 + WAN 有界 ULL 播放平滑 & 20ms WASAPI 节拍感知自适应音频环 + 20 项历史错题仿真考场与 24 场景随机 Holdout 验证）以及 Windows Host UI 对齐与交互体验修复**
