@@ -149,10 +149,11 @@ pub fn compute_next_frame_wait(
 ///   by `next_deadline + frame_budget` (clamped to `frame_acquired_at + frame_budget` if more
 ///   than one full frame behind) to preserve exact drift-free `target_fps` cadence.
 /// - When `waited_for_frame` is `true` (DXGI `AcquireNextFrame` blocked or timed out waiting
-///   for a VSync/present edge, e.g. a 60Hz / 59.94Hz virtual display or a 33–55fps 3D game),
-///   phase-lock to `frame_acquired_at + frame_budget - early_margin` so the capture thread wakes
-///   ~1–2ms before the next VSync edge instead of double-sleeping a full `frame_budget` after
-///   kernel timeouts or drifting into a `59.94Hz` timeout beat.
+///   for a VSync/present edge, e.g. a 60Hz / 59.94Hz virtual display or a 60fps 3D game running
+///   on a 120Hz VDD that occasionally slips +1 VSync to 25ms and catches up 8.33ms later),
+///   advance by `72%` of `frame_budget` (`~12.0ms` at 60fps, `~6.0ms` at 120fps): strictly
+///   longer than a 120Hz half-frame (`8.33ms`) so intermediate VSync edges are filtered, yet
+///   leaving `~4.67ms` catch-up headroom so slipped 60fps frames never coalesce or double-sleep.
 pub fn advance_deadline_after_frame_emit(
     next_deadline: std::time::Instant,
     frame_acquired_at: std::time::Instant,
@@ -160,8 +161,11 @@ pub fn advance_deadline_after_frame_emit(
     waited_for_frame: bool,
 ) -> std::time::Instant {
     if waited_for_frame {
-        let early_margin = (frame_budget / 8).min(std::time::Duration::from_millis(2));
-        return frame_acquired_at + frame_budget.saturating_sub(early_margin);
+        let phase_lock_delay = frame_budget
+            .saturating_mul(72)
+            .checked_div(100)
+            .unwrap_or(frame_budget);
+        return frame_acquired_at + phase_lock_delay;
     }
     let candidate = next_deadline + frame_budget;
     if candidate > frame_acquired_at {
@@ -417,7 +421,7 @@ impl CaptureControl {
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             target_fps: AtomicU32::new(u32::from(initial_fps.clamp(15, 120))),
-            target_bitrate_kbps: AtomicU32::new(initial_bitrate_kbps.clamp(2_000, 50_000)),
+            target_bitrate_kbps: AtomicU32::new(initial_bitrate_kbps.clamp(800, 50_000)),
             force_keyframe_gen: AtomicU64::new(1),
             hide_cursor: AtomicBool::new(hide_cursor),
             dropped_disposable: AtomicU64::new(0),
@@ -458,13 +462,13 @@ impl CaptureControl {
 
     pub fn set_target_bitrate_kbps(&self, kbps: u32) {
         self.target_bitrate_kbps
-            .store(kbps.clamp(2_000, 50_000), Ordering::Relaxed);
+            .store(kbps.clamp(800, 50_000), Ordering::Relaxed);
     }
 
     pub fn target_bitrate_kbps(&self) -> u32 {
         self.target_bitrate_kbps
             .load(Ordering::Relaxed)
-            .clamp(2_000, 50_000)
+            .clamp(800, 50_000)
     }
 
     pub fn request_keyframe(&self) {
@@ -672,22 +676,28 @@ pub fn compute_encode_dimensions(
 pub const RESOLUTION_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_millis(2_500);
 /// Conservative healthy hold duration (`12s`) required before stepping encode resolution up one rung.
 pub const RESOLUTION_UPSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(12);
-/// Compact cooldown (`3s`) between consecutive MFT resolution restarts (replacing the old `45s`
-/// cooldown that caused a `15s + 45s + 45s = 105s` multi-rung bottleneck).
-pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3);
+/// Anti-thrash cooldown (`12s`) between consecutive MFT resolution restarts (matching the 12s
+/// upscale hysteresis and preventing 6 restarts in 63s on constrained WAN policers).
+pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// Minimum relative bitrate delta (`8%`) that triggers an in-place dynamic encoder bitrate update.
 pub const DYNAMIC_BITRATE_UPDATE_MIN_PCT: u32 = 8;
 /// Minimum absolute bitrate delta (`200 kbps`) floor for in-place dynamic encoder bitrate updates.
 pub const DYNAMIC_BITRATE_UPDATE_MIN_KBPS: u32 = 200;
 
+/// Minimum interval between consecutive *upward* `ICodecAPI` bitrate raises so NVENC is never
+/// hammered every 250ms during bandwidth ramps while downward congestion cuts remain immediate.
+pub const DYNAMIC_BITRATE_RAISE_MIN_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
 /// Returns `true` when `desired_kbps` differs enough from `last_kbps` to justify an in-place
 /// `ICodecAPI` bitrate/VBV update without spamming NVENC reconfiguration on tiny high-bitrate
 /// oscillations:
-/// - Requires `delta_kbps >= max(200 kbps, 8% of last_kbps)` (so 2 Mbps tracks 200 kbps changes
-///   promptly while 35–50 Mbps ignores sub-3 Mbps `+1250 kbps` / FEC wobble), OR
-/// - Reaching either ABR boundary (`<= 2_000` or `>= 50_000` kbps) with `delta_kbps >= 1_000` (or
-///   `>= 200` at the 2 Mbps floor) so recovery cleanly converges to full 50 Mbps.
+/// - Requires `delta_kbps >= max(200 kbps, 8% of last_kbps)` (so 800–2000 kbps tracks 200 kbps
+///   changes promptly while 35–50 Mbps ignores sub-3 Mbps `+1250 kbps` / FEC wobble), OR
+/// - Reaching either ABR boundary (`<= 800` or `>= 50_000` kbps) with `delta_kbps >= 1_000` (or
+///   `>= 200` at the 800 kbps floor) so recovery cleanly converges to full 50 Mbps and low-bitrate
+///   WAN floors never deadlock with `UnifiedRateController`.
 pub fn should_apply_dynamic_bitrate_update(last_kbps: u32, desired_kbps: u32) -> bool {
     let delta_kbps = desired_kbps.abs_diff(last_kbps);
     if delta_kbps == 0 {
@@ -696,11 +706,28 @@ pub fn should_apply_dynamic_bitrate_update(last_kbps: u32, desired_kbps: u32) ->
     if desired_kbps >= 50_000 && last_kbps < 50_000 && delta_kbps >= 1_000 {
         return true;
     }
-    if desired_kbps <= 2_000 && last_kbps > 2_000 && delta_kbps >= DYNAMIC_BITRATE_UPDATE_MIN_KBPS {
+    if desired_kbps <= 800 && last_kbps > 800 && delta_kbps >= DYNAMIC_BITRATE_UPDATE_MIN_KBPS {
         return true;
     }
     let rel_threshold = (last_kbps.saturating_mul(DYNAMIC_BITRATE_UPDATE_MIN_PCT)) / 100;
     delta_kbps >= rel_threshold.max(DYNAMIC_BITRATE_UPDATE_MIN_KBPS)
+}
+
+/// Time-gated wrapper around [`should_apply_dynamic_bitrate_update`]: downward congestion cuts
+/// apply immediately (`0ms` delay), while upward raises are rate-limited to `>= 500ms`.
+pub fn should_apply_dynamic_bitrate_update_timed(
+    last_kbps: u32,
+    desired_kbps: u32,
+    since_last_update: std::time::Duration,
+) -> bool {
+    if !should_apply_dynamic_bitrate_update(last_kbps, desired_kbps) {
+        return false;
+    }
+    if desired_kbps < last_kbps {
+        true
+    } else {
+        since_last_update >= DYNAMIC_BITRATE_RAISE_MIN_INTERVAL
+    }
 }
 
 /// Pure encoder-only BPP-driven resolution hysteresis ladder (`base -> 1920 -> 1600 -> 1280`).
@@ -724,10 +751,41 @@ pub struct EncodeResolutionLadder {
 
 impl EncodeResolutionLadder {
     pub fn new(base_width: u16, base_height: u16) -> Self {
-        Self::with_base_fps(base_width, base_height, 60)
+        Self::with_base_fps_and_priority(
+            base_width,
+            base_height,
+            60,
+            vela_transport::rate_control::BppDrsPriority::Sharpness,
+        )
+    }
+
+    /// Creates a motion-prioritized resolution ladder (`BppDrsPriority::SmoothMotion`) that
+    /// preserves silky `60fps` across spatial rungs and jumps directly to the target BPP rung in
+    /// one MFT restart with wide upscale deadband (`52 mBPP / 15s`).
+    pub fn new_smooth_motion(base_width: u16, base_height: u16) -> Self {
+        Self::with_base_fps_and_priority(
+            base_width,
+            base_height,
+            60,
+            vela_transport::rate_control::BppDrsPriority::SmoothMotion,
+        )
     }
 
     pub fn with_base_fps(base_width: u16, base_height: u16, base_fps: u32) -> Self {
+        Self::with_base_fps_and_priority(
+            base_width,
+            base_height,
+            base_fps,
+            vela_transport::rate_control::BppDrsPriority::Sharpness,
+        )
+    }
+
+    pub fn with_base_fps_and_priority(
+        base_width: u16,
+        base_height: u16,
+        base_fps: u32,
+        priority: vela_transport::rate_control::BppDrsPriority,
+    ) -> Self {
         let bw = base_width.max(2) & !1;
         let bh = base_height.max(2) & !1;
         let base_long = bw.max(bh);
@@ -745,10 +803,11 @@ impl EncodeResolutionLadder {
             congested_since: None,
             healthy_since: None,
             last_step_at: None,
-            bpp_drs: vela_transport::rate_control::BppDrsController::new(
+            bpp_drs: vela_transport::rate_control::BppDrsController::with_priority(
                 u32::from(bw),
                 u32::from(bh),
                 base_fps,
+                priority,
             ),
             last_bpp_advice: None,
         }
@@ -792,7 +851,8 @@ impl EncodeResolutionLadder {
 
     pub fn reset_base(&mut self, base_width: u16, base_height: u16) {
         let (_, _, fps) = self.bpp_drs.base_geometry();
-        *self = Self::with_base_fps(base_width, base_height, fps);
+        let priority = self.bpp_drs.priority();
+        *self = Self::with_base_fps_and_priority(base_width, base_height, fps, priority);
     }
 
     /// Returns the long-edge dimension that the next upscale step would move to, if downscaled.
@@ -822,6 +882,16 @@ impl EncodeResolutionLadder {
         bitrate_kbps: u32,
         is_static_text: bool,
     ) -> Option<(u16, u16, vela_transport::rate_control::BppDrsAdvice, bool)> {
+        self.on_bpp_sample_guarded(now, bitrate_kbps, is_static_text, true)
+    }
+
+    pub fn on_bpp_sample_guarded(
+        &mut self,
+        now: std::time::Instant,
+        bitrate_kbps: u32,
+        is_static_text: bool,
+        allow_upscale: bool,
+    ) -> Option<(u16, u16, vela_transport::rate_control::BppDrsAdvice, bool)> {
         let advice = self.bpp_drs.update(bitrate_kbps, is_static_text, now);
         self.last_bpp_advice = Some(advice);
 
@@ -833,6 +903,9 @@ impl EncodeResolutionLadder {
             .unwrap_or(self.rungs.len().saturating_sub(1));
 
         if desired_idx == self.rung_index {
+            return None;
+        }
+        if desired_idx < self.rung_index && !allow_upscale {
             return None;
         }
         let in_restart_cooldown = self
@@ -1147,6 +1220,47 @@ pub fn coordinate_resolution_step(
             "4k_bitrate_downscale"
         } else {
             "4k_bitrate_restore"
+        };
+        return Some((new_w, new_h, reason));
+    }
+
+    None
+}
+
+/// Decoupled Layer-3 BPP DRS coordinator for `VelaRtc` sessions:
+/// - Drives [`EncodeResolutionLadder::on_bpp_sample`] strictly from true Layer-1 pixel media
+///   budget (`wire_budget_kbps - audio_kbps`, never divided by `enc_gain_ewma`).
+/// - Preserves native resolution when `is_static_text == true` and respects `four_k_guard`
+///   4K upscale ceilings while sharing [`RESOLUTION_RESTART_COOLDOWN`] (`12s`).
+#[allow(clippy::too_many_arguments)]
+pub fn coordinate_resolution_step_bpp(
+    ladder: &mut EncodeResolutionLadder,
+    four_k_guard: &mut FourKBitrateDownscaleGuard,
+    now: std::time::Instant,
+    is_physical_display: bool,
+    media_budget_kbps: u32,
+    is_static_text: bool,
+    fps: u8,
+) -> Option<(u16, u16, &'static str)> {
+    let base_dims = ladder.base_dimensions();
+    if four_k_guard.base_dimensions() != base_dims {
+        four_k_guard.reset_base(base_dims.0, base_dims.1);
+    }
+
+    let allow_upscale = !four_k_guard.blocks_upscale(
+        is_physical_display,
+        media_budget_kbps,
+        fps,
+        ladder.next_upscale_long_edge(),
+    );
+    if let Some((new_w, new_h, _advice, stepped_down)) =
+        ladder.on_bpp_sample_guarded(now, media_budget_kbps, is_static_text, allow_upscale)
+    {
+        four_k_guard.sync_external_transition(now, new_w, new_h);
+        let reason = if stepped_down {
+            "bpp_drs_downscale"
+        } else {
+            "bpp_drs_recovery"
         };
         return Some((new_w, new_h, reason));
     }
@@ -2211,12 +2325,16 @@ fn run_capture_loop_with_factory_and_events<P, F>(
 
         let mut last_hide_cursor = active_config.hide_cursor;
         let mut last_bitrate_kbps = active_config.bitrate_kbps;
+        let mut last_bitrate_update_at: Option<std::time::Instant> = None;
+        let mut last_ingress_skip_counted_at: Option<std::time::Instant> = None;
         let mut stats_window_start = std::time::Instant::now();
         let mut stats_frames: u64 = 0;
         let mut info_stats_window_start = std::time::Instant::now();
         let mut info_stats_frames: u64 = 0;
         let mut info_encode_us_sum: u64 = 0;
         let mut info_encode_us_max: u64 = 0;
+        let mut info_keyframes: u64 = 0;
+        let mut info_max_frame_bytes: usize = 0;
         let mut info_dropped_disp: u64 = 0;
         let mut info_dropped_ref: u64 = 0;
         let mut still_debouncer = StillFrameDebouncer::with_delay(still_idle_delay);
@@ -2250,6 +2368,8 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 info_stats_frames = 0;
                 info_encode_us_sum = 0;
                 info_encode_us_max = 0;
+                info_keyframes = 0;
+                info_max_frame_bytes = 0;
                 info_dropped_disp = 0;
                 info_dropped_ref = 0;
             }
@@ -2273,9 +2393,17 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             }
 
             let desired_kbps = control.target_bitrate_kbps();
-            if should_apply_dynamic_bitrate_update(last_bitrate_kbps, desired_kbps) {
+            let since_last_br = last_bitrate_update_at.map_or(std::time::Duration::MAX, |prev| {
+                tick_now.saturating_duration_since(prev)
+            });
+            if should_apply_dynamic_bitrate_update_timed(
+                last_bitrate_kbps,
+                desired_kbps,
+                since_last_br,
+            ) {
                 pipeline.set_bitrate_kbps(desired_kbps);
                 last_bitrate_kbps = desired_kbps;
+                last_bitrate_update_at = Some(tick_now);
             }
 
             let cur_kf_gen = control.keyframe_generation();
@@ -2291,12 +2419,18 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 since_last_encoded,
                 target_fps,
             ) {
-                control.record_dropped_disposable();
-                info_dropped_disp += 1;
+                if last_ingress_skip_counted_at
+                    .is_none_or(|prev| tick_now.saturating_duration_since(prev) >= frame_budget)
+                {
+                    control.record_dropped_disposable();
+                    info_dropped_disp += 1;
+                    last_ingress_skip_counted_at = Some(tick_now);
+                }
                 let skip_slice = frame_budget.min(std::time::Duration::from_millis(8));
                 pacer.wait(skip_slice);
                 continue;
             }
+            last_ingress_skip_counted_at = None;
 
             let mut first_frame_timing: Option<(std::time::Instant, u64)> = None;
             let mut waited_in_kernel_empty = false;
@@ -2330,6 +2464,10 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                         info_stats_frames += 1;
                         info_encode_us_sum = info_encode_us_sum.saturating_add(frame.encode_us);
                         info_encode_us_max = info_encode_us_max.max(frame.encode_us);
+                        if frame.header.is_keyframe() {
+                            info_keyframes += 1;
+                        }
+                        info_max_frame_bytes = info_max_frame_bytes.max(frame.payload.len());
                         if sent_frames == 1 {
                             tracing::info!(
                                 "[vela-win-capture] first frame emitted: gop={} id={} keyframe={} ten_bit={} encode_us={} bytes={}",
@@ -2523,12 +2661,14 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                     let measured_fps = info_stats_frames as f64 / secs;
                     let enc_avg_us = info_encode_us_sum / info_stats_frames;
                     tracing::info!(
-                        "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps enc_avg={}us enc_max={}us drops=disp:{}/ref:{} total={} stills={})",
+                        "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps enc_avg={}us enc_max={}us kf={} max_kb={} drops=disp:{}/ref:{} total={} stills={})",
                         measured_fps,
                         target_fps,
                         last_bitrate_kbps,
                         enc_avg_us,
                         info_encode_us_max,
+                        info_keyframes,
+                        info_max_frame_bytes / 1024,
                         info_dropped_disp,
                         info_dropped_ref,
                         sent_frames,
@@ -2539,6 +2679,8 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 info_stats_frames = 0;
                 info_encode_us_sum = 0;
                 info_encode_us_max = 0;
+                info_keyframes = 0;
+                info_max_frame_bytes = 0;
                 info_dropped_disp = 0;
                 info_dropped_ref = 0;
             }
@@ -4893,8 +5035,8 @@ mod tests {
         assert_eq!(next_stalled, stalled_at + budget_60);
 
         // 2. 60Hz / 59.94Hz DXGI VSync source after a kernel wait or timeout (`waited_for_frame = true`):
-        //    phase-lock to `frame_acquired_at + budget - 2ms` so the capture thread wakes ~2ms before
-        //    the next VSync edge instead of double-sleeping or drifting into repeated 8ms timeouts.
+        //    phase-lock to `frame_acquired_at + 72% * budget` (~12.0ms at 60fps: filters 8.33ms
+        //    120Hz double-frames while giving ~4.67ms catch-up headroom after slipped 60fps frames).
         let acquired_after_timeout = t0 + Duration::from_millis(25);
         let next_vsync_wake = advance_deadline_after_frame_emit(
             t0 + budget_60,
@@ -4904,13 +5046,121 @@ mod tests {
         );
         assert_eq!(
             next_vsync_wake,
-            acquired_after_timeout + budget_60 - Duration::from_millis(2)
+            acquired_after_timeout + (budget_60.saturating_mul(72) / 100)
         );
 
-        // 3. 120Hz budget scales early margin to `budget / 8` (~1.04ms < 2ms).
+        // 3. 120Hz budget scales proportionally to `72% * budget_120` (~6.0ms).
         let budget_120 = Duration::from_micros(8_333);
         let next_120 = advance_deadline_after_frame_emit(t0, t0, budget_120, true);
-        assert_eq!(next_120, t0 + budget_120 - (budget_120 / 8));
+        assert_eq!(next_120, t0 + (budget_120.saturating_mul(72) / 100));
+    }
+
+    #[test]
+    fn windows_capture_120hz_vdd_60fps_jittered_vsync_and_800kbps_floor_alignment() {
+        use std::time::{Duration, Instant};
+
+        // 1) Unified 800 kbps encoder floor: CaptureControl must NOT clamp 800..1999 kbps up to 2000.
+        let ctrl = CaptureControl::new(60, 1_200, true);
+        assert_eq!(
+            ctrl.target_bitrate_kbps(),
+            1_200,
+            "CaptureControl::new clamped 1200 kbps up to {}",
+            ctrl.target_bitrate_kbps()
+        );
+        ctrl.set_target_bitrate_kbps(850);
+        assert_eq!(
+            ctrl.target_bitrate_kbps(),
+            850,
+            "CaptureControl::set_target_bitrate_kbps clamped 850 kbps up to {}",
+            ctrl.target_bitrate_kbps()
+        );
+
+        // 2) 120Hz VDD (8.333ms VSync) running a 60fps game that occasionally slips 0.2ms onto
+        //    VSync #3 (25.0ms) and catches up on VSync #4 (33.33ms, delta=8.33ms) or #5 (41.67ms):
+        //    after AcquireNextFrame(8ms) times out (`waited_for_frame = true`), capture must NOT
+        //    sleep past the 33.33ms/41.67ms catch-up VSync and drop 20% of frames!
+        let t0 = Instant::now();
+        let budget_60 = Duration::from_micros(16_667);
+        let vsync_120_us = 8_333u64;
+        // Build 60 game present timestamps quantized onto 120Hz VSync ticks:
+        // every 4th frame slips +1 VSync (25.0ms) and the next frame arrives 16.67ms or 8.33ms later.
+        let mut present_us = Vec::with_capacity(60);
+        let mut cur_tick = 2u64;
+        for i in 0..60u64 {
+            present_us.push(cur_tick * vsync_120_us);
+            cur_tick += if i % 4 == 1 {
+                3 // 25.0ms slip
+            } else if i % 4 == 2 {
+                1 // 8.33ms catch-up VSync
+            } else {
+                2 // nominal 16.67ms
+            };
+        }
+
+        // Simulate deterministic capture loop (AcquireNextFrame(8ms), 1.0ms encode, advance_deadline).
+        let mut sim_now_us = 0u64;
+        let mut next_deadline_us = 0u64;
+        let mut last_captured_idx: Option<usize> = None;
+        let mut captured_count = 0usize;
+        let mut waited_since_emit = false;
+        let end_us = *present_us.last().unwrap() + 20_000;
+
+        while sim_now_us < end_us {
+            let tick_us = sim_now_us;
+            let max_dl = tick_us + budget_60.as_micros() as u64;
+            if next_deadline_us > max_dl {
+                next_deadline_us = max_dl;
+            }
+            // Find newest present_us <= tick_us + 8_000 that hasn't been captured yet.
+            let next_unseen_start = last_captured_idx.map_or(0, |i| i + 1);
+            let wait_end_us = tick_us + 8_000;
+            if let Some(latest_ready) = (next_unseen_start..present_us.len())
+                .rev()
+                .find(|&idx| present_us[idx] <= tick_us)
+            {
+                // Frame was already waiting (0ms acquire wait).
+                last_captured_idx = Some(latest_ready);
+                captured_count += 1;
+                let encode_done_us = tick_us + 1_000;
+                let waited = waited_since_emit;
+                waited_since_emit = false;
+                let nd = advance_deadline_after_frame_emit(
+                    t0 + Duration::from_micros(next_deadline_us),
+                    t0 + Duration::from_micros(tick_us),
+                    budget_60,
+                    waited,
+                );
+                next_deadline_us = nd.saturating_duration_since(t0).as_micros() as u64;
+                sim_now_us = encode_done_us.max(next_deadline_us);
+            } else if let Some(arriving_idx) =
+                (next_unseen_start..present_us.len()).find(|&idx| present_us[idx] <= wait_end_us)
+            {
+                // WDDM woke AcquireNextFrame(8ms) at exact present edge!
+                let wake_us = present_us[arriving_idx];
+                last_captured_idx = Some(arriving_idx);
+                captured_count += 1;
+                let encode_done_us = wake_us + 1_000;
+                let waited = waited_since_emit || (wake_us - tick_us) > 1_000;
+                waited_since_emit = false;
+                let nd = advance_deadline_after_frame_emit(
+                    t0 + Duration::from_micros(next_deadline_us),
+                    t0 + Duration::from_micros(wake_us),
+                    budget_60,
+                    waited,
+                );
+                next_deadline_us = nd.saturating_duration_since(t0).as_micros() as u64;
+                sim_now_us = encode_done_us.max(next_deadline_us);
+            } else {
+                // Timed out after 8ms kernel wait.
+                sim_now_us = wait_end_us;
+                waited_since_emit = true;
+            }
+        }
+
+        assert!(
+            captured_count >= 58,
+            "120Hz VDD + 60fps jittered VSync coalesced/dropped frames: captured {captured_count}/60 (< 58)"
+        );
     }
 
     #[test]
@@ -5493,41 +5743,41 @@ mod tests {
         assert_eq!(step1, Some((1920, 1200, true)));
         assert_eq!(ladder.current_long_edge(), 1920);
 
-        // Compact 3s cooldown replaces old 45s bottleneck (full 3-rung drop takes ~8.5s, not 105s!).
+        // Anti-thrash 12s cooldown prevents 6 back-to-back MFT restarts in 63s on WAN policers.
         let t1 = t0 + std::time::Duration::from_millis(2_500);
         assert!(ladder.on_sample(t1, true, true, false).is_none());
         assert!(
             ladder
                 .on_sample(
-                    t1 + std::time::Duration::from_millis(2_900),
+                    t1 + RESOLUTION_RESTART_COOLDOWN - std::time::Duration::from_millis(100),
                     true,
                     true,
                     false
                 )
                 .is_none(),
-            "3s restart cooldown prevents immediate back-to-back restarts"
+            "restart cooldown prevents immediate back-to-back restarts"
         );
         assert_eq!(
-            ladder.on_sample(t1 + std::time::Duration::from_secs(3), true, true, false),
+            ladder.on_sample(t1 + RESOLUTION_RESTART_COOLDOWN, true, true, false),
             Some((1600, 1000, true))
         );
 
-        let t2 = t1 + std::time::Duration::from_secs(3);
+        let t2 = t1 + RESOLUTION_RESTART_COOLDOWN;
         assert!(ladder.on_sample(t2, true, true, false).is_none());
         assert_eq!(
-            ladder.on_sample(t2 + std::time::Duration::from_secs(3), true, true, false),
+            ladder.on_sample(t2 + RESOLUTION_RESTART_COOLDOWN, true, true, false),
             Some((1280, 800, true))
         );
         // Floor holds at 1280.
-        let t3 = t2 + std::time::Duration::from_secs(3);
+        let t3 = t2 + RESOLUTION_RESTART_COOLDOWN;
         assert!(
             ladder
-                .on_sample(t3 + std::time::Duration::from_secs(10), true, true, false)
+                .on_sample(t3 + RESOLUTION_RESTART_COOLDOWN, true, true, false)
                 .is_none()
         );
 
         // Conservative 12s upscale hysteresis prevents oscillation on flaky links.
-        let th = t3 + std::time::Duration::from_secs(4);
+        let th = t3 + RESOLUTION_RESTART_COOLDOWN;
         assert!(ladder.on_sample(th, false, false, true).is_none());
         assert!(
             ladder
@@ -5866,6 +6116,23 @@ mod tests {
         // Reaching the 50 Mbps ceiling from 47.5 Mbps still converges cleanly.
         assert!(should_apply_dynamic_bitrate_update(47_500, 50_000));
         assert!(!should_apply_dynamic_bitrate_update(49_872, 50_000));
+        // Unified 800 kbps floor convergence & upward >= 500ms rate-limit vs immediate downward cut.
+        assert!(should_apply_dynamic_bitrate_update(1_050, 800));
+        assert!(should_apply_dynamic_bitrate_update_timed(
+            6_000,
+            4_500,
+            std::time::Duration::from_millis(50)
+        ));
+        assert!(!should_apply_dynamic_bitrate_update_timed(
+            4_500,
+            5_500,
+            std::time::Duration::from_millis(250)
+        ));
+        assert!(should_apply_dynamic_bitrate_update_timed(
+            4_500,
+            5_500,
+            std::time::Duration::from_millis(500)
+        ));
     }
 
     #[test]
@@ -6768,5 +7035,83 @@ mod tests {
             None
         );
         assert_eq!(ladder.current_long_edge(), 1920);
+    }
+
+    #[test]
+    fn coordinate_resolution_step_bpp_smooth_motion_single_jump_no_4_5m_thrash() {
+        let mut ladder = EncodeResolutionLadder::new_smooth_motion(2240, 1400);
+        let mut four_k = FourKBitrateDownscaleGuard::new(2240, 1400);
+        let t0 = std::time::Instant::now();
+
+        // Static desktop text must never downscale even at 1.5 Mbps.
+        for sec in 0..=10 {
+            assert_eq!(
+                coordinate_resolution_step_bpp(
+                    &mut ladder,
+                    &mut four_k,
+                    t0 + std::time::Duration::from_secs(sec),
+                    false,
+                    1_500,
+                    true,
+                    60,
+                ),
+                None
+            );
+        }
+        assert_eq!(ladder.current_long_edge(), 2240);
+
+        // Sustained 4.07 Mbps active motion (4.5 Mbps WAN - 128 kbps audio):
+        // after 4s hold, jumps directly to 1600x1000 in ONE single MFT restart (no 1920 -> 1600
+        // cascade), and NEVER thrashes across BBR Cruise/ProbeUp swings (3.8..4.6 Mbps).
+        let mut restarts = 0u32;
+        let t_active = t0 + std::time::Duration::from_secs(11);
+        for sec in 0..=60 {
+            let bw = match sec % 6 {
+                0 => 4_600, // ProbeUp
+                1 => 3_800, // brief Drain
+                _ => 4_100, // Cruise
+            };
+            if let Some((w, h, reason)) = coordinate_resolution_step_bpp(
+                &mut ladder,
+                &mut four_k,
+                t_active + std::time::Duration::from_secs(sec),
+                false,
+                bw,
+                false,
+                60,
+            ) {
+                restarts += 1;
+                assert_eq!(reason, "bpp_drs_downscale");
+                assert_eq!((w, h), (1600, 1000));
+            }
+        }
+        assert_eq!(
+            restarts, 1,
+            "SmoothMotion BPP DRS must settle in 1 restart on 4.5 Mbps WAN without thrashing"
+        );
+        assert_eq!(ladder.current_long_edge(), 1600);
+
+        // Sustained 12 Mbps clean recovery upscales back toward native after >= 15s hold.
+        let t_rec = t_active + std::time::Duration::from_secs(62);
+        let mut upscaled = false;
+        for sec in 0..=20 {
+            if let Some((_, _, reason)) = coordinate_resolution_step_bpp(
+                &mut ladder,
+                &mut four_k,
+                t_rec + std::time::Duration::from_secs(sec),
+                false,
+                12_000,
+                false,
+                60,
+            ) {
+                assert_eq!(reason, "bpp_drs_recovery");
+                upscaled = true;
+                break;
+            }
+        }
+        assert!(
+            upscaled,
+            "sustained 12 Mbps must recover resolution cleanly"
+        );
     }
 }

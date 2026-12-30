@@ -20,7 +20,7 @@ use crate::abr::{
     ABR_APP_LIMITED_MIN_RTT_MS, ABR_HARD_MAX_FPS, ABR_HARD_MAX_KBPS, ABR_MIN_FPS, ABR_MIN_KBPS,
     AbrAction, AbrController, TransportStatsSample,
 };
-use crate::rtc::gcc::{BandwidthUsage, GccController};
+use crate::rtc::gcc::{BbrPhase, GccController};
 use crate::rtc::router::VideoTransportMode;
 
 /// Default conservative startup bitrates (kbps) by verified transport path class.
@@ -57,6 +57,18 @@ pub const BPP_DRS_FPS_RUNGS: [u32; 3] = [120, 60, 30];
 /// Standard descending spatial long-edge rungs evaluated ONLY AFTER FPS reaches 30fps.
 pub const BPP_DRS_SPATIAL_RUNGS: [u32; 3] = [1920, 1600, 1280];
 
+/// Scaling priority policy for [`BppDrsController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BppDrsPriority {
+    /// Desktop / productivity default: preserves native pixel sharpness by stepping FPS
+    /// (`120 -> 60 -> 30`) before spatial resolution (`base -> 1920 -> 1600 -> 1280`).
+    Sharpness,
+    /// Interactive motion / gaming priority: steps `120 -> 60fps` first, then downscales spatial
+    /// resolution (`base -> 1920 -> 1600 -> 1280`) while preserving silky `60fps` all the way
+    /// down to `~1.6 Mbps`, dropping to `30fps` only under extreme starvation.
+    SmoothMotion,
+}
+
 /// Output advice produced by [`BppDrsController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BppDrsAdvice {
@@ -75,16 +87,15 @@ struct BppDrsRung {
 
 /// Bits-Per-Pixel Dynamic Resolution & Frame-Rate Scaling (BPP DRS) controller.
 ///
-/// Targets `>= 0.035 BPP` (`35` millibits/px) on active motion by stepping temporal FPS
-/// (`120 -> 60 -> 30`) strictly BEFORE spatial rungs (`base -> 1920 -> 1600 -> 1280`), with
-/// fast `2.5s` downscale hysteresis and conservative `12s` upscale hysteresis. Never downscales
-/// resolution while `is_static_text == true` so app-limited static desktop text stays crisp at
-/// native resolution.
+/// Targets `>= 0.035 BPP` (`35` millibits/px) on active motion with fast `2.5s` downscale
+/// hysteresis and conservative `12s` upscale hysteresis. Never downscales resolution while
+/// `is_static_text == true` so app-limited static desktop text stays crisp at native resolution.
 #[derive(Debug, Clone)]
 pub struct BppDrsController {
     base_w: u32,
     base_h: u32,
     base_fps: u32,
+    priority: BppDrsPriority,
     rungs: Vec<BppDrsRung>,
     max_native_res_rung: usize,
     rung_index: usize,
@@ -94,12 +105,28 @@ pub struct BppDrsController {
 
 impl BppDrsController {
     pub fn new(base_w: u32, base_h: u32, base_fps: u32) -> Self {
+        Self::with_priority(base_w, base_h, base_fps, BppDrsPriority::Sharpness)
+    }
+
+    /// Creates a motion-prioritized BPP DRS controller that preserves `60fps` across spatial
+    /// rungs (`base -> 1920 -> 1600 -> 1280`) before falling back to `30fps`.
+    pub fn new_smooth_motion(base_w: u32, base_h: u32, base_fps: u32) -> Self {
+        Self::with_priority(base_w, base_h, base_fps, BppDrsPriority::SmoothMotion)
+    }
+
+    pub fn with_priority(
+        base_w: u32,
+        base_h: u32,
+        base_fps: u32,
+        priority: BppDrsPriority,
+    ) -> Self {
         let (norm_w, norm_h, norm_fps) = Self::normalize_geometry(base_w, base_h, base_fps);
-        let (rungs, max_native_res_rung) = Self::build_ladder(norm_w, norm_h, norm_fps);
+        let (rungs, max_native_res_rung) = Self::build_ladder(norm_w, norm_h, norm_fps, priority);
         Self {
             base_w: norm_w,
             base_h: norm_h,
             base_fps: norm_fps,
+            priority,
             rungs,
             max_native_res_rung,
             rung_index: 0,
@@ -116,7 +143,8 @@ impl BppDrsController {
         if norm_w == self.base_w && norm_h == self.base_h && norm_fps == self.base_fps {
             return;
         }
-        let (rungs, max_native_res_rung) = Self::build_ladder(norm_w, norm_h, norm_fps);
+        let (rungs, max_native_res_rung) =
+            Self::build_ladder(norm_w, norm_h, norm_fps, self.priority);
         self.base_w = norm_w;
         self.base_h = norm_h;
         self.base_fps = norm_fps;
@@ -144,8 +172,31 @@ impl BppDrsController {
         } else if current_bpp < BPP_DRS_TARGET_MILLIBITS && self.rung_index + 1 < self.rungs.len() {
             self.upscale_since = None;
             let since = *self.downscale_since.get_or_insert(now);
-            if now.saturating_duration_since(since) >= BPP_DRS_DOWNSCALE_HOLD {
-                self.rung_index += 1;
+            let downscale_hold = match self.priority {
+                BppDrsPriority::Sharpness => BPP_DRS_DOWNSCALE_HOLD,
+                // SmoothMotion uses a 4.0s hold so brief 200ms BBR-Media Drain dips never
+                // trigger an unnecessary MFT encoder restart.
+                BppDrsPriority::SmoothMotion => Duration::from_secs(4),
+            };
+            if now.saturating_duration_since(since) >= downscale_hold {
+                match self.priority {
+                    BppDrsPriority::Sharpness => {
+                        self.rung_index += 1;
+                    }
+                    BppDrsPriority::SmoothMotion => {
+                        // In SmoothMotion mode, jump directly to the highest spatial rung that
+                        // satisfies >= 35 mBPP in ONE single MFT restart (eliminating 3 consecutive
+                        // 2600 -> 1920 -> 1600 -> 1280 encoder restarts!).
+                        let mut target_idx = self.rung_index + 1;
+                        while target_idx + 1 < self.rungs.len()
+                            && self.bpp_for_rung(target_idx, bitrate_kbps)
+                                < BPP_DRS_TARGET_MILLIBITS
+                        {
+                            target_idx += 1;
+                        }
+                        self.rung_index = target_idx;
+                    }
+                }
                 let after_bpp = self.bpp_for_rung(self.rung_index, bitrate_kbps);
                 self.downscale_since = if after_bpp < BPP_DRS_TARGET_MILLIBITS
                     && self.rung_index + 1 < self.rungs.len()
@@ -174,6 +225,10 @@ impl BppDrsController {
 
     pub fn base_geometry(&self) -> (u32, u32, u32) {
         (self.base_w, self.base_h, self.base_fps)
+    }
+
+    pub fn priority(&self) -> BppDrsPriority {
+        self.priority
     }
 
     pub fn is_spatially_downscaled(&self) -> bool {
@@ -206,13 +261,19 @@ impl BppDrsController {
         }
         let higher_idx = self.rung_index - 1;
         let higher_bpp = self.bpp_for_rung(higher_idx, bitrate_kbps);
-        if higher_bpp >= BPP_DRS_UPSCALE_MIN_MILLIBITS {
+        let (upscale_min_bpp, upscale_hold) = match self.priority {
+            BppDrsPriority::Sharpness => (BPP_DRS_UPSCALE_MIN_MILLIBITS, BPP_DRS_UPSCALE_HOLD),
+            // Wider deadband (52 mBPP vs 35 mBPP = +49%) + 15s hold prevents BBR Drain/Cruise/
+            // ProbeUp swings or brief WAN glitches from bouncing MFT spatial resolution back and
+            // forth across a single rung boundary.
+            BppDrsPriority::SmoothMotion => (52, Duration::from_secs(15)),
+        };
+        if higher_bpp >= upscale_min_bpp {
             let since = *self.upscale_since.get_or_insert(now);
-            if now.saturating_duration_since(since) >= BPP_DRS_UPSCALE_HOLD {
+            if now.saturating_duration_since(since) >= upscale_hold {
                 self.rung_index = higher_idx;
                 self.upscale_since = if self.rung_index > 0
-                    && self.bpp_for_rung(self.rung_index - 1, bitrate_kbps)
-                        >= BPP_DRS_UPSCALE_MIN_MILLIBITS
+                    && self.bpp_for_rung(self.rung_index - 1, bitrate_kbps) >= upscale_min_bpp
                 {
                     Some(now)
                 } else {
@@ -240,38 +301,88 @@ impl BppDrsController {
         (bw, bh, bfps)
     }
 
-    fn build_ladder(base_w: u32, base_h: u32, base_fps: u32) -> (Vec<BppDrsRung>, usize) {
+    fn build_ladder(
+        base_w: u32,
+        base_h: u32,
+        base_fps: u32,
+        priority: BppDrsPriority,
+    ) -> (Vec<BppDrsRung>, usize) {
         let base_long = base_w.max(base_h);
-        let mut fps_tiers = vec![base_fps];
-        for cand in BPP_DRS_FPS_RUNGS {
-            if cand < base_fps {
-                fps_tiers.push(cand);
+        match priority {
+            BppDrsPriority::Sharpness => {
+                let mut fps_tiers = vec![base_fps];
+                for cand in BPP_DRS_FPS_RUNGS {
+                    if cand < base_fps {
+                        fps_tiers.push(cand);
+                    }
+                }
+                let mut rungs = Vec::with_capacity(fps_tiers.len() + BPP_DRS_SPATIAL_RUNGS.len());
+                for &fps in &fps_tiers {
+                    rungs.push(BppDrsRung {
+                        fps,
+                        max_long_edge: base_long,
+                        scaled_w: base_w,
+                        scaled_h: base_h,
+                    });
+                }
+                let max_native_res_rung = rungs.len() - 1;
+                let min_fps = *fps_tiers.last().unwrap_or(&30);
+                for cand_edge in BPP_DRS_SPATIAL_RUNGS {
+                    if cand_edge < base_long {
+                        let (scaled_w, scaled_h) =
+                            Self::scaled_dimensions_for_long_edge(base_w, base_h, cand_edge);
+                        rungs.push(BppDrsRung {
+                            fps: min_fps,
+                            max_long_edge: cand_edge,
+                            scaled_w,
+                            scaled_h,
+                        });
+                    }
+                }
+                (rungs, max_native_res_rung)
             }
-        }
-        let mut rungs = Vec::with_capacity(fps_tiers.len() + BPP_DRS_SPATIAL_RUNGS.len());
-        for &fps in &fps_tiers {
-            rungs.push(BppDrsRung {
-                fps,
-                max_long_edge: base_long,
-                scaled_w: base_w,
-                scaled_h: base_h,
-            });
-        }
-        let max_native_res_rung = rungs.len() - 1;
-        let min_fps = *fps_tiers.last().unwrap_or(&30);
-        for cand_edge in BPP_DRS_SPATIAL_RUNGS {
-            if cand_edge < base_long {
-                let (scaled_w, scaled_h) =
-                    Self::scaled_dimensions_for_long_edge(base_w, base_h, cand_edge);
+            BppDrsPriority::SmoothMotion => {
+                let smooth_fps = base_fps.clamp(30, 60);
+                let mut rungs = Vec::with_capacity(2 + BPP_DRS_SPATIAL_RUNGS.len() + 1);
                 rungs.push(BppDrsRung {
-                    fps: min_fps,
-                    max_long_edge: cand_edge,
-                    scaled_w,
-                    scaled_h,
+                    fps: base_fps,
+                    max_long_edge: base_long,
+                    scaled_w: base_w,
+                    scaled_h: base_h,
                 });
+                if smooth_fps < base_fps {
+                    rungs.push(BppDrsRung {
+                        fps: smooth_fps,
+                        max_long_edge: base_long,
+                        scaled_w: base_w,
+                        scaled_h: base_h,
+                    });
+                }
+                let max_native_res_rung = rungs.len() - 1;
+                for cand_edge in BPP_DRS_SPATIAL_RUNGS {
+                    if cand_edge < base_long {
+                        let (scaled_w, scaled_h) =
+                            Self::scaled_dimensions_for_long_edge(base_w, base_h, cand_edge);
+                        rungs.push(BppDrsRung {
+                            fps: smooth_fps,
+                            max_long_edge: cand_edge,
+                            scaled_w,
+                            scaled_h,
+                        });
+                    }
+                }
+                if smooth_fps > 30 {
+                    let lowest = *rungs.last().unwrap();
+                    rungs.push(BppDrsRung {
+                        fps: 30,
+                        max_long_edge: lowest.max_long_edge,
+                        scaled_w: lowest.scaled_w,
+                        scaled_h: lowest.scaled_h,
+                    });
+                }
+                (rungs, max_native_res_rung)
             }
         }
-        (rungs, max_native_res_rung)
     }
 }
 
@@ -748,41 +859,194 @@ impl UnifiedRateController {
         fec_ratio: f64,
         observed_loss_rate: f64,
     ) -> AbrAction {
-        let gcc_action = self.gcc.on_feedback_with_rates_and_send_epoch(
+        self.on_rtc_feedback_with_conservation(
+            feedback,
+            now,
+            rtt,
+            send_kbps,
+            effective_acked_kbps,
+            last_acked_packet_sent_at,
+            fec_ratio,
+            observed_loss_rate,
+            0,
+            1.0,
+        )
+    }
+
+    /// Strict Layer-2 byte-conservation partitioner:
+    /// `B_wire_budget` (from Layer-1 BBR-Media) -> deduct `audio` & `rtx`, divide by
+    /// `(1 + fec_ratio + frame_overhead)` and closed-loop encoder overshoot gain `enc_gain_ewma`,
+    /// guaranteeing actual wire output stays strictly `<= B_wire_budget` without EVER zeroing FEC!
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_rtc_feedback_with_conservation(
+        &mut self,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+        send_kbps: u32,
+        effective_acked_kbps: Option<u32>,
+        last_acked_packet_sent_at: Option<Instant>,
+        fec_ratio: f64,
+        observed_loss_rate: f64,
+        rtx_kbps: u32,
+        enc_gain_ewma: f64,
+    ) -> AbrAction {
+        self.on_rtc_feedback_with_conservation_and_causal_loss(
+            feedback,
+            now,
+            rtt,
+            send_kbps,
+            effective_acked_kbps,
+            last_acked_packet_sent_at,
+            fec_ratio,
+            observed_loss_rate,
+            rtx_kbps,
+            enc_gain_ewma,
+            None,
+        )
+    }
+
+    /// Steps ONLY Layer-1 BBR-Media / GCC (`wire_budget_kbps`, `BbrPhase`, `ceiling_kbps`, FPS)
+    /// without computing Layer-2 media budget yet, allowing `RtcSenderEngine` to evaluate
+    /// `fec_ratio` from the **post-transition** `BbrPhase` before calling
+    /// [`Self::partition_rtc_media_budget`] (eliminating 1-tick stale FEC cliffs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_rtc_gcc_with_causal_loss(
+        &mut self,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+        send_kbps: u32,
+        effective_acked_kbps: Option<u32>,
+        last_acked_packet_sent_at: Option<Instant>,
+        causal_loss_override: Option<f64>,
+    ) -> AbrAction {
+        self.gcc.on_feedback_with_causal_loss(
             feedback,
             now,
             rtt,
             Some(send_kbps),
             effective_acked_kbps,
             last_acked_packet_sent_at,
-        );
+            causal_loss_override,
+        )
+    }
+
+    /// Strict Layer-2 byte-conservation partitioner operating on the already-updated Layer-1
+    /// `gcc_action` and **phase-consistent** post-transition `fec_ratio`.
+    pub fn partition_rtc_media_budget(
+        &mut self,
+        gcc_action: AbrAction,
+        fec_ratio: f64,
+        observed_loss_rate: f64,
+        rtx_kbps: u32,
+        enc_gain_ewma: f64,
+    ) -> AbrAction {
+        let wire_budget_kbps = f64::from(gcc_action.target_bitrate_kbps);
         let audio_reserve = f64::from(self.audio_bitrate_kbps);
-        let fec_coupled = fec_ratio > 0.0
-            && (observed_loss_rate > 0.02
-                || self.gcc.bandwidth_usage() == BandwidthUsage::Overusing
-                || effective_acked_kbps.is_some_and(|acked| {
-                    ((f64::from(gcc_action.target_bitrate_kbps)) * (1.0 + fec_ratio)).round() as u32
-                        > acked
-                }));
-        let media_kbps = if fec_coupled {
-            (((f64::from(gcc_action.target_bitrate_kbps)) - audio_reserve)
-                .max(f64::from(ABR_MIN_KBPS))
-                / (1.0 + fec_ratio))
-                .round()
-                .max(f64::from(ABR_MIN_KBPS)) as u32
+        let rtx_reserve = f64::from(rtx_kbps).min(wire_budget_kbps * 0.20);
+        let safe_enc_gain = enc_gain_ewma.clamp(1.0, 2.25);
+        let fec = fec_ratio.clamp(0.0, 0.50);
+        // Header/framing overhead (~4.5% for 48B shard header + QUIC datagram over ~1032B payload)
+        // plus small VBV ripple cushion ONLY when encoder/FEC byte conservation is active.
+        let conservation_active = safe_enc_gain > 1.03 || fec > 0.0 || rtx_kbps > 0;
+        let pacer_wire = (wire_budget_kbps - audio_reserve - rtx_reserve).max(800.0);
+        let media_kbps = if conservation_active {
+            // Keep actual wire output (`video * enc_gain * (1 + fec + framing) + rtx + audio`)
+            // cleanly below FramePacer's drain rate WITHOUT a discontinuous -16%/+19% step cliff
+            // whenever `enc_gain` crosses `1.03 -> 1.04`:
+            // - Real/burst loss (`> 1.0%`), heavy FEC (`> 13%`), or sustained MFT overshoot
+            //   (`enc_gain >= 1.15`) gets full VBV + 4.5% shard-framing guard (`0.91` in Cruise).
+            // - Mild VBV ripples (`1.03 < enc_gain < 1.15`) ramp smoothly (`0.0 -> 1.0`) so
+            //   `target_bitrate_kbps` stays C0-continuous across `enc_gain = 1.03`.
+            let gain_ramp = ((safe_enc_gain - 1.03) / 0.12).clamp(0.0, 1.0);
+            let loss_or_fec_heavy = observed_loss_rate > 0.010 || fec > 0.13;
+            let guard_weight = if loss_or_fec_heavy { 1.0 } else { gain_ramp };
+            let framing_overhead = 0.045 * guard_weight;
+            let light_margin = if fec > 0.0 || rtx_kbps > 0 {
+                0.98
+            } else {
+                1.00
+            };
+            let vbv_margin = match self.gcc.phase() {
+                BbrPhase::ProbeUp => 0.99,
+                BbrPhase::Drain => 0.88,
+                BbrPhase::Cruise => light_margin - (light_margin - 0.91) * guard_weight,
+                BbrPhase::Startup => {
+                    if observed_loss_rate > 0.015 || safe_enc_gain > 1.15 {
+                        0.93
+                    } else {
+                        light_margin - (light_margin - 0.93) * guard_weight
+                    }
+                }
+            };
+            let video_budget = (pacer_wire * vbv_margin) / (1.0 + fec + framing_overhead);
+            let cmd = (video_budget / safe_enc_gain).round();
+            cmd.clamp(800.0, f64::from(self.stream.max_kbps())) as u32
         } else if audio_reserve > 0.0 {
-            ((f64::from(gcc_action.target_bitrate_kbps)) - audio_reserve)
+            (wire_budget_kbps - audio_reserve)
                 .round()
                 .max(f64::from(ABR_MIN_KBPS)) as u32
         } else {
             gcc_action.target_bitrate_kbps
         };
+        let min_floor = if conservation_active {
+            800
+        } else {
+            ABR_MIN_KBPS
+        };
         let action = AbrAction {
-            target_bitrate_kbps: media_kbps.clamp(ABR_MIN_KBPS, self.stream.max_kbps()),
+            target_bitrate_kbps: media_kbps.clamp(min_floor, self.stream.max_kbps()),
             target_fps: gcc_action.target_fps,
         };
         self.rtc_media_action = Some(action);
         action
+    }
+
+    /// Strict Layer-2 byte-conservation partitioner with causal sender-side post-cut loss override
+    /// and unified `800 kbps` host encoder floor (matching Windows `CaptureControl`, macOS
+    /// `CapturePipeline`, and `FramePacer`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_rtc_feedback_with_conservation_and_causal_loss(
+        &mut self,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+        send_kbps: u32,
+        effective_acked_kbps: Option<u32>,
+        last_acked_packet_sent_at: Option<Instant>,
+        fec_ratio: f64,
+        observed_loss_rate: f64,
+        rtx_kbps: u32,
+        enc_gain_ewma: f64,
+        causal_loss_override: Option<f64>,
+    ) -> AbrAction {
+        let gcc_action = self.step_rtc_gcc_with_causal_loss(
+            feedback,
+            now,
+            rtt,
+            send_kbps,
+            effective_acked_kbps,
+            last_acked_packet_sent_at,
+            causal_loss_override,
+        );
+        self.partition_rtc_media_budget(
+            gcc_action,
+            fec_ratio,
+            observed_loss_rate,
+            rtx_kbps,
+            enc_gain_ewma,
+        )
+    }
+
+    /// Returns the Layer-1 total wire budget (kbps) estimated by BBR-Media, useful for
+    /// BPP DRS quality selection (actual pixel bitrate = `wire_budget - audio`, independent of
+    /// hardware encoder overshoot compensation factor).
+    pub fn wire_budget_kbps(&self, active_mode: VideoTransportMode) -> u32 {
+        match active_mode {
+            VideoTransportMode::VelaRtc => self.gcc.current_action().target_bitrate_kbps,
+            VideoTransportMode::StreamPerFrame => self.stream.current_action().target_bitrate_kbps,
+        }
     }
 
     pub fn current_action(&self, active_mode: VideoTransportMode) -> AbrAction {
@@ -1247,5 +1511,72 @@ mod tests {
             0.0,
         );
         assert_eq!(act_muted.target_bitrate_kbps, 3_800);
+    }
+
+    #[test]
+    fn partition_rtc_media_budget_avoids_discontinuous_cliff_across_enc_gain_103() {
+        let mut ctrl = UnifiedRateController::new(4_197, 50_000, 60);
+        ctrl.set_audio_bitrate_kbps(128);
+        let t0 = Instant::now();
+        // Enter Cruise at ~4_197 kbps wire budget.
+        let loss_fb = VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: 1,
+            echo_send_ts_us: 0,
+            hold_time_us: 0,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: 1,
+            pli_gop_id: 0,
+            loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(0.15),
+            twcc_samples: Vec::new(),
+            nack_entries: Vec::new(),
+        };
+        let _ = ctrl.step_rtc_gcc_with_causal_loss(
+            &loss_fb,
+            t0,
+            Duration::from_millis(28),
+            6_000,
+            Some(4_465),
+            None,
+            None,
+        );
+        let clean_fb = VideoFeedbackDatagram {
+            loss_rate_q16: 0,
+            feedback_seq: 2,
+            ..loss_fb
+        };
+        let gcc_cruise = ctrl.step_rtc_gcc_with_causal_loss(
+            &clean_fb,
+            t0 + Duration::from_millis(500),
+            Duration::from_millis(28),
+            3_500,
+            Some(3_500),
+            None,
+            None,
+        );
+        assert_eq!(ctrl.gcc().phase(), BbrPhase::Cruise);
+
+        let at_103 = ctrl
+            .partition_rtc_media_budget(gcc_cruise, 0.0, 0.0, 0, 1.03)
+            .target_bitrate_kbps;
+        let at_104 = ctrl
+            .partition_rtc_media_budget(gcc_cruise, 0.0, 0.0, 0, 1.04)
+            .target_bitrate_kbps;
+        let jump_pct = (at_103.abs_diff(at_104) as f64 / f64::from(at_103)) * 100.0;
+        assert!(
+            jump_pct < 6.0,
+            "crossing enc_gain 1.03 -> 1.04 must stay smooth (< 6%), got {at_103}k -> {at_104}k ({jump_pct:.1}%)"
+        );
+
+        // Sustained 1.35x hardware MFT overshoot still receives full 0.91/(1.045 * 1.35) guard.
+        let at_135 = ctrl
+            .partition_rtc_media_budget(gcc_cruise, 0.0, 0.0, 0, 1.35)
+            .target_bitrate_kbps;
+        let pacer_wire = f64::from(gcc_cruise.target_bitrate_kbps - 128);
+        let expected_135 = ((pacer_wire * 0.91) / (1.045 * 1.35)).round() as u32;
+        assert_eq!(
+            at_135, expected_135,
+            "sustained 1.35x overshoot must keep full strict wire byte conservation"
+        );
     }
 }

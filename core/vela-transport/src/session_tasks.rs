@@ -735,7 +735,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                     srtt_jumped_2x,
                 );
                 let deadline = sender.next_send_deadline();
-                let delay_ms = sender.pacer_queue_delay_ms();
+                let delay_ms = sender.pacer_ingress_backlog_delay_ms();
                 (active, bps, floor, batch, deadline, delay_ms)
             };
             pacer_active_mode.store(active_rtc, Ordering::Relaxed);

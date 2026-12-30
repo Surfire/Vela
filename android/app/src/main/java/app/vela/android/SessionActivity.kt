@@ -1142,6 +1142,66 @@ internal fun syncPreferencesAfterHelloAck(
 internal const val VIRTUAL_GAMEPAD_WIRE_NAME: String = "Vela Virtual Gamepad"
 
 /**
+ * Pure JVM-testable foreground boundary for host gamepad attachment (`syncAllActiveGamepadsToHost`):
+ * background/screen-off reconnects must NEVER attach a ViGEmBus Xbox360 gamepad on the host.
+ */
+internal fun shouldSyncGamepadsToHost(isForeground: Boolean): Boolean = isForeground
+
+/**
+ * Pure JVM-testable foreground boundary for ultra-low-latency video playout mode (`ull=true`):
+ * background/screen-off sessions must NEVER leave `ull=true` armed.
+ */
+internal fun shouldEnableVideoUltraLowLatency(
+    isForeground: Boolean,
+    gamepadActive: Boolean,
+    relativeMouseForced: Boolean
+): Boolean = isForeground && (gamepadActive || relativeMouseForced)
+
+/**
+ * Pure JVM-testable local audio player mute boundary:
+ * - While Activity is stopped in background / screen-off (`isActivityInBackground == true`),
+ *   local audio playback is strictly muted even if `slotAudioEnabled == true`.
+ * - Split-screen / PiP only fires `onPause()` (never `onStop()`), keeping `isActivityInBackground`
+ *   `false` so audio continues seamlessly via `VelaAudioPlayer`.
+ */
+internal fun shouldMuteLocalAudioPlayer(
+    isActivityInBackground: Boolean,
+    slotAudioEnabled: Boolean
+): Boolean = isActivityInBackground || !slotAudioEnabled
+
+/**
+ * Pure JVM-testable wake-recovery boundary for `onStart()` returning from background/screen-off:
+ * When the `Surface` remained valid across screen-off (`surfaceDestroyed()` never ran), Windows
+ * may have torn down capture after its 30s warm-pause grace. Arming `awaitingSurfaceResumeFrame`
+ * + resume retries + first-frame watchdog ensures an early/dropped `RequestKeyframe` (or failed
+ * unpause control packet) recovers cleanly instead of stalling on a stale frame.
+ */
+internal fun shouldArmBackgroundResumeFrameRecovery(
+    resumedVideoFromBackground: Boolean,
+    stillPausedByBackground: Boolean,
+    isConnected: Boolean,
+    helloAcked: Boolean,
+    keepLiveStream: Boolean,
+    isMacLocked: Boolean
+): Boolean =
+    (resumedVideoFromBackground || stillPausedByBackground) &&
+        isConnected &&
+        helloAcked &&
+        keepLiveStream &&
+        !isMacLocked
+
+/**
+ * Pure JVM-testable baseline decoded frame counter seed for `startNdkTelemetryPolling(...)` when
+ * waking on a preserved `Surface` (`armResumeRecovery == true`): seeding `lastDecoded` from the
+ * pre-resume `stats[0]` snapshot prevents the very first poll from mistaking a stale pre-background
+ * decoded frame count for a fresh post-resume IDR and prematurely disarming wake recovery.
+ */
+internal fun resolveNdkTelemetryInitialDecodedCount(
+    armResumeRecovery: Boolean,
+    preResumeDecodedCount: Long
+): Long = if (armResumeRecovery) preResumeDecodedCount.coerceAtLeast(0L) else 0L
+
+/**
  * Pure JVM-testable deterministic virtual gamepad slot allocator: picks the lowest free slot
  * in `0..3` not currently occupied by any connected physical hardware gamepad.
  */
@@ -1825,9 +1885,11 @@ class SessionActivity : FragmentActivity() {
             }
         )
 
-        val liveSurface = videoDecodeRoute.activeSurface?.takeIf { it.isValid }
-        if (liveSurface != null) {
-            attachActiveVideoSurface(liveSurface, allowKeyframeRequest = false)
+        if (!sessionHub.isActivityInBackground) {
+            val liveSurface = videoDecodeRoute.activeSurface?.takeIf { it.isValid }
+            if (liveSurface != null) {
+                attachActiveVideoSurface(liveSurface, allowKeyframeRequest = false)
+            }
         }
 
         val replayedControls = synchronized(standby.controlLock) {
@@ -1837,21 +1899,23 @@ class SessionActivity : FragmentActivity() {
             onSlotControlJson(hostId, newGeneration, msg)
         }
 
-        if (videoDecodeRoute.ndkActive) {
-            standby.standbyClient.requestKeyframe()
-        } else {
-            presenter?.submitVideoFrame(
-                guard = slot.connection.stillFrameGuard,
-                gopId = firstKeyframe.gopId,
-                frameId = firstKeyframe.frameId,
-                ptsUs = firstKeyframe.ptsUs,
-                width = firstKeyframe.width,
-                height = firstKeyframe.height,
-                codecId = firstKeyframe.codec,
-                flags = firstKeyframe.flags,
-                payload = firstKeyframe.payload,
-                keyframeReceivedNs = System.nanoTime()
-            )
+        if (!sessionHub.isActivityInBackground) {
+            if (videoDecodeRoute.ndkActive) {
+                standby.standbyClient.requestKeyframe()
+            } else {
+                presenter?.submitVideoFrame(
+                    guard = slot.connection.stillFrameGuard,
+                    gopId = firstKeyframe.gopId,
+                    frameId = firstKeyframe.frameId,
+                    ptsUs = firstKeyframe.ptsUs,
+                    width = firstKeyframe.width,
+                    height = firstKeyframe.height,
+                    codecId = firstKeyframe.codec,
+                    flags = firstKeyframe.flags,
+                    payload = firstKeyframe.payload,
+                    keyframeReceivedNs = System.nanoTime()
+                )
+            }
         }
 
         val previousLanIp = slot.spec.lanIp
@@ -1996,7 +2060,10 @@ class SessionActivity : FragmentActivity() {
         }
 
         override fun onInputDeviceChanged(deviceId: Int) {
-            syncHardwareGamepads(sendProtocolUpdates = sessionStore.current.isConnected)
+            syncHardwareGamepads(
+                sendProtocolUpdates = sessionStore.current.isConnected &&
+                    shouldSyncGamepadsToHost(activityForegroundForDirectAudio)
+            )
         }
     }
     private var imeProxyView: VelaImeProxyView? = null
@@ -2860,15 +2927,89 @@ class SessionActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        val preResumeDecodedCount = pollCurrentNdkDecodedCount()
+        var attachedBeforeResume = false
+        val resumedFromBg = sessionHub.setActivityInBackground(false) {
+            val active = sessionHub.activeSlot
+            val surf = videoDecodeRoute.activeSurface?.takeIf { it.isValid }
+            if (active != null && surf != null &&
+                (!active.surfaceAttached || !videoDecodeRoute.isBoundTo(surf, active.hostId, active.connectGeneration))
+            ) {
+                attachActiveVideoSurface(surf, allowKeyframeRequest = false)
+                attachedBeforeResume = true
+            }
+        }
+        val activeAfterForeground = sessionHub.activeSlot
+        val effectiveAudioEnabled = activeAfterForeground?.audioEnabled ?: sessionStore.current.remoteAudioEnabled
+        audioPlayer?.setMuted(
+            shouldMuteLocalAudioPlayer(
+                isActivityInBackground = sessionHub.isActivityInBackground,
+                slotAudioEnabled = effectiveAudioEnabled
+            )
+        )
+        if (!resumedFromBg && !attachedBeforeResume) {
+            val surf = videoDecodeRoute.activeSurface?.takeIf { it.isValid }
+            if (activeAfterForeground != null && surf != null &&
+                (!activeAfterForeground.surfaceAttached ||
+                    !videoDecodeRoute.isBoundTo(surf, activeAfterForeground.hostId, activeAfterForeground.connectGeneration))
+            ) {
+                attachActiveVideoSurface(surf, allowKeyframeRequest = activeAfterForeground.helloAcked)
+            }
+        }
+        if (activeAfterForeground != null) {
+            val keepLive = currentLockDecision().keepLiveStream
+            val armResumeRecovery = shouldArmBackgroundResumeFrameRecovery(
+                resumedVideoFromBackground = resumedFromBg,
+                stillPausedByBackground = activeAfterForeground.videoPausedByBackground,
+                isConnected = activeAfterForeground.isConnected,
+                helloAcked = activeAfterForeground.helloAcked,
+                keepLiveStream = keepLive,
+                isMacLocked = isMacLocked
+            )
+            if (armResumeRecovery) {
+                awaitingSurfaceResumeFrame = true
+                if (surfaceResumeCoverBitmap == null) {
+                    surfaceResumeCoverBitmap = resolveCachedActivePreview()
+                }
+                syncPresenterTransitionActive()
+                if (videoDecodeRoute.ndkActive) {
+                    startNdkTelemetryPolling(
+                        initialLastDecoded = resolveNdkTelemetryInitialDecodedCount(
+                            armResumeRecovery = true,
+                            preResumeDecodedCount = preResumeDecodedCount
+                        )
+                    )
+                }
+                scheduleSurfaceResumeRetries(activeAfterForeground.hostId, activeAfterForeground.connectGeneration)
+                scheduleFirstFrameWatchdog(activeAfterForeground.hostId, activeAfterForeground.connectGeneration)
+            } else {
+                if (videoDecodeRoute.ndkActive && ndkTelemetryPollJob?.isActive != true) {
+                    startNdkTelemetryPolling()
+                }
+                if (activeAfterForeground.isConnected &&
+                    activeAfterForeground.helloAcked &&
+                    !sessionStore.current.hasFirstFrame &&
+                    keepLive &&
+                    !isMacLocked
+                ) {
+                    scheduleFirstFrameWatchdog(activeAfterForeground.hostId, activeAfterForeground.connectGeneration)
+                }
+            }
+        }
         acquireLowLatencyWifiLock()
         registerGamepadInputDeviceListener()
-        syncHardwareGamepads(sendProtocolUpdates = sessionStore.current.isConnected)
+        syncHardwareGamepads(
+            sendProtocolUpdates = sessionStore.current.isConnected &&
+                shouldSyncGamepadsToHost(activityForegroundForDirectAudio)
+        )
     }
 
     override fun onResume() {
         super.onResume()
         activityForegroundForDirectAudio = true
+        sessionHub.retryActiveForegroundMediaResume()
         syncDirectAaudioSinkBinding()
+        syncVideoUltraLowLatencyMode()
         applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
         updateForegroundServiceNotification()
         refreshKeepaliveHealth()
@@ -2922,6 +3063,7 @@ class SessionActivity : FragmentActivity() {
 
     override fun onPause() {
         activityForegroundForDirectAudio = false
+        syncVideoUltraLowLatencyMode()
         pendingResumeGeometrySettle = true
         geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
         geometryResizeDebounce = null
@@ -2937,10 +3079,17 @@ class SessionActivity : FragmentActivity() {
 
     override fun onStop() {
         activityForegroundForDirectAudio = false
+        syncVideoUltraLowLatencyMode()
+        cancelSurfaceResumeRetries()
+        cancelFirstFrameWatchdog()
+        sessionHub.setActivityInBackground(true)
+        stopNdkTelemetryPolling()
         pendingResumeGeometrySettle = true
         geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
         geometryResizeDebounce = null
         unbindDirectAaudioSink()
+        audioPlayer?.setMuted(true)
+        audioPlayer?.resetStream()
         val nowMs = SystemClock.uptimeMillis()
         cancelResumeProbeTimeout()
         backgroundResumeProbe.onEnterBackground(nowMs)
@@ -3609,6 +3758,7 @@ class SessionActivity : FragmentActivity() {
         val eligible = !intentionalDisconnect &&
             !isDestroyed &&
             !isFinishing &&
+            !sessionHub.isActivityInBackground &&
             activityForegroundForDirectAudio &&
             activeSlot != null &&
             activeSlot.isConnected &&
@@ -3646,7 +3796,11 @@ class SessionActivity : FragmentActivity() {
     private fun syncVideoUltraLowLatencyMode() {
         val snap = sessionStore.current
         val gamepadActive = snap.virtualGamepadVisible || snap.connectedHardwareGamepads.isNotEmpty()
-        val ultraLowLatency = gamepadActive || snap.relativeMouseForced
+        val ultraLowLatency = shouldEnableVideoUltraLowLatency(
+            isForeground = activityForegroundForDirectAudio,
+            gamepadActive = gamepadActive,
+            relativeMouseForced = snap.relativeMouseForced
+        )
         presenter?.setUltraLowLatencyMode(ultraLowLatency)
         sessionHub.activeSlot?.effectiveNativeClient()?.setVideoUltraLowLatency(ultraLowLatency)
     }
@@ -3707,9 +3861,10 @@ class SessionActivity : FragmentActivity() {
             deviceLookup = { id -> device ?: InputDevice.getDevice(id) }
         ) ?: return
         val desc = bridge.descriptorForSlot(slot) ?: return
-        val connected = sessionStore.current.isConnected
+        val connectedAndForeground = sessionStore.current.isConnected &&
+            shouldSyncGamepadsToHost(activityForegroundForDirectAudio)
         if (previouslyKnownSlot == slot && previousDescriptor == desc) {
-            if (connected && slot !in announcedHostGamepadSlots) {
+            if (connectedAndForeground && slot !in announcedHostGamepadSlots) {
                 val mode = sessionStore.current.gamepadEmulationMode
                 client.sendGamepadConnect(slot, desc.defaultTargetKind(mode), desc.name)
                 announcedHostGamepadSlots.add(slot)
@@ -3727,7 +3882,7 @@ class SessionActivity : FragmentActivity() {
             virtualGamepadVisible = sessionStore.current.virtualGamepadVisible,
             activeVirtualGamepadSlot = activeVirtualGamepadSlot,
             emulationMode = sessionStore.current.gamepadEmulationMode,
-            isConnected = connected,
+            isConnected = connectedAndForeground,
             announcedHostGamepadSlots = announcedHostGamepadSlots,
             stopSlotRumble = { targetSlot ->
                 gamepadRumbleEngine?.apply(GamepadRumbleCommand(targetSlot, 0, 0, 0))
@@ -3768,7 +3923,7 @@ class SessionActivity : FragmentActivity() {
         if (sessionStore.current.virtualGamepadVisible && activeVirtualGamepadSlot == null) {
             reconcileVirtualGamepadSlotLocked(
                 occupiedHardwareSlots = occupied.keys,
-                sendProtocolUpdates = connected
+                sendProtocolUpdates = connected && shouldSyncGamepadsToHost(activityForegroundForDirectAudio)
             )
         }
         syncVideoUltraLowLatencyMode()
@@ -3837,6 +3992,10 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun syncAllActiveGamepadsToHost(targetClient: VelaNativeClient = client) {
+        if (!shouldSyncGamepadsToHost(activityForegroundForDirectAudio)) {
+            syncVideoUltraLowLatencyMode()
+            return
+        }
         val bridge = hardwareGamepadBridge ?: return
         bridge.syncConnectedDevices()
         val currentSlots = currentHardwareSlotMap()
@@ -4406,7 +4565,12 @@ class SessionActivity : FragmentActivity() {
                 lastDisplayName = targetDisplayLabel ?: result.switchedDisplayTarget
             )
         }
-        audioPlayer?.setMuted(!incoming.audioEnabled)
+        audioPlayer?.setMuted(
+            shouldMuteLocalAudioPlayer(
+                isActivityInBackground = sessionHub.isActivityInBackground,
+                slotAudioEnabled = incoming.audioEnabled
+            )
+        )
         syncDirectAaudioSinkBinding()
         if (!incoming.hasFirstFrame) {
             val cachedPreview = targetDisplayKey?.let { previewThumbnails[it] }
@@ -4587,7 +4751,12 @@ class SessionActivity : FragmentActivity() {
             syncActiveHostFieldsFromSlot(nextActive)
             projectSlotToSessionStore(nextActive)
             reconcileLockScreenUiForSlot(nextActive)
-            audioPlayer?.setMuted(!nextActive.audioEnabled)
+            audioPlayer?.setMuted(
+                shouldMuteLocalAudioPlayer(
+                    isActivityInBackground = sessionHub.isActivityInBackground,
+                    slotAudioEnabled = nextActive.audioEnabled
+                )
+            )
             syncDirectAaudioSinkBinding()
             if (nextActive.isConnected) {
                 if (VelaAppPrefs.isClipboardSyncEnabled(this)) {
@@ -5020,16 +5189,19 @@ class SessionActivity : FragmentActivity() {
 
     private fun scheduleFirstFrameWatchdog(hostId: String, generation: Int) {
         cancelFirstFrameWatchdog()
-        if (intentionalDisconnect || isDestroyed || isFinishing) return
-        if (sessionStore.current.hasFirstFrame || !currentLockDecision().keepLiveStream) return
+        if (sessionHub.isActivityInBackground || intentionalDisconnect || isDestroyed || isFinishing) return
+        if ((sessionStore.current.hasFirstFrame && !awaitingSurfaceResumeFrame) || !currentLockDecision().keepLiveStream) return
         val expectedToken = switchTransitionCoordinator.currentToken
         val watchdog = Runnable {
             firstFrameWatchdogRunnable = null
-            if (intentionalDisconnect || isDestroyed || isFinishing) return@Runnable
+            if (sessionHub.isActivityInBackground || intentionalDisconnect || isDestroyed || isFinishing) return@Runnable
             if (!isActiveSlotGeneration(hostId, generation)) return@Runnable
             if (switchTransitionCoordinator.currentToken != expectedToken) return@Runnable
             val slot = sessionHub.getSlot(hostId) ?: return@Runnable
-            if (!slot.helloAcked || !sessionStore.current.isConnected || sessionStore.current.hasFirstFrame) {
+            if (!slot.helloAcked ||
+                !sessionStore.current.isConnected ||
+                (sessionStore.current.hasFirstFrame && !awaitingSurfaceResumeFrame)
+            ) {
                 return@Runnable
             }
             if (!currentLockDecision().keepLiveStream) return@Runnable
@@ -5187,10 +5359,7 @@ class SessionActivity : FragmentActivity() {
         videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surf ->
             attachActiveVideoSurface(surf, allowKeyframeRequest = false)
         }
-        if (active.supportsV06Controls && active.videoPausedByStandby) {
-            active.transport.sendVideoStreamControl(paused = false)
-            active.videoPausedByStandby = false
-        }
+        sessionHub.retryActiveForegroundMediaResume(active.hostId, active.connectGeneration)
         val pendingTarget = retriedSwitch?.awaitingDisplayId
         if (pendingTarget == null) {
             if (retriedSwitch?.kind == SwitchTransitionKind.DISPLAY_SWITCH) {
@@ -5242,10 +5411,16 @@ class SessionActivity : FragmentActivity() {
         val retryDelays = listOf(350L, 900L)
         for (delayMs in retryDelays) {
             val retry = Runnable {
-                if (!awaitingSurfaceResumeFrame || intentionalDisconnect || isDestroyed || isFinishing) return@Runnable
+                if (!awaitingSurfaceResumeFrame ||
+                    sessionHub.isActivityInBackground ||
+                    intentionalDisconnect ||
+                    isDestroyed ||
+                    isFinishing
+                ) return@Runnable
                 if (!isActiveSlotGeneration(hostId, generation) || !sessionStore.current.isConnected) return@Runnable
                 val slot = sessionHub.getSlot(hostId) ?: return@Runnable
                 if (slot.helloAcked) {
+                    sessionHub.retryActiveForegroundMediaResume(hostId, generation)
                     slot.transport.requestKeyframe()
                 }
             }
@@ -5253,7 +5428,12 @@ class SessionActivity : FragmentActivity() {
             mainHandler.postDelayed(retry, delayMs)
         }
         val probeTask = Runnable {
-            if (!awaitingSurfaceResumeFrame || intentionalDisconnect || isDestroyed || isFinishing) return@Runnable
+            if (!awaitingSurfaceResumeFrame ||
+                sessionHub.isActivityInBackground ||
+                intentionalDisconnect ||
+                isDestroyed ||
+                isFinishing
+            ) return@Runnable
             if (!isActiveSlotGeneration(hostId, generation) || !sessionStore.current.isConnected) return@Runnable
             if (backgroundResumeProbe.probeInFlight) return@Runnable
             val slot = sessionHub.getSlot(hostId) ?: return@Runnable
@@ -5264,7 +5444,12 @@ class SessionActivity : FragmentActivity() {
             }
             val fallbackTimeout = Runnable {
                 surfaceResumeProbeTimeoutRunnable = null
-                if (!awaitingSurfaceResumeFrame || intentionalDisconnect || isDestroyed || isFinishing) return@Runnable
+                if (!awaitingSurfaceResumeFrame ||
+                    sessionHub.isActivityInBackground ||
+                    intentionalDisconnect ||
+                    isDestroyed ||
+                    isFinishing
+                ) return@Runnable
                 if (!isActiveSlotGeneration(hostId, generation)) return@Runnable
                 val currentSlot = sessionHub.getSlot(hostId) ?: return@Runnable
                 if (currentSlot.lastPongAtMs < sentPingAtMs) {
@@ -5273,6 +5458,7 @@ class SessionActivity : FragmentActivity() {
                     sessionStore.onNetworkRoamingReconnect(getString(R.string.session_network_foreground_return), clearError = true)
                     initiateConnectForSlot(hostId, isAutoReconnect = true)
                 } else {
+                    sessionHub.retryActiveForegroundMediaResume(hostId, generation)
                     currentSlot.transport.requestKeyframe()
                 }
             }
@@ -6772,7 +6958,14 @@ class SessionActivity : FragmentActivity() {
         presenter?.detachSurface()
     }
 
-    private fun startNdkTelemetryPolling() {
+    private fun pollCurrentNdkDecodedCount(): Long {
+        if (!videoDecodeRoute.ndkActive) return 0L
+        val pollClient = sessionHub.activeSlot?.effectiveNativeClient() ?: return 0L
+        val stats = LongArray(8)
+        return if (pollClient.pollNdkTelemetryInto(stats)) stats[0].coerceAtLeast(0L) else 0L
+    }
+
+    private fun startNdkTelemetryPolling(initialLastDecoded: Long = 0L) {
         ndkTelemetryPollJob?.cancel()
         val pollSlot = sessionHub.activeSlot ?: return
         val pollHostId = pollSlot.hostId
@@ -6783,7 +6976,7 @@ class SessionActivity : FragmentActivity() {
             // Single reused 8-element scratch array: ZERO per-tick JNI LongArray heap allocations
             // while preserving index [7] = gopStartNs for exact switch-transition verification.
             val stats = LongArray(8)
-            var lastDecoded = 0L
+            var lastDecoded = initialLastDecoded.coerceAtLeast(0L)
             var pathRefreshTick = 0
             var lastPublishedCursorRttMs = -1
             while (
@@ -10253,8 +10446,10 @@ class SessionActivity : FragmentActivity() {
                     preserveFrameForHandoff = preserveHandoffFrame
                 )
                 sessionStore.setPortrait(spec.isPortrait)
-                videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
-                    attachActiveVideoSurface(surface, allowKeyframeRequest = false)
+                if (!sessionHub.isActivityInBackground) {
+                    videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
+                        attachActiveVideoSurface(surface, allowKeyframeRequest = false)
+                    }
                 }
             }
 
@@ -10289,7 +10484,9 @@ class SessionActivity : FragmentActivity() {
                 "Hello sent host=$hostId gen=$generation ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} hasToken=${slot.spec.pairingToken.isNotBlank()} ok=$sent"
             )
 
-            acquireLowLatencyWifiLock()
+            if (!sessionHub.isActivityInBackground) {
+                acquireLowLatencyWifiLock()
+            }
 
             lifecycleScope.launch(Dispatchers.IO) {
                 slotClient.setDownloadDir(resolveDownloadDir().absolutePath)
@@ -10852,7 +11049,12 @@ class SessionActivity : FragmentActivity() {
                                 remoteAddr = slot.connectedAddr,
                                 connectedLabel = ackResult.connectedLabel
                             )
-                            audioPlayer?.setMuted(!slot.audioEnabled)
+                            audioPlayer?.setMuted(
+                                shouldMuteLocalAudioPlayer(
+                                    isActivityInBackground = sessionHub.isActivityInBackground,
+                                    slotAudioEnabled = slot.audioEnabled
+                                )
+                            )
                             syncDirectAaudioSinkBinding()
                             syncPresenterTransitionActive()
                             if (VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity)) {
@@ -10870,15 +11072,19 @@ class SessionActivity : FragmentActivity() {
                             applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
                             syncNdkVideoConfig(colorMode = colorMode)
                             syncVideoUltraLowLatencyMode()
-                            videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
-                                if (!slot.surfaceAttached || !videoDecodeRoute.isBoundTo(surface, hostId, generation)) {
-                                    attachActiveVideoSurface(surface, allowKeyframeRequest = true)
-                                } else if (videoDecodeRoute.ndkActive && ndkTelemetryPollJob?.isActive != true) {
-                                    startNdkTelemetryPolling()
+                            if (!sessionHub.isActivityInBackground) {
+                                videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
+                                    if (!slot.surfaceAttached || !videoDecodeRoute.isBoundTo(surface, hostId, generation)) {
+                                        attachActiveVideoSurface(surface, allowKeyframeRequest = true)
+                                    } else if (videoDecodeRoute.ndkActive && ndkTelemetryPollJob?.isActive != true) {
+                                        startNdkTelemetryPolling()
+                                    }
                                 }
                             }
                             startTelemetryPingLoopIfNeeded()
-                            syncAllActiveGamepadsToHost(slotClient)
+                            if (shouldSyncGamepadsToHost(activityForegroundForDirectAudio)) {
+                                syncAllActiveGamepadsToHost(slotClient)
+                            }
                             showToast(ackResult.connectedLabel, 1800L)
                             val pathKind = ConnectionPathClassifier.classify(slot.connectedAddr)
                             val initialRttHintMs = if (slot.rttMs > 0f) {
@@ -10904,7 +11110,7 @@ class SessionActivity : FragmentActivity() {
                                     showAmbientBadge("${effectiveTargetRefreshHz()}Hz · ${pathKind.label}", 2400L)
                                 }
                             }, 2000L)
-                            if (!slot.hasFirstFrame) {
+                            if (!slot.hasFirstFrame && !sessionHub.isActivityInBackground) {
                                 scheduleFirstFrameWatchdog(hostId, generation)
                             }
                             updateCanvasSystemGestureExclusion()
@@ -10948,7 +11154,12 @@ class SessionActivity : FragmentActivity() {
                                 connectP2pEndpointId = p2pEndpointId
                             }
                             if (audioSupported) {
-                                audioPlayer?.setMuted(!slot.audioEnabled)
+                                audioPlayer?.setMuted(
+                                    shouldMuteLocalAudioPlayer(
+                                        isActivityInBackground = sessionHub.isActivityInBackground,
+                                        slotAudioEnabled = slot.audioEnabled
+                                    )
+                                )
                                 syncDirectAaudioSinkBinding()
                             }
                         }
@@ -13524,11 +13735,18 @@ class SessionActivity : FragmentActivity() {
 
     private fun toggleRemoteAudioMute() {
         val nextEnabled = !sessionStore.current.remoteAudioEnabled
-        sessionHub.activeSlot?.audioEnabled = nextEnabled
         sessionStore.setRemoteAudioEnabled(nextEnabled)
-        audioPlayer?.setMuted(!nextEnabled)
+        val muted = shouldMuteLocalAudioPlayer(
+            isActivityInBackground = sessionHub.isActivityInBackground,
+            slotAudioEnabled = nextEnabled
+        )
+        audioPlayer?.setMuted(muted)
         syncDirectAaudioSinkBinding()
-        client.sendAudioControl(nextEnabled)
+        if (sessionHub.activeSlot != null) {
+            sessionHub.setActiveAudioEnabled(nextEnabled)
+        } else {
+            client.sendAudioControl(nextEnabled && !sessionHub.isActivityInBackground)
+        }
         showToast(if (nextEnabled) getString(R.string.session_sound_enabled_toast) else getString(R.string.overlay_more_muted), 1400L)
     }
 
@@ -13969,7 +14187,9 @@ class SessionActivity : FragmentActivity() {
         codec: Int,
         payload: ByteArray
     ) {
-        if (intentionalDisconnect || !isActiveSlotGeneration(hostId, generation)) return
+        if (intentionalDisconnect || sessionHub.isActivityInBackground || !isActiveSlotGeneration(hostId, generation)) {
+            return
+        }
         sessionHub.getSlot(hostId)?.recordInboundTraffic(generation, SystemClock.uptimeMillis())
         audioPlayer?.enqueueFrame(seq, ptsUs, sampleRate, channels, codec, payload)
     }

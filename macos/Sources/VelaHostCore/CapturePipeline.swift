@@ -357,32 +357,55 @@ public struct VelaBppDrsAdvice: Sendable, Equatable {
 
 /// MIT Axiomatic BPP-aware Dynamic Resolution Scaling (DRS) controller for macOS Host:
 /// - Targets `>= 0.035 BPP` (`35` millibits/px) on active motion.
-/// - Steps FPS (`base -> 60 -> 30`) strictly BEFORE spatial scale (`base -> 1920 -> 1600 -> 1280`).
-/// - Fast downscale hysteresis (`2.5s`), conservative upscale hysteresis (`12.0s`).
+/// Priority policy for BPP-driven dynamic resolution/FPS scaling (1:1 parity with Rust `BppDrsPriority`).
+public enum VelaBppDrsPriority: Sendable, Equatable {
+    /// Desktop/productivity default: step FPS (`base -> 60 -> 30`) before reducing spatial resolution.
+    case sharpness
+    /// Gaming/motion parity: preserve 60fps across spatial rungs (`base -> 1920 -> 1600 -> 1280`)
+    /// with 4s single-jump downscale and 15s / 52 mBPP upscale deadband before dropping to 30fps.
+    case smoothMotion
+}
+
+/// - Steps FPS (`base -> 60 -> 30`) strictly BEFORE spatial scale (`base -> 1920 -> 1600 -> 1280`)
+///   in `.sharpness` mode, or preserves 60fps across spatial rungs in `.smoothMotion` mode.
+/// - Fast downscale hysteresis (`2.5s` sharpness / `4.0s` smoothMotion), conservative upscale hysteresis
+///   (`12.0s` sharpness / `15.0s` + `52 mBPP` smoothMotion).
 /// - NEVER downscales spatial resolution when `isStaticText == true` so static desktop text stays native-crisp.
 public struct VelaBppDrsController: Sendable, Equatable {
     public static let targetBppMillibits: UInt32 = 35
+    public static let smoothMotionUpscaleMinBppMillibits: UInt32 = 52
     public static let lanBypassThresholdKbps: UInt32 = 25_000
     public static let downscaleHysteresisNs: UInt64 = 2_500_000_000
+    public static let smoothMotionDownscaleHysteresisNs: UInt64 = 4_000_000_000
     public static let upscaleHysteresisNs: UInt64 = 12_000_000_000
+    public static let smoothMotionUpscaleHysteresisNs: UInt64 = 15_000_000_000
     public static let spatialLongEdgeRungs: [Int] = [1920, 1600, 1280]
     public static let fpsRungs: [Int] = [60, 30]
 
     public private(set) var baseWidth: Int
     public private(set) var baseHeight: Int
     public private(set) var baseFps: Int
+    public private(set) var priority: VelaBppDrsPriority
 
     private var currentFps: Int
     private var currentMaxLongEdge: Int
     private var pendingDirection: Int = 0 // -1 downscale, +1 upscale, 0 none
     private var pendingSinceNs: UInt64 = 0
 
-    public init(baseWidth: Int, baseHeight: Int, baseFps: Int) {
+    public init(baseWidth: Int, baseHeight: Int, baseFps: Int, priority: VelaBppDrsPriority = .sharpness) {
         self.baseWidth = max(16, baseWidth)
         self.baseHeight = max(16, baseHeight)
         self.baseFps = max(30, min(120, baseFps))
+        self.priority = priority
         self.currentFps = self.baseFps
         self.currentMaxLongEdge = max(self.baseWidth, self.baseHeight)
+    }
+
+    public mutating func setPriority(_ newPriority: VelaBppDrsPriority) {
+        guard newPriority != priority else { return }
+        priority = newPriority
+        pendingDirection = 0
+        pendingSinceNs = 0
     }
 
     public mutating func setBaseGeometry(width: Int, height: Int, fps: Int) {
@@ -417,59 +440,112 @@ public struct VelaBppDrsController: Sendable, Equatable {
         return UInt32(min(Double(UInt32.max), max(0.0, millibits.rounded())))
     }
 
-    private func desiredStep(bitrateKbps: UInt32, isStaticText: Bool) -> (fps: Int, maxLongEdge: Int) {
+    private func orderedRungs(isStaticText: Bool) -> [(fps: Int, maxLongEdge: Int)] {
         let baseLong = max(baseWidth, baseHeight)
-        if bitrateKbps >= Self.lanBypassThresholdKbps {
-            return (baseFps, baseLong)
-        }
-        var fpsCandidates: [Int] = [baseFps]
-        for r in Self.fpsRungs where r < baseFps && !fpsCandidates.contains(r) {
-            fpsCandidates.append(r)
-        }
         var spatialCandidates: [Int] = [baseLong]
         if !isStaticText {
             for r in Self.spatialLongEdgeRungs where r < baseLong && !spatialCandidates.contains(r) {
                 spatialCandidates.append(r)
             }
         }
-
-        // Step FPS down at native resolution BEFORE reducing spatial resolution.
-        for edge in spatialCandidates {
-            let dims = scaledDimensions(forMaxLongEdge: edge)
+        switch priority {
+        case .sharpness:
+            var fpsCandidates: [Int] = [baseFps]
+            for r in Self.fpsRungs where r < baseFps && !fpsCandidates.contains(r) {
+                fpsCandidates.append(r)
+            }
+            var rungs: [(fps: Int, maxLongEdge: Int)] = []
             for fps in fpsCandidates {
-                let bpp = Self.computeBppMillibits(
-                    bitrateKbps: bitrateKbps,
-                    width: Int(dims.width),
-                    height: Int(dims.height),
-                    fps: fps
-                )
-                if bpp >= Self.targetBppMillibits {
-                    return (fps, edge)
-                }
+                rungs.append((fps, baseLong))
+            }
+            let lowestFps = fpsCandidates.last ?? 30
+            for edge in spatialCandidates.dropFirst() {
+                rungs.append((lowestFps, edge))
+            }
+            return rungs
+        case .smoothMotion:
+            let smoothFps = max(30, min(60, baseFps))
+            var rungs: [(fps: Int, maxLongEdge: Int)] = [(baseFps, baseLong)]
+            if smoothFps < baseFps {
+                rungs.append((smoothFps, baseLong))
+            }
+            for edge in spatialCandidates.dropFirst() {
+                rungs.append((smoothFps, edge))
+            }
+            if smoothFps > 30 {
+                let lowestEdge = spatialCandidates.last ?? baseLong
+                rungs.append((30, lowestEdge))
+            }
+            return rungs
+        }
+    }
+
+    private func desiredStep(bitrateKbps: UInt32, isStaticText: Bool) -> (fps: Int, maxLongEdge: Int) {
+        let baseLong = max(baseWidth, baseHeight)
+        if bitrateKbps >= Self.lanBypassThresholdKbps {
+            return (baseFps, baseLong)
+        }
+        let rungs = orderedRungs(isStaticText: isStaticText)
+        for rung in rungs {
+            let dims = scaledDimensions(forMaxLongEdge: rung.maxLongEdge)
+            let bpp = Self.computeBppMillibits(
+                bitrateKbps: bitrateKbps,
+                width: Int(dims.width),
+                height: Int(dims.height),
+                fps: rung.fps
+            )
+            if bpp >= Self.targetBppMillibits {
+                return rung
             }
         }
-        let lowestFps = fpsCandidates.last ?? 30
-        let lowestEdge = isStaticText ? baseLong : (spatialCandidates.last ?? baseLong)
-        return (lowestFps, lowestEdge)
+        return rungs.last ?? (30, baseLong)
     }
 
     public mutating func update(bitrateKbps: UInt32, isStaticText: Bool, nowNs: UInt64) -> VelaBppDrsAdvice {
         let baseLong = max(baseWidth, baseHeight)
         let desired = desiredStep(bitrateKbps: bitrateKbps, isStaticText: isStaticText)
+        let downscaleHoldNs = (priority == .smoothMotion)
+            ? Self.smoothMotionDownscaleHysteresisNs
+            : Self.downscaleHysteresisNs
+        let upscaleHoldNs = (priority == .smoothMotion)
+            ? Self.smoothMotionUpscaleHysteresisNs
+            : Self.upscaleHysteresisNs
 
-        // Never downscale resolution when displaying static text: if we had previously downscaled
-        // and content becomes static text, allow clean upscale once hysteresis elapses (or immediately
-        // if bitrate already satisfies native).
-        let isDownscale = (desired.maxLongEdge < currentMaxLongEdge)
-            || (desired.maxLongEdge == currentMaxLongEdge && desired.fps < currentFps)
-        let isUpscale = (desired.maxLongEdge > currentMaxLongEdge)
-            || (desired.maxLongEdge == currentMaxLongEdge && desired.fps > currentFps)
+        let isDownscale: Bool
+        let isUpscale: Bool
+        switch priority {
+        case .sharpness:
+            isDownscale = (desired.maxLongEdge < currentMaxLongEdge)
+                || (desired.maxLongEdge == currentMaxLongEdge && desired.fps < currentFps)
+            isUpscale = (desired.maxLongEdge > currentMaxLongEdge)
+                || (desired.maxLongEdge == currentMaxLongEdge && desired.fps > currentFps)
+        case .smoothMotion:
+            let rungs = orderedRungs(isStaticText: false)
+            let curIdx = rungs.firstIndex(where: { $0.fps == currentFps && $0.maxLongEdge == currentMaxLongEdge }) ?? 0
+            let desIdx = rungs.firstIndex(where: { $0.fps == desired.fps && $0.maxLongEdge == desired.maxLongEdge }) ?? curIdx
+            isDownscale = !isStaticText && desIdx > curIdx
+            if desIdx < curIdx {
+                // SmoothMotion requires >= 52 mBPP deadband at the next higher rung before upscaling.
+                let nextHigher = rungs[curIdx - 1]
+                let higherDims = scaledDimensions(forMaxLongEdge: nextHigher.maxLongEdge)
+                let higherBpp = Self.computeBppMillibits(
+                    bitrateKbps: bitrateKbps,
+                    width: Int(higherDims.width),
+                    height: Int(higherDims.height),
+                    fps: nextHigher.fps
+                )
+                isUpscale = (bitrateKbps >= Self.lanBypassThresholdKbps)
+                    || (higherBpp >= Self.smoothMotionUpscaleMinBppMillibits)
+            } else {
+                isUpscale = false
+            }
+        }
 
         if isDownscale {
             if pendingDirection != -1 {
                 pendingDirection = -1
                 pendingSinceNs = nowNs
-            } else if nowNs >= pendingSinceNs && (nowNs - pendingSinceNs) >= Self.downscaleHysteresisNs {
+            } else if nowNs >= pendingSinceNs && (nowNs - pendingSinceNs) >= downscaleHoldNs {
                 currentFps = desired.fps
                 currentMaxLongEdge = isStaticText ? baseLong : desired.maxLongEdge
                 pendingDirection = 0
@@ -479,9 +555,21 @@ public struct VelaBppDrsController: Sendable, Equatable {
             if pendingDirection != 1 {
                 pendingDirection = 1
                 pendingSinceNs = nowNs
-            } else if nowNs >= pendingSinceNs && (nowNs - pendingSinceNs) >= Self.upscaleHysteresisNs {
-                currentFps = desired.fps
-                currentMaxLongEdge = desired.maxLongEdge
+            } else if nowNs >= pendingSinceNs && (nowNs - pendingSinceNs) >= upscaleHoldNs {
+                if priority == .smoothMotion && bitrateKbps < Self.lanBypassThresholdKbps {
+                    let rungs = orderedRungs(isStaticText: false)
+                    if let curIdx = rungs.firstIndex(where: { $0.fps == currentFps && $0.maxLongEdge == currentMaxLongEdge }), curIdx > 0 {
+                        let stepUp = rungs[curIdx - 1]
+                        currentFps = stepUp.fps
+                        currentMaxLongEdge = stepUp.maxLongEdge
+                    } else {
+                        currentFps = desired.fps
+                        currentMaxLongEdge = desired.maxLongEdge
+                    }
+                } else {
+                    currentFps = desired.fps
+                    currentMaxLongEdge = desired.maxLongEdge
+                }
                 pendingDirection = 0
                 pendingSinceNs = 0
             }
@@ -517,7 +605,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public nonisolated(unsafe) static let preferredColorSpaceName: CFString = CGColorSpace.sRGB
     public nonisolated(unsafe) static let wideGamutColorSpaceName: CFString = CGColorSpace.displayP3
     public static let initialBitrateKbps: UInt32 = 20_000
-    public static let minBitrateKbps: UInt32 = 2_000
+    public static let minBitrateKbps: UInt32 = 800
     public static let maxBitrateKbps: UInt32 = 25_000
     public static let maxHighRefreshBitrateKbps: UInt32 = 50_000
     public static let maxFrameDelayCount: Int = 0
@@ -540,12 +628,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public static let videoFlagTenBit: UInt8 = 0x04
     public static let videoFlagChroma444: UInt8 = 0x08
 
-    /// Clamps requested ABR bitrate into the standard macOS encoder range (`2_000...25_000` kbps).
+    /// Clamps requested ABR bitrate into the standard macOS encoder range (`800...25_000` kbps).
     public static func clampBitrateKbps(_ kbps: UInt32) -> UInt32 {
         clampBitrateKbps(kbps, maxKbps: maxBitrateKbps)
     }
 
-    /// Clamps requested ABR bitrate into `2_000...maxKbps` kbps.
+    /// Clamps requested ABR bitrate into `800...maxKbps` kbps.
     public static func clampBitrateKbps(_ kbps: UInt32, maxKbps: UInt32) -> UInt32 {
         let upper = max(minBitrateKbps, maxKbps)
         return max(minBitrateKbps, min(upper, kbps))
@@ -773,7 +861,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private static let displayFilterCacheTTLNs: UInt64 = 30_000_000_000 // 30s soft TTL
     private static let cachedDisplayFiltersLock = OSAllocatedUnfairLock<[CGDirectDisplayID: CachedDisplayFilterEntry]>(initialState: [:])
     private static let activePipelinesLock = OSAllocatedUnfairLock<[WeakPipelineEntry]>(initialState: [])
-    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+    private struct SendableCIContextBox: @unchecked Sendable {
+        let value = CIContext(options: [.useSoftwareRenderer: false])
+    }
+    private static let sharedCIContextBox = SendableCIContextBox()
+    private static var sharedCIContext: CIContext { sharedCIContextBox.value }
     private static let warmSnapshotMinCopyIntervalNs: UInt64 = 250_000_000 // 4Hz max lightweight copy
     private static let warmSnapshotMaxAgeNs: UInt64 = 2_000_000_000 // 2s warm reuse window for on-demand snapshots
 
@@ -874,6 +966,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var bppDrsController = VelaBppDrsController(baseWidth: 1260, baseHeight: 2800, baseFps: 60)
     private var drsReconfigInFlight: Bool = false
     private var bitrateKbps: UInt32 = CapturePipeline.initialBitrateKbps
+    private var drsMediaBudgetKbps: UInt32? = nil
     private var explicitMaxBitrateKbps: UInt32 = CapturePipeline.maxBitrateKbps
     private var cachedAbrTarget: (kbps: UInt32, fps: Int)?
     private var targetFps: Int = 60
@@ -2229,7 +2322,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     @discardableResult
-    public func updateBitrate(kbps: UInt32, fps: UInt8) -> Bool {
+    public func updateBitrate(
+        kbps: UInt32,
+        fps: UInt8,
+        wireBudgetKbps: UInt32? = nil,
+        audioBitrateKbps: UInt32 = 0
+    ) -> Bool {
         let clampedFps = Int(max(15, min(120, fps)))
         let nowNs = DispatchTime.now().uptimeNanoseconds
         stateLock.lock()
@@ -2240,6 +2338,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let bitrateChanged = (clampedKbps != self.bitrateKbps)
         let fpsChanged = (clampedFps != self.targetFps)
         self.bitrateKbps = clampedKbps
+        if let wire = wireBudgetKbps, wire > 0 {
+            let mediaBudget = wire > audioBitrateKbps ? (wire - audioBitrateKbps) : Self.minBitrateKbps
+            self.drsMediaBudgetKbps = Self.clampBitrateKbps(mediaBudget, maxKbps: effectiveMaxKbps)
+        } else {
+            self.drsMediaBudgetKbps = nil
+        }
         self.targetFps = clampedFps
         self.cachedAbrTarget = (kbps: clampedKbps, fps: clampedFps)
         let decision = self.rateGovernor.onTargetChanged(
@@ -3553,9 +3657,13 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         spatialResize: (w: UInt16, h: UInt16, drsFps: Int, effectiveFps: Int)?,
         fpsOnlyUpdate: (effectiveFps: Int, effectiveBitrateKbps: UInt32)?
     ) {
-        let isStaticText = actualEncodedKbps < max(800, bitrateKbps / 4)
+        // Use true link pixel media budget (`wire_budget - audio`) when reported by `vela-ffi`,
+        // falling back to commanded `bitrateKbps` so `enc_gain_ewma` compensation never triggers
+        // false DRS spatial downscales on healthy WAN links.
+        let effectiveDrsBudgetKbps = drsMediaBudgetKbps ?? bitrateKbps
+        let isStaticText = actualEncodedKbps < max(800, effectiveDrsBudgetKbps / 4)
         let advice = bppDrsController.update(
-            bitrateKbps: bitrateKbps,
+            bitrateKbps: effectiveDrsBudgetKbps,
             isStaticText: isStaticText,
             nowNs: nowNs
         )
@@ -3592,6 +3700,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             self.targetFps = clamped
             self.drsTargetFps = clamped
             self.bitrateKbps = bitrateKbps
+            self.drsMediaBudgetKbps = nil
             self.appliedEncoderBitrateKbps = bitrateKbps
             self.drsReconfigInFlight = false
             self.bppDrsController.setBaseGeometry(width: Int(width), height: Int(height), fps: clamped)

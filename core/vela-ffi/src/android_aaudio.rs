@@ -44,18 +44,25 @@ const SOFT_TRIM_CROSSFADE_FRAMES: usize = 240;
 const CALLBACK_CHUNK_SAMPLES: usize = 512;
 /// Extra stack headroom per chunk for ~3% linear-interpolated soft-catchup decimation.
 const SOFT_CATCHUP_CHUNK_EXTRA_SAMPLES: usize = 64;
-/// Single adaptive target watermark bounds: LAN/low-jitter `8..=12ms`, WAN/jittery `20..=35ms`.
-pub(crate) const AAUDIO_MIN_TARGET_MS: usize = 8;
+/// Single adaptive target watermark bounds: LAN/low-jitter `8..=12ms`, WAN/jittery `20..=85ms`
+/// (shared with `vela_transport::playout_pacer` so 20ms WASAPI bursts + 5G spikes stay glitch-free).
+pub(crate) const AAUDIO_MIN_TARGET_MS: usize =
+    vela_transport::playout_pacer::AUDIO_ADAPTIVE_MIN_TARGET_MS;
 pub(crate) const AAUDIO_INITIAL_TARGET_MS: usize = 10;
-pub(crate) const AAUDIO_MAX_TARGET_MS: usize = 35;
+pub(crate) const AAUDIO_MAX_TARGET_MS: usize =
+    vela_transport::playout_pacer::AUDIO_ADAPTIVE_MAX_TARGET_MS;
+/// Minimum adaptive preroll watermark (`20ms`) indicating WAN/jittery mode where even a partial
+/// callback underrun re-arms `primed = false` so the ring refills cleanly to the full target
+/// cushion in one step instead of riding empty and repeating 100+ micro-underruns.
+const AAUDIO_WAN_REPRIME_MIN_MS: usize = 20;
 /// Target AAudio HAL buffer size in hardware bursts (2 bursts = lowest stable double-buffered HAL).
 pub(crate) const AAUDIO_HAL_BUFFER_BURSTS: i32 = 2;
 /// Moderate latency drift above `target_ms + 25ms` engages smooth ~3% linear micro-decimation.
 const SOFT_CATCHUP_START_EXTRA_MS: usize = 25;
-/// Severe Wi-Fi stall burst above `(target_ms + 75ms).clamp(80, 110)` engages 5ms OLA trim.
+/// Severe Wi-Fi stall burst above `(target_ms + 75ms).clamp(80, 150)` engages 5ms OLA trim.
 const HARD_TRIM_EXTRA_MS: usize = 75;
 /// Post-trim cushion above the live adaptive target watermark.
-const TRIM_TARGET_EXTRA_MS: usize = 12;
+const TRIM_TARGET_EXTRA_MS: usize = 18;
 /// Maximum consecutive missing sequence numbers concealed with Opus PLC before hard resync.
 const MAX_PLC_FRAMES: u32 = 4;
 /// Backward PTS jump threshold (80ms) indicating a remote audio stream restart.
@@ -394,11 +401,20 @@ impl AaudioSharedState {
     }
 
     fn compute_watermarks(ch: usize, sr: usize, target_ms: usize) -> (usize, usize, usize, usize) {
+        Self::compute_watermarks_with_soft_extra(ch, sr, target_ms, SOFT_CATCHUP_START_EXTRA_MS)
+    }
+
+    fn compute_watermarks_with_soft_extra(
+        ch: usize,
+        sr: usize,
+        target_ms: usize,
+        soft_extra_ms: usize,
+    ) -> (usize, usize, usize, usize) {
         let clamped_ms = target_ms.clamp(AAUDIO_MIN_TARGET_MS, AAUDIO_MAX_TARGET_MS);
         let preroll = ((sr * clamped_ms) / 1000 * ch).min(PCM16_RING_CAPACITY / 4);
         let trim_ms = clamped_ms + TRIM_TARGET_EXTRA_MS;
-        let soft_ms = clamped_ms + SOFT_CATCHUP_START_EXTRA_MS;
-        let max_ms = (clamped_ms + HARD_TRIM_EXTRA_MS).clamp(80, 110);
+        let soft_ms = clamped_ms + soft_extra_ms.max(SOFT_CATCHUP_START_EXTRA_MS);
+        let max_ms = (clamped_ms + HARD_TRIM_EXTRA_MS).clamp(80, 175);
         let max_lat = ((sr * max_ms) / 1000 * ch).min(PCM16_RING_CAPACITY * 3 / 4);
         let trim_target = ((sr * trim_ms) / 1000 * ch).max(preroll).min(max_lat);
         let soft = ((sr * soft_ms) / 1000 * ch).max(trim_target).min(max_lat);
@@ -449,10 +465,19 @@ impl AaudioSharedState {
         }
     }
 
-    /// Updates the single adaptive target watermark (`8..=35ms`) lock-free from the producer side.
+    /// Updates the single adaptive target watermark (`8..=70ms`) lock-free from the producer side.
+    #[allow(dead_code)]
     pub(crate) fn update_adaptive_target_ms(&self, target_ms: usize) {
-        let (preroll, soft, max_lat, trim_target) =
-            Self::compute_watermarks(self.channels, self.sample_rate, target_ms);
+        self.update_adaptive_watermarks(target_ms, SOFT_CATCHUP_START_EXTRA_MS);
+    }
+
+    pub(crate) fn update_adaptive_watermarks(&self, target_ms: usize, soft_extra_ms: usize) {
+        let (preroll, soft, max_lat, trim_target) = Self::compute_watermarks_with_soft_extra(
+            self.channels,
+            self.sample_rate,
+            target_ms,
+            soft_extra_ms,
+        );
         self.preroll_samples.store(preroll, Ordering::Relaxed);
         self.soft_catchup_samples.store(soft, Ordering::Relaxed);
         self.max_latency_samples.store(max_lat, Ordering::Relaxed);
@@ -925,7 +950,9 @@ impl AaudioSharedState {
 
         if underran {
             self.underrun_callbacks.fetch_add(1, Ordering::Relaxed);
-            if preroll > 0 && frames_to_pop == 0 {
+            let wan_reprime_threshold =
+                ((self.sample_rate * AAUDIO_WAN_REPRIME_MIN_MS) / 1000) * ch;
+            if preroll > 0 && (frames_to_pop == 0 || preroll >= wan_reprime_threshold) {
                 self.primed.store(false, Ordering::Relaxed);
             }
             for slot in self.last_samples.iter().take(ch) {
@@ -976,9 +1003,8 @@ pub(crate) struct NativeAudioPipeline {
     expected_seq: u32,
     last_frame_samples: usize,
     has_timing: bool,
-    last_arrival_ms: u64,
     last_pts_us: u64,
-    ewma_jitter_ms: f32,
+    jitter_tracker: vela_transport::playout_pacer::AdaptiveAudioJitterTracker,
     last_underrun_callbacks: u64,
     frames_decoded: u64,
     plc_frames_emitted: u64,
@@ -1002,9 +1028,8 @@ impl NativeAudioPipeline {
             expected_seq: 0,
             last_frame_samples: default_20ms,
             has_timing: false,
-            last_arrival_ms: 0,
             last_pts_us: 0,
-            ewma_jitter_ms: 0.0,
+            jitter_tracker: vela_transport::playout_pacer::AdaptiveAudioJitterTracker::new(),
             last_underrun_callbacks: initial_underruns,
             frames_decoded: 0,
             plc_frames_emitted: 0,
@@ -1031,55 +1056,53 @@ impl NativeAudioPipeline {
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn ewma_jitter_ms(&self) -> f32 {
-        self.ewma_jitter_ms
+        self.jitter_tracker.ewma_jitter_ms()
     }
 
     pub(crate) fn reset_stream_tracking(&mut self) {
         self.seq_initialized = false;
         self.expected_seq = 0;
         self.has_timing = false;
-        self.last_arrival_ms = 0;
         self.last_pts_us = 0;
+        self.jitter_tracker.reset_stream();
         self.opus_decoder = None;
         self.last_underrun_callbacks = self.shared.underrun_callbacks.load(Ordering::Relaxed);
     }
 
+    /// Fully resets stream tracking, network jitter envelopes, and shared ring watermarks on
+    /// explicit transport flush / roam / host switch so a clean LAN/USB path starts at `10ms`
+    /// without inheriting stale 5G cushions.
+    pub(crate) fn reset_all_tracking(&mut self) {
+        self.reset_stream_tracking();
+        self.jitter_tracker.reset_all();
+        self.shared
+            .update_adaptive_watermarks(AAUDIO_INITIAL_TARGET_MS, SOFT_CATCHUP_START_EXTRA_MS);
+    }
+
     fn observe_arrival_and_adapt(&mut self, pts_us: u64, now_ms: u64, is_silence_pause: bool) {
         let cur_underruns = self.shared.underrun_callbacks.load(Ordering::Relaxed);
-        if is_silence_pause {
-            // Silence pause (e.g., WASAPI idle): snapshot underruns without inflating watermarks.
-            self.last_arrival_ms = now_ms;
-            self.last_pts_us = pts_us;
-            self.has_timing = true;
+        let underrun_delta = if is_silence_pause {
             self.last_underrun_callbacks = cur_underruns;
-            return;
-        }
-        if self.has_timing && pts_us > self.last_pts_us {
-            let expected_delta_ms = ((pts_us - self.last_pts_us) as f32 / 1000.0).clamp(1.0, 100.0);
-            let actual_delta_ms = now_ms.saturating_sub(self.last_arrival_ms) as f32;
-            let transit_var = (actual_delta_ms - expected_delta_ms).abs().min(80.0);
-            self.ewma_jitter_ms += (transit_var - self.ewma_jitter_ms) / 16.0;
-        }
-        self.last_arrival_ms = now_ms;
+            0
+        } else {
+            let delta = cur_underruns.saturating_sub(self.last_underrun_callbacks);
+            self.last_underrun_callbacks = cur_underruns;
+            delta
+        };
         self.last_pts_us = pts_us;
         self.has_timing = true;
 
-        // If the real-time AAudio callback observed fresh underruns during continuous playback,
-        // smoothly widen jitter cushion.
-        if cur_underruns > self.last_underrun_callbacks {
-            let delta = (cur_underruns - self.last_underrun_callbacks).min(4) as f32;
-            self.ewma_jitter_ms = (self.ewma_jitter_ms + delta * 3.0).min(20.0);
-            self.last_underrun_callbacks = cur_underruns;
+        // Shared wall-clock slow-decay jitter & burst tracker (`vela_transport::playout_pacer`):
+        // - Clean LAN/USB (`0..2ms` jitter) -> `8..=12ms` target (zero added LAN latency)
+        // - WAN/5G + 20ms WASAPI bursts + 35–55ms radio spikes -> holds cushion steadily across
+        //   multi-second intervals instead of forgetting in 160ms and repeating underruns.
+        let (target_ms, soft_extra_ms) =
+            self.jitter_tracker
+                .observe(pts_us, now_ms, is_silence_pause, underrun_delta);
+        if !is_silence_pause {
+            self.shared
+                .update_adaptive_watermarks(target_ms, soft_extra_ms);
         }
-
-        // Single adaptive watermark:
-        // - 0..2ms LAN/USB jitter -> 8..12ms target
-        // - 6..13.5ms+ WAN/5G jitter -> 20..35ms target
-        let target_ms = (AAUDIO_MIN_TARGET_MS as f32 + self.ewma_jitter_ms * 2.0)
-            .round()
-            .clamp(AAUDIO_MIN_TARGET_MS as f32, AAUDIO_MAX_TARGET_MS as f32)
-            as usize;
-        self.shared.update_adaptive_target_ms(target_ms);
     }
 
     fn ensure_opus_decoder(&mut self) -> Option<&mut OpusDecoder> {
@@ -1643,7 +1666,7 @@ mod imp {
             self.pipeline
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .reset_stream_tracking();
+                .reset_all_tracking();
         }
 
         pub(crate) fn shared_state(&self) -> Arc<AaudioSharedState> {
@@ -2263,5 +2286,108 @@ mod tests {
         let mut live_out = vec![0i16; 384];
         assert!(state.render_callback_buffer(&mut live_out));
         assert!(live_out.iter().all(|&s| s == 12_000));
+    }
+
+    #[test]
+    fn aaudio_20ms_wasapi_dual_10ms_packets_across_1ms_clock_tick_keep_burst_floor_and_zero_underruns()
+     {
+        let shared = Arc::new(AaudioSharedState::with_preroll(2, 48_000));
+        let mut pipe = NativeAudioPipeline::new(shared.clone(), 48_000, 2);
+
+        // Simulate 60 Windows WASAPI 20ms bursts (2x10ms frames per burst) where the 2nd packet
+        // crosses a 1ms integer clock boundary (`actual_delta_ms == 1`, then `19ms` to next burst).
+        let mut now_ms = 1_000u64;
+        let mut pts_us = 0u64;
+        for _ in 0..60 {
+            pipe.observe_arrival_and_adapt(pts_us, now_ms, false);
+            pts_us += 10_000;
+            now_ms += 1;
+            pipe.observe_arrival_and_adapt(pts_us, now_ms, false);
+            pts_us += 10_000;
+            now_ms += 19;
+        }
+
+        let cadence = pipe.jitter_tracker.burst_cadence_ms();
+        assert!(
+            cadence >= 17.5,
+            "1ms intra-burst clock tick collapsed burst_cadence_ms to {:.2}ms (< 17.5ms)",
+            cadence
+        );
+        let target_ms = vela_transport::playout_pacer::compute_adaptive_audio_target_ms(
+            pipe.ewma_jitter_ms(),
+            cadence,
+        );
+        assert!(
+            target_ms >= 28,
+            "20ms WASAPI dual-10ms stream dropped adaptive target watermark to {target_ms}ms (< 28ms)"
+        );
+    }
+
+    #[test]
+    fn wan_partial_underrun_reprimes_to_full_target_cushion() {
+        let state = AaudioSharedState::with_preroll(2, 48_000);
+        // Raise adaptive watermark into WAN mode (55ms target).
+        state.update_adaptive_watermarks(55, 50);
+        assert_eq!(state.target_watermark_ms(), 55);
+
+        // Prime cleanly with 60ms of audio.
+        let tone_60ms: Vec<i16> = vec![10_000i16; 2_880 * 2];
+        assert_eq!(state.write_pcm16(&tone_60ms), 5_760);
+        let mut cb = vec![0i16; 192 * 2];
+        assert!(state.render_callback_buffer(&mut cb));
+        assert!(state.primed.load(Ordering::Relaxed));
+
+        // Drain down to leave only 80 stereo frames (< 192-frame callback = partial underrun!).
+        let remain = state.ring.available_read();
+        let to_skip = remain.saturating_sub(80 * 2);
+        let _ = state.ring.skip(to_skip);
+        assert!(state.render_callback_buffer(&mut cb));
+        assert_eq!(state.underrun_callbacks.load(Ordering::Relaxed), 1);
+        assert!(
+            !state.primed.load(Ordering::Relaxed),
+            "partial callback underrun in WAN mode (>= 20ms preroll) must re-arm primed=false to refill full cushion"
+        );
+
+        // Next 20ms packet (< 55ms preroll) must stay silent while refilling instead of immediately
+        // playing empty and triggering another micro-underrun.
+        let tone_20ms: Vec<i16> = vec![10_000i16; 960 * 2];
+        assert_eq!(state.write_pcm16(&tone_20ms), 1_920);
+        let mut refill_cb = vec![1i16; 192 * 2];
+        assert!(state.render_callback_buffer(&mut refill_cb));
+        assert!(
+            refill_cb.iter().all(|&s| s == 0),
+            "must emit silence while re-priming to full WAN cushion"
+        );
+        assert_eq!(
+            state.underrun_callbacks.load(Ordering::Relaxed),
+            1,
+            "re-priming refill must NOT increment underrun_callbacks"
+        );
+    }
+
+    #[test]
+    fn high_wan_watermark_preserves_soft_catchup_band_and_reset_all_clears_cushions() {
+        let state = Arc::new(AaudioSharedState::with_preroll(2, 48_000));
+        let mut pipe = NativeAudioPipeline::new(Arc::clone(&state), 48_000, 2);
+
+        // Drive heavy 5G spike + underrun to push watermark to WAN ceiling.
+        pipe.observe_arrival_and_adapt(0, 1_000, false);
+        state.underrun_callbacks.fetch_add(3, Ordering::Relaxed);
+        pipe.observe_arrival_and_adapt(10_000, 1_070, false);
+        assert!(state.target_watermark_ms() >= 65);
+
+        let soft = state.soft_catchup_samples.load(Ordering::Relaxed);
+        let max_lat = state.max_latency_samples.load(Ordering::Relaxed);
+        let band_ms = (max_lat.saturating_sub(soft) * 1000) / (48_000 * 2);
+        assert!(
+            band_ms >= 20,
+            "soft_catchup must remain >= 20ms below hard-trim max_latency even at WAN max, got {band_ms}ms"
+        );
+
+        // Explicit flush/roam reset_all_tracking() must immediately restore clean 10ms LAN baseline.
+        pipe.reset_all_tracking();
+        assert_eq!(state.target_watermark_ms(), AAUDIO_INITIAL_TARGET_MS);
+        assert_eq!(pipe.jitter_tracker.peak_late_ms(), 0.0);
+        assert_eq!(pipe.jitter_tracker.underrun_cushion_ms(), 0.0);
     }
 }

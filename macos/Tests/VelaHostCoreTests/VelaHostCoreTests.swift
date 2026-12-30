@@ -1233,7 +1233,7 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(CapturePipeline.colorSpaceName(for: .chroma444, codec: .hevc) as String, CGColorSpace.displayP3 as String)
         XCTAssertEqual(CapturePipeline.colorSpaceName(for: .hdr10Bit420, codec: .h264) as String, CGColorSpace.sRGB as String)
         XCTAssertEqual(CapturePipeline.initialBitrateKbps, 20_000)
-        XCTAssertEqual(CapturePipeline.minBitrateKbps, 2_000)
+        XCTAssertEqual(CapturePipeline.minBitrateKbps, 800)
         XCTAssertEqual(CapturePipeline.maxBitrateKbps, 25_000)
         XCTAssertEqual(CapturePipeline.maxFrameDelayCount, 0)
         XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalFrames, 3600)
@@ -1285,8 +1285,10 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(wanSettle15.dataRateLimits[0].intValue, 150_000)
         XCTAssertLessThanOrEqual(wanSettle15.dataRateLimits[1].doubleValue, 0.12)
 
-        // Verify bitrate clamping floor (2_000) and ceiling (25_000)
-        XCTAssertEqual(CapturePipeline.clampBitrateKbps(500), 2_000)
+        // Verify bitrate clamping floor (800) and ceiling (25_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(500), 800)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(800), 800)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(1_200), 1_200)
         XCTAssertEqual(CapturePipeline.clampBitrateKbps(2_000), 2_000)
         XCTAssertEqual(CapturePipeline.clampBitrateKbps(20_000), 20_000)
         XCTAssertEqual(CapturePipeline.clampBitrateKbps(24_000), 24_000)
@@ -1308,7 +1310,7 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertTrue(pipeline.updateBitrate(kbps: 90_000, fps: 60))
         XCTAssertEqual(pipeline.currentBitrateKbps, 50_000)
         XCTAssertTrue(pipeline.updateBitrate(kbps: 100, fps: 30))
-        XCTAssertEqual(pipeline.currentBitrateKbps, 2_000)
+        XCTAssertEqual(pipeline.currentBitrateKbps, 800)
 
         // Verify VTCompressionSession accepts unified ITU-R BT.709 VUI color properties with noErr
         var sessionOut: VTCompressionSession?
@@ -2011,7 +2013,7 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(CapturePipeline.clampBitrateKbps(48_000), 25_000)
         XCTAssertEqual(CapturePipeline.clampBitrateKbps(48_000, maxKbps: CapturePipeline.maxHighRefreshBitrateKbps), 48_000)
         XCTAssertEqual(CapturePipeline.clampBitrateKbps(80_000, maxKbps: CapturePipeline.maxHighRefreshBitrateKbps), 50_000)
-        XCTAssertEqual(CapturePipeline.clampBitrateKbps(500, maxKbps: CapturePipeline.maxHighRefreshBitrateKbps), 2_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(500, maxKbps: CapturePipeline.maxHighRefreshBitrateKbps), 800)
 
         let pipeline = CapturePipeline(callbacks: EncodedVideoCallback(
             onVideo: { _, _, _, _, _, _, _, _ in },
@@ -7347,9 +7349,9 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {
-        // 1. defaultVersion & defaultBuild synced to "0.9.0" / "60"
+        // 1. defaultVersion & defaultBuild synced to "0.9.0" / "63"
         XCTAssertEqual(VelaUpdater.defaultVersion, "0.9.0")
-        XCTAssertEqual(VelaUpdater.defaultBuild, "60")
+        XCTAssertEqual(VelaUpdater.defaultBuild, "63")
 
         // 2. github.com pinned to /surfire/vela/releases/ in isAllowedDownloadURL
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-macos-arm64.zip")!))

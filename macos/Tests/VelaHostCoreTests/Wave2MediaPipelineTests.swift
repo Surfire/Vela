@@ -153,6 +153,63 @@ final class Wave2MediaPipelineTests: XCTestCase {
         XCTAssertEqual(pipeline.currentEffectiveFps, 120)
     }
 
+    func testBppDrsSmoothMotionPreserves60FpsSingleJumpAndTrueWireBudgetDecoupling() {
+        var drs = VelaBppDrsController(
+            baseWidth: 2240,
+            baseHeight: 1400,
+            baseFps: 120,
+            priority: .smoothMotion
+        )
+        var nowNs: UInt64 = 1_000_000_000
+
+        // 1. Sustained 4.1 Mbps active motion: after 4.0s hold, jumps directly to 1600x1000 @ 60fps
+        //    in ONE step (preserving 60fps motion smoothness before ever falling back to 30fps).
+        _ = drs.update(bitrateKbps: 4_100, isStaticText: false, nowNs: nowNs)
+        nowNs += 3_000_000_000 // < 4.0s hold -> holds native
+        let beforeHold = drs.update(bitrateKbps: 4_100, isStaticText: false, nowNs: nowNs)
+        XCTAssertEqual(beforeHold.width, 2240)
+
+        nowNs += 1_500_000_000 // >= 4.0s hold -> single-jump to 1600x1000 @ 60fps!
+        let downscaled = drs.update(bitrateKbps: 4_100, isStaticText: false, nowNs: nowNs)
+        XCTAssertEqual(downscaled.width, 1600)
+        XCTAssertEqual(downscaled.height, 1000)
+        XCTAssertEqual(downscaled.targetFps, 60)
+
+        // 2. Cruise/ProbeUp swings (3.8..4.6 Mbps) MUST NOT thrash resolution thanks to 52 mBPP deadband.
+        for step in 0..<20 {
+            nowNs += 1_000_000_000
+            let bw: UInt32 = (step % 3 == 0) ? 4_600 : 4_100
+            let steady = drs.update(bitrateKbps: bw, isStaticText: false, nowNs: nowNs)
+            XCTAssertEqual(steady.width, 1600)
+            XCTAssertEqual(steady.targetFps, 60)
+        }
+
+        // 3. Sustained 12 Mbps (>= 52 mBPP at next rung 1920x1200@60fps) upscales after >= 15s hold.
+        _ = drs.update(bitrateKbps: 12_000, isStaticText: false, nowNs: nowNs)
+        nowNs += 10_000_000_000 // 10s < 15s -> still held
+        XCTAssertEqual(drs.update(bitrateKbps: 12_000, isStaticText: false, nowNs: nowNs).width, 1600)
+        nowNs += 6_000_000_000 // 16s >= 15s -> steps up cleanly
+        XCTAssertGreaterThan(drs.update(bitrateKbps: 12_000, isStaticText: false, nowNs: nowNs).width, 1600)
+
+        // 4. CapturePipeline decouples DRS budget (`wire_budget - audio`) from enc_gain-divided target_bitrate.
+        let pipeline = CapturePipeline(
+            callbacks: EncodedVideoCallback(
+                onVideo: { _, _, _, _, _, _, _, _ in },
+                onStill: { _, _, _, _, _, _ in }
+            )
+        )
+        pipeline.configureBaseGeometryForDrsTesting(width: 1600, height: 1000, fps: 60, bitrateKbps: 6_500)
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 1_800, fps: 60, wireBudgetKbps: 6_500, audioBitrateKbps: 96))
+        XCTAssertEqual(pipeline.currentBitrateKbps, 1_800)
+        // Even with commanded bitrate at 1.8 Mbps (enc_gain compensation), true wire media budget is 6.4 Mbps
+        // (>= 66 mBPP at 1600x1000@60fps), so DRS must NEVER falsely downscale!
+        let tBase: UInt64 = 10_000_000_000
+        _ = pipeline.stepBppDrsForTesting(bitrateKbps: 1_800, actualEncodedKbps: 4_000, nowNs: tBase)
+        let after5s = pipeline.stepBppDrsForTesting(bitrateKbps: 1_800, actualEncodedKbps: 4_000, nowNs: tBase + 5_000_000_000)
+        XCTAssertEqual(after5s.width, 1600)
+        XCTAssertEqual(after5s.effectiveFps, 60)
+    }
+
     func testVideoFlagDisposableStrictRedLineOnlyWhenNotSyncAndNotDependedOn() {
         // Keyframe (nil attachments or NotSync=false) -> KEYFRAME, NEVER DISPOSABLE.
         let kfNil = CapturePipeline.classifySampleBufferFlags(attachments: nil, colorMode: .sdr8Bit420, codec: .hevc)

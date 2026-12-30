@@ -231,6 +231,7 @@ function createUiHarness() {
   const documentListeners = new Map();
   const document = {
     body: bodyEl,
+    documentElement: elements.find((el) => el.tagName === "HTML"),
     activeElement: null,
     hidden: false,
     getElementById(id) {
@@ -1617,6 +1618,108 @@ check("lost save result leaves the draft retryable and a late result cannot undo
   assert.ok(status.classList.contains("is-saved"));
   relay.dispatchEvent("blur");
   assert.equal(ui.postedMessages.length, 2);
+});
+
+check("update channel change clears stale update result, duplicate check clicks are ignored, and live phases reset status classes", () => {
+  const ui = createUiHarness();
+  ui.emitFromHost(makeSnapshot({
+    version: "0.9.0-rc.2",
+    build: "60",
+    config: { language: "zh-Hans", update_channel: "stable" },
+  }));
+  const btnCheck = ui.byId.get("btn-check-updates");
+  const btnInstall = ui.byId.get("btn-install-update");
+  const statusEl = ui.byId.get("update-status");
+  const updatePill = ui.byId.get("update-pill");
+  const optChannel = ui.byId.get("opt-channel");
+
+  ui.clearPosted();
+  btnCheck.click();
+  updatePill.click();
+  assert.equal(ui.postedMessages.length, 1, "in-flight update check must ignore duplicate trigger from update-pill");
+
+  ui.emitFromHost({
+    type: "update_result",
+    outcome: {
+      kind: "available",
+      manifest: { version: "0.9.1", build: "65" },
+    },
+  });
+  assert.equal(btnInstall.hidden, false);
+  assert.ok(statusEl.classList.contains("is-ok"));
+
+  // Live update phase transition must clear stale is-ok class when entering checking/downloading.
+  ui.emitFromHost(makeSnapshot({
+    version: "0.9.0-rc.2",
+    build: "60",
+    update_status: { phase: "downloading", target_version: "0.9.1", target_build: "65" },
+  }));
+  assert.equal(statusEl.classList.contains("is-ok"), false);
+  assert.equal(statusEl.classList.contains("is-warn"), false);
+
+  // Returning to idle and switching channel clears stale outcome and hides stale install button.
+  ui.emitFromHost(makeSnapshot({
+    version: "0.9.0-rc.2",
+    build: "60",
+    update_status: { phase: "idle" },
+    config: { language: "zh-Hans", update_channel: "stable" },
+  }));
+  assert.equal(btnInstall.hidden, false);
+  ui.clearPosted();
+  optChannel.value = "prerelease";
+  optChannel.dispatchEvent("change");
+  assert.equal(btnInstall.hidden, true, "switching channel must hide stale install CTA");
+  assert.equal(statusEl.classList.contains("is-ok"), false);
+  assert.match(statusEl.textContent, /更新通道已切换/);
+});
+
+check("tabs sync aria-selected and keyboard navigation, viewer manual form validates empty input, and English locale updates options/placeholders", () => {
+  const ui = createUiHarness();
+  ui.emitFromHost(makeSnapshot({
+    config: { language: "en" },
+    vdd_health: {
+      state: "missing",
+      reason_code: "no_virtual_display_driver",
+      driver_kind: "none",
+      checked_generation: 1,
+      evidence: [],
+    },
+    active_gamepads: [],
+  }));
+
+  // HTML lang + select option + placeholder localization.
+  assert.equal(ui.document.documentElement.getAttribute("lang"), "en");
+  assert.equal(ui.byId.get("v-name").placeholder, "e.g., Office Windows / MacBook Pro");
+  const channelOptions = ui.document.querySelectorAll("[data-en]").filter((el) => el.tagName === "OPTION");
+  assert.ok(channelOptions.some((o) => o.textContent === "Prerelease (RC)"));
+  assert.ok(channelOptions.some((o) => o.textContent === "Match Display Aspect (Recommended)"));
+
+  // Redundant missing-driver badge and empty ViGEmBus row stay hidden.
+  assert.equal(ui.byId.get("display-driver").hidden, true);
+  assert.equal(ui.byId.get("vigem-active-row").hidden, true);
+
+  // Tab aria-selected + ArrowDown keyboard navigation.
+  const tabPair = ui.byId.get("tab-pair");
+  const tabViewer = ui.byId.get("tab-viewer");
+  tabPair.dispatchEvent("keydown", { key: "ArrowDown" });
+  assert.equal(tabPair.getAttribute("aria-selected"), "false");
+  assert.equal(tabViewer.getAttribute("aria-selected"), "true");
+  assert.equal(ui.byId.get("panel-viewer").hidden, false);
+
+  // Viewer manual form opens, rejects empty address+P2P with toast, and cancels cleanly.
+  ui.clearPosted();
+  ui.byId.get("btn-viewer-toggle-manual").click();
+  assert.equal(ui.byId.get("viewer-manual-card").hidden, false);
+  ui.byId.get("btn-viewer-save-connect").click();
+  assert.equal(ui.postedMessages.length, 0, "empty manual viewer form must not post viewer_save_manual");
+  assert.equal(ui.byId.get("toast").hidden, false);
+  assert.ok(ui.byId.get("toast").classList.contains("is-error"));
+
+  ui.byId.get("v-addr").value = "192.168.1.50:47890";
+  ui.byId.get("btn-viewer-save-only").click();
+  assert.equal(ui.postedMessages.length, 1);
+  assert.equal(ui.postedMessages[0].type, "viewer_save_manual");
+  assert.equal(ui.byId.get("viewer-manual-card").hidden, true, "valid submit closes manual viewer card");
 });
 
 console.log(`[vela] Windows UI IPC contract passed (${assertionsRun} contract suites verified).`);

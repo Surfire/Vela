@@ -270,22 +270,22 @@ impl RtcCwndFloorSrttTracker {
     }
 }
 
-/// Congestion-gated cooperative `rtc_cwnd_floor`: drops to `0` (retaining
-/// `DIRECT_QUIC_MIN_WINDOW_BYTES = 16 KiB` in `DelayBoundState`) whenever GCC is `Overusing`,
-/// live `active_loss_rate > 3%`, or `srtt` stays `> 2x` its 1s minimum for `>= 200ms`.
+/// Single-authority cooperative `rtc_cwnd_floor`:
+/// While `VelaRtc` is active, Layer-1 `BbrMedia` owns smooth rate & pacing backoff on `Overusing`
+/// and `3%..35%` packet loss (continuously lowering `pacing_rate_bps`, which proportionally lowers
+/// this cooperative BDP floor without letting QUIC CUBIC/BBR slash `cwnd` down to `16 KiB` in
+/// opposition to `FramePacer`). Drops to `0` (retaining `DIRECT_QUIC_MIN_WINDOW_BYTES = 16 KiB`)
+/// ONLY on genuine blackout/catastrophic blowout (`observed_loss_rate > 35%` or sustained
+/// `srtt > 2x` its 1s minimum for `>= 200ms`).
 pub(crate) fn compute_gated_rtc_cwnd_floor_bytes(
     active_rtc: bool,
     pacing_rate_bps: u64,
     srtt: Duration,
-    bandwidth_usage: rtc::BandwidthUsage,
+    _bandwidth_usage: rtc::BandwidthUsage,
     observed_loss_rate: f64,
     srtt_jumped_2x: bool,
 ) -> u64 {
-    if !active_rtc
-        || bandwidth_usage == rtc::BandwidthUsage::Overusing
-        || observed_loss_rate > 0.03
-        || srtt_jumped_2x
-    {
+    if !active_rtc || observed_loss_rate > 0.35 || srtt_jumped_2x {
         return 0;
     }
     compute_rtc_cwnd_floor_bytes(pacing_rate_bps, srtt)
@@ -1311,26 +1311,29 @@ mod tests {
         );
         assert!(normal_floor >= DIRECT_QUIC_INITIAL_WINDOW_BYTES);
 
-        // 1. Overusing -> 0
-        assert_eq!(
-            compute_gated_rtc_cwnd_floor_bytes(
-                true,
-                20_000_000,
-                Duration::from_millis(45),
-                rtc::BandwidthUsage::Overusing,
-                0.01,
-                false,
-            ),
-            0
+        // 1. Overusing / moderate loss (<= 35%): Layer-1 BbrMedia already scales `pacing_rate_bps`
+        //    down smoothly, so the cooperative floor stays proportional instead of slamming to 0
+        //    and causing a dual-controller CWND fight.
+        let backed_off_floor = compute_gated_rtc_cwnd_floor_bytes(
+            true,
+            4_000_000,
+            Duration::from_millis(45),
+            rtc::BandwidthUsage::Overusing,
+            0.12,
+            false,
         );
-        // 2. Loss > 3% -> 0
+        assert!(
+            backed_off_floor >= DIRECT_QUIC_INITIAL_WINDOW_BYTES && backed_off_floor < normal_floor,
+            "cooperative floor must scale smoothly with Layer-1 pacing rate: {backed_off_floor} vs {normal_floor}"
+        );
+        // 2. Catastrophic blowout / blackout loss (> 35%) -> 0
         assert_eq!(
             compute_gated_rtc_cwnd_floor_bytes(
                 true,
                 20_000_000,
                 Duration::from_millis(45),
                 rtc::BandwidthUsage::Normal,
-                0.035,
+                0.40,
                 false,
             ),
             0
@@ -1559,6 +1562,8 @@ mod tests {
             fec_overhead_pct: 12,
             stream_locked: false,
             target_bitrate_kbps: 18_000,
+            wire_budget_kbps: 18_000,
+            enc_gain_ewma: 1.0,
             target_fps: 60,
             bandwidth_usage: rtc::BandwidthUsage::Normal,
             pending_pacer_shards: 0,
@@ -1577,8 +1582,9 @@ mod tests {
             "recovered live loss (0.5%) must restore rtc_cwnd_floor even while sticky FEC EWMA decays"
         );
 
-        // Active live loss > 3% still gates rtc_cwnd_floor to 0.
-        tel.recent_feedback_loss_rate = 0.045;
+        // Active catastrophic live loss (> 35% blowout) still gates rtc_cwnd_floor to 0, while
+        // recovered live loss (0.5%) restores cooperative floor even while sticky FEC EWMA decays.
+        tel.recent_feedback_loss_rate = 0.40;
         assert_eq!(
             compute_gated_rtc_cwnd_floor_bytes(
                 true,

@@ -58,8 +58,9 @@ const LOSS_BURST_WINDOW_MAX_ENTRIES: usize = 128;
 const LOSS_MAX_PENDING_GAPS: usize = 256;
 const LOSS_MAX_SEQ_JUMP: i32 = 10_000;
 /// Fast-PLI minimum wait after the 1st NACK when a non-disposable frame still has `> parity_r + 2`
-/// interior missing shards (`max(1.25 * rtt, 80ms) + jitter`).
-pub const REASSEMBLER_FAST_PLI_MIN_WAIT: Duration = Duration::from_millis(80);
+/// interior missing shards (`max(1.85 * rtt, 115ms) + jitter`), giving 1st-RTT NACK retransmits
+/// full time to arrive over bursty 5G/WAN links while still firing well before 260–1200ms.
+pub const REASSEMBLER_FAST_PLI_MIN_WAIT: Duration = Duration::from_millis(115);
 
 /// 2-state Gilbert-Elliott correlated burst-loss parameters estimated from `transport_seq` erasures.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1179,7 +1180,7 @@ impl FrameReassembler {
     /// its 1st NACK failed to heal the hole, trigger PLI immediately instead of waiting 260–1200ms.
     fn check_fast_pli(&mut self, now: Instant, rtt: Duration) {
         let fast_pli_wait = Duration::from_secs_f64(
-            (rtt.as_secs_f64() * 1.25).max(REASSEMBLER_FAST_PLI_MIN_WAIT.as_secs_f64()),
+            (rtt.as_secs_f64() * 1.85).max(REASSEMBLER_FAST_PLI_MIN_WAIT.as_secs_f64()),
         )
         .saturating_add(self.estimated_jitter());
         let mut trigger_gop: Option<u32> = None;
@@ -2764,15 +2765,16 @@ mod tests {
         assert!(!fb1.is_pli());
         assert_eq!(fb1.nack_entries.len(), 1);
 
-        // Before 1.25 * RTT (+90ms after 1st NACK): Fast-PLI must NOT fire yet.
-        let fb_before = reassembler.poll_feedback(t_nack + Duration::from_millis(90), rtt);
+        // Before 1.85 * RTT (+140ms after 1st NACK): Fast-PLI must NOT fire yet (gives 1st NACK
+        // retransmits room to arrive and heal correlated bursts without spurious IDR storms).
+        let fb_before = reassembler.poll_feedback(t_nack + Duration::from_millis(140), rtt);
         assert!(fb_before.is_none_or(|fb| !fb.is_pli()));
 
-        // At 1.25 * RTT (+105ms after 1st NACK, well before 260ms normal PLI deadline!):
+        // At 1.85 * RTT (+155ms after 1st NACK, well before 260ms normal PLI deadline!):
         // Fast-PLI MUST fire immediately!
         let fb_fast_pli = reassembler
-            .poll_feedback(t_nack + Duration::from_millis(105), rtt)
-            .expect("Fast-PLI must trigger at 1.25*RTT instead of waiting 260-1200ms");
+            .poll_feedback(t_nack + Duration::from_millis(155), rtt)
+            .expect("Fast-PLI must trigger at 1.85*RTT instead of waiting 260-1200ms");
         assert!(fb_fast_pli.is_pli());
         assert_eq!(fb_fast_pli.pli_gop_id, 2);
     }
