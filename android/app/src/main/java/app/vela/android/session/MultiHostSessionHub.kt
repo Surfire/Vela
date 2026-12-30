@@ -276,6 +276,10 @@ class HostSessionSlot<S : Any>(
     @Volatile
     var videoPausedByStandby: Boolean = false
     @Volatile
+    var videoPausedByBackground: Boolean = false
+    @Volatile
+    var audioMutedByBackground: Boolean = false
+    @Volatile
     var lastDisplayThumbnailRequestMs: Long = -1L
     @Volatile
     var lastSyncedVirtualSpec: VirtualDisplayOrientationSpec? = null
@@ -412,6 +416,360 @@ class MultiHostSessionHub<S : Any>(
     private val hubLock = Any()
     private val slotOrder = ArrayList<String>()
     private val slots = LinkedHashMap<String, HostSessionSlot<S>>()
+    @Volatile
+    private var activityInBackground: Boolean = false
+
+    val isActivityInBackground: Boolean
+        get() = activityInBackground
+
+    /**
+     * Transitions the hub between foreground (`onStart`, `inBackground = false`) and background /
+     * screen-off (`onStop`, `inBackground = true`), orthogonal to multi-host warm standby
+     * (`videoPausedByStandby`) and persistent user audio mute (`slot.audioEnabled`).
+     *
+     * - Entering background (`true`):
+     *   - Sends `VideoStreamControl(paused = true)` to the active v0.6+ host so host
+     *     capture/encoder enters 30s warm pause -> 0% idle GPU/bandwidth.
+     *   - Sends `AudioControl(enabled = false)` when host audio is supported and user-enabled,
+     *     setting `audioMutedByBackground = true` only on confirmed send so host WASAPI/Opus
+     *     stops immediately instead of streaming over cellular while screen-off.
+     * - Returning to foreground (`false`):
+     *   - Clears `videoPausedByBackground` (on confirmed send) and emits
+     *     `VideoStreamControl(paused = false)` + `RequestKeyframe`.
+     *   - Restores `AudioControl(enabled = true)` when `audioMutedByBackground` is set and
+     *     `slot.audioEnabled` is still `true` (preserving user-muted state if `false`).
+     * - Split-screen / PiP / dialog overlays only fire `onPause()` (not `onStop()`), so live video
+     *   and audio stay uninterrupted while visible.
+     *
+     * Returns `true` when a `VideoStreamControl` transition was emitted to the active host.
+     */
+    fun setActivityInBackground(
+        inBackground: Boolean,
+        beforeResumeVideo: (() -> Unit)? = null
+    ): Boolean {
+        val targetSlot: HostSessionSlot<S>?
+        val targetGen: Int
+        val shouldPauseVideo: Boolean
+        val shouldResumeVideo: Boolean
+        val shouldMuteAudio: Boolean
+        val shouldRestoreAudio: Boolean
+
+        synchronized(hubLock) {
+            activityInBackground = inBackground
+            val active = activeHostId?.let { slots[it] }
+            targetSlot = active
+            targetGen = active?.connectGeneration ?: 0
+            if (active == null) {
+                shouldPauseVideo = false
+                shouldResumeVideo = false
+                shouldMuteAudio = false
+                shouldRestoreAudio = false
+            } else if (inBackground) {
+                if (active.isConnected && active.helloAcked && active.supportsV06Controls && active.videoPausedByStandby) {
+                    // Active slot's video is already paused on the wire (e.g. a prior foreground
+                    // switch unpause failed); transfer ownership to `videoPausedByBackground` so
+                    // foreground return automatically retries unpausing without emitting a duplicate
+                    // pause packet now.
+                    active.videoPausedByStandby = false
+                    active.videoPausedByBackground = true
+                }
+                shouldPauseVideo = active.isConnected &&
+                    active.helloAcked &&
+                    active.supportsV06Controls &&
+                    !active.videoPausedByBackground &&
+                    !active.videoPausedByStandby
+                shouldResumeVideo = false
+                shouldMuteAudio = active.isConnected &&
+                    active.helloAcked &&
+                    active.hostAudioSupported &&
+                    active.audioEnabled &&
+                    !active.audioMutedByBackground
+                shouldRestoreAudio = false
+            } else {
+                shouldPauseVideo = false
+                shouldResumeVideo = (active.videoPausedByBackground || active.videoPausedByStandby) &&
+                    active.isConnected &&
+                    active.helloAcked &&
+                    active.supportsV06Controls
+                shouldMuteAudio = false
+                if (active.audioMutedByBackground) {
+                    if (active.isConnected &&
+                        active.helloAcked &&
+                        active.hostAudioSupported &&
+                        active.audioEnabled
+                    ) {
+                        shouldRestoreAudio = true
+                    } else {
+                        // Slot disconnected or user muted while backgrounded: clear flag without
+                        // enabling host audio.
+                        active.audioMutedByBackground = false
+                        shouldRestoreAudio = false
+                    }
+                } else {
+                    shouldRestoreAudio = false
+                }
+            }
+        }
+
+        val slot = targetSlot ?: return false
+        var videoTransitioned = false
+        if (shouldPauseVideo) {
+            if (slot.transport.sendVideoStreamControl(paused = true)) {
+                reconcileActiveVideoPauseStateAfterSend(
+                    slot = slot,
+                    targetGen = targetGen,
+                    sentPaused = true
+                )
+                videoTransitioned = true
+            }
+        } else if (shouldResumeVideo) {
+            // Bind any still-valid Surface BEFORE telling host to unpause so the very first
+            // post-resume IDR lands directly into an attached decoder (no black screen on wake).
+            beforeResumeVideo?.invoke()
+            if (slot.transport.sendVideoStreamControl(paused = false)) {
+                val stillForeground = reconcileActiveVideoPauseStateAfterSend(
+                    slot = slot,
+                    targetGen = targetGen,
+                    sentPaused = false,
+                    clearFirstFrameOnResume = true
+                )
+                if (stillForeground) {
+                    slot.transport.requestKeyframe()
+                }
+                videoTransitioned = true
+            }
+        }
+
+        if (shouldMuteAudio) {
+            if (slot.transport.sendAudioControl(false)) {
+                reconcileActiveAudioStateAfterSend(
+                    slot = slot,
+                    targetGen = targetGen,
+                    sentEnabled = false
+                )
+            }
+        } else if (shouldRestoreAudio) {
+            if (slot.transport.sendAudioControl(true)) {
+                reconcileActiveAudioStateAfterSend(
+                    slot = slot,
+                    targetGen = targetGen,
+                    sentEnabled = true
+                )
+            }
+        }
+
+        return videoTransitioned
+    }
+
+    /**
+     * Lock-protected foreground recovery helper called by `SessionActivity.onResume()`,
+     * `retryWaitingForFrame()`, and `scheduleSurfaceResumeRetries()` when a previous foreground
+     * unpause (`VideoStreamControl(paused = false)`) or audio restore (`AudioControl(enabled = true)`)
+     * failed transiently. Never mutates pause/mute flags outside `hubLock` or before wire confirm.
+     *
+     * Returns `true` if a `VideoStreamControl(paused = false)` retry was confirmed sent.
+     */
+    fun retryActiveForegroundMediaResume(
+        hostId: String? = null,
+        generation: Int? = null
+    ): Boolean {
+        val slot: HostSessionSlot<S>
+        val targetGen: Int
+        val needVideoResume: Boolean
+        val needAudioRestore: Boolean
+
+        synchronized(hubLock) {
+            if (activityInBackground) return false
+            val active = activeHostId?.let { slots[it] } ?: return false
+            if (hostId != null && active.hostId != hostId) return false
+            if (generation != null && active.connectGeneration != generation) return false
+            if (!active.isConnected || !active.helloAcked) return false
+            slot = active
+            targetGen = active.connectGeneration
+            needVideoResume = active.supportsV06Controls &&
+                (active.videoPausedByBackground || active.videoPausedByStandby)
+            if (active.audioMutedByBackground) {
+                if (active.hostAudioSupported && active.audioEnabled) {
+                    needAudioRestore = true
+                } else {
+                    active.audioMutedByBackground = false
+                    needAudioRestore = false
+                }
+            } else {
+                needAudioRestore = false
+            }
+        }
+
+        var videoResumed = false
+        if (needVideoResume && slot.transport.sendVideoStreamControl(paused = false)) {
+            reconcileActiveVideoPauseStateAfterSend(
+                slot = slot,
+                targetGen = targetGen,
+                sentPaused = false,
+                clearFirstFrameOnResume = false
+            )
+            videoResumed = true
+        }
+        if (needAudioRestore && slot.transport.sendAudioControl(true)) {
+            reconcileActiveAudioStateAfterSend(
+                slot = slot,
+                targetGen = targetGen,
+                sentEnabled = true
+            )
+        }
+        return videoResumed
+    }
+
+    /**
+     * Reconciles `videoPausedByBackground`/`videoPausedByStandby` after a wire
+     * `VideoStreamControl(paused = sentPaused)` succeeds outside `hubLock`. If `activityInBackground`
+     * flipped concurrently while the wire send was in flight (TOCTOU between network callback thread
+     * and UI lifecycle thread), immediately emits the compensating `VideoStreamControl` so host
+     * stream state never diverges permanently from Activity visibility.
+     *
+     * Returns `true` when the wire state matches the current foreground (`!sentPaused && !activityInBackground`).
+     */
+    private fun reconcileActiveVideoPauseStateAfterSend(
+        slot: HostSessionSlot<S>,
+        targetGen: Int,
+        sentPaused: Boolean,
+        clearFirstFrameOnResume: Boolean = false
+    ): Boolean {
+        var needCompensatingPaused: Boolean? = null
+        synchronized(hubLock) {
+            if (slot.hostId != activeHostId ||
+                slot.connectGeneration != targetGen ||
+                !slot.isConnected
+            ) {
+                return false
+            }
+            if (sentPaused) {
+                slot.videoPausedByBackground = true
+                slot.videoPausedByStandby = false
+                if (!activityInBackground) {
+                    needCompensatingPaused = false
+                }
+            } else {
+                slot.videoPausedByBackground = false
+                slot.videoPausedByStandby = false
+                if (!activityInBackground) {
+                    if (clearFirstFrameOnResume) {
+                        slot.hasFirstFrame = false
+                    }
+                    return true
+                }
+                needCompensatingPaused = true
+            }
+        }
+        val compensating = needCompensatingPaused ?: return false
+        if (slot.transport.sendVideoStreamControl(paused = compensating)) {
+            var resumedToForeground = false
+            synchronized(hubLock) {
+                if (slot.hostId == activeHostId &&
+                    slot.connectGeneration == targetGen &&
+                    slot.isConnected
+                ) {
+                    if (compensating) {
+                        slot.videoPausedByBackground = true
+                        slot.videoPausedByStandby = false
+                    } else {
+                        slot.videoPausedByBackground = false
+                        slot.videoPausedByStandby = false
+                        slot.hasFirstFrame = false
+                        resumedToForeground = !activityInBackground
+                    }
+                }
+            }
+            if (resumedToForeground) {
+                slot.transport.requestKeyframe()
+            }
+            return resumedToForeground
+        }
+        return false
+    }
+
+    /**
+     * Reconciles `audioMutedByBackground` after a wire `AudioControl(enabled = sentEnabled)`
+     * succeeds outside `hubLock`. If `activityInBackground` or `slot.audioEnabled` flipped
+     * concurrently while the send was in flight, records the truthful wire state first and emits
+     * the compensating `AudioControl` packet immediately so host WASAPI/Opus stays synchronized.
+     */
+    private fun reconcileActiveAudioStateAfterSend(
+        slot: HostSessionSlot<S>,
+        targetGen: Int,
+        sentEnabled: Boolean
+    ) {
+        var compensatingEnabled: Boolean? = null
+        synchronized(hubLock) {
+            if (slot.hostId != activeHostId ||
+                slot.connectGeneration != targetGen ||
+                !slot.isConnected
+            ) {
+                return
+            }
+            val wantEnabled = !activityInBackground && slot.audioEnabled && slot.hostAudioSupported
+            slot.audioMutedByBackground = !sentEnabled && slot.audioEnabled && slot.hostAudioSupported
+            if (sentEnabled != wantEnabled) {
+                compensatingEnabled = wantEnabled
+            }
+        }
+        val comp = compensatingEnabled ?: return
+        if (slot.transport.sendAudioControl(comp)) {
+            synchronized(hubLock) {
+                if (slot.hostId == activeHostId &&
+                    slot.connectGeneration == targetGen &&
+                    slot.isConnected
+                ) {
+                    slot.audioMutedByBackground = !comp && slot.audioEnabled && slot.hostAudioSupported
+                }
+            }
+        }
+    }
+
+    /**
+     * Updates the user's audio mute preference on the active slot while respecting the background
+     * audio suppression boundary: while `activityInBackground` is `true`, never sends
+     * `AudioControl(enabled = true)` to the host, recording `audioMutedByBackground = true` so
+     * foreground return enables host audio cleanly.
+     */
+    fun setActiveAudioEnabled(enabled: Boolean): Boolean {
+        val slot: HostSessionSlot<S>
+        val effectiveEnabled: Boolean
+        val targetGen: Int
+        val alreadyHostMutedInBackground: Boolean
+        synchronized(hubLock) {
+            slot = activeHostId?.let { slots[it] } ?: return false
+            targetGen = slot.connectGeneration
+            val wasEnabled = slot.audioEnabled
+            slot.audioEnabled = enabled
+            effectiveEnabled = enabled && !activityInBackground
+            if (!enabled) {
+                slot.audioMutedByBackground = false
+                alreadyHostMutedInBackground = false
+            } else if (activityInBackground &&
+                !wasEnabled &&
+                slot.isConnected &&
+                slot.helloAcked &&
+                slot.hostAudioSupported
+            ) {
+                // Host audio is already disabled from prior user mute; transfer ownership to
+                // background suppression without relying on a redundant wire send.
+                slot.audioMutedByBackground = true
+                alreadyHostMutedInBackground = true
+            } else {
+                alreadyHostMutedInBackground = false
+            }
+        }
+        if (alreadyHostMutedInBackground) {
+            reconcileActiveAudioStateAfterSend(slot, targetGen, sentEnabled = false)
+            return true
+        }
+        val sent = slot.transport.sendAudioControl(effectiveEnabled)
+        if (sent) {
+            reconcileActiveAudioStateAfterSend(slot, targetGen, sentEnabled = effectiveEnabled)
+        }
+        return sent
+    }
 
     @Volatile
     var activeHostId: String? = null
@@ -556,6 +914,8 @@ class MultiHostSessionHub<S : Any>(
             slot.remoteDisplayGeometry.reset()
             slot.activeDisplayId = ""
             slot.videoPausedByStandby = false
+            slot.videoPausedByBackground = false
+            slot.audioMutedByBackground = false
             slot.hostAudioSupported = false
             slot.hostFileTransferSupported = false
             slot.negotiatedColorPrimaries = null
@@ -575,7 +935,7 @@ class MultiHostSessionHub<S : Any>(
         }
 
         return if (isActive) {
-            if (attachSurfaceIfActive && currentSurface != null && isSurfaceValid(currentSurface)) {
+            if (!activityInBackground && attachSurfaceIfActive && currentSurface != null && isSurfaceValid(currentSurface)) {
                 val rawAttached = slot.transport.attachVideoSurface(currentSurface)
                 var rollbackStaleAttach = false
                 val attached = synchronized(hubLock) {
@@ -632,6 +992,7 @@ class MultiHostSessionHub<S : Any>(
         val activeAudioEnabled: Boolean
         val shouldDetachStandbySurface: Boolean
         val shouldPauseStandby: Boolean
+        val shouldPauseActiveForBackground: Boolean
         val shouldMuteStandbyAudio: Boolean
         val attachGeneration: Int
 
@@ -658,12 +1019,16 @@ class MultiHostSessionHub<S : Any>(
                 slot.status = HostSlotStatus.ACTIVE
                 slot.videoPausedByStandby = false
                 alreadyAttached = slot.surfaceAttached
-                shouldAttachActiveSurface = attachSurfaceIfActive && !slot.surfaceAttached &&
+                shouldAttachActiveSurface = !activityInBackground &&
+                    attachSurfaceIfActive && !slot.surfaceAttached &&
                     currentSurface != null && isSurfaceValid(currentSurface)
                 shouldSendActiveAudio = slot.hostAudioSupported
-                activeAudioEnabled = slot.audioEnabled
+                activeAudioEnabled = if (activityInBackground) false else slot.audioEnabled
                 shouldDetachStandbySurface = false
                 shouldPauseStandby = false
+                shouldPauseActiveForBackground = activityInBackground &&
+                    slot.supportsV06Controls &&
+                    !slot.videoPausedByBackground
                 shouldMuteStandbyAudio = false
             } else {
                 slot.status = HostSlotStatus.WARM_STANDBY
@@ -676,6 +1041,7 @@ class MultiHostSessionHub<S : Any>(
                     slot.surfaceAttachedGeneration = null
                 }
                 shouldPauseStandby = slot.supportsV06Controls && !slot.videoPausedByStandby
+                shouldPauseActiveForBackground = false
                 shouldMuteStandbyAudio = slot.hostAudioSupported
             }
         }
@@ -689,7 +1055,8 @@ class MultiHostSessionHub<S : Any>(
                     if (rawAttached &&
                         slot.connectGeneration == attachGeneration &&
                         hostId == activeHostId &&
-                        slot.canAttachSurface
+                        slot.canAttachSurface &&
+                        !activityInBackground
                     ) {
                         slot.surfaceAttachedGeneration = attachGeneration
                         true
@@ -705,8 +1072,19 @@ class MultiHostSessionHub<S : Any>(
                     slot.transport.detachVideoSurface()
                 }
             }
-            if (shouldSendActiveAudio) {
-                slot.transport.sendAudioControl(activeAudioEnabled)
+            if (shouldPauseActiveForBackground && slot.transport.sendVideoStreamControl(paused = true)) {
+                reconcileActiveVideoPauseStateAfterSend(
+                    slot = slot,
+                    targetGen = attachGeneration,
+                    sentPaused = true
+                )
+            }
+            if (shouldSendActiveAudio && slot.transport.sendAudioControl(activeAudioEnabled)) {
+                reconcileActiveAudioStateAfterSend(
+                    slot = slot,
+                    targetGen = attachGeneration,
+                    sentEnabled = activeAudioEnabled
+                )
             }
             return HelloAckResult(
                 slot = slot,
@@ -755,9 +1133,11 @@ class MultiHostSessionHub<S : Any>(
     ): HostSessionSlot<S>? {
         val slot: HostSessionSlot<S>
         val desiredAudioEnabled: Boolean?
+        val capGeneration: Int
 
         synchronized(hubLock) {
             slot = slots[hostId] ?: return null
+            capGeneration = slot.connectGeneration
             if (hostOs.isNotBlank()) {
                 slot.spec = slot.spec.copy(hostOs = hostOs.trim().lowercase())
                 slot.remoteDisplayGeometry.onHostOsUpdated(
@@ -771,15 +1151,20 @@ class MultiHostSessionHub<S : Any>(
                 slot.spec = slot.spec.copy(p2pEndpointId = p2pEndpointId)
             }
             slot.hostFileTransferSupported = fileTransferSupported
+            val isActiveSlot = hostId == activeHostId
             desiredAudioEnabled = if (audioSupported && slot.helloAcked) {
-                if (hostId == activeHostId) slot.audioEnabled else false
+                if (isActiveSlot && !activityInBackground) slot.audioEnabled else false
             } else {
                 null
             }
         }
 
-        if (desiredAudioEnabled != null) {
-            slot.transport.sendAudioControl(desiredAudioEnabled)
+        if (desiredAudioEnabled != null && slot.transport.sendAudioControl(desiredAudioEnabled)) {
+            reconcileActiveAudioStateAfterSend(
+                slot = slot,
+                targetGen = capGeneration,
+                sentEnabled = desiredAudioEnabled
+            )
         }
         return slot
     }
@@ -806,10 +1191,13 @@ class MultiHostSessionHub<S : Any>(
         val slot: HostSessionSlot<S>
         val targetToAutoSwitch: String?
         val shouldPauseStandby: Boolean
+        val shouldPauseActiveForBackground: Boolean
         val isActiveSlot: Boolean
+        val updateGeneration: Int
 
         synchronized(hubLock) {
             slot = slots[hostId] ?: return null
+            updateGeneration = slot.connectGeneration
             slot.supportsV06Controls = true
             slot.displays = payload.displays
             slot.activeDisplayId = payload.activeDisplayId
@@ -840,6 +1228,11 @@ class MultiHostSessionHub<S : Any>(
                 !isActiveSlot &&
                 slot.status == HostSlotStatus.WARM_STANDBY &&
                 !slot.videoPausedByStandby
+            shouldPauseActiveForBackground = slot.helloAcked &&
+                isActiveSlot &&
+                activityInBackground &&
+                !slot.videoPausedByBackground &&
+                !slot.videoPausedByStandby
         }
 
         var autoSwitched: String? = null
@@ -855,6 +1248,13 @@ class MultiHostSessionHub<S : Any>(
                 }
             }
             pausedForStandby = true
+        }
+        if (shouldPauseActiveForBackground && slot.transport.sendVideoStreamControl(paused = true)) {
+            reconcileActiveVideoPauseStateAfterSend(
+                slot = slot,
+                targetGen = updateGeneration,
+                sentPaused = true
+            )
         }
 
         return DisplaysUpdateResult(
@@ -1085,18 +1485,22 @@ class MultiHostSessionHub<S : Any>(
                 targetConnected = target.isConnected
                 targetCanAttachSurface = target.canAttachSurface
                 targetSupportsV06 = target.supportsV06Controls
-                targetWasPaused = target.videoPausedByStandby
+                targetWasPaused = target.videoPausedByStandby || target.videoPausedByBackground
                 targetActiveDisplayId = target.activeDisplayId
                 if (targetConnected) {
                     target.status = HostSlotStatus.ACTIVE
-                    if (targetWasPaused) {
-                        // Paused standby slots (especially past 30s grace) may cold-restart capture/encoder
-                        // and take >1200ms to emit their first IDR; clear hasFirstFrame so launch continuity
-                        // covers SurfaceView seamlessly until a real decoded frame lands.
-                        target.hasFirstFrame = false
-                        if (targetSupportsV06) {
+                    if (activityInBackground) {
+                        if (targetWasPaused && targetSupportsV06) {
                             target.videoPausedByStandby = false
+                            target.videoPausedByBackground = true
                         }
+                    } else if (targetWasPaused) {
+                        // Paused standby/background slots (especially past 30s grace) may cold-restart
+                        // capture/encoder and take >1200ms to emit their first IDR; clear hasFirstFrame
+                        // so launch continuity covers SurfaceView seamlessly until a real frame lands.
+                        // Keep `videoPausedByStandby`/`videoPausedByBackground` armed until
+                        // `sendVideoStreamControl(paused = false)` is confirmed to return `true`.
+                        target.hasFirstFrame = false
                     }
                 } else if (cleanTargetDisplay != null) {
                     target.spec = target.spec.copy(preferredDisplayTarget = cleanTargetDisplay)
@@ -1137,15 +1541,17 @@ class MultiHostSessionHub<S : Any>(
 
         var attached = false
         var switchedDisplayTarget: String? = null
+        var resumedFromStandby = false
         if (targetConnected) {
-            if (currentSurface != null && isSurfaceValid(currentSurface)) {
+            if (!activityInBackground && currentSurface != null && isSurfaceValid(currentSurface)) {
                 val rawAttached = target.transport.attachVideoSurface(currentSurface)
                 var rollbackStaleAttach = false
                 attached = synchronized(hubLock) {
                     if (rawAttached &&
                         target.connectGeneration == targetGeneration &&
                         activeHostId == targetHostId &&
-                        target.canAttachSurface
+                        target.canAttachSurface &&
+                        !activityInBackground
                     ) {
                         target.surfaceAttachedGeneration = targetGeneration
                         true
@@ -1184,22 +1590,43 @@ class MultiHostSessionHub<S : Any>(
                     switchedDisplayTarget = cleanTargetDisplay
                 }
             }
-            val resumedFromStandby = if (targetSupportsV06 && targetWasPaused) {
-                target.transport.sendVideoStreamControl(paused = false)
-                true
-            } else {
-                false
+            if (!activityInBackground && targetSupportsV06 && targetWasPaused) {
+                if (target.transport.sendVideoStreamControl(paused = false)) {
+                    resumedFromStandby = reconcileActiveVideoPauseStateAfterSend(
+                        slot = target,
+                        targetGen = targetGeneration,
+                        sentPaused = false,
+                        clearFirstFrameOnResume = false
+                    )
+                }
             }
-            if (!targetSupportsV06) {
-                target.transport.requestKeyframe()
-            } else if (!resumedFromStandby && switchedDisplayTarget == null) {
-                target.transport.requestKeyframe()
+            if (activityInBackground && targetSupportsV06 && !targetWasPaused) {
+                if (target.transport.sendVideoStreamControl(paused = true)) {
+                    reconcileActiveVideoPauseStateAfterSend(
+                        slot = target,
+                        targetGen = targetGeneration,
+                        sentPaused = true
+                    )
+                }
+            } else if (!activityInBackground) {
+                if (!targetSupportsV06) {
+                    target.transport.requestKeyframe()
+                } else if (!targetWasPaused && switchedDisplayTarget == null) {
+                    target.transport.requestKeyframe()
+                }
             }
             if (targetAudioSupported) {
-                target.transport.sendAudioControl(targetAudioEnabled)
+                val desiredAudio = if (activityInBackground) false else targetAudioEnabled
+                if (target.transport.sendAudioControl(desiredAudio)) {
+                    reconcileActiveAudioStateAfterSend(
+                        slot = target,
+                        targetGen = targetGeneration,
+                        sentEnabled = desiredAudio
+                    )
+                }
             }
         } else {
-            if (targetCanAttachSurface && currentSurface != null && isSurfaceValid(currentSurface)) {
+            if (!activityInBackground && targetCanAttachSurface && currentSurface != null && isSurfaceValid(currentSurface)) {
                 // Transport is up and handshaking: pre-attach surface so frame #0 IDR is never
                 // dropped, while sending zero control packets before `HelloAck`.
                 val rawAttached = target.transport.attachVideoSurface(currentSurface)
@@ -1208,7 +1635,8 @@ class MultiHostSessionHub<S : Any>(
                     if (rawAttached &&
                         target.connectGeneration == targetGeneration &&
                         activeHostId == targetHostId &&
-                        target.canAttachSurface
+                        target.canAttachSurface &&
+                        !activityInBackground
                     ) {
                         target.surfaceAttachedGeneration = targetGeneration
                         true
@@ -1232,7 +1660,7 @@ class MultiHostSessionHub<S : Any>(
             activeHostId = targetHostId,
             activeSlot = target,
             attachedNdkSurface = attached,
-            resumedFromPausedStandby = targetConnected && targetWasPaused,
+            resumedFromPausedStandby = resumedFromStandby,
             switchedDisplayTarget = switchedDisplayTarget
         )
     }
@@ -1247,6 +1675,7 @@ class MultiHostSessionHub<S : Any>(
         val attachGeneration: Int
         val attachHostId: String
         synchronized(hubLock) {
+            if (activityInBackground) return false
             val s = activeHostId?.let { slots[it] } ?: return false
             if (!s.canAttachSurface || !isSurfaceValid(surface)) return false
             slot = s
@@ -1257,6 +1686,7 @@ class MultiHostSessionHub<S : Any>(
         var rollbackStaleAttach = false
         val attached = synchronized(hubLock) {
             if (rawAttached &&
+                !activityInBackground &&
                 slot.connectGeneration == attachGeneration &&
                 activeHostId == attachHostId &&
                 slot.canAttachSurface
@@ -1342,6 +1772,8 @@ class MultiHostSessionHub<S : Any>(
             slot.remoteDisplayGeometry.reset()
             slot.activeDisplayId = ""
             slot.videoPausedByStandby = false
+            slot.videoPausedByBackground = false
+            slot.audioMutedByBackground = false
             slot.hostAudioSupported = false
             slot.hostFileTransferSupported = false
             slot.preferredDisplayTargetApplied = false
@@ -1548,12 +1980,18 @@ class MultiHostSessionHub<S : Any>(
             slot.clearUnlockHandoff()
             if (wasConnected) {
                 slot.status = HostSlotStatus.WARM_STANDBY
-                shouldPauseVideo = slot.supportsV06Controls
-                if (shouldPauseVideo) {
+                val alreadyPausedByBg = slot.videoPausedByBackground
+                slot.videoPausedByBackground = false
+                shouldPauseVideo = slot.supportsV06Controls && !alreadyPausedByBg
+                if (slot.supportsV06Controls && alreadyPausedByBg) {
                     slot.videoPausedByStandby = true
                 }
-                shouldMuteAudio = slot.hostAudioSupported
+                val alreadyMutedByBg = slot.audioMutedByBackground
+                slot.audioMutedByBackground = false
+                shouldMuteAudio = slot.hostAudioSupported && !alreadyMutedByBg
             } else {
+                slot.videoPausedByBackground = false
+                slot.audioMutedByBackground = false
                 shouldPauseVideo = false
                 shouldMuteAudio = false
             }
@@ -1563,7 +2001,13 @@ class MultiHostSessionHub<S : Any>(
             slot.transport.detachVideoSurface()
         }
         if (shouldPauseVideo) {
-            slot.transport.sendVideoStreamControl(paused = true)
+            if (slot.transport.sendVideoStreamControl(paused = true)) {
+                synchronized(hubLock) {
+                    if (slot.hostId != activeHostId && slot.status == HostSlotStatus.WARM_STANDBY) {
+                        slot.videoPausedByStandby = true
+                    }
+                }
+            }
         }
         if (shouldMuteAudio) {
             slot.transport.sendAudioControl(false)

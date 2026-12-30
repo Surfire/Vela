@@ -1059,7 +1059,7 @@ pub(crate) mod win32 {
         gradual_intra_refresh: bool,
         min_qp: bool,
         max_qp: bool,
-        gop: bool,
+        gop_frames_applied: Option<u32>,
     }
 
     impl CodecApiApplyMask {
@@ -1072,7 +1072,7 @@ pub(crate) mod win32 {
                 + u8::from(self.buffer_size)
                 + u8::from(self.bframes)
                 + u8::from(self.max_ref_count > 0)
-                + u8::from(self.gop)
+                + u8::from(self.gop_frames_applied.is_some())
         }
     }
 
@@ -1149,6 +1149,17 @@ pub(crate) mod win32 {
             )
             .unwrap_or(0);
 
+            // Set GOP BEFORE optional LTR/GIR properties and cascade gracefully down supported
+            // driver caps when an MFT rejects a large 30s WAN GOP (e.g. 1800/3600 -> 600/300/255)
+            // instead of silently falling back to the MFT's built-in 1-second IDR default.
+            let gop_frames = super::compute_mf_gop_frames(fps, is_wan);
+            let gop_frames_applied = super::apply_gop_with_fallback(gop_frames, |candidate| {
+                let v_gop = VARIANT::from(candidate);
+                codec_api
+                    .SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop)
+                    .is_ok()
+            });
+
             // Optional LTR buffer control (fail-soft: many consumer MFTs/drivers decline LTR).
             let v_ltr = VARIANT::from(quality_plan.ltr_buffer_control);
             let ltr_buffer_control = codec_api
@@ -1167,7 +1178,7 @@ pub(crate) mod win32 {
                 };
 
             // Optional QP floor/ceiling guards (MinQP=18 prevents wasted bits on noise;
-            // MaxQP=38 on WAN preserves readable desktop text instead of blocky quantization).
+            // MaxQP=48 on WAN honors CBR while avoiding extreme macroblock collapse).
             let v_min_qp = VARIANT::from(quality_plan.min_qp);
             let min_qp = codec_api
                 .SetValue(&CODECAPI_AVEncVideoMinQP, &v_min_qp)
@@ -1180,15 +1191,6 @@ pub(crate) mod win32 {
             } else {
                 false
             };
-
-            // On WAN/cellular (`is_wan == true`), use a 30s GOP (450..=3600 frames) relying on
-            // PLI / RequestKeyframe for loss recovery to eliminate periodic 3s ~100KB IDR bursts;
-            // on LAN/USB keep a compact 3s GOP (60..=360 frames).
-            let gop_frames = super::compute_mf_gop_frames(fps, is_wan);
-            let v_gop = VARIANT::from(gop_frames);
-            let gop = codec_api
-                .SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop)
-                .is_ok();
 
             CodecApiApplyMask {
                 low_latency,
@@ -1203,7 +1205,7 @@ pub(crate) mod win32 {
                 gradual_intra_refresh,
                 min_qp,
                 max_qp,
-                gop,
+                gop_frames_applied,
             }
         }
     }
@@ -1341,25 +1343,39 @@ pub(crate) mod win32 {
         let (mean_bps, max_bps, vbv_bytes) = super::compute_mf_vbv_caps(bitrate_bps);
         let gop_frames = super::compute_mf_gop_frames(fps, is_wan);
         let eff_ref = post_api.max_ref_count.max(pre_api.max_ref_count);
+        let eff_gop = post_api
+            .gop_frames_applied
+            .or(pre_api.gop_frames_applied)
+            .unwrap_or(0);
         let eff_ltr = post_api.ltr_buffer_control || pre_api.ltr_buffer_control;
         let eff_gir = post_api.gradual_intra_refresh || pre_api.gradual_intra_refresh;
         let eff_min_qp = post_api.min_qp || pre_api.min_qp;
         let eff_max_qp = post_api.max_qp || pre_api.max_qp;
         tracing::info!(
-            "[vela-win-capture] MFT ICodecAPI configured (codec={codec:?} wan={is_wan} gop={gop_frames} mean={}kbps max={}kbps vbv={}KiB ref={eff_ref} ltr={eff_ltr} gir={eff_gir} min_qp={eff_min_qp} max_qp={eff_max_qp} pre={}/9[rc={} vbv={} ll={} qvs={}] post={}/9[rc={} vbv={} ll={} qvs={}])",
+            "[vela-win-capture] MFT ICodecAPI configured (codec={codec:?} wan={is_wan} gop={gop_frames} gop_eff={eff_gop} mean={}kbps max={}kbps vbv={}KiB ref={eff_ref} ltr={eff_ltr} gir={eff_gir} min_qp={eff_min_qp} max_qp={eff_max_qp} pre={}/9[rc={} mean={} max={} vbv={} ll={} qvs={} bf={} ref={} gop={}] post={}/9[rc={} mean={} max={} vbv={} ll={} qvs={} bf={} ref={} gop={}])",
             mean_bps / 1000,
             max_bps / 1000,
             vbv_bytes / 1024,
             pre_api.accepted_count(),
             pre_api.rate_control,
+            pre_api.mean_bitrate,
+            pre_api.max_bitrate,
             pre_api.buffer_size,
             pre_api.low_latency.label(),
             pre_api.quality_vs_speed,
+            pre_api.bframes,
+            pre_api.max_ref_count,
+            pre_api.gop_frames_applied.unwrap_or(0),
             post_api.accepted_count(),
             post_api.rate_control,
+            post_api.mean_bitrate,
+            post_api.max_bitrate,
             post_api.buffer_size,
             post_api.low_latency.label(),
             post_api.quality_vs_speed,
+            post_api.bframes,
+            post_api.max_ref_count,
+            post_api.gop_frames_applied.unwrap_or(0),
         );
         if eff_ref < super::MF_PREFERRED_MAX_NUM_REF_FRAMES
             || !eff_ltr
@@ -1774,9 +1790,11 @@ pub(crate) mod win32 {
                     .store(is_wan, std::sync::atomic::Ordering::Release);
                 if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
                     let plan = super::plan_mf_quality_tuning(self.fps, is_wan);
-                    let v_gop = VARIANT::from(gop_frames);
-                    let ok =
-                        unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop) }.is_ok();
+                    let applied_gop = super::apply_gop_with_fallback(gop_frames, |candidate| {
+                        let v_gop = VARIANT::from(candidate);
+                        unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop) }.is_ok()
+                    });
+                    let ok = applied_gop.is_some();
                     let max_qp_val = plan.max_qp.unwrap_or(51);
                     let max_qp_ok = unsafe {
                         codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp_val))
@@ -1791,10 +1809,11 @@ pub(crate) mod win32 {
                     }
                     .is_ok();
                     tracing::info!(
-                        "[vela-win-capture] Live MFT roam update: wan={}->{} gop={} fps={} ok={} max_qp={}({}) gir={}({})",
+                        "[vela-win-capture] Live MFT roam update: wan={}->{} gop={} gop_eff={} fps={} ok={} max_qp={}({}) gir={}({})",
                         prev,
                         is_wan,
                         gop_frames,
+                        applied_gop.unwrap_or(0),
                         self.fps,
                         ok,
                         max_qp_val,
@@ -2402,6 +2421,30 @@ pub fn compute_mf_gop_frames(fps: u32, is_wan: bool) -> u32 {
     } else {
         fps.saturating_mul(3).clamp(60, 360)
     }
+}
+
+/// Strictly descending driver-compatibility GOP fallback ladder (frames) tried when a hardware
+/// MFT (e.g. NVENC / AMD AMF / Intel QSV) rejects a large 30s WAN `CODECAPI_AVEncMPVGOPSize`
+/// with out-of-range, preventing silent fallback to the MFT's default 1-second (30/60 frame) GOP.
+/// Never passes `0` (which signals "encoder default = 1s" in Media Foundation).
+const MF_GOP_FALLBACK_LADDER: [u32; 8] = [1_200, 600, 300, 255, 250, 240, 180, 120];
+
+/// Applies `desired_gop` to `CODECAPI_AVEncMPVGOPSize`, gracefully cascading down
+/// [`MF_GOP_FALLBACK_LADDER`] whenever a hardware driver caps GOP size below `desired_gop`.
+/// Returns `Some(applied_gop)` for the largest candidate accepted by `try_set`, or `None` if the
+/// MFT rejects `CODECAPI_AVEncMPVGOPSize` completely.
+pub fn apply_gop_with_fallback<F: FnMut(u32) -> bool>(
+    desired_gop: u32,
+    mut try_set: F,
+) -> Option<u32> {
+    let target = desired_gop.max(60);
+    if try_set(target) {
+        return Some(target);
+    }
+    MF_GOP_FALLBACK_LADDER
+        .iter()
+        .copied()
+        .find(|&fallback| fallback < target && try_set(fallback))
 }
 
 /// Target maximum size for a single low-bitrate desktop IDR frame (~120 KiB) so VBV sizing
@@ -3103,6 +3146,48 @@ mod tests {
                 .all(|&w| w <= ASYNC_MFT_POST_SUBMIT_WAIT_MS),
             "post-submit waits must never exceed ASYNC_MFT_POST_SUBMIT_WAIT_MS: {:?}",
             mft.event_wait_calls
+        );
+    }
+
+    #[test]
+    fn apply_gop_with_fallback_cascades_cleanly_when_driver_caps_wan_gop() {
+        // 1. Driver accepts full 30s WAN GOP (1800 @ 60fps).
+        let mut tried = Vec::new();
+        assert_eq!(
+            apply_gop_with_fallback(1_800, |v| {
+                tried.push(v);
+                v <= 1_800
+            }),
+            Some(1_800)
+        );
+        assert_eq!(tried, vec![1_800]);
+
+        // 2. Driver caps GOP <= 300 (5s @ 60fps) -> cascades cleanly instead of silent 1s default!
+        let mut tried_300 = Vec::new();
+        assert_eq!(
+            apply_gop_with_fallback(1_800, |v| {
+                tried_300.push(v);
+                v <= 300
+            }),
+            Some(300)
+        );
+        assert_eq!(tried_300, vec![1_800, 1_200, 600, 300]);
+
+        // 3. Driver caps GOP <= 255 (8-bit driver register cap).
+        assert_eq!(apply_gop_with_fallback(3_600, |v| v <= 255), Some(255));
+
+        // 4. Driver rejects CODECAPI_AVEncMPVGOPSize altogether -> returns None, NEVER passes 0.
+        let mut tried_all = Vec::new();
+        assert_eq!(
+            apply_gop_with_fallback(1_800, |v| {
+                tried_all.push(v);
+                false
+            }),
+            None
+        );
+        assert!(
+            tried_all.iter().all(|&v| v >= 120),
+            "must never pass 0 (MF 1-second default) to CODECAPI_AVEncMPVGOPSize: {tried_all:?}"
         );
     }
 }

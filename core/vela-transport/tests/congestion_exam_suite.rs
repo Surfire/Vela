@@ -29,8 +29,8 @@ use vela_protocol::{
     RTC_PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME, VideoCodec, VideoFeedbackDatagram, VideoFrameHeader,
 };
 use vela_transport::playout_pacer::{
-    AUDIO_ADAPTIVE_MAX_TARGET_MS, AUDIO_ADAPTIVE_MIN_TARGET_MS, AdaptivePlayoutPacer,
-    compute_adaptive_audio_soft_catchup_extra_ms, compute_adaptive_audio_target_ms,
+    AUDIO_ADAPTIVE_MAX_TARGET_MS, AUDIO_ADAPTIVE_MIN_TARGET_MS, AdaptiveAudioJitterTracker,
+    AdaptivePlayoutPacer,
 };
 use vela_transport::rate_control::BppDrsController;
 use vela_transport::rtc::{
@@ -224,6 +224,15 @@ struct ExamConfig {
     encoder_vbv_lag_ms: u64,
     /// Simulated host encoder floor clamp in kbps (`0` = unclamped; e.g. `800` for unified floor).
     encoder_floor_kbps: u32,
+    /// Optional natural source bitrate cap in millibits/pixel (e.g. `45` mBPP so downscaling to
+    /// `1600x738@60fps` naturally caps source complexity around `~3.2 Mbps`, reproducing the
+    /// rc.4 ceiling-DRS self-lock trap!).
+    source_max_bpp_millibits: Option<u32>,
+    /// Optional fixed source bitrate ceiling in kbps (e.g. `1_500` for 12% low-utilization stream
+    /// with periodic 1s IDR spikes).
+    source_max_kbps: Option<u32>,
+    /// Optional `[start_sec, end_sec)` window during which `source_max_kbps` applies (`None` = whole run).
+    source_max_kbps_window: Option<(f64, f64)>,
     channel_phases: Vec<ChannelPhase>,
     scene_phases: Vec<ScenePhase>,
 }
@@ -254,6 +263,9 @@ impl Default for ExamConfig {
             source_fps_cap: None,
             encoder_vbv_lag_ms: 0,
             encoder_floor_kbps: 0,
+            source_max_bpp_millibits: None,
+            source_max_kbps: None,
+            source_max_kbps_window: None,
             channel_phases: vec![ChannelPhase::clean(0.0, 4_500_000.0, 20 * 1080, 35.0)],
             scene_phases: vec![ScenePhase {
                 start_sec: 0.0,
@@ -295,12 +307,11 @@ impl Ord for InFlightPacket {
 /// so the exam suite measures real audio underruns caused by 20ms WASAPI bursts + WAN jitter.
 struct AudioRingSim {
     target_ms: f64,
+    soft_extra_ms: f64,
     burst_cadence_ms: f64,
     buffered_ms: f64,
-    ewma_jitter_ms: f64,
-    last_arrival_ms: Option<f64>,
-    last_pts_ms: Option<f64>,
-    last_nonzero_gap_ms: f64,
+    tracker: AdaptiveAudioJitterTracker,
+    pending_underrun_delta: u64,
     last_drain_ms: f64,
     started: bool,
     underruns: u64,
@@ -311,12 +322,11 @@ impl AudioRingSim {
     fn new() -> Self {
         Self {
             target_ms: AUDIO_ADAPTIVE_MIN_TARGET_MS as f64,
+            soft_extra_ms: 25.0,
             burst_cadence_ms: 10.0,
             buffered_ms: 0.0,
-            ewma_jitter_ms: 0.0,
-            last_arrival_ms: None,
-            last_pts_ms: None,
-            last_nonzero_gap_ms: 10.0,
+            tracker: AdaptiveAudioJitterTracker::new(),
+            pending_underrun_delta: 0,
             last_drain_ms: 0.0,
             started: false,
             underruns: 0,
@@ -342,13 +352,15 @@ impl AudioRingSim {
         } else {
             let deficit = dt - self.buffered_ms;
             self.buffered_ms = 0.0;
-            let cb_misses = (deficit / 10.0).ceil() as u64;
-            self.underruns += cb_misses.max(1);
-            self.ewma_jitter_ms = (self.ewma_jitter_ms + (cb_misses.min(4) as f64) * 3.0).min(30.0);
-            self.target_ms = compute_adaptive_audio_target_ms(
-                self.ewma_jitter_ms as f32,
-                self.burst_cadence_ms as f32,
-            ) as f64;
+            let cb_misses = (deficit / 10.0).ceil().max(1.0) as u64;
+            self.underruns += cb_misses;
+            self.pending_underrun_delta = self.pending_underrun_delta.saturating_add(cb_misses);
+            // Mirror AAudio WAN re-priming (`android_aaudio.rs`): on WAN jitter cushion (>= 20ms),
+            // re-arm `started = false` after an underrun so the ring refills cleanly to `target_ms`
+            // instead of riding empty and repeating micro-underruns.
+            if self.target_ms >= 20.0 {
+                self.started = false;
+            }
         }
     }
 
@@ -358,40 +370,29 @@ impl AudioRingSim {
         } else {
             self.last_drain_ms = now_ms;
         }
-        if let (Some(prev_arr), Some(prev_pts)) = (self.last_arrival_ms, self.last_pts_ms) {
-            let exp = (pts_ms - prev_pts).clamp(1.0, 100.0);
-            let act = (now_ms - prev_arr).max(0.0);
-            let min_burst_sample_ms = (exp * 0.5).max(4.0);
-            if act >= min_burst_sample_ms {
-                self.last_nonzero_gap_ms = self.last_nonzero_gap_ms * 0.85 + act.min(40.0) * 0.15;
-                self.burst_cadence_ms = self.last_nonzero_gap_ms;
-            }
-            let tv = (act - exp).abs().min(80.0);
-            self.ewma_jitter_ms += (tv - self.ewma_jitter_ms) / 16.0;
-        }
-        self.last_arrival_ms = Some(now_ms);
-        self.last_pts_ms = Some(pts_ms);
-        self.target_ms = compute_adaptive_audio_target_ms(
-            self.ewma_jitter_ms as f32,
-            self.burst_cadence_ms as f32,
-        ) as f64;
+        let underrun_delta = std::mem::take(&mut self.pending_underrun_delta);
+        let (target_ms, soft_extra_ms) = self.tracker.observe(
+            (pts_ms * 1000.0).round() as u64,
+            now_ms.round() as u64,
+            false,
+            underrun_delta,
+        );
+        self.target_ms = target_ms as f64;
+        self.soft_extra_ms = soft_extra_ms as f64;
+        self.burst_cadence_ms = self.tracker.burst_cadence_ms() as f64;
 
         self.buffered_ms += frame_dur_ms;
         if !self.started && self.buffered_ms >= self.target_ms {
             self.started = true;
             self.last_drain_ms = now_ms;
         }
-        let soft_extra = compute_adaptive_audio_soft_catchup_extra_ms(
-            self.ewma_jitter_ms as f32,
-            self.burst_cadence_ms as f32,
-        ) as f64;
-        let trim_ceil = self.target_ms + soft_extra;
+        let trim_ceil = self.target_ms + self.soft_extra_ms;
         if self.buffered_ms > trim_ceil {
             // Smooth ~3% soft-catchup decimation (mirroring android_aaudio.rs) instead of
             // cliff-dropping buffer right before a late burst arrives.
             self.buffered_ms = (self.buffered_ms - 1.5).max(self.target_ms + 18.0);
         }
-        let hard_ceil = (self.target_ms + 75.0).clamp(80.0, 150.0);
+        let hard_ceil = (self.target_ms + 75.0).clamp(80.0, 175.0);
         if self.buffered_ms > hard_ceil {
             self.buffered_ms =
                 (self.target_ms + 18.0).min(AUDIO_ADAPTIVE_MAX_TARGET_MS as f64 + 18.0);
@@ -520,6 +521,9 @@ struct ExamReport {
     max_target_kbps: u32,
     final_target_kbps: u32,
     final_target_fps: u8,
+    max_target_fps: u8,
+    final_drs_long_edge: u32,
+    probe_up_entries: u64,
     max_steady_target_jump_pct: f64,
     resolution_restarts: u64,
     playout_stutter_events: u64,
@@ -704,6 +708,9 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
     let mut max_wire_budget_kbps = 0u32;
     let mut min_target_kbps = u32::MAX;
     let mut max_target_kbps = 0u32;
+    let mut max_target_fps = 0u8;
+    let mut probe_up_entries = 0u64;
+    let mut last_gcc_phase = sender.gcc().phase();
     let mut prev_steady_target_kbps: Option<(u32, u32)> = None;
     let mut max_steady_target_jump_pct = 0.0f64;
     let mut enc_effective_kbps = f64::from(cfg.initial_kbps.max(cfg.encoder_floor_kbps));
@@ -777,6 +784,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
                 max_wire_budget_kbps = max_wire_budget_kbps.max(wire_budget);
                 min_target_kbps = min_target_kbps.min(tel.target_bitrate_kbps);
                 max_target_kbps = max_target_kbps.max(tel.target_bitrate_kbps);
+                max_target_fps = max_target_fps.max(tel.target_fps);
                 if !ch.blackout
                     && scene != SceneKind::StaticIdle
                     && tel.active_loss_rate() <= 0.01
@@ -920,7 +928,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
             let paused = capture_paused_until.is_some_and(|u| now < u);
             if !paused {
                 let is_idr = force_next_idr || frames_in_gop >= cfg.gop_frames;
-                let q_delay = sender.pacer_queue_delay_ms();
+                let q_delay = sender.pacer_ingress_backlog_delay_ms();
                 // Exact mirror of windows/src/capture/mod.rs `should_skip_capture_ingress_for_pacer_for_fps`:
                 let skip_thresh_ms = if effective_fps <= 35 { 75 } else { 38 };
                 let max_skip_ms = if effective_fps <= 35 { 120 } else { 67 };
@@ -963,7 +971,30 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
                                 1.0
                             };
                             let vbv_ripple = rng.next_range(0.88, 1.16);
-                            let base_frame_bytes = ((enc_effective_kbps * 1000.0 / 8.0)
+                            let mut capped_enc_kbps = enc_effective_kbps;
+                            if let Some(max_bpp) = cfg.source_max_bpp_millibits {
+                                let (sw, sh) = BppDrsController::scaled_dimensions_for_long_edge(
+                                    cfg.base_width,
+                                    cfg.base_height,
+                                    bpp_last_long,
+                                );
+                                let cap_kbps = (f64::from(sw)
+                                    * f64::from(sh)
+                                    * f64::from(effective_fps.max(1))
+                                    * f64::from(max_bpp))
+                                    / 1_000_000.0;
+                                capped_enc_kbps = capped_enc_kbps.min(cap_kbps.max(400.0));
+                            }
+                            if let Some(src_cap) = cfg.source_max_kbps {
+                                let now_secs = now.saturating_duration_since(t0).as_secs_f64();
+                                let in_cap_window = cfg
+                                    .source_max_kbps_window
+                                    .is_none_or(|(s, e)| now_secs >= s && now_secs < e);
+                                if in_cap_window {
+                                    capped_enc_kbps = capped_enc_kbps.min(f64::from(src_cap));
+                                }
+                            }
+                            let base_frame_bytes = ((capped_enc_kbps * 1000.0 / 8.0)
                                 / f64::from(effective_fps.max(1)))
                                 * cfg.encoder_overshoot
                                 * burst_mult
@@ -1166,6 +1197,17 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
             let inst_q = queue_drain_at.saturating_duration_since(now);
             let measured_rtt = est_rtt + inst_q;
             let _ = sender.on_feedback(&fb, now, measured_rtt);
+            let cur_phase = sender.gcc().phase();
+            if in_measure
+                && cur_phase == vela_transport::rtc::gcc::BbrPhase::ProbeUp
+                && last_gcc_phase != vela_transport::rtc::gcc::BbrPhase::ProbeUp
+            {
+                probe_up_entries += 1;
+            }
+            last_gcc_phase = cur_phase;
+            if in_measure {
+                max_target_fps = max_target_fps.max(sender.telemetry().target_fps);
+            }
         }
 
         // 8. Advance discrete event clock.
@@ -1282,6 +1324,9 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
         max_target_kbps,
         final_target_kbps: tel.target_bitrate_kbps,
         final_target_fps: tel.target_fps,
+        max_target_fps: max_target_fps.max(tel.target_fps),
+        final_drs_long_edge: bpp_last_long,
+        probe_up_entries,
         max_steady_target_jump_pct,
         resolution_restarts: if cfg.use_bpp_drs_ladder {
             bpp_restarts
@@ -3037,5 +3082,379 @@ fn exam_e20_live_rc3_6_8mbps_zero_buffer_policer_60fps_game_on_120hz_vdd_85s() {
         report.audio_underruns, 0,
         "E20 audio underruns {} > 0",
         report.audio_underruns
+    );
+}
+
+// ===========================================================================
+// E21a..E21e: v0.9.0-rc.4 47-Min Outdoor 5G Live Incident Exam Scenarios
+// ===========================================================================
+
+#[test]
+fn exam_e21a_low_util_idr_and_gameplay_vbv_zero_false_ingress_skips() {
+    // Part 1: Replay live 05:08:17..05:12:37 (11.8 Mbps / 9.5 Mbps link at ~12% utilization
+    // with 1-second 80 KiB IDR spikes) -> MUST incur 0.0% false capture ingress skips (rc.4
+    // dropped exactly 10 frames/10s at 11.8M and 17-19/10s at 9.5M!).
+    let ch_low_util = ChannelPhase::clean(0.0, 11_800_000.0, 48 * RTC_MAX_DATAGRAM_BYTES, 22.0);
+    let r_low = run_closed_loop_exam(&ExamConfig {
+        name: "E21a_12pct_util_1s_idr",
+        seed: 0xE21A_0001,
+        total_secs: 30.0,
+        warmup_secs: 3.0,
+        max_fps: 60,
+        initial_kbps: 10_000,
+        encoder_overshoot: 1.0,
+        gop_frames: 60, // 1.0s IDR worst-case
+        idr_min_bytes: 78_000,
+        idr_max_bytes: 88_000,
+        source_max_kbps: Some(1_500),
+        channel_phases: vec![ch_low_util],
+        ..Default::default()
+    });
+    r_low.print_summary();
+    assert_eq!(
+        r_low.capture_ingress_skips, 0,
+        "E21a Part 1: 12% utilization link with 85 KiB IDRs must have 0 capture ingress skips, got {} ({:.1}%)",
+        r_low.capture_ingress_skips, r_low.capture_ingress_skip_pct
+    );
+
+    // Part 2: Replay live 04:26:33..04:29:33 (active 60fps gameplay at 4.0 Mbps with VBV
+    // ripples) -> MUST sustain >= 55 fps with < 2% ingress skips (rc.4 dropped to 37.7-51.1 fps).
+    let ch_game = ChannelPhase::clean(0.0, 4_200_000.0, 24 * RTC_MAX_DATAGRAM_BYTES, 28.0);
+    let r_game = run_closed_loop_exam(&ExamConfig {
+        name: "E21a_4M_gameplay_60fps",
+        seed: 0xE21A_0002,
+        total_secs: 45.0,
+        warmup_secs: 4.0,
+        max_fps: 60,
+        initial_kbps: 4_000,
+        encoder_overshoot: 1.15,
+        gop_frames: 1_800,
+        idr_min_bytes: 45_000,
+        idr_max_bytes: 70_000,
+        channel_phases: vec![ch_game],
+        ..Default::default()
+    });
+    r_game.print_summary();
+    assert!(
+        r_game.active_delivered_fps >= 55.0,
+        "E21a Part 2: 4 Mbps active 60fps gameplay throttled to {:.1} fps (< 55)",
+        r_game.active_delivered_fps
+    );
+    assert!(
+        r_game.capture_ingress_skip_pct < 2.0,
+        "E21a Part 2: 4 Mbps gameplay had {:.1}% false ingress skips (>= 2%)",
+        r_game.capture_ingress_skip_pct
+    );
+}
+
+#[test]
+fn exam_e21b_5g_wasapi_20ms_intermittent_45ms_spikes_210s_zero_underrun_storm() {
+    // Exact 210s (3.5-min) replay of live 04:25:56..04:29:32 where AAudio underruns climbed
+    // 0 -> 121 at 0% packet loss with 20ms WASAPI bursts (2x10ms) and periodic 40-55ms 5G
+    // radio scheduling spikes every 2.5-4.0s!
+    let mut ring = AudioRingSim::new();
+    let mut arng = SplitMix64::new(0xE21B_2026);
+    let mut arrivals: Vec<(f64, f64, bool)> = Vec::with_capacity(21_000);
+    let mut pts_ms = 0.0f64;
+    // 10,500 bursts * 20ms = 210 seconds (3.5 minutes)
+    for burst in 0..10_500u64 {
+        let send_ms = burst as f64 * 20.0;
+        let base_jitter = arng.next_range(-4.0, 6.0);
+        // Periodic 40..55ms 5G scheduling spike every ~150 bursts (3.0s)
+        let spike = if burst >= 50 && burst % 150 == 0 {
+            arng.next_range(40.0, 55.0)
+        } else {
+            0.0
+        };
+        let arr_ms = (send_ms + 30.0 + base_jitter + spike).max(0.0);
+        for _ in 0..2 {
+            pts_ms += 10.0;
+            arrivals.push((arr_ms, pts_ms, burst >= 50));
+        }
+    }
+    arrivals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    for (arr_ms, p_ms, count) in arrivals {
+        ring.on_packet(arr_ms, p_ms, 10.0, count);
+    }
+    eprintln!(
+        "[EXAM:E21b_5g_210s_aaudio] target_ms={:.1} burst_cad={:.1}ms underruns={} (live rc.4 had 121)",
+        ring.target_ms, ring.burst_cadence_ms, ring.underruns
+    );
+    assert!(
+        ring.underruns <= 4,
+        "E21b: 3.5-min 5G intermittent 45ms spikes caused {} AAudio underruns (live had 121)",
+        ring.underruns
+    );
+
+    // Clean LAN 10ms steady audio must preserve zero-tax 8..=12ms target and 0 underruns.
+    let mut lan_ring = AudioRingSim::new();
+    for i in 0..2_000u64 {
+        let t = 1_000.0 + i as f64 * 10.0;
+        lan_ring.on_packet(t, (i + 1) as f64 * 10.0, 10.0, i >= 20);
+    }
+    assert_eq!(lan_ring.underruns, 0, "E21b clean LAN had audio underruns");
+    assert!(
+        lan_ring.target_ms <= 12.0,
+        "E21b clean LAN added audio latency tax: target_ms={:.1}",
+        lan_ring.target_ms
+    );
+}
+
+#[test]
+fn exam_e21c_probe_up_no_2s_ping_pong_and_no_stale_fec_cliff() {
+    // Replay live 04:29:40..05:07:53 + finite-policer safety:
+    // - 0..6s: full-motion stream saturates 4.5 Mbps policer and anchors proven `ceiling_kbps ~ 4.5M`.
+    // - 6..55s: active 2.4 Mbps scene cruises under the 4.5M ceiling -> MUST actually run `ProbeUp`
+    //   (`>= 2` entries), MUST NOT ping-pong every 2s (`<= 12` entries), MUST NOT exhibit `-26%`
+    //   stale-FEC target cliffs (`< 16%`), and MUST NOT blindly creep ceiling past the finite 4.5M wall!
+    // - 55..68s: full-motion burst resumes on the SAME 4.5M policer -> zero blowout (`pli <= 1`).
+    let ch = ChannelPhase::clean(0.0, 4_500_000.0, 20 * RTC_MAX_DATAGRAM_BYTES, 28.0);
+    let r = run_closed_loop_exam(&ExamConfig {
+        name: "E21c_probe_no_pingpong",
+        seed: 0xE21C_0001,
+        total_secs: 68.0,
+        warmup_secs: 6.0,
+        max_fps: 60,
+        initial_kbps: 7_000,
+        encoder_overshoot: 1.0,
+        gop_frames: 1_800,
+        source_max_kbps: Some(2_400),
+        source_max_kbps_window: Some((6.0, 55.0)),
+        channel_phases: vec![ch],
+        ..Default::default()
+    });
+    r.print_summary();
+    eprintln!(
+        "[EXAM:E21c_extra] probe_up_entries={} max_steady_jump={:.1}% max_wire={}k",
+        r.probe_up_entries, r.max_steady_target_jump_pct, r.max_wire_budget_kbps
+    );
+    assert!(
+        r.probe_up_entries >= 2,
+        "E21c: test must genuinely exercise Cruise -> ProbeUp transitions (got 0-1 entries!)"
+    );
+    assert!(
+        r.probe_up_entries <= 12,
+        "E21c: ProbeUp ping-ponged {} times in 62s (> 12)",
+        r.probe_up_entries
+    );
+    assert!(
+        r.max_steady_target_jump_pct < 16.0,
+        "E21c: stale fec_ratio caused {:.1}%/tick target cliff (>= 16%)",
+        r.max_steady_target_jump_pct
+    );
+    assert!(
+        r.max_wire_budget_kbps <= 6_200,
+        "E21c: light 2.4M scene crept finite 4.5M policer ceiling blindly to {}k (> 6200k)",
+        r.max_wire_budget_kbps
+    );
+    assert!(
+        r.pli_measured <= 1,
+        "E21c: resuming full motion after 49s light scene blew out finite policer (pli={})",
+        r.pli_measured
+    );
+}
+
+#[test]
+fn exam_e21d_ceiling_drs_self_lock_escape_from_1600_to_native() {
+    // Exact replay of live 04:26:21..05:07:53 41-minute trap:
+    // - 0..14s: transient 3.5 Mbps dip forces ceiling ~3.5 Mbps and DRS downscale 2600x1200 -> 1600x738.
+    // - 14..130s: cellular link recovers to 12 Mbps, while the 1600x738 encoder naturally saturates
+    //   at <= 45 mBPP (~3.2 Mbps at 1600x738, ~4.6 Mbps at 1920x886, ~8.4 Mbps at 2600x1200).
+    // Without uncontested-probe ceiling unlock + bottleneck disproof, the session stayed locked at
+    // 1600x738 (or 1920x886) forever instead of recovering all the way back to native 2600x1200!
+    let p_dip = ChannelPhase::clean(0.0, 3_500_000.0, 20 * RTC_MAX_DATAGRAM_BYTES, 30.0);
+    let p_open = ChannelPhase::clean(14.0, 12_000_000.0, 64 * RTC_MAX_DATAGRAM_BYTES, 26.0);
+    let r = run_closed_loop_exam(&ExamConfig {
+        name: "E21d_ceiling_drs_escape",
+        seed: 0xE21D_0001,
+        total_secs: 130.0,
+        warmup_secs: 3.0,
+        base_width: 2600,
+        base_height: 1200,
+        max_fps: 60,
+        initial_kbps: 7_000,
+        encoder_overshoot: 1.0,
+        enable_resolution_ladder: true,
+        use_bpp_drs_ladder: true,
+        source_max_bpp_millibits: Some(45),
+        channel_phases: vec![p_dip, p_open],
+        ..Default::default()
+    });
+    r.print_summary();
+    eprintln!(
+        "[EXAM:E21d_extra] final_drs_long_edge={} final_target={}k max_wire={}k",
+        r.final_drs_long_edge, r.final_target_kbps, r.max_wire_budget_kbps
+    );
+    assert_eq!(
+        r.final_drs_long_edge, 2_600,
+        "E21d: failed to recover all the way back to native 2600x1200 (final_drs_long_edge={})",
+        r.final_drs_long_edge
+    );
+    assert!(
+        r.final_target_kbps >= 8_000,
+        "E21d: remained trapped at low bitrate ceiling (final_target={}k < 8000k)",
+        r.final_target_kbps
+    );
+}
+
+#[test]
+fn exam_e21e_mobile_wan_no_false_120fps_on_rtt_dip_or_stall_flush() {
+    // Replay live 05:08:02 (single 13ms RTT dip on 26ms 5G) + 05:10:25 (671ms stall burst flush)
+    // over a 10 Mbps 120fps-capable mobile WAN link -> MUST stay rock-solid at 60fps (0 false
+    // 120fps flips!).
+    let p1 = ChannelPhase::clean(0.0, 10_000_000.0, 48 * RTC_MAX_DATAGRAM_BYTES, 26.0);
+    let p_dip = ChannelPhase::clean(10.0, 10_000_000.0, 48 * RTC_MAX_DATAGRAM_BYTES, 13.0);
+    let p_norm = ChannelPhase::clean(10.5, 10_000_000.0, 48 * RTC_MAX_DATAGRAM_BYTES, 26.0);
+    let p_stall = ChannelPhase::clean(20.0, 10_000_000.0, 48 * RTC_MAX_DATAGRAM_BYTES, 670.0);
+    let p_after = ChannelPhase::clean(20.7, 10_000_000.0, 48 * RTC_MAX_DATAGRAM_BYTES, 35.0);
+    let r = run_closed_loop_exam(&ExamConfig {
+        name: "E21e_wan_no_false_120fps",
+        seed: 0xE21E_0001,
+        total_secs: 35.0,
+        warmup_secs: 3.0,
+        max_fps: 120,
+        initial_kbps: 8_000,
+        encoder_overshoot: 1.0,
+        source_max_kbps: Some(6_700),
+        channel_phases: vec![p1, p_dip, p_norm, p_stall, p_after],
+        ..Default::default()
+    });
+    r.print_summary();
+    eprintln!(
+        "[EXAM:E21e_extra] max_target_fps={} max_wire={}k",
+        r.max_target_fps, r.max_wire_budget_kbps
+    );
+    assert!(
+        r.max_wire_budget_kbps >= 11_000,
+        "E21e: must genuinely reach >= 11 Mbps wire regime (got {}k)",
+        r.max_wire_budget_kbps
+    );
+    assert!(
+        r.max_target_fps <= 60,
+        "E21e: mobile WAN falsely flipped to {}fps on 13ms RTT dip or 670ms stall flush",
+        r.max_target_fps
+    );
+}
+
+#[test]
+fn exam_e21f_adversarial_finite_policer_modest_recovery_and_hugging_and_collapse() {
+    // Attack 1a: 3.5 Mbps dip -> modest 5.0 Mbps finite policer with 45 mBPP DRS.
+    // 1920x886@60fps@45mBPP averages ~4.95 Mbps wire (VBV peaks ~5.6 Mbps > 5.0M), so once a
+    // speculative nudge tests 1920 and hits the 5.0M wall, exponential cooldown backoff (NOT
+    // reset by post-crash `delivered_more` below the failed ceiling!) must stop repeated
+    // 1600 <-> 1920 oscillation (`res_rst <= 3`, `pli <= 1`).
+    let p_dip = ChannelPhase::clean(0.0, 3_500_000.0, 20 * RTC_MAX_DATAGRAM_BYTES, 30.0);
+    let p_modest = ChannelPhase::clean(14.0, 5_000_000.0, 24 * RTC_MAX_DATAGRAM_BYTES, 28.0);
+    let r1 = run_closed_loop_exam(&ExamConfig {
+        name: "E21f_3.5M_to_5.0M_drs",
+        seed: 0xE21F_0001,
+        total_secs: 180.0,
+        warmup_secs: 3.0,
+        base_width: 2600,
+        base_height: 1200,
+        max_fps: 60,
+        initial_kbps: 7_000,
+        encoder_overshoot: 1.0,
+        enable_resolution_ladder: true,
+        use_bpp_drs_ladder: true,
+        source_max_bpp_millibits: Some(45),
+        channel_phases: vec![p_dip, p_modest],
+        ..Default::default()
+    });
+    r1.print_summary();
+
+    // Attack 1b: 3.5 Mbps dip -> 6.5 Mbps finite policer with 45 mBPP DRS.
+    // Must recover 1600 -> 1920 cleanly and hold 1920 without blowing wire budget to 14.8 Mbps
+    // or oscillating 1920 <-> 2600 (`final_drs == 1920`, `res_rst <= 4`, `pli <= 1`, `max_wire <= 13_000k`).
+    let p_dip_b = ChannelPhase::clean(0.0, 3_500_000.0, 20 * RTC_MAX_DATAGRAM_BYTES, 30.0);
+    let p_modest_b = ChannelPhase::clean(14.0, 6_500_000.0, 28 * RTC_MAX_DATAGRAM_BYTES, 28.0);
+    let r1b = run_closed_loop_exam(&ExamConfig {
+        name: "E21f_3.5M_to_6.5M_drs",
+        seed: 0xE21F_001B,
+        total_secs: 180.0,
+        warmup_secs: 3.0,
+        base_width: 2600,
+        base_height: 1200,
+        max_fps: 60,
+        initial_kbps: 7_000,
+        encoder_overshoot: 1.0,
+        enable_resolution_ladder: true,
+        use_bpp_drs_ladder: true,
+        source_max_bpp_millibits: Some(45),
+        channel_phases: vec![p_dip_b, p_modest_b],
+        ..Default::default()
+    });
+    r1b.print_summary();
+
+    // Attack 2: Semi-active 3.4 Mbps scene hugging a finite 4.5 Mbps policer.
+    // Must NOT creep ceiling to `2.25 * 3.4M = 7.7 Mbps` and blow out when full motion resumes!
+    let ch_45 = ChannelPhase::clean(0.0, 4_500_000.0, 20 * RTC_MAX_DATAGRAM_BYTES, 28.0);
+    let r2 = run_closed_loop_exam(&ExamConfig {
+        name: "E21f_3.4M_hugging_4.5M_policer",
+        seed: 0xE21F_0002,
+        total_secs: 120.0,
+        warmup_secs: 6.0,
+        max_fps: 60,
+        initial_kbps: 7_000,
+        encoder_overshoot: 1.0,
+        gop_frames: 1_800,
+        source_max_kbps: Some(3_400),
+        source_max_kbps_window: Some((6.0, 105.0)),
+        channel_phases: vec![ch_45],
+        ..Default::default()
+    });
+    r2.print_summary();
+
+    // Attack 3: Real deep-buffer capacity collapse while cruising (`10 Mbps -> 2.4 Mbps`, 512 KiB
+    // deep buffer, RTT crosses > 700ms). `proven_cruise_rtt_glitch` must expire past 850ms and
+    // anchor the true 2.4 Mbps bottleneck BEFORE filling the buffer to multi-second overflow!
+    let p_high = ChannelPhase::clean(0.0, 10_000_000.0, 48 * RTC_MAX_DATAGRAM_BYTES, 30.0);
+    let p_collapse = ChannelPhase::clean(15.0, 2_400_000.0, 512 * 1024, 30.0);
+    let r3 = run_closed_loop_exam(&ExamConfig {
+        name: "E21f_10M_to_2.4M_deep_collapse",
+        seed: 0xE21F_0003,
+        total_secs: 45.0,
+        warmup_secs: 3.0,
+        max_fps: 60,
+        initial_kbps: 12_000,
+        encoder_overshoot: 1.0,
+        gop_frames: 1_800,
+        channel_phases: vec![p_high, p_collapse],
+        ..Default::default()
+    });
+    r3.print_summary();
+
+    assert!(
+        r1.resolution_restarts <= 3 && r1.pli_measured <= 1,
+        "E21f Attack 1a failed: 3.5M->5.0M finite policer oscillated (drs={}, rst={}, pli={})",
+        r1.final_drs_long_edge,
+        r1.resolution_restarts,
+        r1.pli_measured
+    );
+    assert!(
+        r1b.final_drs_long_edge == 1_920
+            && r1b.resolution_restarts <= 4
+            && r1b.pli_measured <= 1
+            && r1b.max_wire_budget_kbps <= 13_000,
+        "E21f Attack 1b failed: 3.5M->6.5M finite policer regressed (drs={}, rst={}, pli={}, max_wire={}k)",
+        r1b.final_drs_long_edge,
+        r1b.resolution_restarts,
+        r1b.pli_measured,
+        r1b.max_wire_budget_kbps
+    );
+    assert!(
+        r2.max_wire_budget_kbps <= 6_500 && r2.pli_measured <= 1,
+        "E21f Attack 2 failed: 3.4M scene hugging 4.5M policer crept wire budget to {}k / pli={}",
+        r2.max_wire_budget_kbps,
+        r2.pli_measured
+    );
+    assert!(
+        r3.final_target_kbps <= 2_600
+            && r3.p95_queue_delay_ms < 1_000.0
+            && r3.steady_tail_loss_pct < 1.0,
+        "E21f Attack 3 failed: 10M->2.4M deep-buffer Cruise collapse stalled (final_target={}k p95_q={:.1}ms tail_loss={:.2}%)",
+        r3.final_target_kbps,
+        r3.p95_queue_delay_ms,
+        r3.steady_tail_loss_pct
     );
 }

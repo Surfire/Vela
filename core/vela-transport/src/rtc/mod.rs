@@ -1625,6 +1625,12 @@ impl RtcSenderEngine {
         self.pacer.queued_normal_delay_ms()
     }
 
+    /// True queueing backlog delay (ms) for capture-ingress backpressure (excludes single-frame
+    /// serialization tail up to `60ms` so single IDRs / VBV ripples never trigger false skips).
+    pub fn pacer_ingress_backlog_delay_ms(&self) -> u32 {
+        self.pacer.ingress_backlog_delay_ms()
+    }
+
     pub fn set_observed_loss_rate(&mut self, loss_rate: f64) {
         if loss_rate.is_finite() {
             self.observed_loss_rate = loss_rate.clamp(0.0, 1.0);
@@ -2072,26 +2078,29 @@ impl RtcSenderEngine {
         let pacer_delay_ms = self.pacer.queued_normal_delay_ms();
         self.rate_ctrl.set_gcc_pacer_queue_delay_ms(pacer_delay_ms);
         let effective_acked_kbps = self.effective_acked_kbps(now);
-        let fec_ratio = self.estimated_fec_overhead_ratio_at(now);
         let rtx_kbps = self.recent_rtx_kbps(now);
         let enc_gain = self.update_encoder_gain_servo(now);
         let causal_loss = self.compute_post_cut_causal_loss(now, rtt, sample_loss);
         let backoff_before = self.rate_ctrl.gcc().last_backoff_at();
-        let action = self
-            .rate_ctrl
-            .on_rtc_feedback_with_conservation_and_causal_loss(
-                feedback,
-                now,
-                rtt,
-                send_kbps,
-                effective_acked_kbps,
-                self.last_acked_packet_sent_at,
-                fec_ratio,
-                self.observed_loss_rate,
-                rtx_kbps,
-                enc_gain,
-                causal_loss,
-            );
+        // Step Layer-1 GCC FIRST so `fec_ratio` reflects the **post-transition** `BbrPhase` and
+        // `proven_ceiling_kbps` (eliminating 1-tick stale `ProbeUp <-> Cruise` FEC cliffs!).
+        let gcc_action = self.rate_ctrl.step_rtc_gcc_with_causal_loss(
+            feedback,
+            now,
+            rtt,
+            send_kbps,
+            effective_acked_kbps,
+            self.last_acked_packet_sent_at,
+            causal_loss,
+        );
+        let fec_ratio = self.estimated_fec_overhead_ratio_at(now);
+        let action = self.rate_ctrl.partition_rtc_media_budget(
+            gcc_action,
+            fec_ratio,
+            self.observed_loss_rate,
+            rtx_kbps,
+            enc_gain,
+        );
         let backoff_after = self.rate_ctrl.gcc().last_backoff_at();
         if backoff_after != backoff_before && backoff_after.is_some() {
             self.last_gcc_backoff_at = backoff_after;
@@ -4360,6 +4369,179 @@ mod tests {
         assert!(
             max_drop_pct < 6.0,
             "250ms VBV lag caused false downward target oscillation {max_drop_pct:.1}%/tick (>= 6.0%)"
+        );
+    }
+
+    #[test]
+    fn on_feedback_uses_post_transition_fec_ratio_eliminating_probe_cruise_cliff() {
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(28);
+        let mut sender = RtcSenderEngine::new(
+            4_500,
+            50_000,
+            60,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
+        sender.set_routing_policy(RtcRoutingPolicy::ForceRtcIfNegotiated);
+        sender.set_peer_capabilities(1, RTC_MAX_DATAGRAM_BYTES as u16, 0x03, true);
+        sender.set_audio_bitrate_kbps(128);
+        sender.evaluate_mode(t0, rtt, 0.0, Some(RTC_MAX_DATAGRAM_BYTES));
+        sender.seed_rate(4_500, 60, t0);
+
+        // Drive traffic, record sent transport_seqs for realistic TWCC ACKs so `acked_receive_kbps`
+        // anchors a real proven ceiling (`Cruise -> ProbeUp -> Cruise`).
+        let mut now = t0;
+        let mut seq_fb = 1u32;
+        let mut frame_id = 1u32;
+        let push_active_frames = |s: &mut RtcSenderEngine,
+                                  fid: &mut u32,
+                                  start: Instant,
+                                  dur_ms: u64,
+                                  kbps: u32|
+         -> (Instant, Vec<vela_protocol::TwccArrivalSample>) {
+            let mut t = start;
+            let end = start + Duration::from_millis(dur_ms);
+            let frame_bytes = ((f64::from(kbps) * 1000.0 / 8.0) / 60.0).round() as usize;
+            let mut twcc = Vec::new();
+            while t < end {
+                let hdr = VideoFrameHeader {
+                    gop_id: 1,
+                    frame_id: *fid,
+                    pts_us: t.saturating_duration_since(t0).as_micros() as u64,
+                    width: 1600,
+                    height: 738,
+                    codec: VideoCodec::Hevc,
+                    flags: if *fid == 1 { VIDEO_FLAG_KEYFRAME } else { 0 },
+                };
+                *fid += 1;
+                let _ = s.enqueue_video_frame(&hdr, &vec![0x5Au8; frame_bytes], t);
+                let frame_end = (t + Duration::from_millis(16)).min(end);
+                let mut drain_t = t;
+                while drain_t <= frame_end {
+                    while let Some(wire) = s.poll_next_datagram(drain_t).unwrap() {
+                        if let Ok((sh, _)) = VideoShardHeader::decode_datagram(&wire) {
+                            let ts_us = drain_t.saturating_duration_since(t0).as_micros() as u32;
+                            twcc.push(vela_protocol::TwccArrivalSample {
+                                transport_seq: sh.transport_seq,
+                                send_ts_us: sh.send_ts_us,
+                                recv_ts_us: ts_us.wrapping_add(14_000),
+                            });
+                        }
+                    }
+                    if drain_t == frame_end {
+                        break;
+                    }
+                    drain_t = (drain_t + Duration::from_millis(2)).min(frame_end);
+                }
+                t = frame_end;
+            }
+            if twcc.len() > vela_protocol::RTC_MAX_FEEDBACK_TWCC_SAMPLES {
+                let keep_from = twcc.len() - vela_protocol::RTC_MAX_FEEDBACK_TWCC_SAMPLES;
+                twcc.drain(..keep_from);
+            }
+            (end, twcc)
+        };
+
+        let (next_now, twcc0) = push_active_frames(&mut sender, &mut frame_id, now, 600, 4_500);
+        now = next_now;
+        // Seed acked_receive_kbps window first, then trigger congestion backoff to anchor ceiling.
+        let fb_seed = VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: seq_fb,
+            echo_send_ts_us: now.saturating_duration_since(t0).as_micros() as u32,
+            hold_time_us: 0,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: frame_id - 1,
+            pli_gop_id: 0,
+            loss_rate_q16: 0,
+            twcc_samples: twcc0,
+            nack_entries: Vec::new(),
+        };
+        seq_fb += 1;
+        let _ = sender.on_feedback(&fb_seed, now, rtt);
+
+        let (next_now, twcc1) = push_active_frames(&mut sender, &mut frame_id, now, 300, 4_500);
+        now = next_now;
+        let fb_loss = VideoFeedbackDatagram {
+            flags: 0,
+            feedback_seq: seq_fb,
+            echo_send_ts_us: now.saturating_duration_since(t0).as_micros() as u32,
+            hold_time_us: 0,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: frame_id - 1,
+            pli_gop_id: 0,
+            loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(0.16),
+            twcc_samples: twcc1,
+            nack_entries: Vec::new(),
+        };
+        seq_fb += 1;
+        let _ = sender.on_feedback(&fb_loss, now, rtt);
+        assert_eq!(sender.gcc().phase(), gcc::BbrPhase::Drain);
+        assert!(
+            sender.gcc().proven_ceiling_kbps().is_some(),
+            "congestion backoff with TWCC ACKs must anchor proven_ceiling_kbps"
+        );
+
+        // Drain + Cruise with 0% loss until ProbeUp triggers and then exits back to Cruise.
+        // Drive encoder at `min(target, 3000)` so `enc_gain_ewma` stays 1.0x and ProbeUp stays
+        // below breakthrough threshold, cleanly testing the exact ProbeUp <-> Cruise FEC transition.
+        let mut saw_probe_enter = false;
+        let mut saw_clean_probe_exit_to_cruise = false;
+        let mut prev_phase = sender.gcc().phase();
+        for _ in 0..120 {
+            let enc_kbps = sender.current_abr_action().target_bitrate_kbps.min(3_000);
+            let (next_now, twcc) =
+                push_active_frames(&mut sender, &mut frame_id, now, 250, enc_kbps);
+            now = next_now;
+            let fb = VideoFeedbackDatagram {
+                flags: 0,
+                feedback_seq: seq_fb,
+                echo_send_ts_us: now.saturating_duration_since(t0).as_micros() as u32,
+                hold_time_us: 0,
+                highest_decoded_gop_id: 1,
+                highest_decoded_frame_id: frame_id - 1,
+                pli_gop_id: 0,
+                loss_rate_q16: 0,
+                twcc_samples: twcc,
+                nack_entries: Vec::new(),
+            };
+            seq_fb += 1;
+            let action = sender.on_feedback(&fb, now, rtt);
+            let phase = sender.gcc().phase();
+            let tel = sender.telemetry();
+            if prev_phase == gcc::BbrPhase::Cruise && phase == gcc::BbrPhase::ProbeUp {
+                saw_probe_enter = true;
+                // On ProbeUp entry, post-transition fec_ratio (~18.75%) must already be budgeted
+                // inside wire_budget so target < wire_budget - audio (no unbudgeted 5051k burst!).
+                assert!(
+                    action.target_bitrate_kbps + 300 < tel.wire_budget_kbps,
+                    "ProbeUp entry used stale 0% fec_ratio: target={}k wire={}k",
+                    action.target_bitrate_kbps,
+                    tel.wire_budget_kbps
+                );
+            }
+            if prev_phase == gcc::BbrPhase::ProbeUp
+                && phase == gcc::BbrPhase::Cruise
+                && tel.fec_overhead_pct == 0
+            {
+                saw_clean_probe_exit_to_cruise = true;
+                // On ProbeUp -> Cruise exit at 0% FEC, post-transition fec_ratio is 0% (NOT stale
+                // 18.75%!), so target must stay right at wire_budget - audio (never -26% cliff!).
+                let expected_min = tel.wire_budget_kbps.saturating_sub(250);
+                assert!(
+                    action.target_bitrate_kbps >= expected_min,
+                    "ProbeUp -> Cruise exit used stale ProbeUp fec_ratio (slashed target to {}k vs wire={}k)",
+                    action.target_bitrate_kbps,
+                    tel.wire_budget_kbps
+                );
+            }
+            prev_phase = phase;
+        }
+        assert!(saw_probe_enter, "expected Cruise -> ProbeUp transition");
+        assert!(
+            saw_clean_probe_exit_to_cruise,
+            "expected zero-FEC ProbeUp -> Cruise transition"
         );
     }
 }

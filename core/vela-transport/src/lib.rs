@@ -1257,7 +1257,7 @@ impl VelaSession {
                             );
                             RtcSnapshotStep::Skip {
                                 needs_idr,
-                                pacer_delay_ms: sender.pacer_queue_delay_ms(),
+                                pacer_delay_ms: sender.pacer_ingress_backlog_delay_ms(),
                                 cwnd_floor,
                                 entered_rtc,
                             }
@@ -1380,7 +1380,7 @@ impl VelaSession {
                             commit_srtt_jumped_2x,
                         );
                         let delay_ms = if active {
-                            sender.pacer_queue_delay_ms()
+                            sender.pacer_ingress_backlog_delay_ms()
                         } else {
                             0
                         };
@@ -1578,17 +1578,14 @@ impl VelaSession {
         let (rtc_tx_loss, rtc_tx_burst) = {
             let sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
             let tel = sender.telemetry();
-            let proactive_wan_probe_red = if !is_client_uplink
-                && tel.mode == rtc::VideoTransportMode::VelaRtc
-                && self.conn.rtt() >= Duration::from_millis(15)
-                && matches!(
-                    sender.gcc().phase(),
-                    rtc::gcc::BbrPhase::Startup | rtc::gcc::BbrPhase::ProbeUp
-                ) {
-                0.005
-            } else {
-                0.0
-            };
+            let proactive_wan_probe_red = compute_proactive_wan_audio_red_loss(
+                is_client_uplink,
+                tel.mode,
+                self.conn.rtt(),
+                sender.gcc().rtt_jitter_ewma_ms(),
+                sender.gcc().phase(),
+                tel.wire_budget_kbps,
+            );
             (
                 tel.observed_loss_rate.max(proactive_wan_probe_red),
                 sender.burst_mean_len(),
@@ -2995,6 +2992,37 @@ impl VelaSession {
     }
 }
 
+/// Pure predicate for proactive downlink `1x` audio RED floor (`0.005`) on WAN `VelaRtc` paths:
+/// - Zero overhead (`0.0`) on clean LAN/USB (`rtt < 15ms` or `StreamPerFrame`) and client uplink.
+/// - Active during `Startup | ProbeUp` on WAN (`rtt >= 15ms`) and during `Cruise` on elevated-RTT
+///   (`>= 25ms`) or jittery (`rtt >= 15ms && jitter >= 6ms`) WAN paths when `wire_budget >= 2500k`.
+pub(crate) fn compute_proactive_wan_audio_red_loss(
+    is_client_uplink: bool,
+    mode: rtc::VideoTransportMode,
+    rtt: Duration,
+    rtt_jitter_ewma_ms: f64,
+    phase: rtc::gcc::BbrPhase,
+    wire_budget_kbps: u32,
+) -> f64 {
+    if is_client_uplink
+        || mode != rtc::VideoTransportMode::VelaRtc
+        || rtt < Duration::from_millis(15)
+    {
+        return 0.0;
+    }
+    let wan_audio_jitter_or_rtt = rtt >= Duration::from_millis(25)
+        || (rtt >= Duration::from_millis(15) && rtt_jitter_ewma_ms >= 6.0);
+    if matches!(
+        phase,
+        rtc::gcc::BbrPhase::Startup | rtc::gcc::BbrPhase::ProbeUp
+    ) || (wan_audio_jitter_or_rtt && wire_budget_kbps >= 2_500)
+    {
+        0.005
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3222,5 +3250,116 @@ mod tests {
             peer.close();
         }
         server.close();
+    }
+
+    #[test]
+    fn proactive_wan_audio_red_protects_wan_cruise_without_lan_or_low_bw_tax() {
+        use rtc::VideoTransportMode::{StreamPerFrame, VelaRtc};
+        use rtc::gcc::BbrPhase::{Cruise, ProbeUp, Startup};
+
+        // Clean LAN/USB & StreamPerFrame: strictly 0.0 overhead.
+        assert_eq!(
+            compute_proactive_wan_audio_red_loss(
+                false,
+                StreamPerFrame,
+                Duration::from_millis(30),
+                10.0,
+                Cruise,
+                10_000
+            ),
+            0.0
+        );
+        assert_eq!(
+            compute_proactive_wan_audio_red_loss(
+                false,
+                VelaRtc,
+                Duration::from_millis(3),
+                1.0,
+                Cruise,
+                20_000
+            ),
+            0.0
+        );
+        // Client uplink never activates downlink proactive RED.
+        assert_eq!(
+            compute_proactive_wan_audio_red_loss(
+                true,
+                VelaRtc,
+                Duration::from_millis(35),
+                10.0,
+                Cruise,
+                10_000
+            ),
+            0.0
+        );
+        // WAN Cruise >= 25ms RTT or >= 15ms RTT + >= 6ms jitter with >= 2.5 Mbps budget -> 0.005 (1x RED).
+        assert_eq!(
+            compute_proactive_wan_audio_red_loss(
+                false,
+                VelaRtc,
+                Duration::from_millis(28),
+                2.0,
+                Cruise,
+                4_000
+            ),
+            0.005
+        );
+        assert_eq!(
+            compute_proactive_wan_audio_red_loss(
+                false,
+                VelaRtc,
+                Duration::from_millis(18),
+                7.5,
+                Cruise,
+                4_000
+            ),
+            0.005
+        );
+        // Low-jitter 18ms WAN Cruise stays 0.0; starved < 2.5 Mbps WAN Cruise stays 0.0.
+        assert_eq!(
+            compute_proactive_wan_audio_red_loss(
+                false,
+                VelaRtc,
+                Duration::from_millis(18),
+                2.0,
+                Cruise,
+                4_000
+            ),
+            0.0
+        );
+        assert_eq!(
+            compute_proactive_wan_audio_red_loss(
+                false,
+                VelaRtc,
+                Duration::from_millis(35),
+                10.0,
+                Cruise,
+                1_800
+            ),
+            0.0
+        );
+        // Startup / ProbeUp on WAN >= 15ms remains protected regardless of budget.
+        assert_eq!(
+            compute_proactive_wan_audio_red_loss(
+                false,
+                VelaRtc,
+                Duration::from_millis(18),
+                1.0,
+                Startup,
+                2_000
+            ),
+            0.005
+        );
+        assert_eq!(
+            compute_proactive_wan_audio_red_loss(
+                false,
+                VelaRtc,
+                Duration::from_millis(18),
+                1.0,
+                ProbeUp,
+                2_000
+            ),
+            0.005
+        );
     }
 }

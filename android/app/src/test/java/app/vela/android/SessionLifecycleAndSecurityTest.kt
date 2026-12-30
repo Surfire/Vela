@@ -1432,4 +1432,152 @@ class SessionLifecycleAndSecurityTest {
             )
         )
     }
+
+    @Test
+    fun backgroundReconnectNeverSyncsGamepadsOrArmsUltraLowLatency() {
+        assertFalse(
+            "background reconnect must never sync ViGEmBus gamepads to host",
+            shouldSyncGamepadsToHost(isForeground = false)
+        )
+        assertTrue(
+            "foreground resume must sync active gamepads to host",
+            shouldSyncGamepadsToHost(isForeground = true)
+        )
+        assertFalse(
+            "background state must never arm ull=true even with virtual/hardware gamepad active",
+            shouldEnableVideoUltraLowLatency(
+                isForeground = false,
+                gamepadActive = true,
+                relativeMouseForced = true
+            )
+        )
+        assertTrue(
+            "foreground gamepad must arm ull=true",
+            shouldEnableVideoUltraLowLatency(
+                isForeground = true,
+                gamepadActive = true,
+                relativeMouseForced = false
+            )
+        )
+        assertTrue(
+            "foreground relative mouse must arm ull=true",
+            shouldEnableVideoUltraLowLatency(
+                isForeground = true,
+                gamepadActive = false,
+                relativeMouseForced = true
+            )
+        )
+        assertFalse(
+            "foreground without gamepad or relative mouse keeps ull=false",
+            shouldEnableVideoUltraLowLatency(
+                isForeground = true,
+                gamepadActive = false,
+                relativeMouseForced = false
+            )
+        )
+    }
+
+    @Test
+    fun localAudioMuteAndBackgroundWakeRecoveryEnforceForegroundAndLockBoundaries() {
+        // Background (onStop) always mutes local audio player even when user enabled audio.
+        assertTrue(
+            "backgrounded activity must mute local audio player",
+            shouldMuteLocalAudioPlayer(isActivityInBackground = true, slotAudioEnabled = true)
+        )
+        assertTrue(
+            shouldMuteLocalAudioPlayer(isActivityInBackground = true, slotAudioEnabled = false)
+        )
+        // Split-screen / PiP only runs onPause (not onStop -> isActivityInBackground = false):
+        // local audio playback remains uninterrupted when user enabled audio, muted when user muted.
+        assertFalse(
+            "foreground / split-screen with audio enabled must stay unmuted",
+            shouldMuteLocalAudioPlayer(isActivityInBackground = false, slotAudioEnabled = true)
+        )
+        assertTrue(
+            "foreground with user-muted audio must stay muted",
+            shouldMuteLocalAudioPlayer(isActivityInBackground = false, slotAudioEnabled = false)
+        )
+
+        // Surface-preserved wake recovery (onStart after screen-off >30s warm-pause grace):
+        assertTrue(
+            "resuming video from background on unlocked live stream must arm wake recovery",
+            shouldArmBackgroundResumeFrameRecovery(
+                resumedVideoFromBackground = true,
+                stillPausedByBackground = false,
+                isConnected = true,
+                helloAcked = true,
+                keepLiveStream = true,
+                isMacLocked = false
+            )
+        )
+        assertTrue(
+            "transiently failed unpause (stillPausedByBackground=true) must arm wake recovery for retry",
+            shouldArmBackgroundResumeFrameRecovery(
+                resumedVideoFromBackground = false,
+                stillPausedByBackground = true,
+                isConnected = true,
+                helloAcked = true,
+                keepLiveStream = true,
+                isMacLocked = false
+            )
+        )
+        assertFalse(
+            "normal foreground start without prior background pause does not arm resume recovery",
+            shouldArmBackgroundResumeFrameRecovery(
+                resumedVideoFromBackground = false,
+                stillPausedByBackground = false,
+                isConnected = true,
+                helloAcked = true,
+                keepLiveStream = true,
+                isMacLocked = false
+            )
+        )
+        assertFalse(
+            "lock-screen / RFB session must not arm live-video resume watchdog",
+            shouldArmBackgroundResumeFrameRecovery(
+                resumedVideoFromBackground = true,
+                stillPausedByBackground = false,
+                isConnected = true,
+                helloAcked = true,
+                keepLiveStream = false,
+                isMacLocked = false
+            )
+        )
+        assertFalse(
+            "macOS locked session must not arm live-video resume watchdog",
+            shouldArmBackgroundResumeFrameRecovery(
+                resumedVideoFromBackground = true,
+                stillPausedByBackground = false,
+                isConnected = true,
+                helloAcked = true,
+                keepLiveStream = true,
+                isMacLocked = true
+            )
+        )
+
+        // Preserved-Surface NDK wake must seed telemetry baseline from pre-resume stats[0] so
+        // stale pre-background decoded frames never clear awaitingSurfaceResumeFrame prematurely.
+        val seededBaseline = resolveNdkTelemetryInitialDecodedCount(
+            armResumeRecovery = true,
+            preResumeDecodedCount = 1_500L
+        )
+        assertEquals(1_500L, seededBaseline)
+        assertEquals(
+            0L,
+            resolveNdkTelemetryInitialDecodedCount(
+                armResumeRecovery = false,
+                preResumeDecodedCount = 1_500L
+            )
+        )
+        val staleStats = longArrayOf(1_500L, 12L, 40L, 0L, 2600L, 1200L, 0L, 999_000L)
+        assertNull(
+            "pre-background decoded frame count must NOT trigger onActiveHostFrameRendered",
+            app.vela.android.session.ndkRenderedGopStartNs(staleStats, seededBaseline)
+        )
+        val freshPostResumeStats = longArrayOf(1_501L, 13L, 1L, 0L, 2600L, 1200L, 0L, 1_234_567L)
+        assertEquals(
+            1_234_567L,
+            app.vela.android.session.ndkRenderedGopStartNs(freshPostResumeStats, seededBaseline)
+        )
+    }
 }

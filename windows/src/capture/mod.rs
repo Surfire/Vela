@@ -2333,6 +2333,8 @@ fn run_capture_loop_with_factory_and_events<P, F>(
         let mut info_stats_frames: u64 = 0;
         let mut info_encode_us_sum: u64 = 0;
         let mut info_encode_us_max: u64 = 0;
+        let mut info_keyframes: u64 = 0;
+        let mut info_max_frame_bytes: usize = 0;
         let mut info_dropped_disp: u64 = 0;
         let mut info_dropped_ref: u64 = 0;
         let mut still_debouncer = StillFrameDebouncer::with_delay(still_idle_delay);
@@ -2366,6 +2368,8 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 info_stats_frames = 0;
                 info_encode_us_sum = 0;
                 info_encode_us_max = 0;
+                info_keyframes = 0;
+                info_max_frame_bytes = 0;
                 info_dropped_disp = 0;
                 info_dropped_ref = 0;
             }
@@ -2460,6 +2464,10 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                         info_stats_frames += 1;
                         info_encode_us_sum = info_encode_us_sum.saturating_add(frame.encode_us);
                         info_encode_us_max = info_encode_us_max.max(frame.encode_us);
+                        if frame.header.is_keyframe() {
+                            info_keyframes += 1;
+                        }
+                        info_max_frame_bytes = info_max_frame_bytes.max(frame.payload.len());
                         if sent_frames == 1 {
                             tracing::info!(
                                 "[vela-win-capture] first frame emitted: gop={} id={} keyframe={} ten_bit={} encode_us={} bytes={}",
@@ -2653,12 +2661,14 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                     let measured_fps = info_stats_frames as f64 / secs;
                     let enc_avg_us = info_encode_us_sum / info_stats_frames;
                     tracing::info!(
-                        "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps enc_avg={}us enc_max={}us drops=disp:{}/ref:{} total={} stills={})",
+                        "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps enc_avg={}us enc_max={}us kf={} max_kb={} drops=disp:{}/ref:{} total={} stills={})",
                         measured_fps,
                         target_fps,
                         last_bitrate_kbps,
                         enc_avg_us,
                         info_encode_us_max,
+                        info_keyframes,
+                        info_max_frame_bytes / 1024,
                         info_dropped_disp,
                         info_dropped_ref,
                         sent_frames,
@@ -2669,6 +2679,8 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 info_stats_frames = 0;
                 info_encode_us_sum = 0;
                 info_encode_us_max = 0;
+                info_keyframes = 0;
+                info_max_frame_bytes = 0;
                 info_dropped_disp = 0;
                 info_dropped_ref = 0;
             }

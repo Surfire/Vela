@@ -56,6 +56,11 @@ pub const PACER_MAX_QUEUE_SHARDS: usize = 2048;
 /// Maximum queued wire delay (`25ms`) before unsent disposable frames are evicted to keep
 /// interactive latency tight without ever shredding in-flight or mid-GOP reference frames.
 pub const PACER_DISPOSABLE_MAX_QUEUE_DELAY: Duration = Duration::from_millis(25);
+/// Single-frame serialization grace (`60ms`) subtracted from total wire delay when computing
+/// capture-ingress backpressure: prevents a single 70–90 KiB IDR or transient VBV P-frame on a
+/// healthy low-utilization link from triggering false capture frame skips, while still engaging
+/// immediately on giant low-bitrate IDRs (`> 98ms` total) or multi-frame backlog (`> 38ms` waiting).
+pub const PACER_INGRESS_SINGLE_FRAME_GRACE_MS: u32 = 60;
 
 const PACER_MAX_URGENT_SHARDS: usize = PACER_MAX_QUEUE_SHARDS / 2;
 const PACER_BURST_HORIZON_SECS: f64 = 0.0020; // 2.0ms adaptive burst horizon on <= 15 Mbps links
@@ -183,6 +188,49 @@ impl FramePacer {
 
     pub fn queued_normal_delay_ms(&self) -> u32 {
         self.queued_normal_delay().as_millis().min(u32::MAX as u128) as u32
+    }
+
+    /// True queueing backlog delay (ms) for host capture-ingress backpressure:
+    /// separates single-frame serialization time (the front-most frame currently draining, up to
+    /// [`PACER_INGRESS_SINGLE_FRAME_GRACE_MS`] = `60ms`) from genuine multi-frame backlog queued
+    /// behind it.
+    ///
+    /// - Single `85 KiB` IDR draining at `9.5–11.8 Mbps` (`58–72ms` total, `0` waiting frames):
+    ///   `max(0, 72 - 60) = 12ms <= 38ms` -> **0 false capture skips** at 12% link utilization.
+    /// - Active `3.5–4.1 Mbps` 60fps gameplay with a transient `24 KiB` VBV P-frame (`56ms`) +
+    ///   1 normal P-frame (`16ms` waiting): `max(16, 56 - 60) = 16ms <= 38ms` -> **0 false skips**.
+    /// - Sustained encoder overshoot stacking multiple frames behind the head frame (`waiting > 38ms`),
+    ///   OR a giant `120 KiB` IDR on a `3.0 Mbps` link (`320ms` total -> `320 - 60 = 260ms > 38ms`):
+    ///   engages ingress backpressure immediately so latency stays bounded.
+    pub fn ingress_backlog_delay_ms(&self) -> u32 {
+        if self.queued_normal_bytes == 0 {
+            return 0;
+        }
+        let total_ms = self.queued_normal_delay_ms();
+        let Some(head) = self.normal_queue.front() else {
+            return total_ms;
+        };
+        let head_id = (head.shard.header.gop_id, head.shard.header.frame_id);
+        let head_bytes: usize = self
+            .normal_queue
+            .iter()
+            .take_while(|q| (q.shard.header.gop_id, q.shard.header.frame_id) == head_id)
+            .map(|q| q.wire_bytes)
+            .sum();
+        let waiting_bytes = self.queued_normal_bytes.saturating_sub(head_bytes);
+        let waiting_ms = if waiting_bytes == 0 {
+            0
+        } else {
+            let secs = (waiting_bytes as f64) / self.bytes_per_sec().max(1.0);
+            if !secs.is_finite() || secs <= 0.0 {
+                0
+            } else {
+                Duration::from_secs_f64(secs.min(60.0))
+                    .as_millis()
+                    .min(u32::MAX as u128) as u32
+            }
+        };
+        waiting_ms.max(total_ms.saturating_sub(PACER_INGRESS_SINGLE_FRAME_GRACE_MS))
     }
 
     pub fn urgent_len(&self) -> usize {
@@ -1246,6 +1294,72 @@ mod tests {
         assert!(
             kbps >= 48_000.0,
             "50 Mbps pacer under 1.5ms OS timer slack must sustain >= 48 Mbps, got {kbps:.0} kbps"
+        );
+    }
+
+    #[test]
+    fn ingress_backlog_delay_ignores_single_draining_idr_but_flags_multi_frame_and_giant_idr() {
+        let t0 = Instant::now();
+
+        // 1. 11.8 Mbps healthy link with ONE 85 KiB IDR draining (~58ms raw delay, 0 waiting frames):
+        //    must report 0ms ingress backlog so capture never drops 10 frames/10s at 12% utilization.
+        let mut p11 = FramePacer::new(11_800, t0);
+        p11.set_exact_wire_pacing_kbps(11_800);
+        p11.enqueue_frame(make_frame(1, 1, 80, RTC_MAX_SHARD_PAYLOAD_BYTES, true), t0);
+        assert!(
+            p11.queued_normal_delay_ms() >= 55,
+            "raw single-frame IDR serialization delay should be >= 55ms, got {}",
+            p11.queued_normal_delay_ms()
+        );
+        assert_eq!(
+            p11.ingress_backlog_delay_ms(),
+            0,
+            "single draining IDR within 60ms grace must report 0ms ingress backlog"
+        );
+
+        // 2. 9.5 Mbps link with ONE 85 KiB IDR draining (~72ms raw delay, 0 waiting frames):
+        //    backlog = max(0, 72 - 60) <= 18ms (well below 38ms 60fps skip gate).
+        let mut p9 = FramePacer::new(9_500, t0);
+        p9.set_exact_wire_pacing_kbps(9_500);
+        p9.enqueue_frame(make_frame(1, 1, 80, RTC_MAX_SHARD_PAYLOAD_BYTES, true), t0);
+        assert!(
+            p9.ingress_backlog_delay_ms() <= 20,
+            "single draining IDR at 9.5 Mbps must stay <= 20ms ingress backlog, got {}",
+            p9.ingress_backlog_delay_ms()
+        );
+
+        // 3. 3.4 Mbps active 60fps gameplay: 24 KiB VBV P-frame (~56ms) + ONE normal 7 KiB P-frame
+        //    queued behind it (~16ms waiting) -> must NOT falsely trip the >38ms skip gate.
+        let mut p34 = FramePacer::new(3_400, t0);
+        p34.set_exact_wire_pacing_kbps(3_400);
+        p34.enqueue_frame(make_frame(1, 1, 22, RTC_MAX_SHARD_PAYLOAD_BYTES, false), t0);
+        p34.enqueue_frame(make_frame(1, 2, 7, RTC_MAX_SHARD_PAYLOAD_BYTES, false), t0);
+        let two_frame_backlog = p34.ingress_backlog_delay_ms();
+        assert!(
+            two_frame_backlog <= 30,
+            "single 24 KiB VBV ripple + 1 normal P-frame must stay <= 30ms backlog, got {two_frame_backlog}ms"
+        );
+
+        // 4. Sustained multi-frame overshoot: stacking 3 more 10 KiB P-frames behind the head
+        //    frame pushes waiting backlog well past 38ms -> MUST trigger ingress backpressure!
+        p34.enqueue_frame(make_frame(1, 3, 10, RTC_MAX_SHARD_PAYLOAD_BYTES, false), t0);
+        p34.enqueue_frame(make_frame(1, 4, 10, RTC_MAX_SHARD_PAYLOAD_BYTES, false), t0);
+        p34.enqueue_frame(make_frame(1, 5, 10, RTC_MAX_SHARD_PAYLOAD_BYTES, false), t0);
+        assert!(
+            p34.ingress_backlog_delay_ms() > 38,
+            "multi-frame overshoot backlog must exceed 38ms gate, got {}ms",
+            p34.ingress_backlog_delay_ms()
+        );
+
+        // 5. Giant 120 KiB IDR on constrained 3.0 Mbps link (~320ms raw delay):
+        //    exceeds 60ms single-frame grace -> MUST engage ingress skip immediately.
+        let mut p30 = FramePacer::new(3_000, t0);
+        p30.set_exact_wire_pacing_kbps(3_000);
+        p30.enqueue_frame(make_frame(1, 1, 112, RTC_MAX_SHARD_PAYLOAD_BYTES, true), t0);
+        assert!(
+            p30.ingress_backlog_delay_ms() > 200,
+            "giant 120 KiB IDR at 3 Mbps must exceed 200ms ingress backlog, got {}ms",
+            p30.ingress_backlog_delay_ms()
         );
     }
 }
