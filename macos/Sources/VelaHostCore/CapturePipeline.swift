@@ -861,7 +861,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private static let displayFilterCacheTTLNs: UInt64 = 30_000_000_000 // 30s soft TTL
     private static let cachedDisplayFiltersLock = OSAllocatedUnfairLock<[CGDirectDisplayID: CachedDisplayFilterEntry]>(initialState: [:])
     private static let activePipelinesLock = OSAllocatedUnfairLock<[WeakPipelineEntry]>(initialState: [])
-    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+    private struct SendableCIContextBox: @unchecked Sendable {
+        let value = CIContext(options: [.useSoftwareRenderer: false])
+    }
+    private static let sharedCIContextBox = SendableCIContextBox()
+    private static var sharedCIContext: CIContext { sharedCIContextBox.value }
     private static let warmSnapshotMinCopyIntervalNs: UInt64 = 250_000_000 // 4Hz max lightweight copy
     private static let warmSnapshotMaxAgeNs: UInt64 = 2_000_000_000 // 2s warm reuse window for on-demand snapshots
 
