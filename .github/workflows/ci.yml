@@ -16,6 +16,9 @@ concurrency:
 
 jobs:
   scope:
+    permissions:
+      contents: read
+      statuses: read
     runs-on: ubuntu-latest
     outputs:
       rust_core: ${{ steps.classify.outputs.rust_core }}
@@ -35,14 +38,19 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FORCE_CLOUD_MACOS: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-cloud-macos') }}
         run: |
           python3 -B scripts/check-ci-scope.py \
             --event-name "$EVENT_NAME" \
             --ref "$GITHUB_REF_FULL" \
+            --repo "$GITHUB_REPOSITORY" \
             --base-sha "$PR_BASE_SHA" \
             --head-sha "$PR_HEAD_SHA" \
+            --force-cloud-macos "$FORCE_CLOUD_MACOS" \
             --github-output "$GITHUB_OUTPUT"
 
   verify-scripts:
@@ -58,7 +66,7 @@ jobs:
           diff -u core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
           cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
           sh -n scripts/package-macos-release.sh
-          bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh scripts/e2e-android-adb.sh scripts/e2e-windows-remote-smoke.sh
+          bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/local-verify-macos.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh scripts/e2e-android-adb.sh scripts/e2e-windows-remote-smoke.sh
           scripts/e2e-android-adb.sh --self-test
           scripts/e2e-windows-remote-smoke.sh --self-test
           python3 -B -m py_compile scripts/*.py benchmarks/vela-bench/*.py

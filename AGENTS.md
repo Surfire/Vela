@@ -31,6 +31,19 @@ Vela is a tiered open-source (v0.8+ `AGPL-3.0-or-later` core with `MIT`-licensed
 5. **Ship-What-You-Test & Artifact Verification**: Validate packaged release artifacts (`scripts/verify-artifact-metadata.py`), UI command routing (`scripts/test-windows-ui-ipc.mjs`), and Android lint/unit/native freshness checks (`cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug -PVELA_STRICT_NATIVE_FRESHNESS=true`), not just unit-tested internals. Run `python3 scripts/test-android-native-freshness.py` with the Android build environment configured when changing the JNI freshness gate.
 6. **Observability-Driven Regression**: Every field diagnostic log turns into both missing telemetry coverage and an L2/L3 automated regression test.
 
+## macOS Local-First CI Verification
+
+On Apple Silicon macOS, run local verification and attest the PR head commit when pushing or opening PRs so routine PRs skip GitHub Actions macOS queue wait automatically while preserving Linux/Windows/Android checks:
+
+```sh
+scripts/local-verify-macos.sh --attest --push  # run full local macOS suite, push non-main branch, and post vela/local-macos-verified
+scripts/local-verify-macos.sh --attest         # attest an already-pushed clean HEAD
+scripts/local-verify-macos.sh --release        # optional release-profile local verification
+```
+
+- Trust boundary: CI skips `verify-macos` ONLY on `pull_request` events when the newest `vela/local-macos-verified` Commit Status is `state=success`, authored by the repository owner (`creator.type == "User"`), and its `tree=<40-hex>` matches `git rev-parse HEAD^{tree}` (fails closed on stale PR base, non-owner/fork status, or API errors).
+- Escape hatches: pushes to `main`, PRs with `full_release_check=true`, and PRs labeled `force-cloud-macos` always run cloud `verify-macos`.
+
 ## Workflow & Release Verification
 
 For changes to Actions permissions, triggers, or release workflows, run:

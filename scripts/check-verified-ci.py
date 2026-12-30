@@ -15,11 +15,17 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import unittest
 import urllib.parse
 import urllib.request
+
+LOCAL_MACOS_CONTEXT = "vela/local-macos-verified"
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_TREE_DESC_RE = re.compile(r"\btree=([0-9a-fA-F]{40})\b")
+_ZERO_SHA = "0" * 40
 
 
 def write_outputs(path: str | None, values: dict[str, str]) -> None:
@@ -123,6 +129,112 @@ def resolve_local_tree(repo_root: Path, sha: str) -> str:
     ).strip()
 
 
+def check_local_macos_attestation(
+    repo: str,
+    head_sha: str,
+    expected_tree: str,
+    token: str,
+    *,
+    context: str = LOCAL_MACOS_CONTEXT,
+    api_fn=gh_api_json,
+) -> tuple[bool, str]:
+    """Fail-closed check for an owner-authored local macOS verification Commit Status."""
+    if not repo or "/" not in repo:
+        return False, "Missing or invalid GitHub repository; running cloud macOS."
+    repo_owner = repo.split("/", 1)[0].strip()
+    if not repo_owner:
+        return False, "Missing repository owner; running cloud macOS."
+    if not head_sha or head_sha == _ZERO_SHA:
+        return False, "Missing PR head SHA; running cloud macOS."
+    if not expected_tree or not _HEX40_RE.match(expected_tree):
+        return False, f"Invalid expected tree SHA {expected_tree!r}; running cloud macOS."
+    if not token:
+        return False, "Missing GITHUB_TOKEN; running cloud macOS."
+
+    try:
+        statuses = api_fn(
+            f"repos/{repo}/commits/{head_sha}/statuses?per_page=100",
+            token,
+        )
+    except Exception as exc:
+        return (
+            False,
+            f"Local macOS attestation lookup failed on {head_sha[:12]} ({exc}); running cloud macOS.",
+        )
+
+    if not isinstance(statuses, list):
+        return False, "Unexpected GitHub statuses payload; running cloud macOS."
+
+    matching = [
+        item
+        for item in statuses
+        if isinstance(item, dict) and item.get("context") == context
+    ]
+    if not matching:
+        return False, f"No '{context}' commit status found on {head_sha[:12]}."
+
+    if all(isinstance(item.get("created_at"), str) and item.get("created_at") for item in matching):
+        newest = max(
+            matching,
+            key=lambda item: (
+                item["created_at"],
+                item.get("id") if isinstance(item.get("id"), int) else -1,
+            ),
+        )
+    else:
+        newest = matching[0]
+
+    state = newest.get("state")
+    if state != "success":
+        return (
+            False,
+            f"Newest '{context}' status on {head_sha[:12]} has state={state!r} (expected 'success').",
+        )
+
+    creator = newest.get("creator")
+    if not isinstance(creator, dict):
+        return False, f"Newest '{context}' status on {head_sha[:12]} is missing creator metadata."
+
+    creator_login = creator.get("login")
+    creator_type = creator.get("type")
+    if not isinstance(creator_login, str) or creator_login.lower() != repo_owner.lower():
+        return (
+            False,
+            f"Rejecting '{context}' status from non-owner creator {creator_login!r} "
+            f"(expected {repo_owner!r}).",
+        )
+    if creator_type != "User":
+        return (
+            False,
+            f"Rejecting '{context}' status with creator.type={creator_type!r} (expected 'User').",
+        )
+
+    description = newest.get("description")
+    if not isinstance(description, str):
+        return False, f"Newest '{context}' status on {head_sha[:12]} has no description."
+
+    match = _TREE_DESC_RE.search(description)
+    if not match:
+        return (
+            False,
+            f"Newest '{context}' status on {head_sha[:12]} is missing a valid 'tree=<40-hex>' token.",
+        )
+
+    attested_tree = match.group(1).lower()
+    if attested_tree != expected_tree.lower():
+        return (
+            False,
+            f"Local macOS attestation tree mismatch on {head_sha[:12]} "
+            f"(attested {attested_tree[:12]} != checkout {expected_tree[:12]}).",
+        )
+
+    return (
+        True,
+        f"Verified owner '{context}' attestation by {creator_login} on {head_sha[:12]} "
+        f"matching tree {expected_tree[:12]} ({description}).",
+    )
+
+
 def find_candidate_shas(
     repo: str,
     sha: str,
@@ -177,7 +289,7 @@ def verify_tree_passed_ci(
     matched: list[str] = []
 
     for job_name, required_steps in requirements:
-        found_for_job: tuple[int, str] | None = None
+        found_label: str | None = None
         for cand in candidates:
             try:
                 job_id = job_passed_steps(
@@ -189,21 +301,38 @@ def verify_tree_passed_ci(
                     api_fn=api_fn,
                 )
                 if job_id is not None:
-                    found_for_job = (job_id, cand)
+                    found_label = f"{job_name} (job {job_id}, commit {cand[:12]})"
                     break
             except Exception as exc:
                 print(
                     f"Warning: check lookup failed for job '{job_name}' on {cand[:12]}: {exc}",
                     file=sys.stderr,
                 )
-        if found_for_job is None:
+        if found_label is None and job_name == "verify-macos":
+            for cand in candidates:
+                attested, attest_reason = check_local_macos_attestation(
+                    repo,
+                    cand,
+                    local_tree,
+                    token,
+                    api_fn=api_fn,
+                )
+                if attested:
+                    found_label = (
+                        f"{job_name} (local attestation {LOCAL_MACOS_CONTEXT}, commit {cand[:12]})"
+                    )
+                    break
+                print(
+                    f"Info: local macOS attestation not accepted on {cand[:12]}: {attest_reason}",
+                    file=sys.stderr,
+                )
+        if found_label is None:
             return (
                 False,
                 f"No verified CI job '{job_name}' with required steps {required_steps} found for "
                 f"tree {local_tree[:12]}; running full gates.",
             )
-        job_id, cand = found_for_job
-        matched.append(f"{job_name} (job {job_id}, commit {cand[:12]})")
+        matched.append(found_label)
 
     return (
         True,
