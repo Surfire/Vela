@@ -3771,6 +3771,198 @@ pub unsafe extern "C" fn vela_playout_pacer_estimated_fps(
     })
 }
 
+/// Stack-allocated C-ABI POD state for the single-source-of-truth `VisionEngine`
+/// (`296` bytes, 8-byte aligned, zero heap allocations).
+pub type VelaVisionState = vela_transport::VisionEngine;
+
+/// Stack-allocated C-ABI POD encoding directive returned by `vela_vision_*` (`16` bytes).
+pub type VelaVisionDirective = vela_transport::VisionDirective;
+
+/// Initializes a stack-allocated `VelaVisionState`. NULL is a safe no-op.
+///
+/// # Safety
+/// `state` must be NULL or a valid writable pointer to `VelaVisionState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_init(
+    state: *mut VelaVisionState,
+    width: u16,
+    height: u16,
+    target_fps: u8,
+) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            state.write(vela_transport::VisionEngine::new(width, height, target_fps));
+        }
+    });
+}
+
+/// Resets an initialized `VelaVisionState` cleanly. NULL is a safe no-op.
+///
+/// # Safety
+/// `state` must be NULL or a valid initialized pointer to `VelaVisionState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_reset(state: *mut VelaVisionState) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            (*state).reset();
+        }
+    });
+}
+
+/// Updates active geometry / target FPS on an initialized `VelaVisionState`. NULL is a safe no-op.
+///
+/// # Safety
+/// `state` must be NULL or a valid initialized pointer to `VelaVisionState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_set_geometry(
+    state: *mut VelaVisionState,
+    width: u16,
+    height: u16,
+    target_fps: u8,
+) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            (*state).set_geometry(width, height, target_fps);
+        }
+    });
+}
+
+/// Evaluates one frame using a 16×16 (`256`-byte) sparse luma probe and writes `*out_directive`.
+///
+/// # Safety
+/// `state`, `luma_16x16`, and `out_directive` must be valid non-NULL pointers (NULL returns `false`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_on_frame_luma(
+    state: *mut VelaVisionState,
+    now_ns: i64,
+    luma_16x16: *const u8,
+    network_budget_kbps: u32,
+    is_lan: bool,
+    out_directive: *mut VelaVisionDirective,
+) -> bool {
+    ffi_guard(false, || {
+        if state.is_null() || luma_16x16.is_null() || out_directive.is_null() {
+            return false;
+        }
+        let grid = unsafe { &*(luma_16x16 as *const [u8; vela_transport::VISION_LUMA_GRID_LEN]) };
+        let directive =
+            unsafe { (*state).on_frame_luma(now_ns, grid, network_budget_kbps, is_lan) };
+        unsafe {
+            out_directive.write(directive);
+        }
+        true
+    })
+}
+
+/// Evaluates one frame using OS-native changed/moved area ratios in permille (`0..=1000`).
+///
+/// # Safety
+/// `state` and `out_directive` must be valid non-NULL pointers (NULL returns `false`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_on_frame_rects(
+    state: *mut VelaVisionState,
+    now_ns: i64,
+    changed_permille: u16,
+    moved_permille: u16,
+    network_budget_kbps: u32,
+    is_lan: bool,
+    out_directive: *mut VelaVisionDirective,
+) -> bool {
+    ffi_guard(false, || {
+        if state.is_null() || out_directive.is_null() {
+            return false;
+        }
+        let directive = unsafe {
+            (*state).on_frame_rects(
+                now_ns,
+                changed_permille,
+                moved_permille,
+                network_budget_kbps,
+                is_lan,
+            )
+        };
+        unsafe {
+            out_directive.write(directive);
+        }
+        true
+    })
+}
+
+/// Records encoded frame output feedback for the progressive refinement controller.
+///
+/// # Safety
+/// `state` must be NULL (no-op) or a valid initialized pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_on_encoded(
+    state: *mut VelaVisionState,
+    encoded_bytes: u32,
+    was_keyframe: bool,
+    was_refinement: bool,
+) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            (*state).on_encoded(encoded_bytes, was_keyframe, was_refinement);
+        }
+    });
+}
+
+/// Returns milliseconds until the next progressive refinement poll (`-1` if none pending, `0` if due).
+///
+/// # Safety
+/// `state` must be NULL (returns `-1`) or a valid initialized pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_next_refine_delay_ms(
+    state: *const VelaVisionState,
+    now_ns: i64,
+) -> i32 {
+    ffi_guard(-1, || {
+        if state.is_null() {
+            return -1;
+        }
+        unsafe { (*state).next_refine_delay_ms(now_ns) }
+    })
+}
+
+/// Polls whether a single-stream progressive refinement P-frame should be emitted right now.
+/// Returns `true` iff `out_directive->is_refinement_frame != 0`.
+///
+/// # Safety
+/// `state` and `out_directive` must be valid non-NULL pointers (NULL returns `false`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_poll_refine(
+    state: *mut VelaVisionState,
+    now_ns: i64,
+    network_budget_kbps: u32,
+    is_lan: bool,
+    pacer_queue_delay_ms: u32,
+    out_directive: *mut VelaVisionDirective,
+) -> bool {
+    ffi_guard(false, || {
+        if state.is_null() || out_directive.is_null() {
+            return false;
+        }
+        let directive = unsafe {
+            (*state).poll_refine(now_ns, network_budget_kbps, is_lan, pacer_queue_delay_ms)
+        };
+        unsafe {
+            out_directive.write(directive);
+        }
+        directive.is_refinement_frame != 0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9384,6 +9576,115 @@ mod tests {
 
             vela_playout_pacer_reset(state);
             assert_eq!(vela_playout_pacer_peak_jitter_ms(state), 0.0);
+        }
+    }
+
+    #[test]
+    fn vision_engine_c_abi_pod_layout_null_safety_and_refine_flow() {
+        assert_eq!(std::mem::size_of::<VelaVisionState>(), 296);
+        assert_eq!(std::mem::align_of::<VelaVisionState>(), 8);
+        assert_eq!(std::mem::size_of::<VelaVisionDirective>(), 16);
+        assert_eq!(std::mem::align_of::<VelaVisionDirective>(), 4);
+
+        // NULL safety across all C-ABI entrypoints.
+        unsafe {
+            vela_vision_init(std::ptr::null_mut(), 2560, 1440, 60);
+            vela_vision_reset(std::ptr::null_mut());
+            vela_vision_set_geometry(std::ptr::null_mut(), 1920, 1080, 60);
+            vela_vision_on_encoded(std::ptr::null_mut(), 12_000, false, false);
+            assert_eq!(
+                vela_vision_next_refine_delay_ms(std::ptr::null(), 1_000),
+                -1
+            );
+            let mut dir = VelaVisionDirective::default();
+            let grid = [0u8; 256];
+            assert!(!vela_vision_on_frame_luma(
+                std::ptr::null_mut(),
+                1_000,
+                grid.as_ptr(),
+                25_000,
+                true,
+                &mut dir
+            ));
+            assert!(!vela_vision_on_frame_rects(
+                std::ptr::null_mut(),
+                1_000,
+                500,
+                0,
+                25_000,
+                true,
+                &mut dir
+            ));
+            assert!(!vela_vision_poll_refine(
+                std::ptr::null_mut(),
+                1_000,
+                25_000,
+                true,
+                0,
+                &mut dir
+            ));
+        }
+
+        // Real POD flow: scroll -> idle -> Pass1 (+120ms) -> Pass2 (+320ms) -> converged (-1).
+        let mut state = std::mem::MaybeUninit::<VelaVisionState>::zeroed();
+        unsafe {
+            vela_vision_init(state.as_mut_ptr(), 2560, 1440, 60);
+            let state = state.assume_init_mut();
+            let mut dir = VelaVisionDirective::default();
+            assert!(vela_vision_on_frame_rects(
+                state,
+                1_000_000_000,
+                800,
+                800,
+                25_000,
+                true,
+                &mut dir
+            ));
+            assert_eq!(
+                dir.scene_class,
+                vela_transport::VisionSceneClass::ScrollPan as u8
+            );
+            assert_eq!(vela_vision_next_refine_delay_ms(state, 1_000_000_000), 120);
+
+            // Congestion (`pacer_queue_delay_ms > 0`) suppresses refinement.
+            assert!(!vela_vision_poll_refine(
+                state,
+                1_150_000_000,
+                25_000,
+                true,
+                15,
+                &mut dir
+            ));
+            // Clean queue emits Pass 1 at >= +120ms.
+            assert!(vela_vision_poll_refine(
+                state,
+                1_150_000_000,
+                25_000,
+                true,
+                0,
+                &mut dir
+            ));
+            assert_eq!(
+                dir.refine_pass,
+                vela_transport::VisionRefinePass::Pass1 as u8
+            );
+            assert_eq!(dir.max_qp_hint, vela_transport::VISION_REFINE_PASS1_MAX_QP);
+
+            // Clean queue emits Pass 2 at >= +320ms.
+            assert!(vela_vision_poll_refine(
+                state,
+                1_350_000_000,
+                25_000,
+                true,
+                0,
+                &mut dir
+            ));
+            assert_eq!(
+                dir.refine_pass,
+                vela_transport::VisionRefinePass::Pass2 as u8
+            );
+            assert_eq!(dir.max_qp_hint, vela_transport::VISION_REFINE_PASS2_MAX_QP);
+            assert_eq!(vela_vision_next_refine_delay_ms(state, 1_400_000_000), -1);
         }
     }
 }

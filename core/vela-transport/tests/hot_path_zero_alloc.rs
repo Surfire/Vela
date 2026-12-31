@@ -17,7 +17,8 @@ use vela_protocol::{TwccArrivalSample, VideoFeedbackDatagram};
 use vela_transport::abr::{AbrController, TransportStatsSample};
 use vela_transport::rtc::GccController;
 use vela_transport::{
-    AdaptiveAudioJitterTracker, AdaptivePlayoutPacer, compute_stream_burst_pacer_plan,
+    AdaptiveAudioJitterTracker, AdaptivePlayoutPacer, VISION_LUMA_GRID_LEN, VisionEngine,
+    compute_stream_burst_pacer_plan,
 };
 
 thread_local! {
@@ -244,5 +245,45 @@ fn hot_path_gcc_controller_steady_state_zero_alloc() {
             let action = gcc.on_feedback(&fb, now, Duration::from_millis(25));
             std::hint::black_box(action);
         }
+    });
+}
+
+#[test]
+fn hot_path_vision_engine_zero_alloc_and_pathological_inputs() {
+    let mut engine = VisionEngine::new(2560, 1440, 60);
+    let mut grid_a = [0u8; VISION_LUMA_GRID_LEN];
+    let mut grid_b = [0u8; VISION_LUMA_GRID_LEN];
+    for i in 0..VISION_LUMA_GRID_LEN {
+        grid_a[i] = ((i * 29) & 0xFF) as u8;
+        grid_b[i] = (((i + 16) * 29) & 0xFF) as u8;
+    }
+
+    assert_zero_allocs("VisionEngine", || {
+        let mut now_ns = 1_000_000_000i64;
+        for i in 0..1_000u32 {
+            let grid = if i % 2 == 0 { &grid_a } else { &grid_b };
+            let dir = if i % 3 == 0 {
+                engine.on_frame_luma(now_ns, grid, 30_000, true)
+            } else {
+                engine.on_frame_rects(
+                    now_ns,
+                    ((i * 97) % 1001) as u16,
+                    ((i * 53) % 1001) as u16,
+                    15_000,
+                    false,
+                )
+            };
+            engine.on_encoded(dir.max_frame_bytes_hint, i % 180 == 0, false);
+            let _ = engine.next_refine_delay_ms(now_ns + 50_000_000);
+            let refine = engine.poll_refine(now_ns + 200_000_000, 30_000, true, 0);
+            std::hint::black_box((dir, refine));
+            now_ns += 16_667_000;
+        }
+        // Pathological inputs: zero/max timestamps, overflow ratios, zero budget, zero geometry.
+        engine.set_geometry(0, 0, 0);
+        let d1 = engine.on_frame_rects(i64::MIN, u16::MAX, u16::MAX, 0, false);
+        let d2 = engine.poll_refine(i64::MAX, u32::MAX, true, u32::MAX);
+        std::hint::black_box((d1, d2));
+        engine.reset();
     });
 }
