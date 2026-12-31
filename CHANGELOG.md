@@ -5,6 +5,36 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0-rc.7] - 2026-12-31
+
+> **Vela v0.9.0-rc.7 候选版（build 65）：合并落地本轮 4 项架构与性能彻底升级——单流内容感知码率与两阶段非关键帧渐进精修引擎 `VisionEngine`（彻底移除解锁态空闲 `StillOverlay` PNG 旁路，Windows 侧净删 1,200+ 行，100% 保留锁屏与 Agent 按需快照）、根治 macOS 低频动态画面 3 秒强制 IDR 与帧间抖动、LAN `StreamPerFrame` 微突发平滑与音频保护、三端统一 `AdaptivePlayoutPacer` C-ABI POD 与热路径零分配架构守护（同步修复 GCC 窗口 `O(N)` 扫描/重分配）、以及发布前实机黑盒冒烟审计门禁**
+
+### 核心更新（简体中文）
+
+- **单流内容感知与两阶段渐进精修引擎 `VisionEngine`（彻底移除解锁态空闲 PNG 旁路）**
+  - 在 `core/vela-transport/src/vision.rs` 与 `vela-ffi` 中实现跨平台统一、零堆分配的 296 字节 `#[repr(C)]` `VisionEngine` C-ABI POD 与共享契约测试向量（`vision_contract_vectors.json`），区分画面平移与真实新内容（`changed * (1 - moved)^2`）、免疫闪烁光标（`< 1.5%` 判定局部编辑），并基于 `pacer_queue_delay_ms` 在拥塞时自动退让。
+  - **macOS 宿主**：`CapturePipeline` 采用 `<= 15Hz` Plane-0 16×16 稀疏亮度采样 + 40ms 延迟单次温拷贝（60–120fps 运动期 `0.0ms` 拷贝税），停动后 +120ms（`MaxQP=24`）与 +320ms（`MaxQP=18`）发射两阶段非关键帧 P 帧精修；彻底删除解锁态空闲 `SCScreenshotManager` PNG 旁路。
+  - **Windows 宿主**：复用 DXGI `GetFrameDirtyRects` / `GetFrameMoveRects` 零回读运动统计 + 复用 GPU YUV 显存面与 MFT 实时 `CODECAPI_AVEncVideoMaxQP` 提示实现零 PCIe 回读两阶段 P 帧精修；彻底删除解锁态空闲 `StillFrameDebouncer` / `StillFrameWorker` PNG 旁路（净删 1,200+ 行），100% 保留 Winlogon 锁屏与 Agent 按需 `SnapshotRequest`。
+- **macOS 低频画面 3 秒强制 IDR 与编码流畅度根治**
+  - 根治低频更新场景（如海钓/缓慢 UI 变化）误触发 3 秒硬关键帧与帧率/码率振荡，将关键帧密度压回健康基线并保护连续 P 帧解码平顺度。
+- **LAN 微突发平滑与音频绝对优先保护**
+  - 为默认 LAN/USB `QUIC Stream-per-Frame` 视频路径引入发送端微突发 Pacer（`video_order.rs`），在不增加平均延迟的前提下打散大帧发送脉冲、消除音频包队头阻塞，并新增真实 QUIC 环回回归测试（`stream_burst_pacer.rs`）。
+- **三端统一 `AdaptivePlayoutPacer` POD 与热路径零分配架构门禁**
+  - 抽离 112 字节 `#[repr(C)]` `vela_playout_pacer_*` C-ABI POD 作为 Rust / Swift / Kotlin 唯一真相源并锁定跨端黄金向量（`playout_pacer_contract_vectors.json`），删除 Swift 重复算法实现。
+  - 新增 `hot_path_zero_alloc.rs` 零堆分配断言测试覆盖 `VisionEngine`、`AdaptivePlayoutPacer` 与 GCC 拥塞控制器，顺带根除 `GccController` 20 秒窗口（1,000 样本）的 `O(N)` 扫描与 4 次堆重分配（替换为 200ms 分桶单调队列 `O(1)` 查表）。
+- **发布前实机黑盒冒烟审计门禁**
+  - 新增 `scripts/e2e-live-smoke-audit.py` 及单测（兼容新日志 `refines=N` 与旧版 `stills=N`），自动检测 macOS/Windows 宿主服务存活、关键帧频率异常、拥塞/丢帧与重连健康指标。
+
+### Highlights (English)
+
+- **Single-Stream Content-Aware `VisionEngine` & 2-Pass Progressive Refinement (Unlocked Idle PNG Removed)**: Introduces a shared zero-allocation 296-byte `#[repr(C)]` `VisionEngine` C-ABI POD (`core/vela-transport/src/vision.rs`, `vision_contract_vectors.json`) with pan-vs-redraw novelty scoring, blinking-cursor immunity, and `pacer_queue_delay_ms` congestion backoff. Both macOS (16×16 Plane-0 sparse luma + 40ms-deferred warm copy with 0.0ms active-motion copy tax) and Windows (zero-readback DXGI dirty/move rect stats + cached GPU YUV re-encode with live MFT `MaxQP` hints) emit 2-pass non-keyframe P-frame refinements (+120ms / +320ms) and completely remove the unlocked idle `StillOverlay` PNG side-channel (-1,200+ net lines on Windows) while 100% preserving Lock-Screen (Winlogon / RFB) and on-demand Agent `SnapshotRequest`.
+- **macOS Low-Motion 3s Forced-IDR & Pacing Fix**: Eliminates unnecessary periodic 3-second keyframes during low-update scenes and stabilizes hardware encoder frame pacing.
+- **LAN `StreamPerFrame` Micro-Burst Pacing & Audio Protection**: Adds sender-side micro-burst pacing to zero-tax LAN/USB `QUIC Stream-per-Frame` video delivery with loopback QUIC regression coverage (`stream_burst_pacer.rs`) so large video frames cannot induce audio jitter.
+- **Single-Source-of-Truth `AdaptivePlayoutPacer` POD & Zero-Allocation Hot-Path Gate**: Exports a 112-byte `#[repr(C)]` `vela_playout_pacer_*` C-ABI POD shared across Rust/Swift/Kotlin (deleting duplicate Swift math, locked by `playout_pacer_contract_vectors.json`) and adds `hot_path_zero_alloc.rs`, which also eliminated `O(N)` window scanning and heap reallocations in `GccController` via 200ms-bucketed monotonic deques.
+- **Pre-Release Live Smoke Audit Gate**: Adds `scripts/e2e-live-smoke-audit.py` + unit tests (supporting both `refines=N` and legacy `stills=N`) to audit live macOS/Windows host health, IDR rate, and telemetry regressions before release.
+
+---
+
 ## [0.9.0-rc.6] - 2026-12-30
 
 > **Vela v0.9.0-rc.6 候选版（build 64）：根治 `rc.5` 实测暴露的 4 类核心缺陷（macOS 远程解锁后 `kCGAnyInputEventType` 被合成输入污染导致误释 Curtain 保活并 0.36s 瞬间重锁、Windows `FocusArbitrator` 合成输入误判 `focus_drops` 与静默丢弃 `PointerDelta` 导致鼠标回跳、Android 端 5G RTT 尖峰 500ms 过早回跳 / DRS 同方向缩放清预测 / Direct-Touch 点击假序号污染、以及 Windows MFT 编码器全量软件枚举引发的 `21–35s` 卡死与断连后 4 线程僵尸管线级联），新增 11 项 `exam_rc5_*` / `ExamRc6` 永久错题本回归测试全绿**
