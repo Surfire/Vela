@@ -21,6 +21,7 @@ pub mod tls;
 mod unlock;
 pub mod usb_bridge;
 mod video_order;
+pub mod vision;
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -102,6 +103,12 @@ pub use video_order::{
     STREAM_BURST_MAX_IDR_PACING_KBPS, STREAM_BURST_MAX_IDR_SPREAD,
     STREAM_BURST_MAX_PFRAME_PACING_KBPS, STREAM_BURST_MAX_PFRAME_SPREAD_RATIO,
     STREAM_BURST_MIN_PACING_KBPS, StreamBurstPacerPlan, compute_stream_burst_pacer_plan,
+};
+pub use vision::{
+    VISION_LUMA_GRID_DIM, VISION_LUMA_GRID_LEN, VISION_REFINE_PASS1_DELAY_NS,
+    VISION_REFINE_PASS1_MAX_QP, VISION_REFINE_PASS2_DELAY_NS, VISION_REFINE_PASS2_MAX_QP,
+    VisionDirective, VisionEngine, VisionRefinePass, VisionSceneClass,
+    estimate_luma_change_and_pan,
 };
 
 // Internal re-exports preserved for sibling modules (`p2p.rs`, `rtc/mod.rs`).

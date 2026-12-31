@@ -1658,16 +1658,14 @@ impl HostPlatform for LiveWindowsPlatform {
         &self,
         req: VideoSessionRequest,
         video_tx: mpsc::Sender<EncodedVideoFrame>,
-        still_tx: Option<mpsc::Sender<EncodedStillFrame>>,
     ) -> Option<StartedVideoSession> {
-        self.start_video_session_with_events(req, video_tx, still_tx, None)
+        self.start_video_session_with_events(req, video_tx, None)
     }
 
     fn start_video_session_with_events(
         &self,
         req: VideoSessionRequest,
         video_tx: mpsc::Sender<EncodedVideoFrame>,
-        still_tx: Option<mpsc::Sender<EncodedStillFrame>>,
         target_event_tx: Option<mpsc::UnboundedSender<CaptureTargetEvent>>,
     ) -> Option<StartedVideoSession> {
         let prefer_virtual = self.effective_prefer_virtual();
@@ -1701,16 +1699,13 @@ impl HostPlatform for LiveWindowsPlatform {
             ..CaptureExtras::default()
         };
         let control = CaptureControl::new(req.fps, req.bitrate_kbps, req.hide_cursor);
-        // Plumb `still_tx` into the capture loop; still-overlay readback stays dynamically gated
-        // OFF by `control.is_still_overlay_enabled()` (default `false`) for mobile/agent/HDR
-        // sessions and activates ONLY for interactive Desktop Viewers in SDR mode via 2-phase
-        // non-blocking `D3D11_MAP_FLAG_DO_NOT_WAIT` staging readback.
+        // Single-stream capture loop with VisionEngine content-aware budget & progressive low-QP
+        // P-frame refinement (zero unlocked idle PNG StillOverlay side-channel).
         let handle = spawn_capture_loop_with_events(
             cfg,
             extras,
             Arc::clone(&control),
             video_tx,
-            still_tx,
             target_event_tx,
         );
         Some(StartedVideoSession::new(control, Some(handle)))

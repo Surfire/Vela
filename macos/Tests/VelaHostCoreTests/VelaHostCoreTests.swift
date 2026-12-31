@@ -1238,8 +1238,13 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(CapturePipeline.maxFrameDelayCount, 0)
         XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalFrames, 3600)
         XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalSeconds, 60.0)
-        XCTAssertEqual(CapturePipeline.idleStillDelayMs, 250)
-        XCTAssertFalse(CapturePipeline.autoStillOverlayEnabled, "SCScreenshotManager 250ms auto-still must stay disabled by default to prevent macOS replayd/TCC 2-3fps feedback storms")
+        // Legacy SCScreenshotManager unlocked auto-still PNG path is removed in favor of
+        // single-stream progressive refinement P-frames (+120ms Pass 1, +320ms Pass 2).
+        XCTAssertEqual(VelaVisionEngine.refinePass1DelayMs, 120)
+        XCTAssertEqual(VelaVisionEngine.refinePass2DelayMs, 320)
+        XCTAssertEqual(VelaVisionEngine.lumaGridDim, 16)
+        XCTAssertEqual(VelaVisionEngine.lumaGridLen, 256)
+        XCTAssertEqual(VelaVisionEngine.lumaSampleMinIntervalNs, 66_000_000)
 
         // Verify VBV DataRateLimits (1.35x / 0.5s >= 6 Mbps; tightened 1.15x / 0.20s < 6 Mbps)
         XCTAssertEqual(CapturePipeline.dataRateLimitBurstMultiplier, 1.35, accuracy: 0.001)

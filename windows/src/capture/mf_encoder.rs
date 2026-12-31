@@ -1809,6 +1809,7 @@ pub(crate) mod win32 {
         applied_is_wan: std::sync::atomic::AtomicBool,
         last_mean_bps: std::sync::atomic::AtomicU32,
         last_vbv_mean_bps: std::sync::atomic::AtomicU32,
+        last_max_qp_override: std::sync::atomic::AtomicU8,
         is_shutdown: bool,
     }
 
@@ -2115,6 +2116,7 @@ pub(crate) mod win32 {
                 last_vbv_mean_bps: std::sync::atomic::AtomicU32::new(
                     super::compute_mf_vbv_caps(bitrate_bps).0,
                 ),
+                last_max_qp_override: std::sync::atomic::AtomicU8::new(0),
                 is_shutdown: false,
             })
         }
@@ -2145,6 +2147,8 @@ pub(crate) mod win32 {
                     codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp_val))
                 }
                 .is_ok();
+                self.last_max_qp_override
+                    .store(0, std::sync::atomic::Ordering::Release);
                 let gir_val = plan.gradual_intra_refresh_frames.unwrap_or(0);
                 let gir_ok = unsafe {
                     codec_api.SetValue(
@@ -2165,6 +2169,35 @@ pub(crate) mod win32 {
                     gir_val,
                     gir_ok,
                 );
+            }
+        }
+
+        /// Fail-soft live `CODECAPI_AVEncVideoMaxQP` override for single-stream progressive
+        /// refinement (`max_qp_hint > 0`) and restoration (`max_qp_hint == 0`), skipping redundant
+        /// `ICodecAPI::SetValue` calls via `last_max_qp_override` and NEVER recreating the MFT.
+        pub(crate) fn set_max_qp_override(&self, max_qp_hint: u8) {
+            let prev = self
+                .last_max_qp_override
+                .load(std::sync::atomic::Ordering::Acquire);
+            if prev == max_qp_hint {
+                return;
+            }
+            self.last_max_qp_override
+                .store(max_qp_hint, std::sync::atomic::Ordering::Release);
+            if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
+                let is_wan = self
+                    .applied_is_wan
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let target_qp = super::resolve_mf_max_qp_target(self.fps, is_wan, max_qp_hint);
+                let v_max_qp = VARIANT::from(target_qp);
+                if let Err(err) =
+                    unsafe { codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &v_max_qp) }
+                {
+                    tracing::debug!(
+                        "[vela-win-capture] MFT ICodecAPI::SetValue(CODECAPI_AVEncVideoMaxQP={target_qp}, hint={max_qp_hint}) skipped (hr=0x{:08x}): {err}",
+                        err.code().0 as u32
+                    );
+                }
             }
         }
 
@@ -2752,6 +2785,27 @@ pub const fn plan_mf_quality_tuning(fps: u32, is_wan: bool) -> MfQualityTuningPl
     }
 }
 
+/// Resolves the live `CODECAPI_AVEncVideoMaxQP` value for progressive refinement overrides:
+/// - `max_qp_hint > 0`: uses `u32::from(max_qp_hint)` clamped to `[MF_MIN_QP, 51]`.
+/// - `max_qp_hint == 0`: restores `plan_mf_quality_tuning(fps, is_wan).max_qp.unwrap_or(51)`.
+pub const fn resolve_mf_max_qp_target(fps: u32, is_wan: bool, max_qp_hint: u8) -> u32 {
+    if max_qp_hint > 0 {
+        let qp = max_qp_hint as u32;
+        if qp < MF_MIN_QP {
+            MF_MIN_QP
+        } else if qp > 51 {
+            51
+        } else {
+            qp
+        }
+    } else {
+        match plan_mf_quality_tuning(fps, is_wan).max_qp {
+            Some(qp) => qp,
+            None => 51,
+        }
+    }
+}
+
 /// Attempts to apply `preferred` `CODECAPI_AVEncVideoMaxNumRefFrame`, falling back cleanly to
 /// `fallback` (`1`) when a driver/MFT rejects multi-ref.
 pub fn apply_max_ref_with_fallback<F: FnMut(u32) -> bool>(
@@ -3063,6 +3117,13 @@ mod tests {
             Some(4)
         );
         assert_eq!(seen, vec![4]);
+
+        // Live progressive refinement MaxQP override & restoration.
+        assert_eq!(resolve_mf_max_qp_target(60, false, 24), 24);
+        assert_eq!(resolve_mf_max_qp_target(60, false, 18), 18);
+        assert_eq!(resolve_mf_max_qp_target(60, false, 10), MF_MIN_QP);
+        assert_eq!(resolve_mf_max_qp_target(60, false, 0), 51);
+        assert_eq!(resolve_mf_max_qp_target(60, true, 0), MF_MAX_QP_WAN);
 
         // Falls back cleanly to 1 when driver rejects 4.
         seen.clear();

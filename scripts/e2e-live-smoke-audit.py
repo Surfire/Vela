@@ -52,7 +52,8 @@ MAC_TS_RE = re.compile(
     r"^\[?(?P<ts>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\]?"
 )
 
-# [vela-win-capture] 59.8 fps (target=60 bitrate=45000kbps enc_avg=412us enc_max=1820us kf=1(req=0) max_kb=180 drops=disp:0/ref:0 total=1200 stills=0)
+# [vela-win-capture] 59.8 fps (target=60 bitrate=45000kbps enc_avg=412us enc_max=1820us kf=1(req=0) max_kb=180 drops=disp:0/ref:0 total=1200 refines=2)
+# Accepts both legacy `stills=N` (<= rc.6) and single-stream `refines=N` (rc.7+).
 WIN_CAPTURE_RE = re.compile(
     r"\[vela-win-capture\]\s+"
     r"(?P<fps>\d+(?:\.\d+)?)\s+fps\s+\("
@@ -64,7 +65,7 @@ WIN_CAPTURE_RE = re.compile(
     r"max_kb=(?P<max_kb>\d+)\s+"
     r"drops=disp:(?P<drops_disp>\d+)/ref:(?P<drops_ref>\d+)\s+"
     r"total=(?P<total>\d+)\s+"
-    r"stills=(?P<stills>\d+)\)"
+    r"(?:stills|refines)=(?P<stills>\d+)\)"
 )
 
 # [abr] mode=StreamPerFrame target=45000kbps ... rtt=1ms cwnd=210KiB send=38000kbps lost=0/4200 cong=0 ...
