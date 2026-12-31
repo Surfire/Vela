@@ -373,12 +373,91 @@ impl DxgiDirtyRectAccumulator {
     }
 }
 
+/// Zero-readback per-frame desktop motion coverage summary in permille (`0..=1000`),
+/// derived directly from DXGI `GetFrameDirtyRects` + `GetFrameMoveRects` metadata for
+/// `vela_transport::VisionEngine`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureFrameMotionStats {
+    /// Total changed surface area (`dirty + move_dest`, clamped to `frame_w * frame_h`) in permille.
+    pub changed_permille: u16,
+    /// Uniformly translated surface area (`move_dest`, clamped to `frame_w * frame_h`) in permille.
+    pub moved_permille: u16,
+}
+
+impl CaptureFrameMotionStats {
+    /// Full-frame redraw / unknown motion fallback (`changed = 1000`, `moved = 0`).
+    pub const FULL_REDRAW: Self = Self {
+        changed_permille: 1000,
+        moved_permille: 0,
+    };
+
+    /// Completely unchanged frame (`changed = 0`, `moved = 0`).
+    pub const STATIC: Self = Self {
+        changed_permille: 0,
+        moved_permille: 0,
+    };
+
+    #[inline]
+    const fn area_to_permille(area: u64, frame_area: u64) -> u16 {
+        if area == 0 || frame_area == 0 {
+            0
+        } else {
+            let clamped = if area > frame_area { frame_area } else { area };
+            let p = clamped.saturating_mul(1000) / frame_area;
+            if p == 0 {
+                1
+            } else if p > 1000 {
+                1000
+            } else {
+                p as u16
+            }
+        }
+    }
+
+    /// Computes zero-readback `(changed_permille, moved_permille)` directly from already-queried
+    /// DXGI `dirty_rects` and `move_dest_rects` against `frame_w * frame_h`.
+    ///
+    /// Falls back defensively to [`Self::FULL_REDRAW`] when dimensions are zero or metadata is
+    /// empty/out-of-bounds (matching [`DxgiDirtyRectAccumulator::accumulate`]).
+    pub fn from_dxgi_rects(
+        dirty_rects: &[DirtyRect],
+        move_dest_rects: &[DirtyRect],
+        frame_w: u32,
+        frame_h: u32,
+    ) -> Self {
+        let frame_area = (frame_w as u64).saturating_mul(frame_h as u64);
+        if frame_area == 0 || (dirty_rects.is_empty() && move_dest_rects.is_empty()) {
+            return Self::FULL_REDRAW;
+        }
+        let mut dirty_area: u64 = 0;
+        for &r in dirty_rects {
+            if let Some(clamped) = r.clamp(frame_w, frame_h) {
+                dirty_area = dirty_area.saturating_add(clamped.area());
+            }
+        }
+        let mut move_area: u64 = 0;
+        for &r in move_dest_rects {
+            if let Some(clamped) = r.clamp(frame_w, frame_h) {
+                move_area = move_area.saturating_add(clamped.area());
+            }
+        }
+        if dirty_area == 0 && move_area == 0 {
+            return Self::FULL_REDRAW;
+        }
+        let total_changed_area = dirty_area.saturating_add(move_area).min(frame_area);
+        Self {
+            changed_permille: Self::area_to_permille(total_changed_area, frame_area),
+            moved_permille: Self::area_to_permille(move_area.min(frame_area), frame_area),
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
     use super::{
-        DXGI_MAX_QUERY_META_RECTS, DirtyRect, DxgiCopyPlan, DxgiDirtyRectAccumulator,
-        dxgi_acquire_wait_ms, dxgi_should_bootstrap_initial_frame, dxgi_should_process_frame,
-        resolve_target_monitor_from_list,
+        CaptureFrameMotionStats, DXGI_MAX_QUERY_META_RECTS, DirtyRect, DxgiCopyPlan,
+        DxgiDirtyRectAccumulator, dxgi_acquire_wait_ms, dxgi_should_bootstrap_initial_frame,
+        dxgi_should_process_frame, resolve_target_monitor_from_list,
     };
     use crate::capture::gpu_yuv::resolve_dxgi_capture_rotation;
     use crate::capture::gpu_yuv::win32::{
@@ -617,6 +696,7 @@ pub(crate) mod win32 {
         Frame {
             texture: ID3D11Texture2D,
             dirty_union: Option<DirtyRect>,
+            motion: CaptureFrameMotionStats,
         },
         /// Non-blocking poll found no new desktop frame (WGC, GDI, or DXGI `wait_ms == 0`).
         NoFrame,
@@ -739,6 +819,7 @@ pub(crate) mod win32 {
                         Ok(AcquireTextureOutcome::Frame {
                             texture: src_tex,
                             dirty_union: None,
+                            motion: CaptureFrameMotionStats::FULL_REDRAW,
                         })
                     } else {
                         Ok(AcquireTextureOutcome::NoFrame)
@@ -804,203 +885,218 @@ pub(crate) mod win32 {
                                     last_frame_tex.is_some(),
                                     *hide_cursor,
                                 );
-                                let res_tex: Result<Option<(ID3D11Texture2D, Option<DirtyRect>)>> =
-                                    if !should_copy {
-                                        // Accumulate any dirty/move metadata from skipped frames
-                                        // so the next copied frame never loses intermediate updates.
-                                        if info.TotalMetadataBufferSize > 0
-                                            && last_frame_tex.is_some()
+                                let res_tex: Result<
+                                    Option<(
+                                        ID3D11Texture2D,
+                                        Option<DirtyRect>,
+                                        CaptureFrameMotionStats,
+                                    )>,
+                                > = if !should_copy {
+                                    // Accumulate any dirty/move metadata from skipped frames
+                                    // so the next copied frame never loses intermediate updates.
+                                    if info.TotalMetadataBufferSize > 0 && last_frame_tex.is_some()
+                                    {
+                                        if query_dxgi_frame_rects(
+                                            duplication,
+                                            info.TotalMetadataBufferSize,
+                                            move_rects_buf,
+                                            dirty_rects_buf,
+                                            dirty_scratch,
+                                            move_scratch,
+                                        )
+                                        .is_some()
                                         {
-                                            if query_dxgi_frame_rects(
-                                                duplication,
-                                                info.TotalMetadataBufferSize,
-                                                move_rects_buf,
-                                                dirty_rects_buf,
+                                            dirty_accum.accumulate(
                                                 dirty_scratch,
                                                 move_scratch,
-                                            )
-                                            .is_some()
-                                            {
-                                                dirty_accum.accumulate(
-                                                    dirty_scratch,
-                                                    move_scratch,
-                                                    *mon_w,
-                                                    *mon_h,
-                                                );
-                                            } else {
+                                                *mon_w,
+                                                *mon_h,
+                                            );
+                                        } else {
+                                            dirty_accum.mark_full_frame();
+                                        }
+                                    }
+                                    Ok(None)
+                                } else {
+                                    (|| {
+                                        if let Some(res_obj) = res_opt {
+                                            let src_tex: ID3D11Texture2D = res_obj.cast()?;
+                                            let mut desc = D3D11_TEXTURE2D_DESC::default();
+                                            unsafe { src_tex.GetDesc(&mut desc) };
+                                            let rot = resolve_dxgi_capture_rotation(
+                                                *dupl_rotation_raw,
+                                                *output_rotation_raw,
+                                                desc.Width,
+                                                desc.Height,
+                                                *mon_w,
+                                                *mon_h,
+                                            );
+                                            let (dst_w, dst_h) =
+                                                rot.output_dimensions(desc.Width, desc.Height);
+                                            let need_alloc = match last_frame_tex.as_ref() {
+                                                None => true,
+                                                Some(t) => {
+                                                    let mut cur = D3D11_TEXTURE2D_DESC::default();
+                                                    unsafe { t.GetDesc(&mut cur) };
+                                                    cur.Width != dst_w
+                                                        || cur.Height != dst_h
+                                                        || cur.Format != desc.Format
+                                                }
+                                            };
+                                            if need_alloc {
+                                                let mut cdesc = desc;
+                                                cdesc.Width = dst_w;
+                                                cdesc.Height = dst_h;
+                                                cdesc.Usage = D3D11_USAGE_DEFAULT;
+                                                cdesc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0
+                                                    | D3D11_BIND_RENDER_TARGET.0)
+                                                    as u32;
+                                                cdesc.CPUAccessFlags = 0;
+                                                cdesc.MiscFlags = 0;
+                                                let mut copy_tex: Option<ID3D11Texture2D> = None;
+                                                unsafe {
+                                                    device.CreateTexture2D(
+                                                        &cdesc,
+                                                        None,
+                                                        Some(&mut copy_tex),
+                                                    )
+                                                }?;
+                                                *last_frame_tex = copy_tex;
+                                                *last_frame_rtv = None;
                                                 dirty_accum.mark_full_frame();
                                             }
-                                        }
-                                        Ok(None)
-                                    } else {
-                                        (|| {
-                                            if let Some(res_obj) = res_opt {
-                                                let src_tex: ID3D11Texture2D = res_obj.cast()?;
-                                                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                                                unsafe { src_tex.GetDesc(&mut desc) };
-                                                let rot = resolve_dxgi_capture_rotation(
-                                                    *dupl_rotation_raw,
-                                                    *output_rotation_raw,
-                                                    desc.Width,
-                                                    desc.Height,
-                                                    *mon_w,
-                                                    *mon_h,
-                                                );
-                                                let (dst_w, dst_h) =
-                                                    rot.output_dimensions(desc.Width, desc.Height);
-                                                let need_alloc = match last_frame_tex.as_ref() {
-                                                    None => true,
-                                                    Some(t) => {
-                                                        let mut cur =
-                                                            D3D11_TEXTURE2D_DESC::default();
-                                                        unsafe { t.GetDesc(&mut cur) };
-                                                        cur.Width != dst_w
-                                                            || cur.Height != dst_h
-                                                            || cur.Format != desc.Format
-                                                    }
-                                                };
-                                                if need_alloc {
-                                                    let mut cdesc = desc;
-                                                    cdesc.Width = dst_w;
-                                                    cdesc.Height = dst_h;
-                                                    cdesc.Usage = D3D11_USAGE_DEFAULT;
-                                                    cdesc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0
-                                                        | D3D11_BIND_RENDER_TARGET.0)
-                                                        as u32;
-                                                    cdesc.CPUAccessFlags = 0;
-                                                    cdesc.MiscFlags = 0;
-                                                    let mut copy_tex: Option<ID3D11Texture2D> =
-                                                        None;
-                                                    unsafe {
-                                                        device.CreateTexture2D(
-                                                            &cdesc,
-                                                            None,
-                                                            Some(&mut copy_tex),
+                                            if let Some(dst_tex) = last_frame_tex.as_ref() {
+                                                if rot.is_identity() {
+                                                    let motion = if !need_alloc
+                                                        && info.TotalMetadataBufferSize > 0
+                                                        && query_dxgi_frame_rects(
+                                                            duplication,
+                                                            info.TotalMetadataBufferSize,
+                                                            move_rects_buf,
+                                                            dirty_rects_buf,
+                                                            dirty_scratch,
+                                                            move_scratch,
                                                         )
-                                                    }?;
-                                                    *last_frame_tex = copy_tex;
-                                                    *last_frame_rtv = None;
-                                                    dirty_accum.mark_full_frame();
-                                                }
-                                                if let Some(dst_tex) = last_frame_tex.as_ref() {
-                                                    if rot.is_identity() {
-                                                        if !need_alloc
-                                                            && info.TotalMetadataBufferSize > 0
-                                                            && query_dxgi_frame_rects(
-                                                                duplication,
-                                                                info.TotalMetadataBufferSize,
-                                                                move_rects_buf,
-                                                                dirty_rects_buf,
-                                                                dirty_scratch,
-                                                                move_scratch,
-                                                            )
-                                                            .is_some()
-                                                        {
-                                                            dirty_accum.accumulate(
+                                                        .is_some()
+                                                    {
+                                                        let was_forced =
+                                                            dirty_accum.is_full_frame_forced();
+                                                        dirty_accum.accumulate(
+                                                            dirty_scratch,
+                                                            move_scratch,
+                                                            dst_w,
+                                                            dst_h,
+                                                        );
+                                                        if was_forced {
+                                                            CaptureFrameMotionStats::FULL_REDRAW
+                                                        } else {
+                                                            CaptureFrameMotionStats::from_dxgi_rects(
                                                                 dirty_scratch,
                                                                 move_scratch,
                                                                 dst_w,
                                                                 dst_h,
-                                                            );
-                                                        } else {
-                                                            dirty_accum.mark_full_frame();
-                                                        }
-                                                        match dirty_accum
-                                                            .take_copy_plan(dst_w, dst_h)
-                                                        {
-                                                            DxgiCopyPlan::FullCopy => {
-                                                                unsafe {
-                                                                    context.CopyResource(
-                                                                        dst_tex, &src_tex,
-                                                                    );
-                                                                }
-                                                                return Ok(Some((
-                                                                    dst_tex.clone(),
-                                                                    None,
-                                                                )));
-                                                            }
-                                                            DxgiCopyPlan::PartialCopy {
-                                                                copy_rects,
-                                                                dirty_union,
-                                                            } => {
-                                                                for r in copy_rects {
-                                                                    let src_box = D3D11_BOX {
-                                                                        left: r.left as u32,
-                                                                        top: r.top as u32,
-                                                                        front: 0,
-                                                                        right: r.right as u32,
-                                                                        bottom: r.bottom as u32,
-                                                                        back: 1,
-                                                                    };
-                                                                    unsafe {
-                                                                        context
-                                                                            .CopySubresourceRegion(
-                                                                                dst_tex,
-                                                                                0,
-                                                                                r.left as u32,
-                                                                                r.top as u32,
-                                                                                0,
-                                                                                &src_tex,
-                                                                                0,
-                                                                                Some(&src_box),
-                                                                            );
-                                                                    }
-                                                                }
-                                                                return Ok(Some((
-                                                                    dst_tex.clone(),
-                                                                    Some(dirty_union),
-                                                                )));
-                                                            }
+                                                            )
                                                         }
                                                     } else {
                                                         dirty_accum.mark_full_frame();
-                                                        let _ = dirty_accum
-                                                            .take_copy_plan(dst_w, dst_h);
-                                                        if last_frame_rtv.is_none() {
-                                                            let mut rtv_opt = None;
+                                                        CaptureFrameMotionStats::FULL_REDRAW
+                                                    };
+                                                    match dirty_accum.take_copy_plan(dst_w, dst_h) {
+                                                        DxgiCopyPlan::FullCopy => {
                                                             unsafe {
-                                                                device.CreateRenderTargetView(
-                                                                    dst_tex,
-                                                                    None,
-                                                                    Some(&mut rtv_opt),
-                                                                )
-                                                            }?;
-                                                            *last_frame_rtv = rtv_opt;
+                                                                context.CopyResource(
+                                                                    dst_tex, &src_tex,
+                                                                );
+                                                            }
+                                                            return Ok(Some((
+                                                                dst_tex.clone(),
+                                                                None,
+                                                                motion,
+                                                            )));
                                                         }
-                                                        if rotator.is_none() {
-                                                            *rotator =
-                                                                Some(GpuRotationBlitter::create(
-                                                                    device, context,
-                                                                )?);
+                                                        DxgiCopyPlan::PartialCopy {
+                                                            copy_rects,
+                                                            dirty_union,
+                                                        } => {
+                                                            for r in copy_rects {
+                                                                let src_box = D3D11_BOX {
+                                                                    left: r.left as u32,
+                                                                    top: r.top as u32,
+                                                                    front: 0,
+                                                                    right: r.right as u32,
+                                                                    bottom: r.bottom as u32,
+                                                                    back: 1,
+                                                                };
+                                                                unsafe {
+                                                                    context.CopySubresourceRegion(
+                                                                        dst_tex,
+                                                                        0,
+                                                                        r.left as u32,
+                                                                        r.top as u32,
+                                                                        0,
+                                                                        &src_tex,
+                                                                        0,
+                                                                        Some(&src_box),
+                                                                    );
+                                                                }
+                                                            }
+                                                            return Ok(Some((
+                                                                dst_tex.clone(),
+                                                                Some(dirty_union),
+                                                                motion,
+                                                            )));
                                                         }
-                                                        let rtv = last_frame_rtv
-                                                            .as_ref()
-                                                            .ok_or_else(|| {
-                                                                anyhow!("DXGI rotation RTV missing")
-                                                            })?;
-                                                        let blitter =
-                                                            rotator.as_mut().ok_or_else(|| {
-                                                                anyhow!(
-                                                                    "DXGI rotation blitter missing"
-                                                                )
-                                                            })?;
-                                                        blitter.rotate_into(
-                                                            &src_tex, rtv, dst_w, dst_h, rot,
-                                                        )?;
-                                                        return Ok(Some((dst_tex.clone(), None)));
                                                     }
+                                                } else {
+                                                    dirty_accum.mark_full_frame();
+                                                    let _ =
+                                                        dirty_accum.take_copy_plan(dst_w, dst_h);
+                                                    if last_frame_rtv.is_none() {
+                                                        let mut rtv_opt = None;
+                                                        unsafe {
+                                                            device.CreateRenderTargetView(
+                                                                dst_tex,
+                                                                None,
+                                                                Some(&mut rtv_opt),
+                                                            )
+                                                        }?;
+                                                        *last_frame_rtv = rtv_opt;
+                                                    }
+                                                    if rotator.is_none() {
+                                                        *rotator =
+                                                            Some(GpuRotationBlitter::create(
+                                                                device, context,
+                                                            )?);
+                                                    }
+                                                    let rtv = last_frame_rtv.as_ref().ok_or_else(
+                                                        || anyhow!("DXGI rotation RTV missing"),
+                                                    )?;
+                                                    let blitter =
+                                                        rotator.as_mut().ok_or_else(|| {
+                                                            anyhow!("DXGI rotation blitter missing")
+                                                        })?;
+                                                    blitter.rotate_into(
+                                                        &src_tex, rtv, dst_w, dst_h, rot,
+                                                    )?;
+                                                    return Ok(Some((
+                                                        dst_tex.clone(),
+                                                        None,
+                                                        CaptureFrameMotionStats::FULL_REDRAW,
+                                                    )));
                                                 }
                                             }
-                                            Ok(None)
-                                        })()
-                                    };
+                                        }
+                                        Ok(None)
+                                    })()
+                                };
                                 let _ = unsafe { duplication.ReleaseFrame() };
                                 match res_tex? {
-                                    Some((tex, dirty_union)) => {
+                                    Some((tex, dirty_union, motion)) => {
                                         *initial_timeout_count = 0;
                                         return Ok(AcquireTextureOutcome::Frame {
                                             texture: tex,
                                             dirty_union,
+                                            motion,
                                         });
                                     }
                                     None if wait_deadline.is_some()
@@ -1089,6 +1185,7 @@ pub(crate) mod win32 {
                                             return Ok(AcquireTextureOutcome::Frame {
                                                 texture: dst_tex,
                                                 dirty_union: None,
+                                                motion: CaptureFrameMotionStats::FULL_REDRAW,
                                             });
                                         }
                                     }
@@ -1179,6 +1276,7 @@ pub(crate) mod win32 {
                         Ok(AcquireTextureOutcome::Frame {
                             texture: upload_clone,
                             dirty_union: None,
+                            motion: CaptureFrameMotionStats::FULL_REDRAW,
                         })
                     } else {
                         Ok(AcquireTextureOutcome::NoFrame)
@@ -1907,5 +2005,90 @@ mod tests {
         assert!(!is_dirty_area_below_full_copy_threshold(
             1_244_160, 1920, 1080
         ));
+    }
+
+    #[test]
+    fn capture_frame_motion_stats_distinguishes_scroll_full_dirty_and_cursor_blink() {
+        // 1. Uniform scroll: 85% viewport translated via move_rects + 5% newly exposed dirty strip.
+        let scroll = CaptureFrameMotionStats::from_dxgi_rects(
+            &[DirtyRect::new(0, 1026, 1920, 1080)],
+            &[DirtyRect::new(0, 0, 1920, 918)],
+            1920,
+            1080,
+        );
+        assert_eq!(scroll.moved_permille, 850);
+        assert_eq!(scroll.changed_permille, 900);
+        let mut vision = vela_transport::VisionEngine::new(1920, 1080, 60);
+        let scroll_dir = vision.on_frame_rects(
+            1_000_000,
+            scroll.changed_permille,
+            scroll.moved_permille,
+            20_000,
+            true,
+        );
+        assert_eq!(
+            scroll_dir.scene_class,
+            vela_transport::VisionSceneClass::ScrollPan as u8
+        );
+
+        // 2. Full-screen redraw (no move rects) -> changed=1000, moved=0 -> SceneCut.
+        let full = CaptureFrameMotionStats::from_dxgi_rects(
+            &[DirtyRect::full_frame(1920, 1080)],
+            &[],
+            1920,
+            1080,
+        );
+        assert_eq!(full, CaptureFrameMotionStats::FULL_REDRAW);
+        let cut_dir = vision.on_frame_rects(
+            2_000_000,
+            full.changed_permille,
+            full.moved_permille,
+            20_000,
+            true,
+        );
+        assert_eq!(
+            cut_dir.scene_class,
+            vela_transport::VisionSceneClass::SceneCut as u8
+        );
+
+        // 3. Small cursor blink (12x24 px on 1920x1080) -> changed < 15 permille, moved = 0 -> UiLocalEdit.
+        let blink = CaptureFrameMotionStats::from_dxgi_rects(
+            &[DirtyRect::new(500, 400, 512, 424)],
+            &[],
+            1920,
+            1080,
+        );
+        assert!(blink.changed_permille > 0 && blink.changed_permille < 15);
+        assert_eq!(blink.moved_permille, 0);
+        let blink_dir = vision.on_frame_rects(
+            3_000_000,
+            blink.changed_permille,
+            blink.moved_permille,
+            20_000,
+            true,
+        );
+        assert_eq!(
+            blink_dir.scene_class,
+            vela_transport::VisionSceneClass::UiLocalEdit as u8
+        );
+
+        // 4. Empty or out-of-bounds rects / zero frame -> defensive FULL_REDRAW fallback.
+        assert_eq!(
+            CaptureFrameMotionStats::from_dxgi_rects(&[], &[], 1920, 1080),
+            CaptureFrameMotionStats::FULL_REDRAW
+        );
+        assert_eq!(
+            CaptureFrameMotionStats::from_dxgi_rects(
+                &[DirtyRect::new(2000, 2000, 2100, 2100)],
+                &[],
+                1920,
+                1080
+            ),
+            CaptureFrameMotionStats::FULL_REDRAW
+        );
+        assert_eq!(
+            CaptureFrameMotionStats::from_dxgi_rects(&[DirtyRect::new(0, 0, 10, 10)], &[], 0, 1080),
+            CaptureFrameMotionStats::FULL_REDRAW
+        );
     }
 }
