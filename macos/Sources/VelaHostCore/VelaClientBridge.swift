@@ -208,6 +208,41 @@ public struct VelaDecodedCursorUpdate: Sendable, Equatable {
     }
 }
 
+/// Confirmed skipped disposable (non-reference) frame ID pair delivered via
+/// `VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED` (packed big-endian `(gop_id: UInt32 BE, frame_id: UInt32 BE)`).
+public struct VelaSkippedDisposableFrame: Sendable, Equatable {
+    public let gopId: UInt32
+    public let frameId: UInt32
+
+    public init(gopId: UInt32, frameId: UInt32) {
+        self.gopId = gopId
+        self.frameId = frameId
+    }
+
+    public static func decodePacked(_ data: Data) -> [VelaSkippedDisposableFrame] {
+        let pairCount = data.count / 8
+        guard pairCount > 0 else { return [] }
+        var result: [VelaSkippedDisposableFrame] = []
+        result.reserveCapacity(pairCount)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for idx in 0..<pairCount {
+                let off = idx * 8
+                let gopId = (UInt32(base[off]) << 24)
+                    | (UInt32(base[off + 1]) << 16)
+                    | (UInt32(base[off + 2]) << 8)
+                    | UInt32(base[off + 3])
+                let frameId = (UInt32(base[off + 4]) << 24)
+                    | (UInt32(base[off + 5]) << 16)
+                    | (UInt32(base[off + 6]) << 8)
+                    | UInt32(base[off + 7])
+                result.append(VelaSkippedDisposableFrame(gopId: gopId, frameId: frameId))
+            }
+        }
+        return result
+    }
+}
+
 /// High-level typed events emitted by `VelaClientBridge`.
 public enum VelaClientEvent: Sendable {
     case connected(remote: String, fingerprint: String)
@@ -219,6 +254,7 @@ public enum VelaClientEvent: Sendable {
     case cursorUpdate(Data)
     case binaryAsset(Data)
     case fileReceived(transferId: UInt64, path: String, sizeBytes: UInt64, sha256Hex: String)
+    case disposableFramesSkipped([VelaSkippedDisposableFrame])
 }
 
 /// Clean, zero-AppKit Swift 6 client wrapper over `core/vela-ffi`'s HandleTable-backed Desktop/iPadOS
@@ -545,6 +581,11 @@ public final class VelaClientBridge: @unchecked Sendable {
                 sizeBytes: sizeBytes,
                 sha256Hex: sha256Hex
             )
+
+        case UInt32(VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED):
+            let skipped = VelaSkippedDisposableFrame.decodePacked(data)
+            guard !skipped.isEmpty else { return nil }
+            return .disposableFramesSkipped(skipped)
 
         default:
             return nil

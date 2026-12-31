@@ -36,6 +36,7 @@ internal interface AudioPcmSink {
     fun currentNativeHandle(): Long = 0L
     fun getNativeTelemetry(): LongArray? = null
     fun setNativeHandleChangedListener(listener: ((Long) -> Unit)?) {}
+    fun setDirectMuted(muted: Boolean) {}
     fun setPlaybackSpeed(rate: Float) {}
     fun drainAndStop() {}
     fun pauseAndFlush()
@@ -899,9 +900,20 @@ class VelaAudioPlayer internal constructor(
         return pcmSink.currentNativeHandle()
     }
 
+    @Volatile
+    private var directAaudioHandleListener: ((Long) -> Unit)? = null
+
     /** Registers a callback fired whenever the underlying native AAudio handle opens, reopens, or closes. */
     fun setDirectAaudioHandleListener(listener: ((Long) -> Unit)?) {
+        directAaudioHandleListener = listener
         pcmSink.setNativeHandleChangedListener(listener)
+    }
+
+    private fun notifyDirectAaudioBindingChanged(handle: Long) {
+        try {
+            directAaudioHandleListener?.invoke(handle)
+        } catch (_: Throwable) {
+        }
     }
 
     /** Returns live 6-element AAudio telemetry array when native AAudio is active, or `null`. */
@@ -965,12 +977,20 @@ class VelaAudioPlayer internal constructor(
     fun setPlaybackSpeed(rate: Float) {
         val clamped = sanitizePlaybackSpeed(rate)
         val prev = playbackSpeed
+        val wasDefaultSpeed = abs(prev - DEFAULT_PLAYBACK_SPEED) <= 0.01f
+        val isDefaultSpeed = abs(clamped - DEFAULT_PLAYBACK_SPEED) <= 0.01f
         playbackSpeed = clamped
-        if (abs(clamped - DEFAULT_PLAYBACK_SPEED) > 0.01f) {
+        if (!isDefaultSpeed) {
             (pcmSink as? AaudioPcmSink)?.detachDirectClient()
+        }
+        if (wasDefaultSpeed != isDefaultSpeed) {
+            notifyDirectAaudioBindingChanged(currentDirectAaudioHandle())
         }
         if (abs(clamped - prev) >= 0.005f || abs(clamped - appliedPlaybackSpeed) >= 0.005f) {
             playbackSpeedDirty.set(true)
+            if (!released.get() && pcmSink.currentNativeHandle() > 0L) {
+                ensureWorkerStarted()
+            }
             if (bufferLock.tryLock()) {
                 try {
                     bufferSignal.signalAll()
@@ -1009,31 +1029,39 @@ class VelaAudioPlayer internal constructor(
      */
     fun setMuted(muted: Boolean) {
         val prev = this.muted.getAndSet(muted)
-        (pcmSink as? AaudioPcmSink)?.let { aaudio ->
-            if (aaudio.isDirectAudioAttached) {
-                aaudio.setDirectMuted(muted)
+        val hasDirectNativeHandle = pcmSink.currentNativeHandle() > 0L ||
+            (pcmSink as? AaudioPcmSink)?.isDirectAudioAttached == true
+        if (muted) {
+            if (hasDirectNativeHandle) {
+                pcmSink.setDirectMuted(true)
             }
-        }
-        if (muted && !prev) {
-            flushRequested.set(true)
-            pauseAndFlushTrackRequested.set(true)
-            // Signal the audio thread promptly (only acquires the short non-blocking bufferLock).
-            if (bufferLock.tryLock()) {
-                try {
-                    speechDrainRequested = false
-                    jitterBuffer.reset()
-                    bufferSignal.signalAll()
-                } finally {
-                    bufferLock.unlock()
+            if (!prev) {
+                flushRequested.set(true)
+                pauseAndFlushTrackRequested.set(true)
+                // Signal the audio thread promptly (only acquires the short non-blocking bufferLock).
+                if (bufferLock.tryLock()) {
+                    try {
+                        speechDrainRequested = false
+                        jitterBuffer.reset()
+                        bufferSignal.signalAll()
+                    } finally {
+                        bufferLock.unlock()
+                    }
                 }
             }
-        } else if (!muted && prev && pcmSink.currentNativeHandle() > 0L) {
+        } else if (prev && hasDirectNativeHandle) {
             // Unmuting while a native AAudio handle is already open: drain any queued flush and
             // clear native mute synchronously so direct Rust audio resumes immediately.
             if (pauseAndFlushTrackRequested.getAndSet(false)) {
                 pcmSink.pauseAndFlush()
             }
             pcmSink.ensurePlaying()
+            if (pcmSink !is AaudioPcmSink) {
+                pcmSink.setDirectMuted(false)
+            }
+        }
+        if (prev != muted) {
+            notifyDirectAaudioBindingChanged(currentDirectAaudioHandle())
         }
     }
 
@@ -1055,13 +1083,32 @@ class VelaAudioPlayer internal constructor(
             jitterBuffer.reset()
             bufferSignal.signalAll()
         }
-        if (inBlockingWrite.get() && unblockDispatched.compareAndSet(false, true)) {
+        val needsBlockingUnblock = inBlockingWrite.get()
+        val needsDirectNativeFlush = workerThread == null && pcmSink.currentNativeHandle() > 0L
+        if ((needsBlockingUnblock || needsDirectNativeFlush) && unblockDispatched.compareAndSet(false, true)) {
             unblockExecutor.execute {
                 try {
-                    if (!released.get() && inBlockingWrite.get()) {
-                        val genAtUnblock = maxOf(targetGen, streamGeneration.get())
-                        unblockFlushedGen.accumulateAndGet(genAtUnblock, ::maxOf)
-                        pcmSink.pauseAndFlush()
+                    if (!released.get()) {
+                        if (inBlockingWrite.get()) {
+                            val genAtUnblock = maxOf(targetGen, streamGeneration.get())
+                            unblockFlushedGen.accumulateAndGet(genAtUnblock, ::maxOf)
+                            pcmSink.pauseAndFlush()
+                        } else {
+                            while (!released.get() &&
+                                workerThread == null &&
+                                pcmSink.currentNativeHandle() > 0L &&
+                                pauseAndFlushTrackRequested.getAndSet(false)
+                            ) {
+                                val genAtUnblock = maxOf(targetGen, streamGeneration.get())
+                                unblockFlushedGen.accumulateAndGet(genAtUnblock, ::maxOf)
+                                pcmSink.pauseAndFlush()
+                                if (!muted.get() && pcmSink.currentNativeHandle() > 0L) {
+                                    // `resetStream()` flushed stale audio while unmuted; immediately
+                                    // clear native mute so direct Rust AAudio never stays stuck silent.
+                                    pcmSink.ensurePlaying()
+                                }
+                            }
+                        }
                     }
                 } catch (_: Throwable) {
                 } finally {
@@ -1155,7 +1202,8 @@ class VelaAudioPlayer internal constructor(
         if (!pauseAndFlushTrackRequested.getAndSet(false)) return currentActiveGen
         val latestGen = streamGeneration.get()
         val alreadyUnblockFlushed = unblockFlushedGen.get() >= latestGen
-        if (trackNeedsFlush && !alreadyUnblockFlushed) {
+        val hasDirectNativeHandle = pcmSink.currentNativeHandle() > 0L
+        if ((trackNeedsFlush || hasDirectNativeHandle) && !alreadyUnblockFlushed) {
             pcmSink.pauseAndFlush()
             if (!muted.get() && pcmSink.currentNativeHandle() > 0L) {
                 // `resetStream()` flushed stale audio while unmuted; immediately clear native mute
@@ -1186,7 +1234,7 @@ class VelaAudioPlayer internal constructor(
         if (!playbackSpeedDirty.getAndSet(false)) return
         val target = playbackSpeed
         if (abs(target - appliedPlaybackSpeed) < 0.01f) return
-        if (activeSampleRate > 0) {
+        if (activeSampleRate > 0 || pcmSink.currentNativeHandle() > 0L) {
             pcmSink.setPlaybackSpeed(target)
             appliedPlaybackSpeed = target
         }

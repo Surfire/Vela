@@ -17,6 +17,7 @@ internal class AdaptivePlayoutPacer(initialFps: Int = 60) {
         const val JITTER_ACTIVATION_THRESHOLD_NS = 4_000_000L // 4ms
         const val MAX_PLAYOUT_DELAY_NS = 32_000_000L          // 32ms
         const val MAX_SCHEDULE_AHEAD_NS = 45_000_000L         // 45ms
+        const val MAX_LATE_ANCHOR_NUDGE_NS = 1_500_000L       // 1.5ms max upward nudge per late frame
         const val IDLE_RESET_GAP_NS = 250_000_000L            // 250ms
         const val JITTER_HALF_LIFE_NS = 250_000_000.0         // 250ms wall-clock half-life
         const val MIN_CADENCE_FPS = 15
@@ -75,18 +76,28 @@ internal class AdaptivePlayoutPacer(initialFps: Int = 60) {
         return frameAgeMs > targetBudgetMs
     }
 
-    fun computeRenderTimestampNs(nowNs: Long, ptsUs: Long, fallbackFps: Int): Long? {
+    fun computeRenderTimestampNs(
+        nowNs: Long,
+        ptsUs: Long,
+        fallbackFps: Int,
+        arrivalNs: Long = nowNs
+    ): Long? {
         val clampedFallback = fallbackFps.coerceIn(MIN_CADENCE_FPS, MAX_CADENCE_FPS)
         val fallbackIntervalNs = 1_000_000_000L / clampedFallback.toLong()
-        return computeRenderTimestampNs(nowNs, ptsUs, fallbackIntervalNs)
+        return computeRenderTimestampNs(nowNs, ptsUs, fallbackIntervalNs, arrivalNs)
     }
 
-    fun computeRenderTimestampNs(nowNs: Long, ptsUs: Long, targetFrameIntervalNs: Long): Long? {
+    fun computeRenderTimestampNs(
+        nowNs: Long,
+        ptsUs: Long,
+        targetFrameIntervalNs: Long,
+        arrivalNs: Long = nowNs
+    ): Long? {
         if (ultraLowLatencyMode) {
             return null
         }
         val dtPtsNs = if (hasLast) (ptsUs - lastPtsUs) * 1_000L else 0L
-        val dtArrivalNs = if (hasLast) nowNs - lastArrivalNs else 0L
+        val dtArrivalNs = if (hasLast) arrivalNs - lastArrivalNs else 0L
         if (!hasLast || dtArrivalNs < 0L || dtArrivalNs > IDLE_RESET_GAP_NS || dtPtsNs <= 0L || dtPtsNs > IDLE_RESET_GAP_NS) {
             if (hasLast && dtArrivalNs > 0L) {
                 val idleDecay = exp(-LN_2 * (dtArrivalNs.toDouble() / JITTER_HALF_LIFE_NS))
@@ -100,7 +111,7 @@ internal class AdaptivePlayoutPacer(initialFps: Int = 60) {
             anchorArrivalNs = nowNs
             anchorPtsUs = ptsUs
             lastScheduledRenderNs = 0L
-            lastArrivalNs = nowNs
+            lastArrivalNs = arrivalNs
             lastPtsUs = ptsUs
             return null
         }
@@ -122,7 +133,7 @@ internal class AdaptivePlayoutPacer(initialFps: Int = 60) {
         val excessNs = maxOf(0L, dtArrivalNs - dtPtsNs)
         peakJitterNs = maxOf(excessNs.toDouble(), peakJitterNs * decay)
             .coerceAtMost(MAX_PLAYOUT_DELAY_NS.toDouble())
-        lastArrivalNs = nowNs
+        lastArrivalNs = arrivalNs
         lastPtsUs = ptsUs
 
         // Zero-tax LAN invariant: clean low-jitter paths render immediately with 0ms added delay.
@@ -133,10 +144,19 @@ internal class AdaptivePlayoutPacer(initialFps: Int = 60) {
 
         val playoutDelayNs = (peakJitterNs * 1.15).toLong().coerceIn(0L, MAX_PLAYOUT_DELAY_NS)
         val ptsOffsetNs = (ptsUs - anchorPtsUs) * 1_000L
+        // True min-transit anchor tracking (1:1 parity with core/vela-transport/src/playout_pacer.rs):
+        // pull `anchorArrivalNs` down immediately whenever an on-time/early frame proves a lower
+        // transit baseline, preventing a single late spike from permanently ratcheting playout delay.
+        val minTransitAnchorNs = nowNs - ptsOffsetNs
+        if (minTransitAnchorNs < anchorArrivalNs) {
+            anchorArrivalNs = minTransitAnchorNs
+        }
         var ptsTargetNs = anchorArrivalNs + ptsOffsetNs + playoutDelayNs
         if (ptsTargetNs < nowNs) {
-            // Re-anchor cleanly when a late burst arrives past its prior target so drift never accumulates.
-            anchorArrivalNs = nowNs - ptsOffsetNs - playoutDelayNs
+            // Render late frame immediately while nudging `anchorArrivalNs` up by at most 1.5ms
+            // (absorbing gradual clock skew without snapping the baseline up by +32..45ms on one stall).
+            val lateByNs = nowNs - ptsTargetNs
+            anchorArrivalNs += minOf(lateByNs, MAX_LATE_ANCHOR_NUDGE_NS)
             ptsTargetNs = nowNs
         }
         val effectiveIntervalNs = if (hasEstimatedCadence) {

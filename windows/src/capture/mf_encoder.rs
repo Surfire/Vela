@@ -136,6 +136,11 @@ pub fn make_video_header(
 /// below 10ms (and below an 8.33ms 120Hz budget) so pipelined hardware MFTs never stall 80ms/frame.
 pub const ASYNC_MFT_POST_SUBMIT_WAIT_MS: u32 = 4;
 
+/// Bounded kernel-event wait (ms) when `AcquireTextureOutcome::NoFrame` occurs while an Async MFT
+/// still has in-flight frames and an empty `output_queue`. Wakes in `<0.1ms` as soon as NVENC
+/// signals `METransformHaveOutput` instead of falling into a blind 4ms capture pacer sleep.
+pub const ASYNC_MFT_IDLE_DRAIN_WAIT_MS: u32 = 2;
+
 /// Maximum bounded number of persistent CPU-side input `(IMFSample, IMFMediaBuffer)` slots
 /// retained in the pool. Exclusively-owned idle slots are reused `O(1)` while in-flight slots
 /// still referenced by a pipelined Async MFT are never overwritten.
@@ -162,12 +167,27 @@ pub enum AsyncMftEventKind {
     Other(u32),
 }
 
+/// Ready encoded access unit produced by [`AsyncMftPipelineState`], carrying its resolved
+/// presentation timestamp (`pts_us`) and the exact original capture/submission instant
+/// (`submitted_at`) so delayed pipelined drains report true capture-to-output encode latency
+/// and anchor frame pacing to the original submission instant instead of the late drain tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsyncMftOutput {
+    pub payload: Bytes,
+    pub pts_us: u64,
+    pub submitted_at: Instant,
+}
+
 /// Abstract Media Foundation encoder backend shared between the real Win32 COM implementation and
 /// cross-platform unit tests verifying Async MFT pipelining, PTS correlation, and buffer reuse.
 pub trait MftPipelineBackend {
     type Sample;
 
     fn is_async(&self) -> bool;
+    /// Optional hook invoked right before `process_input` strictly AFTER an input slot
+    /// (`METransformNeedInput` for Async MFTs, or immediately for Sync MFTs) has been acquired,
+    /// ensuring an unaccepted/timed-out submission never leaves stale forced-IDR state.
+    fn prepare_keyframe(&mut self) {}
     fn process_input(&mut self, sample: &Self::Sample) -> Result<()>;
     /// Drains at most ONE encoded access unit and its optional sample timestamp in microseconds.
     fn drain_output(&mut self) -> Result<Option<(Bytes, Option<u64>)>>;
@@ -177,15 +197,16 @@ pub trait MftPipelineBackend {
 
 /// FIFO Async/Sync MFT pipelining coordinator.
 ///
-/// Maintains a strict 1:1 input->output PTS queue and a FIFO `VecDeque<(Bytes, u64)>` output
-/// buffer so multiple `METransformHaveOutput` events never overwrite earlier encoded frames,
-/// pipelined MFTs requesting multiple inputs before emitting output return immediately without
-/// 80ms deadline stalls, and every drained access unit carries its exact original capture PTS.
+/// Maintains a strict 1:1 input->output `(pts_us, submitted_at)` queue and a FIFO
+/// `VecDeque<AsyncMftOutput>` output buffer so multiple `METransformHaveOutput` events never
+/// overwrite earlier encoded frames, pipelined MFTs requesting multiple inputs before emitting
+/// output return immediately without 80ms deadline stalls, and every drained access unit carries
+/// both its exact original capture PTS and its original submission timestamp.
 #[derive(Debug, Default)]
 pub struct AsyncMftPipelineState {
     pending_need_input: u32,
-    in_flight_pts: VecDeque<u64>,
-    output_queue: VecDeque<(Bytes, u64)>,
+    in_flight: VecDeque<(u64, Instant)>,
+    output_queue: VecDeque<AsyncMftOutput>,
 }
 
 impl AsyncMftPipelineState {
@@ -195,7 +216,7 @@ impl AsyncMftPipelineState {
 
     pub fn reset(&mut self) {
         self.pending_need_input = 0;
-        self.in_flight_pts.clear();
+        self.in_flight.clear();
         self.output_queue.clear();
     }
 
@@ -203,7 +224,7 @@ impl AsyncMftPipelineState {
         !self.output_queue.is_empty()
     }
 
-    pub fn pop_queued_output(&mut self) -> Option<(Bytes, u64)> {
+    pub fn pop_queued_output(&mut self) -> Option<AsyncMftOutput> {
         self.output_queue.pop_front()
     }
 
@@ -212,37 +233,54 @@ impl AsyncMftPipelineState {
     }
 
     pub fn in_flight_count(&self) -> usize {
-        self.in_flight_pts.len()
+        self.in_flight.len()
     }
 
-    fn resolve_output_pts(&mut self, sample_time_us: Option<u64>, fallback_pts_us: u64) -> u64 {
+    fn resolve_output_meta(
+        &mut self,
+        sample_time_us: Option<u64>,
+        fallback_pts_us: u64,
+        fallback_submitted_at: Instant,
+    ) -> (u64, Instant) {
         if let Some(ts) = sample_time_us
             && let Some(pos) = self
-                .in_flight_pts
+                .in_flight
                 .iter()
-                .position(|&queued| queued.abs_diff(ts) <= 1)
+                .position(|&(queued_pts, _)| queued_pts.abs_diff(ts) <= 1)
         {
-            return self.in_flight_pts.remove(pos).unwrap_or(ts);
+            return self
+                .in_flight
+                .remove(pos)
+                .unwrap_or((ts, fallback_submitted_at));
         }
-        if let Some(queued_pts) = self.in_flight_pts.pop_front() {
-            return queued_pts;
+        if let Some(queued) = self.in_flight.pop_front() {
+            return queued;
         }
-        sample_time_us.unwrap_or(fallback_pts_us)
+        (
+            sample_time_us.unwrap_or(fallback_pts_us),
+            fallback_submitted_at,
+        )
     }
 
     fn record_drained_output(
         &mut self,
         drained: Option<(Bytes, Option<u64>)>,
         fallback_pts_us: u64,
+        fallback_submitted_at: Instant,
     ) -> bool {
         let Some((payload, sample_time_us)) = drained else {
             return false;
         };
-        let resolved_pts = self.resolve_output_pts(sample_time_us, fallback_pts_us);
+        let (resolved_pts, submitted_at) =
+            self.resolve_output_meta(sample_time_us, fallback_pts_us, fallback_submitted_at);
         if payload.is_empty() {
             return false;
         }
-        self.output_queue.push_back((payload, resolved_pts));
+        self.output_queue.push_back(AsyncMftOutput {
+            payload,
+            pts_us: resolved_pts,
+            submitted_at,
+        });
         true
     }
 
@@ -252,13 +290,14 @@ impl AsyncMftPipelineState {
         &mut self,
         backend: &mut B,
         fallback_pts_us: u64,
+        fallback_submitted_at: Instant,
     ) -> Result<()> {
         if !backend.is_async() {
             for _ in 0..MAX_SYNC_OUTPUTS_PER_SUBMIT {
                 let Some(item) = backend.drain_output()? else {
                     break;
                 };
-                self.record_drained_output(Some(item), fallback_pts_us);
+                self.record_drained_output(Some(item), fallback_pts_us, fallback_submitted_at);
             }
             return Ok(());
         }
@@ -274,7 +313,7 @@ impl AsyncMftPipelineState {
                 AsyncMftEventKind::HaveOutput => {
                     // Media Foundation spec: invoke ProcessOutput strictly once per METransformHaveOutput.
                     let drained = backend.drain_output()?;
-                    self.record_drained_output(drained, fallback_pts_us);
+                    self.record_drained_output(drained, fallback_pts_us, fallback_submitted_at);
                 }
                 AsyncMftEventKind::Other(_) => {}
             }
@@ -282,41 +321,121 @@ impl AsyncMftPipelineState {
         Ok(())
     }
 
-    /// Non-blockingly drains any ready MFT outputs and pops the oldest `(payload, pts_us)` frame.
+    /// Non-blockingly drains any ready MFT outputs and pops the oldest [`AsyncMftOutput`] frame.
     pub fn poll_ready_output<B: MftPipelineBackend>(
         &mut self,
         backend: &mut B,
-    ) -> Result<Option<(Bytes, u64)>> {
-        self.drain_ready_events(backend, 0)?;
+    ) -> Result<Option<AsyncMftOutput>> {
+        self.poll_ready_output_wait(backend, 0)
+    }
+
+    /// Drains any immediately ready MFT outputs, and if `output_queue` is still empty while an
+    /// Async MFT has in-flight frames pending and `max_wait_ms > 0`, waits up to `max_wait_ms`
+    /// on the backend's kernel event waiter for `METransformHaveOutput` (preserving any
+    /// intervening `METransformNeedInput` tokens).
+    pub fn poll_ready_output_wait<B: MftPipelineBackend>(
+        &mut self,
+        backend: &mut B,
+        max_wait_ms: u32,
+    ) -> Result<Option<AsyncMftOutput>> {
+        let now = Instant::now();
+        self.drain_ready_events(backend, 0, now)?;
+        if let Some(ready) = self.output_queue.pop_front() {
+            return Ok(Some(ready));
+        }
+        if !backend.is_async() || self.in_flight.is_empty() || max_wait_ms == 0 {
+            return Ok(None);
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(u64::from(max_wait_ms));
+        for _ in 0..MAX_IMMEDIATE_ASYNC_EVENTS_PER_DRAIN {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remain_ms = deadline
+                .saturating_duration_since(now)
+                .as_micros()
+                .div_ceil(1_000)
+                .clamp(1, u128::from(max_wait_ms)) as u32;
+            let Some(ev) = backend.next_event(remain_ms)? else {
+                break;
+            };
+            match ev {
+                AsyncMftEventKind::NeedInput => {
+                    self.pending_need_input = self.pending_need_input.saturating_add(1);
+                }
+                AsyncMftEventKind::HaveOutput => {
+                    let drained = backend.drain_output()?;
+                    self.record_drained_output(drained, 0, Instant::now());
+                    if !self.output_queue.is_empty() {
+                        self.drain_ready_events(backend, 0, Instant::now())?;
+                        break;
+                    }
+                }
+                AsyncMftEventKind::Other(_) => {}
+            }
+        }
+        if self.output_queue.is_empty() {
+            self.drain_ready_events(backend, 0, Instant::now())?;
+        }
         Ok(self.output_queue.pop_front())
     }
 
     /// Submits `sample` (tagged with `input_pts_us`), drains ALL ready outputs into the FIFO queue
     /// without overwriting earlier outputs or stalling 80ms on pipelined Async MFTs, and returns
-    /// the oldest ready `(payload, pts_us)` if available.
+    /// the oldest ready [`AsyncMftOutput`] if available.
     pub fn submit_and_poll<B: MftPipelineBackend>(
         &mut self,
         backend: &mut B,
         sample: &B::Sample,
         input_pts_us: u64,
         async_timeout_ms: u32,
-    ) -> Result<Option<(Bytes, u64)>> {
+    ) -> Result<Option<AsyncMftOutput>> {
+        self.submit_and_poll_at(
+            backend,
+            sample,
+            input_pts_us,
+            Instant::now(),
+            false,
+            async_timeout_ms,
+        )
+    }
+
+    /// Like [`Self::submit_and_poll`], anchoring the in-flight entry to the exact capture instant
+    /// `submitted_at` and applying `backend.prepare_keyframe()` strictly AFTER an input slot
+    /// (`METransformNeedInput` on Async MFTs) is acquired and right before `process_input`.
+    pub fn submit_and_poll_at<B: MftPipelineBackend>(
+        &mut self,
+        backend: &mut B,
+        sample: &B::Sample,
+        input_pts_us: u64,
+        submitted_at: Instant,
+        force_keyframe: bool,
+        async_timeout_ms: u32,
+    ) -> Result<Option<AsyncMftOutput>> {
         if !backend.is_async() {
+            if force_keyframe {
+                backend.prepare_keyframe();
+            }
             backend.process_input(sample)?;
-            self.in_flight_pts.push_back(input_pts_us);
-            self.drain_ready_events(backend, input_pts_us)?;
+            self.in_flight.push_back((input_pts_us, submitted_at));
+            self.drain_ready_events(backend, input_pts_us, submitted_at)?;
             return Ok(self.output_queue.pop_front());
         }
 
         // 1. Consume all already-pending events non-blockingly so queued outputs & NeedInput tokens
         //    are harvested before deciding whether we need to wait at all.
-        self.drain_ready_events(backend, input_pts_us)?;
+        self.drain_ready_events(backend, input_pts_us, submitted_at)?;
 
         let mut submitted = false;
         if self.pending_need_input > 0 {
             self.pending_need_input -= 1;
+            if force_keyframe {
+                backend.prepare_keyframe();
+            }
             backend.process_input(sample)?;
-            self.in_flight_pts.push_back(input_pts_us);
+            self.in_flight.push_back((input_pts_us, submitted_at));
             submitted = true;
         }
 
@@ -332,21 +451,25 @@ impl AsyncMftPipelineState {
                 }
                 let remain_ms = deadline
                     .saturating_duration_since(now)
-                    .as_millis()
+                    .as_micros()
+                    .div_ceil(1_000)
                     .clamp(1, u128::from(timeout_ms)) as u32;
                 let Some(ev) = backend.next_event(remain_ms)? else {
                     continue;
                 };
                 match ev {
                     AsyncMftEventKind::NeedInput => {
+                        if force_keyframe {
+                            backend.prepare_keyframe();
+                        }
                         backend.process_input(sample)?;
-                        self.in_flight_pts.push_back(input_pts_us);
+                        self.in_flight.push_back((input_pts_us, submitted_at));
                         submitted = true;
                         break;
                     }
                     AsyncMftEventKind::HaveOutput => {
                         let drained = backend.drain_output()?;
-                        self.record_drained_output(drained, input_pts_us);
+                        self.record_drained_output(drained, input_pts_us, submitted_at);
                     }
                     AsyncMftEventKind::Other(_) => {}
                 }
@@ -359,7 +482,7 @@ impl AsyncMftPipelineState {
         //    that keep `pending_need_input >= 1` or emit `NeedInput` right before `HaveOutput`
         //    deliver their freshly encoded frame on the SAME call (eliminating 1-frame output stall).
         if submitted {
-            self.drain_ready_events(backend, input_pts_us)?;
+            self.drain_ready_events(backend, input_pts_us, submitted_at)?;
             if self.output_queue.is_empty() {
                 let post_wait_ms = async_timeout_ms.min(ASYNC_MFT_POST_SUBMIT_WAIT_MS);
                 if post_wait_ms > 0 {
@@ -371,7 +494,8 @@ impl AsyncMftPipelineState {
                         }
                         let remain_ms = deadline
                             .saturating_duration_since(now)
-                            .as_millis()
+                            .as_micros()
+                            .div_ceil(1_000)
                             .clamp(1, u128::from(post_wait_ms))
                             as u32;
                         let Some(ev) = backend.next_event(remain_ms)? else {
@@ -383,9 +507,9 @@ impl AsyncMftPipelineState {
                             }
                             AsyncMftEventKind::HaveOutput => {
                                 let drained = backend.drain_output()?;
-                                self.record_drained_output(drained, input_pts_us);
+                                self.record_drained_output(drained, input_pts_us, submitted_at);
                                 if !self.output_queue.is_empty() {
-                                    self.drain_ready_events(backend, input_pts_us)?;
+                                    self.drain_ready_events(backend, input_pts_us, submitted_at)?;
                                     break;
                                 }
                             }
@@ -395,7 +519,7 @@ impl AsyncMftPipelineState {
                     // Final non-blocking drain in case `HaveOutput` arrived right as the bounded
                     // deadline expired or while handling an intervening `NeedInput`/`Other` event.
                     if self.output_queue.is_empty() {
-                        self.drain_ready_events(backend, input_pts_us)?;
+                        self.drain_ready_events(backend, input_pts_us, submitted_at)?;
                     }
                 }
             }
@@ -705,7 +829,7 @@ where
 #[cfg(windows)]
 pub(crate) mod win32 {
     use super::{
-        AsyncMftEventKind, AsyncMftPipelineState, MftEnumTier, MftLazyOpenError,
+        AsyncMftEventKind, AsyncMftOutput, AsyncMftPipelineState, MftEnumTier, MftLazyOpenError,
         MftPipelineBackend, PersistentDxgiSampleCache, PersistentInputRing,
         PersistentOutputSampleCache, make_video_header, mft_enum_tiers, try_open_mft_tiers_lazy,
         vui_descriptor_for_profile,
@@ -975,10 +1099,14 @@ pub(crate) mod win32 {
 
             let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
             loop {
-                let remain_ms = deadline
+                let remain_us = deadline
                     .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(u128::from(timeout_ms)) as u32;
+                    .as_micros();
+                let remain_ms = if remain_us == 0 {
+                    0
+                } else {
+                    remain_us.div_ceil(1_000).min(u128::from(timeout_ms)) as u32
+                };
                 let wait = unsafe { WaitForSingleObject(self.signal.handle(), remain_ms) };
                 if let Some(res) = self.signal.take_pending() {
                     self.in_flight = false;
@@ -1551,13 +1679,22 @@ pub(crate) mod win32 {
             self.is_async_mft && self.event_waiter.is_some()
         }
 
+        fn prepare_keyframe(&mut self) {
+            if let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
+                let v = VARIANT::from(1u32);
+                unsafe {
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+                }
+            }
+        }
+
         fn process_input(&mut self, sample: &Self::Sample) -> Result<()> {
             unsafe { self.mft.ProcessInput(0, sample, 0) }
                 .context("IMFTransform::ProcessInput failed")
         }
 
         fn drain_output(&mut self) -> Result<Option<(Bytes, Option<u64>)>> {
-            for _attempt in 0..3 {
+            for _attempt in 0..4 {
                 let out_sample = if self.mft_provides_output_samples {
                     None
                 } else {
@@ -1591,7 +1728,8 @@ pub(crate) mod win32 {
                             let _ = unsafe { self.mft.SetOutputType(0, &new_type, 0) };
                         }
                         self.refresh_output_stream_info();
-                        return Ok(None);
+                        self.output_sample_cache.clear();
+                        continue;
                     }
                     if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
                         return Ok(None);
@@ -1981,50 +2119,52 @@ pub(crate) mod win32 {
             })
         }
 
-        /// Live-updates `CODECAPI_AVEncMPVGOPSize` (and fail-soft WAN QP / Gradual Intra-Refresh)
-        /// whenever the session roams between LAN/USB (3s GOP) and WAN/cellular (30s GOP) without
-        /// tearing down the active MFT encoder.
+        /// Live-updates `CODECAPI_AVEncMPVGOPSize` (when GOP changes) and fail-soft WAN QP /
+        /// Gradual Intra-Refresh whenever the session roams between LAN/USB and WAN/cellular
+        /// without tearing down the active MFT encoder.
         pub(crate) fn set_is_wan(&self, is_wan: bool) {
             let prev = self
                 .applied_is_wan
                 .load(std::sync::atomic::Ordering::Acquire);
-            if let Some(gop_frames) = super::compute_live_gop_update(prev, is_wan, self.fps) {
-                self.applied_is_wan
-                    .store(is_wan, std::sync::atomic::Ordering::Release);
-                if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
-                    let plan = super::plan_mf_quality_tuning(self.fps, is_wan);
-                    let applied_gop = super::apply_gop_with_fallback(gop_frames, |candidate| {
+            if prev == is_wan {
+                return;
+            }
+            self.applied_is_wan
+                .store(is_wan, std::sync::atomic::Ordering::Release);
+            if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
+                let plan = super::plan_mf_quality_tuning(self.fps, is_wan);
+                let gop_update = super::compute_live_gop_update(prev, is_wan, self.fps);
+                let applied_gop = gop_update.and_then(|gop_frames| {
+                    super::apply_gop_with_fallback(gop_frames, |candidate| {
                         let v_gop = VARIANT::from(candidate);
                         unsafe { codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop) }.is_ok()
-                    });
-                    let ok = applied_gop.is_some();
-                    let max_qp_val = plan.max_qp.unwrap_or(51);
-                    let max_qp_ok = unsafe {
-                        codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp_val))
-                    }
-                    .is_ok();
-                    let gir_val = plan.gradual_intra_refresh_frames.unwrap_or(0);
-                    let gir_ok = unsafe {
-                        codec_api.SetValue(
-                            &CODECAPI_AVEncVideoGradualIntraRefresh,
-                            &VARIANT::from(gir_val),
-                        )
-                    }
-                    .is_ok();
-                    tracing::info!(
-                        "[vela-win-capture] Live MFT roam update: wan={}->{} gop={} gop_eff={} fps={} ok={} max_qp={}({}) gir={}({})",
-                        prev,
-                        is_wan,
-                        gop_frames,
-                        applied_gop.unwrap_or(0),
-                        self.fps,
-                        ok,
-                        max_qp_val,
-                        max_qp_ok,
-                        gir_val,
-                        gir_ok,
-                    );
+                    })
+                });
+                let max_qp_val = plan.max_qp.unwrap_or(51);
+                let max_qp_ok = unsafe {
+                    codec_api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp_val))
                 }
+                .is_ok();
+                let gir_val = plan.gradual_intra_refresh_frames.unwrap_or(0);
+                let gir_ok = unsafe {
+                    codec_api.SetValue(
+                        &CODECAPI_AVEncVideoGradualIntraRefresh,
+                        &VARIANT::from(gir_val),
+                    )
+                }
+                .is_ok();
+                tracing::info!(
+                    "[vela-win-capture] Live MFT roam update: wan={}->{} gop={:?} gop_eff={:?} fps={} max_qp={}({}) gir={}({})",
+                    prev,
+                    is_wan,
+                    gop_update,
+                    applied_gop,
+                    self.fps,
+                    max_qp_val,
+                    max_qp_ok,
+                    gir_val,
+                    gir_ok,
+                );
             }
         }
 
@@ -2066,15 +2206,6 @@ pub(crate) mod win32 {
                         self.last_vbv_mean_bps
                             .store(mean_bps, std::sync::atomic::Ordering::Release);
                     }
-                }
-            }
-        }
-
-        pub(crate) fn force_keyframe(&self) {
-            if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
-                let v = VARIANT::from(1u32);
-                unsafe {
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
                 }
             }
         }
@@ -2128,12 +2259,28 @@ pub(crate) mod win32 {
             self.pipeline.has_queued_output() || self.pipeline.in_flight_count() > 0
         }
 
-        pub(crate) fn pop_queued_output(&mut self) -> Option<(Bytes, u64)> {
+        pub(crate) fn has_queued_output(&self) -> bool {
+            self.pipeline.has_queued_output()
+        }
+
+        pub(crate) fn in_flight_count(&self) -> usize {
+            self.pipeline.in_flight_count()
+        }
+
+        pub(crate) fn pop_queued_output(&mut self) -> Option<AsyncMftOutput> {
             self.pipeline.pop_queued_output()
         }
 
-        pub(crate) fn poll_ready_output(&mut self) -> Result<Option<(Bytes, u64)>> {
+        pub(crate) fn poll_ready_output(&mut self) -> Result<Option<AsyncMftOutput>> {
             self.pipeline.poll_ready_output(&mut self.backend)
+        }
+
+        pub(crate) fn poll_ready_output_wait(
+            &mut self,
+            max_wait_ms: u32,
+        ) -> Result<Option<AsyncMftOutput>> {
+            self.pipeline
+                .poll_ready_output_wait(&mut self.backend, max_wait_ms)
         }
 
         pub(crate) fn build_input_sample(
@@ -2201,11 +2348,19 @@ pub(crate) mod win32 {
             &mut self,
             sample: &IMFSample,
             input_pts_us: u64,
+            submitted_at: Instant,
+            force_keyframe: bool,
             async_timeout_ms: u32,
-        ) -> Result<Option<(Bytes, u64)>> {
+        ) -> Result<Option<AsyncMftOutput>> {
             self.set_is_wan(crate::capture::session_wan_hint());
-            self.pipeline
-                .submit_and_poll(&mut self.backend, sample, input_pts_us, async_timeout_ms)
+            self.pipeline.submit_and_poll_at(
+                &mut self.backend,
+                sample,
+                input_pts_us,
+                submitted_at,
+                force_keyframe,
+                async_timeout_ms,
+            )
         }
     }
 
@@ -2405,48 +2560,48 @@ pub(crate) mod win32 {
                 if let Some(conv) = encoder.gpu_conv.as_mut() {
                     let _ = conv.convert(&src_tex)?;
                 }
+                let submitted_at = Instant::now();
                 let pts_us = started.elapsed().as_micros() as u64;
                 let sample = encoder.build_input_sample(pts_us, &[])?;
-                if i == 0 || i == frame_count / 2 {
-                    encoder.force_keyframe();
-                }
-                let mut ready = encoder.encode_sample_with_pts(&sample, pts_us, 200)?;
-                while let Some((payload, out_pts_us)) = ready {
+                let force_kf = i == 0 || i == frame_count / 2;
+                let mut ready =
+                    encoder.encode_sample_with_pts(&sample, pts_us, submitted_at, force_kf, 200)?;
+                while let Some(out) = ready {
                     let hdr = make_video_header(
                         &mut gop_id,
                         &mut frame_id,
-                        out_pts_us,
+                        out.pts_us,
                         w,
                         h,
                         encoder.codec,
-                        &payload,
+                        &out.payload,
                     );
                     produced += 1;
                     if hdr.is_keyframe() {
                         keyframes += 1;
                     }
-                    total_bytes += payload.len();
+                    total_bytes += out.payload.len();
                     ready = encoder.pop_queued_output();
                 }
             }
             // Drain any remaining pipelined outputs after the final submission.
             let drain_deadline = Instant::now() + Duration::from_millis(80);
             while produced < frame_count.max(1) && Instant::now() < drain_deadline {
-                if let Some((payload, out_pts_us)) = encoder.poll_ready_output()? {
+                if let Some(out) = encoder.poll_ready_output()? {
                     let hdr = make_video_header(
                         &mut gop_id,
                         &mut frame_id,
-                        out_pts_us,
+                        out.pts_us,
                         w,
                         h,
                         encoder.codec,
-                        &payload,
+                        &out.payload,
                     );
                     produced += 1;
                     if hdr.is_keyframe() {
                         keyframes += 1;
                     }
-                    total_bytes += payload.len();
+                    total_bytes += out.payload.len();
                 } else {
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -2615,16 +2770,12 @@ pub fn apply_max_ref_with_fallback<F: FnMut(u32) -> bool>(
 
 /// Computes Media Foundation `CODECAPI_AVEncMPVGOPSize` (in frames) for `fps` and path class.
 ///
-/// - **WAN / non-LAN (`is_wan == true`)**: `fps * 30` (`450..=3600` frames = 30s GOP), relying
-///   on PLI / `RequestKeyframe` for packet-loss recovery so constrained cellular links never
-///   suffer periodic 3-second ~100KB IDR bursts.
-/// - **LAN / USB (`is_wan == false`)**: `fps * 3` (`60..=360` frames = 3s GOP).
-pub fn compute_mf_gop_frames(fps: u32, is_wan: bool) -> u32 {
-    if is_wan {
-        fps.saturating_mul(30).clamp(450, 3_600)
-    } else {
-        fps.saturating_mul(3).clamp(60, 360)
-    }
+/// Both **LAN/USB** (`StreamPerFrame` reliable QUIC) and **WAN / non-LAN** use a **30s GOP**
+/// (`fps * 30`, clamped `450..=3_600`), relying on explicit `RequestKeyframe`/PLI for instant
+/// recovery while eliminating unrequested 3-second periodic 500–744 KB IDR micro-bursts that
+/// overflow 10GbE->2.5GbE LAN switch buffers and drop QUIC packets.
+pub fn compute_mf_gop_frames(fps: u32, _is_wan: bool) -> u32 {
+    fps.saturating_mul(30).clamp(450, 3_600)
 }
 
 /// Strictly descending driver-compatibility GOP fallback ladder (frames) tried when a hardware
@@ -2656,16 +2807,20 @@ pub fn apply_gop_with_fallback<F: FnMut(u32) -> bool>(
 pub const MF_TARGET_MAX_IDR_BYTES: u32 = 120 * 1024;
 /// Minimum Media Foundation VBV buffer size (`1.5 * MF_TARGET_MAX_IDR_BYTES = 180 KiB`).
 pub const MF_MIN_VBV_BUFFER_BYTES: u32 = MF_TARGET_MAX_IDR_BYTES * 3 / 2;
-/// Maximum Media Foundation VBV buffer size (`2 MiB`).
-pub const MF_MAX_VBV_BUFFER_BYTES: u32 = 2 * 1024 * 1024;
+/// Maximum Media Foundation VBV buffer size (`768 KiB`): bounds high-bitrate 50 Mbps LAN
+/// single-frame IDR spikes to ~250–380 KB so 10GbE->2.5GbE switch egress rings never overflow
+/// on 600–744 KB bursts while preserving rich texture headroom.
+pub const MF_MAX_VBV_BUFFER_BYTES: u32 = 768 * 1024;
 
-/// Returns `Some(new_gop_frames)` when the live path class (`LAN/USB <-> WAN`) changed since
-/// the last applied `CODECAPI_AVEncMPVGOPSize`, or `None` when unchanged.
+/// Returns `Some(new_gop_frames)` when the desired `CODECAPI_AVEncMPVGOPSize` actually changes
+/// across a live path transition (`LAN/USB <-> WAN`), or `None` when GOP is unchanged.
 pub fn compute_live_gop_update(applied_is_wan: bool, live_is_wan: bool, fps: u32) -> Option<u32> {
-    if applied_is_wan == live_is_wan {
+    let prev_gop = compute_mf_gop_frames(fps, applied_is_wan);
+    let next_gop = compute_mf_gop_frames(fps, live_is_wan);
+    if prev_gop == next_gop {
         None
     } else {
-        Some(compute_mf_gop_frames(fps, live_is_wan))
+        Some(next_gop)
     }
 }
 
@@ -2722,7 +2877,7 @@ pub fn compute_mf_vbv_caps(bitrate_bps: u32) -> (u32, u32, u32) {
         .saturating_mul(num)
         .saturating_div(20)
         .clamp(mean_bps, max_cap);
-    // max(0.25s VBV = mean_bps / 32, 1.5 * target_max_idr_bytes = 180 KiB), capped at 2 MiB.
+    // max(0.25s VBV = mean_bps / 32, 1.5 * target_max_idr_bytes = 180 KiB), capped at 768 KiB.
     let vbv_bytes = (mean_bps / 32).clamp(MF_MIN_VBV_BUFFER_BYTES, MF_MAX_VBV_BUFFER_BYTES);
     (mean_bps, max_bps, vbv_bytes)
 }
@@ -2732,7 +2887,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compute_mf_gop_frames_uses_30s_wan_gop_and_3s_lan_gop() {
+    fn compute_mf_gop_frames_uses_30s_gop_on_lan_and_wan() {
         // WAN: 30s GOP clamped to [450, 3600] frames.
         assert_eq!(compute_mf_gop_frames(15, true), 450);
         assert_eq!(compute_mf_gop_frames(30, true), 900);
@@ -2740,11 +2895,12 @@ mod tests {
         assert_eq!(compute_mf_gop_frames(120, true), 3_600);
         assert_eq!(compute_mf_gop_frames(240, true), 3_600);
 
-        // LAN/USB: 3s GOP clamped to [60, 360] frames.
-        assert_eq!(compute_mf_gop_frames(15, false), 60);
-        assert_eq!(compute_mf_gop_frames(30, false), 90);
-        assert_eq!(compute_mf_gop_frames(60, false), 180);
-        assert_eq!(compute_mf_gop_frames(120, false), 360);
+        // LAN/USB: unified 30s GOP clamped to [450, 3600] frames (eliminates 3s IDR micro-bursts).
+        assert_eq!(compute_mf_gop_frames(15, false), 450);
+        assert_eq!(compute_mf_gop_frames(30, false), 900);
+        assert_eq!(compute_mf_gop_frames(60, false), 1_800);
+        assert_eq!(compute_mf_gop_frames(120, false), 3_600);
+        assert_eq!(compute_mf_gop_frames(240, false), 3_600);
     }
 
     #[test]
@@ -2784,27 +2940,28 @@ mod tests {
         assert_eq!(max_mid, 21_600_000);
         assert_eq!(vbv_mid, 500_000);
 
+        // 50 Mbps & 60 Mbps LAN: capped at 768 KiB to prevent 600–744 KB IDR bursts on 10G->2.5G LAN.
         let (mean_50m, max_50m, vbv_50m) = compute_mf_vbv_caps(50_000_000);
         assert_eq!(mean_50m, 50_000_000);
         assert_eq!(max_50m, 67_500_000);
-        assert_eq!(vbv_50m, 1_562_500);
+        assert_eq!(vbv_50m, MF_MAX_VBV_BUFFER_BYTES);
+        assert_eq!(vbv_50m, 768 * 1024);
 
         let (mean_high, max_high, vbv_high) = compute_mf_vbv_caps(120_000_000);
         assert_eq!(mean_high, 60_000_000);
         assert_eq!(max_high, 75_000_000);
-        assert_eq!(vbv_high, 1_875_000);
+        assert_eq!(vbv_high, MF_MAX_VBV_BUFFER_BYTES);
     }
 
     #[test]
-    fn compute_live_gop_update_triggers_on_lan_wan_roam_and_skips_steady_state() {
+    fn compute_live_gop_update_skips_when_gop_unchanged() {
         assert_eq!(compute_live_gop_update(false, false, 60), None);
         assert_eq!(compute_live_gop_update(true, true, 60), None);
-        // LAN -> WAN roam switches 3s GOP (180) to 30s GOP (1800) live.
-        assert_eq!(compute_live_gop_update(false, true, 60), Some(1_800));
-        // WAN -> LAN roam switches 30s GOP (1800) back to 3s GOP (180) live.
-        assert_eq!(compute_live_gop_update(true, false, 60), Some(180));
-        assert_eq!(compute_live_gop_update(false, true, 120), Some(3_600));
-        assert_eq!(compute_live_gop_update(true, false, 30), Some(90));
+        // Both LAN and WAN share the 30s GOP model -> no redundant GOP CodecAPI rewrite on roam.
+        assert_eq!(compute_live_gop_update(false, true, 60), None);
+        assert_eq!(compute_live_gop_update(true, false, 60), None);
+        assert_eq!(compute_live_gop_update(false, true, 120), None);
+        assert_eq!(compute_live_gop_update(true, false, 30), None);
     }
 
     #[test]
@@ -3150,15 +3307,18 @@ mod tests {
             elapsed2 < Duration::from_millis(10),
             "Tick 2 must return in <10ms, took {elapsed2:?}"
         );
-        assert_eq!(first.0.as_ref(), b"\x00\x00\x00\x01\x65idr-1");
-        assert_eq!(first.1, 10_000, "first output must carry frame 1 PTS");
+        assert_eq!(first.payload.as_ref(), b"\x00\x00\x00\x01\x65idr-1");
+        assert_eq!(first.pts_us, 10_000, "first output must carry frame 1 PTS");
 
         assert!(pipeline.has_queued_output());
         let second = pipeline
             .pop_queued_output()
             .expect("second output must remain queued without being overwritten");
-        assert_eq!(second.0.as_ref(), b"\x00\x00\x00\x01\x41p-2");
-        assert_eq!(second.1, 26_666, "second output must carry frame 2 PTS");
+        assert_eq!(second.payload.as_ref(), b"\x00\x00\x00\x01\x41p-2");
+        assert_eq!(
+            second.pts_us, 26_666,
+            "second output must carry frame 2 PTS"
+        );
         assert!(!pipeline.has_queued_output());
         assert_eq!(pipeline.in_flight_count(), 0);
 
@@ -3199,7 +3359,7 @@ mod tests {
                 )
                 .unwrap();
             let got = pipeline.submit_and_poll(&mut mft, &pts, pts, 80).unwrap();
-            assert_eq!(got.map(|(_, out_pts)| out_pts), Some(pts));
+            assert_eq!(got.map(|out| out.pts_us), Some(pts));
         }
         assert_eq!(
             cpu_ring.alloc_count(),
@@ -3326,9 +3486,9 @@ mod tests {
                 .submit_and_poll(&mut mft, &pts, pts, 80)
                 .unwrap()
                 .expect("NVENC output arriving within 2ms MUST be harvested on the SAME call");
-            assert_eq!(out.1, pts);
+            assert_eq!(out.pts_us, pts);
             assert_eq!(
-                out.0.as_ref(),
+                out.payload.as_ref(),
                 format!("\x00\x00\x00\x01\x41nvenc-frame-{pts}").as_bytes()
             );
             assert_eq!(pipeline.in_flight_count(), 0);
@@ -3487,5 +3647,208 @@ mod tests {
         );
         assert!(matches!(res3, Err(MftLazyOpenError::Cancelled)));
         assert_eq!(enumerated_cancel, vec![MftEnumTier::SameAdapterHardware]);
+    }
+
+    #[test]
+    fn exam_rc7_lan_30s_gop_and_bounded_high_bitrate_vbv() {
+        // Reproduces v0.9.0-rc.6 90-min RTX 4070 Ti SUPER 2560x1440@60Hz LAN field log:
+        // 3s LAN GOP emitted 1,559 unrequested periodic IDRs with 500-744 KB spikes (1.56 MiB VBV)
+        // overflowing 10GbE->2.5GbE switch egress buffers (2,264 drops).
+
+        // 1. Both LAN and WAN use 30s GOP (clamped 450..=3600) so reliable QUIC LAN relies on
+        //    explicit RequestKeyframe/PLI instead of periodic 3s IDR bursts.
+        for fps in [15u32, 30, 60, 120, 240] {
+            let lan_gop = compute_mf_gop_frames(fps, false);
+            let wan_gop = compute_mf_gop_frames(fps, true);
+            assert_eq!(lan_gop, wan_gop, "LAN and WAN GOP must align at {fps}fps");
+            assert!((450..=3_600).contains(&lan_gop));
+            assert_eq!(compute_live_gop_update(false, true, fps), None);
+            assert_eq!(compute_live_gop_update(true, false, fps), None);
+        }
+        assert_eq!(compute_mf_gop_frames(60, false), 1_800);
+
+        // 2. High-bitrate 50 Mbps / 60 Mbps VBV stays strictly <= 768 KiB while preserving the
+        //    180 KiB floor on 2 Mbps WAN and remaining monotonically non-decreasing across rates.
+        let (_, _, vbv_2m) = compute_mf_vbv_caps(2_000_000);
+        let (_, _, vbv_50m) = compute_mf_vbv_caps(50_000_000);
+        let (_, _, vbv_60m) = compute_mf_vbv_caps(60_000_000);
+        assert_eq!(vbv_2m, 180 * 1024);
+        assert!(
+            vbv_50m <= 768 * 1024,
+            "50 Mbps VBV must be <= 768 KiB, got {vbv_50m}"
+        );
+        assert_eq!(vbv_50m, 768 * 1024);
+        assert_eq!(vbv_60m, 768 * 1024);
+
+        let mut prev_vbv = 0u32;
+        for kbps in [
+            500u32, 2_000, 6_000, 8_000, 10_000, 16_000, 25_000, 50_000, 60_000,
+        ] {
+            let (_, _, vbv) = compute_mf_vbv_caps(kbps * 1_000);
+            assert!(
+                vbv >= prev_vbv,
+                "VBV must be monotonically non-decreasing at {kbps}kbps: {vbv} < {prev_vbv}"
+            );
+            assert!(vbv >= MF_MIN_VBV_BUFFER_BYTES);
+            assert!(vbv <= MF_MAX_VBV_BUFFER_BYTES);
+            prev_vbv = vbv;
+        }
+    }
+
+    #[test]
+    fn exam_rc7_async_mft_preserves_submitted_at_waits_bounded_and_defers_force_keyframe() {
+        // Part 1: Delayed output drained via bounded `poll_ready_output_wait(2ms)` MUST preserve
+        // the exact original `submitted_at` Instant, preserve intervening NeedInput tokens, and
+        // wake immediately when HaveOutput arrives without exceeding the 2ms wait cap.
+        struct DelayedAsyncMft {
+            now_us: u64,
+            scheduled_events: VecDeque<(u64, AsyncMftEventKind)>,
+            encoded_outputs: VecDeque<(Bytes, Option<u64>)>,
+            wait_calls: Vec<u32>,
+            trace: Vec<&'static str>,
+        }
+
+        impl MftPipelineBackend for DelayedAsyncMft {
+            type Sample = u64;
+
+            fn is_async(&self) -> bool {
+                true
+            }
+
+            fn prepare_keyframe(&mut self) {
+                self.trace.push("prepare_keyframe");
+            }
+
+            fn process_input(&mut self, sample: &Self::Sample) -> Result<()> {
+                self.trace.push("process_input");
+                // Output arrives at +5.2ms (past the 4ms post-submit wait -> requires subsequent
+                // `poll_ready_output_wait(2)` drain!). Intervening NeedInput arrives at +4.4ms.
+                let base = self.now_us;
+                self.scheduled_events
+                    .push_back((base + 4_400, AsyncMftEventKind::NeedInput));
+                self.scheduled_events
+                    .push_back((base + 5_200, AsyncMftEventKind::HaveOutput));
+                self.encoded_outputs.push_back((
+                    Bytes::from_static(b"\x00\x00\x00\x01\x65delayed-idr"),
+                    Some(*sample),
+                ));
+                Ok(())
+            }
+
+            fn drain_output(&mut self) -> Result<Option<(Bytes, Option<u64>)>> {
+                Ok(self.encoded_outputs.pop_front())
+            }
+
+            fn next_event(&mut self, timeout_ms: u32) -> Result<Option<AsyncMftEventKind>> {
+                self.wait_calls.push(timeout_ms);
+                let deadline_us = self.now_us + u64::from(timeout_ms) * 1_000;
+                if let Some(&(ready_at, _)) = self.scheduled_events.front()
+                    && ready_at <= deadline_us
+                {
+                    if ready_at > self.now_us {
+                        self.now_us = ready_at;
+                    }
+                    return Ok(self.scheduled_events.pop_front().map(|(_, ev)| ev));
+                }
+                self.now_us = deadline_us;
+                Ok(None)
+            }
+        }
+
+        let mut backend = DelayedAsyncMft {
+            now_us: 0,
+            scheduled_events: VecDeque::from([AsyncMftEventKind::NeedInput].map(|e| (0, e))),
+            encoded_outputs: VecDeque::new(),
+            wait_calls: Vec::new(),
+            trace: Vec::new(),
+        };
+        let mut pipeline = AsyncMftPipelineState::new();
+        let submitted_t0 = Instant::now()
+            .checked_sub(Duration::from_millis(50))
+            .unwrap_or_else(Instant::now);
+
+        // Tick 1: submits with force_keyframe=true; post-submit wait (4ms) expires before +5.2ms.
+        let first = pipeline
+            .submit_and_poll_at(&mut backend, &16_667, 16_667, submitted_t0, true, 80)
+            .unwrap();
+        assert!(first.is_none());
+        assert_eq!(pipeline.in_flight_count(), 1);
+        assert_eq!(
+            backend.trace,
+            vec!["prepare_keyframe", "process_input"],
+            "prepare_keyframe must execute immediately before process_input once NeedInput is held"
+        );
+
+        // Tick 2 (`NoFrame` with in_flight > 0): bounded `poll_ready_output_wait(2ms)` wakes at
+        // +5.2ms (1.2ms into the 2ms wait), preserves the intervening NeedInput token, and returns
+        // the EXACT `submitted_t0` timestamp rather than the late drain time!
+        backend.wait_calls.clear();
+        let drained = pipeline
+            .poll_ready_output_wait(&mut backend, ASYNC_MFT_IDLE_DRAIN_WAIT_MS)
+            .unwrap()
+            .expect("delayed NVENC output at +5.2ms must drain during bounded 2ms kernel wait");
+        assert_eq!(drained.pts_us, 16_667);
+        assert_eq!(
+            drained.submitted_at, submitted_t0,
+            "drained output must preserve exact original submission Instant"
+        );
+        assert_eq!(pipeline.in_flight_count(), 0);
+        assert_eq!(
+            pipeline.pending_need_input(),
+            1,
+            "intervening NeedInput token must be preserved during poll_ready_output_wait"
+        );
+        assert!(
+            backend
+                .wait_calls
+                .iter()
+                .all(|&w| w <= ASYNC_MFT_IDLE_DRAIN_WAIT_MS),
+            "poll_ready_output_wait must never exceed ASYNC_MFT_IDLE_DRAIN_WAIT_MS: {:?}",
+            backend.wait_calls
+        );
+
+        // Part 2: When NO `NeedInput` arrives before timeout, `prepare_keyframe` MUST NOT be called
+        // (never leaves stale CODECAPI_AVEncVideoForceKeyFrame on an unaccepted sample!).
+        struct StarvedAsyncMft {
+            prepare_keyframe_calls: u32,
+            process_input_calls: u32,
+        }
+        impl MftPipelineBackend for StarvedAsyncMft {
+            type Sample = u64;
+            fn is_async(&self) -> bool {
+                true
+            }
+            fn prepare_keyframe(&mut self) {
+                self.prepare_keyframe_calls += 1;
+            }
+            fn process_input(&mut self, _sample: &Self::Sample) -> Result<()> {
+                self.process_input_calls += 1;
+                Ok(())
+            }
+            fn drain_output(&mut self) -> Result<Option<(Bytes, Option<u64>)>> {
+                Ok(None)
+            }
+            fn next_event(&mut self, timeout_ms: u32) -> Result<Option<AsyncMftEventKind>> {
+                if timeout_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(u64::from(timeout_ms.min(5))));
+                }
+                Ok(None)
+            }
+        }
+
+        let mut starved = StarvedAsyncMft {
+            prepare_keyframe_calls: 0,
+            process_input_calls: 0,
+        };
+        let mut starved_pipeline = AsyncMftPipelineState::new();
+        let res = starved_pipeline
+            .submit_and_poll_at(&mut starved, &33_333, 33_333, Instant::now(), true, 20)
+            .unwrap();
+        assert!(res.is_none());
+        assert_eq!(starved.process_input_calls, 0);
+        assert_eq!(
+            starved.prepare_keyframe_calls, 0,
+            "force_keyframe MUST NOT be applied when no NeedInput slot was acquired"
+        );
     }
 }

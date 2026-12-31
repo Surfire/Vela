@@ -37,8 +37,35 @@ use crate::framing::{
 use crate::quic_types::QuicConn;
 use crate::rtc;
 
+/// Sentinel stored in `rtc_last_shard_elapsed_ms` when no `0x17` `VideoShard` has been observed yet.
+pub(crate) const RTC_LAST_SHARD_NONE: u64 = u64::MAX;
+
+/// Hands a reassembled `vela-rtc` video frame to `dgram_video_tx` without blocking `0x18`
+/// TWCC/NACK feedback on disposable backlog: when the channel is full and the frame is
+/// strictly disposable (non-keyframe), drops cleanly and emits `(gop_id, frame_id)` onto
+/// `disposable_skip_tx`; reference P-frames and keyframes preserve GOP reference integrity.
+pub(crate) async fn deliver_reassembled_rtc_frame(
+    dgram_video_tx: &mpsc::Sender<(VideoFrameHeader, Bytes)>,
+    disposable_skip_tx: &mpsc::Sender<(u32, u32)>,
+    header: VideoFrameHeader,
+    payload: Bytes,
+) {
+    match dgram_video_tx.try_send((header, payload)) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(item)) => {
+            if item.0.is_disposable() && !item.0.is_keyframe() {
+                let _ = disposable_skip_tx.try_send((item.0.gop_id, item.0.frame_id));
+            } else {
+                let _ = dgram_video_tx.send(item).await;
+            }
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
 pub(crate) struct SessionTaskInputs {
     pub(crate) conn: QuicConn,
+    pub(crate) session_started_at: Instant,
     pub(crate) audio_tx: AudioFreshSender,
     pub(crate) video_tx: mpsc::Sender<(VideoFrameHeader, Bytes)>,
     pub(crate) still_tx: mpsc::Sender<(StillFrameHeader, Bytes)>,
@@ -64,7 +91,8 @@ pub(crate) struct SessionTaskInputs {
     pub(crate) rtc_pacer_queue_delay_ms: Arc<AtomicU32>,
     pub(crate) rtc_cwnd_floor: Arc<AtomicU64>,
     pub(crate) rtc_cwnd_srtt_tracker: Arc<std::sync::Mutex<RtcCwndFloorSrttTracker>>,
-    pub(crate) rtc_last_shard_at: Arc<std::sync::Mutex<Option<Instant>>>,
+    pub(crate) rtc_last_shard_elapsed_ms: Arc<AtomicU64>,
+    pub(crate) rtc_estimated_jitter_us: Arc<AtomicU64>,
     pub(crate) path_epoch: Arc<AtomicU64>,
 }
 
@@ -80,6 +108,7 @@ pub(crate) struct SessionTaskHandles {
 pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandles {
     let SessionTaskInputs {
         conn,
+        session_started_at,
         audio_tx,
         video_tx,
         still_tx,
@@ -105,7 +134,8 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
         rtc_pacer_queue_delay_ms,
         rtc_cwnd_floor,
         rtc_cwnd_srtt_tracker,
-        rtc_last_shard_at,
+        rtc_last_shard_elapsed_ms,
+        rtc_estimated_jitter_us,
         path_epoch,
     } = inputs;
 
@@ -114,6 +144,8 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
     let dgram_video_tx = video_tx.clone();
     let dgram_audio_tx = audio_tx.clone();
     let dgram_client_audio_tx = client_audio_tx.clone();
+    let rx_disposable_skip_tx = disposable_skip_tx.clone();
+    let demux_rtc_active_mode = rtc_active_mode.clone();
 
     // Single concurrent uni-stream accept/demux loop: immediately spawns lightweight readers
     // per incoming uni-stream so a 200KB video IDR NEVER delays 20ms Opus audio (0x03/0x08),
@@ -155,6 +187,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
             let client_audio_tx = client_audio_tx.clone();
             let rtc_caps_tx = rtc_caps_tx.clone();
             let demux_rtc_sender = demux_rtc_sender.clone();
+            let demux_rtc_active_mode = demux_rtc_active_mode.clone();
             let demux_rtc_peer_capable = demux_rtc_peer_capable.clone();
             let demux_pending_stream_roam_idr = demux_pending_stream_roam_idr.clone();
             let latest_gop = demux_latest_gop.clone();
@@ -392,7 +425,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             uni.stop(0);
                             return;
                         };
-                        let (capable, exited_needs_idr) = {
+                        let (capable, active_rtc, exited_needs_idr) = {
                             let mut sender =
                                 demux_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                             sender.set_peer_capabilities(
@@ -403,9 +436,11 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             );
                             (
                                 sender.router().is_peer_rtc_capable(),
+                                sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
                                 sender.take_pending_stream_exit_idr(),
                             )
                         };
+                        demux_rtc_active_mode.store(active_rtc, Ordering::Relaxed);
                         if exited_needs_idr {
                             demux_pending_stream_roam_idr.store(true, Ordering::Release);
                         }
@@ -613,19 +648,26 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
     let rx_conn = conn.clone();
     let rx_rtc_receiver = rtc_receiver.clone();
     let rx_fb_notify = rtc_feedback_notify.clone();
-    let rx_last_shard = rtc_last_shard_at.clone();
+    let rx_last_shard_elapsed_ms = rtc_last_shard_elapsed_ms.clone();
+    let rx_estimated_jitter_us = rtc_estimated_jitter_us.clone();
     let rtc_rx_handle = tokio::spawn(async move {
         while let Some((dgram, recv_now)) = rtc_shard_rx.recv().await {
-            *rx_last_shard.lock().unwrap_or_else(|e| e.into_inner()) = Some(recv_now);
-            let (reassembled, prepared_fb) = {
+            let elapsed_ms = recv_now
+                .saturating_duration_since(session_started_at)
+                .as_millis()
+                .min((RTC_LAST_SHARD_NONE - 1) as u128) as u64;
+            rx_last_shard_elapsed_ms.store(elapsed_ms, Ordering::Relaxed);
+            let (reassembled, prepared_fb, jitter_us) = {
                 let mut rx = rx_rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
                 let frame = rx.on_shard_bytes(dgram, recv_now).ok().flatten();
                 let fb = rx
                     .prepare_feedback_datagram(Instant::now(), rx_conn.rtt())
                     .ok()
                     .flatten();
-                (frame, fb)
+                let jitter_us = rx.estimated_jitter().as_micros().min(u64::MAX as u128) as u64;
+                (frame, fb, jitter_us)
             };
+            rx_estimated_jitter_us.store(jitter_us, Ordering::Relaxed);
             if let Some(prepared) = prepared_fb {
                 match rx_conn.send_datagram(prepared.bytes) {
                     Ok(()) => {
@@ -641,13 +683,13 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
             }
             rx_fb_notify.notify_one();
             if let Some(frame) = reassembled {
-                match dgram_video_tx.try_send((frame.header, frame.payload)) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(item)) => {
-                        let _ = dgram_video_tx.send(item).await;
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
-                }
+                deliver_reassembled_rtc_frame(
+                    &dgram_video_tx,
+                    &rx_disposable_skip_tx,
+                    frame.header,
+                    frame.payload,
+                )
+                .await;
             }
         }
     });
@@ -819,16 +861,16 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
     let fb_conn = conn.clone();
     let fb_receiver = rtc_receiver.clone();
     let fb_notify = rtc_feedback_notify;
-    let fb_last_shard = rtc_last_shard_at.clone();
+    let fb_last_shard_elapsed_ms = rtc_last_shard_elapsed_ms;
     let rtc_feedback_handle = tokio::spawn(async move {
         loop {
             if fb_conn.is_closed() {
                 break;
             }
-            let is_active = fb_last_shard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+            let now_elapsed_ms = session_started_at.elapsed().as_millis() as u64;
+            let last_shard_ms = fb_last_shard_elapsed_ms.load(Ordering::Relaxed);
+            let is_active = (last_shard_ms != RTC_LAST_SHARD_NONE
+                && now_elapsed_ms.saturating_sub(last_shard_ms) < 1_000)
                 || fb_receiver
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1695,5 +1737,104 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dst_dir).unwrap().count(), 0);
         client.close();
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn exam_rc7_rtc_rx_full_channel_skips_disposable_without_stalling_and_preserves_references()
+     {
+        use vela_protocol::VIDEO_FLAG_DISPOSABLE;
+
+        let (video_tx, mut video_rx) = mpsc::channel::<(VideoFrameHeader, Bytes)>(1);
+        let (skip_tx, mut skip_rx) = mpsc::channel::<(u32, u32)>(8);
+        let mk_hdr = |gop_id, frame_id, flags| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: u64::from(frame_id) * 16_666,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags,
+        };
+
+        // Fill capacity-1 video channel with IDR (1, 0).
+        deliver_reassembled_rtc_frame(
+            &video_tx,
+            &skip_tx,
+            mk_hdr(1, 0, VIDEO_FLAG_KEYFRAME),
+            Bytes::from_static(b"idr"),
+        )
+        .await;
+
+        // 1. Disposable non-keyframe (1, 1) hitting full channel MUST return immediately without
+        //    stalling and emit `(1, 1)` on `disposable_skip_tx` so `0x18` feedback never stalls.
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            deliver_reassembled_rtc_frame(
+                &video_tx,
+                &skip_tx,
+                mk_hdr(1, 1, VIDEO_FLAG_DISPOSABLE),
+                Bytes::from_static(b"disp"),
+            ),
+        )
+        .await
+        .expect("disposable frame on full channel must never stall rtc_rx_handle");
+        assert_eq!(skip_rx.try_recv().ok(), Some((1, 1)));
+
+        // 2. Non-disposable reference P-frame (1, 2) hitting full channel MUST NOT be dropped or
+        //    emitted as skipped; it preserves GOP reference integrity and delivers once drained.
+        let video_tx_ref = video_tx.clone();
+        let skip_tx_ref = skip_tx.clone();
+        let ref_task = tokio::spawn(async move {
+            deliver_reassembled_rtc_frame(
+                &video_tx_ref,
+                &skip_tx_ref,
+                mk_hdr(1, 2, 0),
+                Bytes::from_static(b"ref-p"),
+            )
+            .await;
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            skip_rx.try_recv().is_err(),
+            "reference P-frame must never be dropped into disposable_skip_tx"
+        );
+        let (first_hdr, _) = video_rx.recv().await.unwrap();
+        assert_eq!((first_hdr.gop_id, first_hdr.frame_id), (1, 0));
+        tokio::time::timeout(Duration::from_millis(100), ref_task)
+            .await
+            .expect("reference P-frame must deliver once channel frees")
+            .unwrap();
+        let (second_hdr, second_pay) = video_rx.recv().await.unwrap();
+        assert_eq!((second_hdr.gop_id, second_hdr.frame_id), (1, 2));
+        assert_eq!(&second_pay[..], b"ref-p");
+
+        // 3. Keyframe with disposable bit defensively set MUST still preserve GOP integrity.
+        deliver_reassembled_rtc_frame(
+            &video_tx,
+            &skip_tx,
+            mk_hdr(2, 0, VIDEO_FLAG_KEYFRAME),
+            Bytes::from_static(b"idr2"),
+        )
+        .await;
+        let video_tx_kf = video_tx.clone();
+        let skip_tx_kf = skip_tx.clone();
+        let kf_task = tokio::spawn(async move {
+            deliver_reassembled_rtc_frame(
+                &video_tx_kf,
+                &skip_tx_kf,
+                mk_hdr(3, 0, VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_DISPOSABLE),
+                Bytes::from_static(b"idr3"),
+            )
+            .await;
+        });
+        tokio::task::yield_now().await;
+        assert!(skip_rx.try_recv().is_err());
+        let _ = video_rx.recv().await.unwrap();
+        tokio::time::timeout(Duration::from_millis(100), kf_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let (third_hdr, _) = video_rx.recv().await.unwrap();
+        assert_eq!((third_hdr.gop_id, third_hdr.frame_id), (3, 0));
     }
 }
