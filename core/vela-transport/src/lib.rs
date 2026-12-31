@@ -27,7 +27,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -69,10 +69,11 @@ pub use framing::{
 };
 pub use p2p::VELA_P2P_ALPN;
 pub use playout_pacer::{
-    AUDIO_ADAPTIVE_MAX_TARGET_MS, AUDIO_ADAPTIVE_MIN_TARGET_MS, AdaptivePlayoutPacer,
-    PLAYOUT_IDLE_RESET_GAP_NS, PLAYOUT_JITTER_ACTIVATION_NS, PLAYOUT_JITTER_HALF_LIFE_NS,
-    PLAYOUT_MAX_CADENCE_FPS, PLAYOUT_MAX_DELAY_NS, PLAYOUT_MAX_SCHEDULE_AHEAD_NS,
-    PLAYOUT_MIN_CADENCE_FPS, PLAYOUT_ULL_MAX_DELAY_NS, PLAYOUT_ULL_MAX_SCHEDULE_AHEAD_NS,
+    AUDIO_ADAPTIVE_MAX_TARGET_MS, AUDIO_ADAPTIVE_MIN_TARGET_MS, AdaptiveAudioJitterTracker,
+    AdaptivePlayoutPacer, PLAYOUT_IDLE_RESET_GAP_NS, PLAYOUT_JITTER_ACTIVATION_NS,
+    PLAYOUT_JITTER_HALF_LIFE_NS, PLAYOUT_MAX_CADENCE_FPS, PLAYOUT_MAX_DELAY_NS,
+    PLAYOUT_MAX_LATE_ANCHOR_NUDGE_NS, PLAYOUT_MAX_SCHEDULE_AHEAD_NS, PLAYOUT_MIN_CADENCE_FPS,
+    PLAYOUT_ULL_MAX_DELAY_NS, PLAYOUT_ULL_MAX_SCHEDULE_AHEAD_NS,
     compute_adaptive_audio_soft_catchup_extra_ms, compute_adaptive_audio_target_ms,
 };
 pub use rate_control::{
@@ -96,7 +97,12 @@ pub use usb_bridge::{
     DEFAULT_USB_BRIDGE_PORT, MAX_USB_BRIDGE_PACKET_BYTES, UsbBridgeClient, UsbBridgePeerTracker,
     UsbBridgeServer,
 };
-pub use video_order::ReceivedMedia;
+pub use video_order::{
+    ReceivedMedia, STREAM_BURST_AUDIO_CHUNK_BYTES, STREAM_BURST_IDLE_CHUNK_BYTES,
+    STREAM_BURST_MAX_IDR_PACING_KBPS, STREAM_BURST_MAX_IDR_SPREAD,
+    STREAM_BURST_MAX_PFRAME_PACING_KBPS, STREAM_BURST_MAX_PFRAME_SPREAD_RATIO,
+    STREAM_BURST_MIN_PACING_KBPS, StreamBurstPacerPlan, compute_stream_burst_pacer_plan,
+};
 
 // Internal re-exports preserved for sibling modules (`p2p.rs`, `rtc/mod.rs`).
 #[allow(unused_imports)]
@@ -119,6 +125,8 @@ use video_order::{InFlightStream, ResetOnDropStream, SendVideoState, VideoReorde
 
 /// Decoder hints are optional. Keep two Android continuity windows even if never drained.
 const MAX_SKIPPED_DISPOSABLE_IDS: usize = 128;
+/// Recent host audio activity window (1.5s) keeping `StreamPerFrame` micro-burst chunks <= 16 KiB.
+const STREAM_BURST_AUDIO_ACTIVE_WINDOW_MS: u64 = 1_500;
 
 /// Authorization hook invoked inside `accept_file_stream` with `(transfer_id, size_bytes)`
 /// BEFORE any temporary file is created on disk.
@@ -269,6 +277,10 @@ pub struct VelaSession {
     rtc_cwnd_floor: Arc<AtomicU64>,
     rtc_cwnd_srtt_tracker: Arc<std::sync::Mutex<RtcCwndFloorSrttTracker>>,
     session_started_at: Instant,
+    last_audio_tx_elapsed_ms: AtomicU64,
+    audio_bitrate_kbps_cached: AtomicU32,
+    stream_pacing_target_kbps: AtomicU32,
+    stream_pacing_target_fps: AtomicU8,
     rtc_last_shard_elapsed_ms: Arc<AtomicU64>,
     rtc_estimated_jitter_us: Arc<AtomicU64>,
     rtc_quic_loss_state: std::sync::Mutex<(u64, u64, f64, Instant)>,
@@ -455,6 +467,10 @@ impl VelaSession {
             rtc_cwnd_floor,
             rtc_cwnd_srtt_tracker,
             session_started_at: rtc_epoch,
+            last_audio_tx_elapsed_ms: AtomicU64::new(0),
+            audio_bitrate_kbps_cached: AtomicU32::new(0),
+            stream_pacing_target_kbps: AtomicU32::new(ABR_DEFAULT_MAX_KBPS),
+            stream_pacing_target_fps: AtomicU8::new(ABR_DEFAULT_MAX_FPS),
             rtc_last_shard_elapsed_ms,
             rtc_estimated_jitter_us,
             rtc_quic_loss_state: std::sync::Mutex::new((0, 0, 0.0, Instant::now())),
@@ -630,6 +646,9 @@ impl VelaSession {
             sender.pacer_rate_bps()
         };
         self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+        self.stream_pacing_target_kbps
+            .store(kbps, Ordering::Relaxed);
+        self.stream_pacing_target_fps.store(fps, Ordering::Relaxed);
     }
 
     /// Host-friendly path-change reset entry point that does **not** force a UDP socket rebind.
@@ -662,6 +681,10 @@ impl VelaSession {
         };
         self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
         self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+        self.stream_pacing_target_kbps
+            .store(policy.initial_bitrate_kbps, Ordering::Relaxed);
+        self.stream_pacing_target_fps
+            .store(policy.initial_fps, Ordering::Relaxed);
         if !reset {
             return None;
         }
@@ -831,10 +854,30 @@ impl VelaSession {
     /// `0` when muted) so the unified rate controller deducts it accurately across the full video
     /// target bitrate range.
     pub fn set_audio_bitrate_kbps(&self, kbps: u32) {
+        self.audio_bitrate_kbps_cached
+            .store(kbps, Ordering::Relaxed);
         self.rtc_sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_audio_bitrate_kbps(kbps);
+    }
+
+    /// Lock-free check indicating whether host audio is currently active (either configured with
+    /// non-zero bitrate or transmitted within the last 1.5s), bounding `StreamPerFrame` micro-burst
+    /// video chunks to `16 KiB` so 10ms audio never queues behind large video frames.
+    #[inline]
+    fn is_audio_tx_recently_active(&self, now: Instant) -> bool {
+        if self.audio_bitrate_kbps_cached.load(Ordering::Relaxed) > 0 {
+            return true;
+        }
+        let last_ms = self.last_audio_tx_elapsed_ms.load(Ordering::Relaxed);
+        if last_ms == 0 {
+            return false;
+        }
+        let now_ms = now
+            .saturating_duration_since(self.session_started_at)
+            .as_millis() as u64;
+        now_ms.saturating_sub(last_ms) <= STREAM_BURST_AUDIO_ACTIVE_WINDOW_MS
     }
 
     /// Returns the currently accounted audio wire bitrate in kbps.
@@ -858,10 +901,16 @@ impl VelaSession {
         if ref_stalled && self.pending_stream_roam_idr.load(Ordering::Acquire) {
             return self.current_abr_action();
         }
-        self.rtc_sender
+        let action = self
+            .rtc_sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .on_stream_sample(Instant::now(), sample, ref_stalled)
+            .on_stream_sample(Instant::now(), sample, ref_stalled);
+        self.stream_pacing_target_kbps
+            .store(action.target_bitrate_kbps, Ordering::Relaxed);
+        self.stream_pacing_target_fps
+            .store(action.target_fps, Ordering::Relaxed);
+        action
     }
 
     /// Epoch-guarded [`Self::on_stream_abr_sample`]: samples captured before a path switch are ignored.
@@ -874,10 +923,16 @@ impl VelaSession {
         if ref_stalled && self.pending_stream_roam_idr.load(Ordering::Acquire) {
             return self.current_abr_action();
         }
-        self.rtc_sender
+        let action = self
+            .rtc_sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .on_stream_sample_for_epoch(epoch, Instant::now(), sample, ref_stalled)
+            .on_stream_sample_for_epoch(epoch, Instant::now(), sample, ref_stalled);
+        self.stream_pacing_target_kbps
+            .store(action.target_bitrate_kbps, Ordering::Relaxed);
+        self.stream_pacing_target_fps
+            .store(action.target_fps, Ordering::Relaxed);
+        action
     }
 
     /// Returns the single authoritative `AbrAction` for whichever transport mode is currently active.
@@ -896,6 +951,9 @@ impl VelaSession {
             sender.pacer_rate_bps()
         };
         self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+        self.stream_pacing_target_kbps
+            .store(kbps, Ordering::Relaxed);
+        self.stream_pacing_target_fps.store(fps, Ordering::Relaxed);
     }
 
     /// Compatibility alias forwarding to [`Self::set_abr_caps`].
@@ -1524,11 +1582,18 @@ impl VelaSession {
             .saturating_sub(state.active_gop_base_frame_id);
         let video_priority = compute_video_stream_priority(captured_epoch, rel_frame_id);
         uni.set_priority(video_priority);
+        let pacer_plan = compute_stream_burst_pacer_plan(
+            payload_bytes,
+            header.is_keyframe(),
+            self.is_audio_tx_recently_active(now),
+            self.stream_pacing_target_kbps.load(Ordering::Relaxed),
+            self.stream_pacing_target_fps.load(Ordering::Relaxed),
+        );
         let handle = tokio::spawn(async move {
             // `ResetOnDropStream` ensures that if this task is aborted (stalled disposable frame
             // or obsolete GOP), QUIC explicitly sends `RESET_STREAM(1)` instead of an implicit FIN.
             let mut guard = ResetOnDropStream::new(uni);
-            if guard.write_all(&head).await.is_ok() && guard.write_all(&payload).await.is_ok() {
+            if guard.write_paced(&head, &payload, pacer_plan).await.is_ok() {
                 guard.finish_and_await_delivery().await;
             } else {
                 guard.reset(1);
@@ -1799,6 +1864,9 @@ impl VelaSession {
                 vela_protocol::ProtocolError::MessageTooLarge(payload.len()),
             ));
         }
+        let elapsed_ms = (self.session_started_at.elapsed().as_millis() as u64).max(1);
+        self.last_audio_tx_elapsed_ms
+            .store(elapsed_ms, Ordering::Relaxed);
         if (self.peer_media_flags() & MEDIA_CAP_AUDIO_DATAGRAM_V1) != 0 {
             if self.try_send_audio_red_datagram(DatagramKind::AudioFrame, header, &payload)? {
                 return Ok(());

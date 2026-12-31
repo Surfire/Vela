@@ -587,6 +587,60 @@ bool vela_rfb_set_paused(uint64_t handle, bool paused);
 /// Safe no-op for `0` or already-disconnected handles.
 void vela_rfb_disconnect(uint64_t handle);
 
+// --- Single-Source-of-Truth Zero-Allocation Adaptive Playout Pacer C-ABI ---
+
+/// Fixed-layout POD state matching `vela_transport::AdaptivePlayoutPacer` byte-for-byte
+/// (112 bytes, zero heap allocations, value-copyable across Swift/C/Rust).
+typedef struct VelaPlayoutPacerState {
+    uint32_t initial_fps;
+    uint8_t has_last;
+    uint8_t cadence_window_len;
+    uint8_t cadence_window_cursor;
+    uint8_t _pad0;
+    int64_t last_arrival_ns;
+    uint64_t last_pts_us;
+    double peak_jitter_ns;
+    int64_t anchor_arrival_ns;
+    uint64_t anchor_pts_us;
+    int64_t last_scheduled_render_ns;
+    int64_t cadence_window[5];
+    uint64_t cadence_samples;
+    double cadence_interval_ns;
+} VelaPlayoutPacerState;
+
+/// Initializes `state` for `initial_fps` (clamped to `[15, 120]`). NULL is a safe no-op.
+void vela_playout_pacer_init(VelaPlayoutPacerState *state, uint32_t initial_fps);
+
+/// Resets `state` to its initial cadence and zero jitter. NULL is a safe no-op.
+void vela_playout_pacer_reset(VelaPlayoutPacerState *state);
+
+/// Advances the playout jitter pacer for one frame. Returns `true` and writes `*out_render_ts_ns`
+/// when smoothing is active; returns `false` on clean LAN/USB (`0.0ms` immediate present), idle
+/// re-anchor, or active interactive low-jitter bypass.
+bool vela_playout_pacer_compute_render_ts(
+    VelaPlayoutPacerState *state,
+    int64_t now_ns,
+    uint64_t frame_pts_us,
+    uint32_t fallback_fps,
+    bool ultra_low_latency,
+    int64_t last_user_input_ns,
+    int64_t *out_render_ts_ns
+);
+
+/// Returns `true` when an already-decoded display queue (`backlog_frames > 2`) exceeds the active
+/// playout age budget and can safely drop this decoded frame to catch up.
+bool vela_playout_pacer_should_drop_stale(
+    const VelaPlayoutPacerState *state,
+    size_t backlog_frames,
+    uint32_t frame_age_ms
+);
+
+/// Returns the current wall-clock decayed peak arrival jitter in milliseconds.
+double vela_playout_pacer_peak_jitter_ms(const VelaPlayoutPacerState *state);
+
+/// Returns the dynamically estimated stream cadence in FPS (`[15, 120]`).
+uint32_t vela_playout_pacer_estimated_fps(const VelaPlayoutPacerState *state);
+
 #ifdef __cplusplus
 }
 #endif
