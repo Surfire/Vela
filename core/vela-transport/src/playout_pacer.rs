@@ -19,6 +19,9 @@
 /// Minimum peak arrival jitter (4ms) required to activate playout smoothing.
 /// Below this threshold, clean LAN / USB links bypass pacing with 0.0ms added latency.
 pub const PLAYOUT_JITTER_ACTIVATION_NS: i64 = 4_000_000;
+/// Maximum upward anchor nudge (1.5ms) applied on a late frame to absorb gradual clock skew
+/// without ratcheting playout delay on isolated network stalls.
+pub const PLAYOUT_MAX_LATE_ANCHOR_NUDGE_NS: i64 = 1_500_000;
 /// Upper bound on adaptive playout delay (65ms) to keep interactive remote control snappy.
 pub const PLAYOUT_MAX_DELAY_NS: i64 = 65_000_000;
 /// Tighter upper bound on adaptive playout delay (20ms, ~1.2 frames @ 60Hz) when gamepad
@@ -311,10 +314,17 @@ const PLAYOUT_STALE_BUDGET_MAX_MS: u32 = 140;
 
 const CADENCE_WINDOW_LEN: usize = 5;
 
-#[derive(Debug, Clone)]
+/// Fixed-layout C-ABI compatible adaptive playout jitter pacer state (112 bytes, zero padding,
+/// zero heap allocations). Shared directly across Rust (`android_ndk_codec.rs`), macOS Swift
+/// (`vela_playout_pacer_*`), and cross-platform contract vectors.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct AdaptivePlayoutPacer {
     initial_fps: u32,
-    has_last: bool,
+    has_last: u8,
+    cadence_window_len: u8,
+    cadence_window_cursor: u8,
+    _pad0: u8,
     last_arrival_ns: i64,
     last_pts_us: u64,
     peak_jitter_ns: f64,
@@ -322,8 +332,6 @@ pub struct AdaptivePlayoutPacer {
     anchor_pts_us: u64,
     last_scheduled_render_ns: i64,
     cadence_window: [i64; CADENCE_WINDOW_LEN],
-    cadence_window_len: usize,
-    cadence_window_cursor: usize,
     cadence_samples: u64,
     cadence_interval_ns: f64,
 }
@@ -339,7 +347,10 @@ impl AdaptivePlayoutPacer {
         let clamped_fps = normalize_fps(initial_fps);
         Self {
             initial_fps: clamped_fps,
-            has_last: false,
+            has_last: 0,
+            cadence_window_len: 0,
+            cadence_window_cursor: 0,
+            _pad0: 0,
             last_arrival_ns: 0,
             last_pts_us: 0,
             peak_jitter_ns: 0.0,
@@ -347,8 +358,6 @@ impl AdaptivePlayoutPacer {
             anchor_pts_us: 0,
             last_scheduled_render_ns: 0,
             cadence_window: [0; CADENCE_WINDOW_LEN],
-            cadence_window_len: 0,
-            cadence_window_cursor: 0,
             cadence_samples: 0,
             cadence_interval_ns: 1_000_000_000.0 / f64::from(clamped_fps),
         }
@@ -360,6 +369,11 @@ impl AdaptivePlayoutPacer {
 
     pub fn peak_jitter_ms(&self) -> f64 {
         self.peak_jitter_ns / 1_000_000.0
+    }
+
+    /// Returns the active min-transit wall-clock anchor (ns) for diagnostics and contract tests.
+    pub fn anchor_arrival_ns(&self) -> i64 {
+        self.anchor_arrival_ns
     }
 
     pub fn target_playout_delay_ms(&self) -> u32 {
@@ -411,7 +425,29 @@ impl AdaptivePlayoutPacer {
         ultra_low_latency: bool,
         last_user_input_ns: i64,
     ) -> Option<i64> {
-        let dt_pts_ns = if self.has_last {
+        self.compute_render_timestamp_ns_full(
+            now_ns,
+            now_ns,
+            frame_pts_us,
+            fallback_fps,
+            ultra_low_latency,
+            last_user_input_ns,
+        )
+    }
+
+    /// Full variant decoupling post-decode render clock `now_ns` from network `arrival_ns` so
+    /// decoder latency jitter alone never pollutes network arrival jitter estimation.
+    pub fn compute_render_timestamp_ns_full(
+        &mut self,
+        now_ns: i64,
+        arrival_ns: i64,
+        frame_pts_us: u64,
+        fallback_fps: u32,
+        ultra_low_latency: bool,
+        last_user_input_ns: i64,
+    ) -> Option<i64> {
+        let has_last = self.has_last != 0;
+        let dt_pts_ns = if has_last {
             frame_pts_us
                 .checked_sub(self.last_pts_us)
                 .and_then(|us| us.checked_mul(1_000))
@@ -420,25 +456,25 @@ impl AdaptivePlayoutPacer {
         } else {
             0
         };
-        let dt_arrival_ns = if self.has_last {
-            now_ns.saturating_sub(self.last_arrival_ns)
+        let dt_arrival_ns = if has_last {
+            arrival_ns.saturating_sub(self.last_arrival_ns)
         } else {
             0
         };
 
-        if !self.has_last
+        if !has_last
             || !(0..=PLAYOUT_IDLE_RESET_GAP_NS).contains(&dt_arrival_ns)
             || dt_pts_ns <= 0
             || dt_pts_ns > PLAYOUT_IDLE_RESET_GAP_NS
         {
-            if self.has_last {
+            if has_last {
                 self.decay_peak_jitter(dt_arrival_ns);
             }
-            self.has_last = true;
+            self.has_last = 1;
             self.anchor_arrival_ns = now_ns;
             self.anchor_pts_us = frame_pts_us;
             self.last_scheduled_render_ns = 0;
-            self.last_arrival_ns = now_ns;
+            self.last_arrival_ns = arrival_ns;
             self.last_pts_us = frame_pts_us;
             return None;
         }
@@ -452,7 +488,7 @@ impl AdaptivePlayoutPacer {
         self.peak_jitter_ns = (excess_ns as f64)
             .max(self.peak_jitter_ns)
             .min(PLAYOUT_MAX_DELAY_NS as f64);
-        self.last_arrival_ns = now_ns;
+        self.last_arrival_ns = arrival_ns;
         self.last_pts_us = frame_pts_us;
 
         // Zero-tax LAN/USB invariant: clean low-jitter paths ALWAYS present immediately with 0.0ms
@@ -464,8 +500,9 @@ impl AdaptivePlayoutPacer {
 
         // Active desktop interactive input bypass: on moderate jitter (< 20ms) without gamepad
         // ULL smoothing needed, keep cursor dragging ultra-direct.
+        let input_age_ns = now_ns.saturating_sub(last_user_input_ns);
         let interactive_recent = last_user_input_ns > 0
-            && now_ns.saturating_sub(last_user_input_ns) < PLAYOUT_INTERACTIVE_INPUT_WINDOW_NS;
+            && (-1_000_000_000..PLAYOUT_INTERACTIVE_INPUT_WINDOW_NS).contains(&input_age_ns);
         if !ultra_low_latency
             && interactive_recent
             && self.peak_jitter_ns < PLAYOUT_INTERACTIVE_MAX_JITTER_NS
@@ -503,7 +540,7 @@ impl AdaptivePlayoutPacer {
             let late_by_ns = now_ns.saturating_sub(pts_target_ns);
             self.anchor_arrival_ns = self
                 .anchor_arrival_ns
-                .saturating_add(late_by_ns.min(1_500_000));
+                .saturating_add(late_by_ns.min(PLAYOUT_MAX_LATE_ANCHOR_NUDGE_NS));
             pts_target_ns = now_ns;
         }
 
@@ -560,19 +597,22 @@ impl AdaptivePlayoutPacer {
         if !(CADENCE_MIN_SAMPLE_NS..=CADENCE_MAX_SAMPLE_NS).contains(&dt_pts_ns) {
             return;
         }
-        self.cadence_window[self.cadence_window_cursor] = dt_pts_ns;
-        self.cadence_window_cursor = (self.cadence_window_cursor + 1) % CADENCE_WINDOW_LEN;
-        if self.cadence_window_len < CADENCE_WINDOW_LEN {
-            self.cadence_window_len += 1;
-        }
+        let cursor = usize::from(self.cadence_window_cursor) % CADENCE_WINDOW_LEN;
+        self.cadence_window[cursor] = dt_pts_ns;
+        self.cadence_window_cursor = ((cursor + 1) % CADENCE_WINDOW_LEN) as u8;
+        let win_len = if usize::from(self.cadence_window_len) < CADENCE_WINDOW_LEN {
+            self.cadence_window_len = self.cadence_window_len.saturating_add(1);
+            usize::from(self.cadence_window_len)
+        } else {
+            CADENCE_WINDOW_LEN
+        };
         self.cadence_samples = self.cadence_samples.saturating_add(1);
 
         let mut sorted = [0i64; CADENCE_WINDOW_LEN];
-        sorted[..self.cadence_window_len]
-            .copy_from_slice(&self.cadence_window[..self.cadence_window_len]);
-        sorted[..self.cadence_window_len].sort_unstable();
-        let median_ns = (sorted[self.cadence_window_len / 2] as f64)
-            .clamp(CADENCE_MIN_INTERVAL_NS, CADENCE_MAX_INTERVAL_NS);
+        sorted[..win_len].copy_from_slice(&self.cadence_window[..win_len]);
+        sorted[..win_len].sort_unstable();
+        let median_ns =
+            (sorted[win_len / 2] as f64).clamp(CADENCE_MIN_INTERVAL_NS, CADENCE_MAX_INTERVAL_NS);
 
         if self.cadence_samples <= 3 {
             // Fast initial lock onto real stream cadence (e.g. 120Hz device viewing 30fps host).

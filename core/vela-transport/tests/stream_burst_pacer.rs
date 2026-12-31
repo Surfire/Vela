@@ -1,0 +1,212 @@
+//! Regression tests for Item 2: LAN `StreamPerFrame` lightweight micro-burst pacing & audio protection.
+//!
+//! Verifies:
+//! 1. Zero-tax fast path (`is_paced() == false`, `Duration::ZERO`) for normal P-frames
+//!    (`<= 16 KiB` with audio active, `<= 24 KiB` without audio).
+//! 2. Bounded micro-burst chunking (`16 KiB` audio-active, `24 KiB` idle) and hard spread ceilings
+//!    (`<= 12ms` for 600 KiB IDRs, `<= 45%` frame interval for large P-frames) across 30/60/120fps.
+//! 3. Real QUIC loopback end-to-end delivery of paced 256 KiB IDR + concurrent 10ms audio frames +
+//!    obsolete GOP abort cancellation safety (`ResetOnDropStream`).
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use vela_protocol::{
+    AudioCodec, AudioFrameHeader, ControlMessage, VIDEO_FLAG_KEYFRAME, VideoCodec, VideoFrameHeader,
+};
+use vela_transport::{
+    ReceivedMedia, STREAM_BURST_AUDIO_CHUNK_BYTES, STREAM_BURST_IDLE_CHUNK_BYTES,
+    STREAM_BURST_MAX_IDR_SPREAD, VelaServer, compute_stream_burst_pacer_plan,
+    connect_direct_with_identity, default_client_identity,
+};
+
+#[test]
+fn stream_burst_pacer_zero_tax_on_small_frames_and_audio_chunk_bounds() {
+    // 1. Audio inactive: <= 24 KiB is strictly zero-tax.
+    let small_idle =
+        compute_stream_burst_pacer_plan(STREAM_BURST_IDLE_CHUNK_BYTES, false, false, 45_000, 60);
+    assert!(!small_idle.is_paced());
+    assert_eq!(small_idle.inter_chunk_delay, Duration::ZERO);
+    assert_eq!(small_idle.total_spread, Duration::ZERO);
+
+    // 2. Audio active: <= 16 KiB is zero-tax; 20 KiB activates 16 KiB chunking to protect 10ms audio.
+    let small_audio =
+        compute_stream_burst_pacer_plan(STREAM_BURST_AUDIO_CHUNK_BYTES, false, true, 45_000, 60);
+    assert!(!small_audio.is_paced());
+    let mid_audio = compute_stream_burst_pacer_plan(20 * 1024, false, true, 45_000, 60);
+    assert!(mid_audio.is_paced());
+    assert_eq!(mid_audio.chunk_bytes, STREAM_BURST_AUDIO_CHUNK_BYTES);
+    assert_eq!(mid_audio.chunk_count, 2);
+
+    // 3. Large 600 KiB ocean-fishing IDR: chunks <= 16 KiB (with audio) and total spread <= 12ms.
+    let big_idr = compute_stream_burst_pacer_plan(600 * 1024, true, true, 45_000, 60);
+    assert!(big_idr.is_paced());
+    assert_eq!(big_idr.chunk_bytes, STREAM_BURST_AUDIO_CHUNK_BYTES);
+    assert_eq!(big_idr.chunk_count, 38);
+    assert!(
+        big_idr.total_spread <= STREAM_BURST_MAX_IDR_SPREAD,
+        "IDR spread {:?} exceeded 12ms ceiling",
+        big_idr.total_spread
+    );
+    assert!(
+        big_idr.total_spread >= Duration::from_millis(8),
+        "600 KiB IDR spread {:?} should smoothly pace instead of blasting in <1ms",
+        big_idr.total_spread
+    );
+
+    // 4. Large P-frame at 60fps vs 120fps: strictly bounded <= 45% of frame interval.
+    let p_60 = compute_stream_burst_pacer_plan(200 * 1024, false, false, 45_000, 60);
+    assert!(p_60.is_paced());
+    assert_eq!(p_60.chunk_bytes, STREAM_BURST_IDLE_CHUNK_BYTES);
+    assert!(p_60.total_spread <= Duration::from_micros(7_600));
+
+    let p_120 = compute_stream_burst_pacer_plan(200 * 1024, false, false, 45_000, 120);
+    assert!(p_120.is_paced());
+    assert!(p_120.total_spread <= Duration::from_micros(3_800));
+}
+
+#[tokio::test]
+async fn stream_burst_pacer_loopback_delivers_large_idr_and_protects_audio_and_gop_cancel() {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = VelaServer::bind(bind_addr, None).expect("bind server");
+    let fp = server.fingerprint_hex();
+    let server_addr = server.local_addr().expect("server local addr");
+
+    let accept_task =
+        tokio::spawn(async move { server.accept().await.expect("accept host session") });
+
+    let client_id = default_client_identity().expect("client id");
+    let (client, _, _) =
+        connect_direct_with_identity(server_addr, Some(&fp), &client_id, Duration::from_secs(5))
+            .await
+            .expect("connect direct");
+    // Open Stream 0 from the client so `VelaServer::accept()` finishes pre-auth handshake immediately.
+    client
+        .send_control(&ControlMessage::Ping { ts_us: 1 })
+        .await
+        .expect("send client ping");
+    let host = accept_task.await.expect("host session");
+    let _ = host.recv_control().await.expect("host recv client ping");
+
+    // Mark audio active and send a 256 KiB IDR + 4 concurrent 10ms audio frames.
+    host.set_audio_bitrate_kbps(128);
+    host.seed_abr_rate(45_000, 60);
+
+    let big_payload = Bytes::from(vec![0x5Au8; 256 * 1024]);
+    let idr_header = VideoFrameHeader {
+        gop_id: 1,
+        frame_id: 0,
+        pts_us: 16_667,
+        width: 2560,
+        height: 1440,
+        codec: VideoCodec::Hevc,
+        flags: VIDEO_FLAG_KEYFRAME,
+    };
+
+    let t0 = Instant::now();
+    let needs_idr = host
+        .send_video_frame(idr_header, big_payload.clone())
+        .await
+        .expect("send paced IDR");
+    assert!(!needs_idr);
+    // Spawning the paced stream task must NOT block `send_video_frame` caller!
+    assert!(
+        t0.elapsed() < Duration::from_millis(25),
+        "send_video_frame must return promptly while pacing runs in spawned stream task"
+    );
+
+    // Send 4 audio frames immediately alongside the pacing 256 KiB IDR.
+    for seq in 1..=4u32 {
+        host.send_audio_frame_with_cadence(
+            AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 10_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Opus,
+            },
+            Bytes::from_static(&[0xAA; 160]),
+            true,
+        )
+        .await
+        .expect("send audio frame");
+    }
+
+    // Receive all 4 audio frames and the complete byte-exact 256 KiB IDR on the client.
+    let mut got_idr = false;
+    let mut audio_received = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (!got_idr || audio_received < 4) && Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), client.recv_media()).await {
+            Ok(Ok(ReceivedMedia::Video { header, payload })) => {
+                assert_eq!(header.gop_id, 1);
+                assert_eq!(header.frame_id, 0);
+                assert_eq!(payload.len(), big_payload.len());
+                assert_eq!(payload, big_payload);
+                got_idr = true;
+            }
+            Ok(Ok(ReceivedMedia::Audio { .. })) => {
+                audio_received += 1;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => panic!("recv_media error: {e}"),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        got_idr,
+        "client must receive complete byte-exact paced 256 KiB IDR"
+    );
+    assert_eq!(
+        audio_received, 4,
+        "all 4 concurrent audio frames must arrive cleanly"
+    );
+
+    // Verify GOP preemption: start a large 512 KiB P-frame in GOP 1 and immediately supersede it
+    // with GOP 2 IDR; GOP 2 IDR must arrive intact without blocking.
+    let stale_p = VideoFrameHeader {
+        gop_id: 1,
+        frame_id: 1,
+        pts_us: 33_334,
+        width: 2560,
+        height: 1440,
+        codec: VideoCodec::Hevc,
+        flags: 0,
+    };
+    let _ = host
+        .send_video_frame(stale_p, Bytes::from(vec![0x11u8; 512 * 1024]))
+        .await
+        .expect("send large P-frame");
+
+    let gop2_payload = Bytes::from(vec![0x77u8; 64 * 1024]);
+    let gop2_idr = VideoFrameHeader {
+        gop_id: 2,
+        frame_id: 0,
+        pts_us: 50_001,
+        width: 2560,
+        height: 1440,
+        codec: VideoCodec::Hevc,
+        flags: VIDEO_FLAG_KEYFRAME,
+    };
+    let _ = host
+        .send_video_frame(gop2_idr, gop2_payload.clone())
+        .await
+        .expect("send GOP 2 IDR");
+
+    let mut got_gop2 = false;
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    while !got_gop2 && Instant::now() < deadline2 {
+        if let Ok(Ok(ReceivedMedia::Video { header, payload })) =
+            tokio::time::timeout(Duration::from_millis(500), client.recv_media()).await
+            && header.gop_id == 2
+        {
+            assert_eq!(payload, gop2_payload);
+            got_gop2 = true;
+        }
+    }
+    assert!(
+        got_gop2,
+        "GOP 2 IDR must arrive cleanly after aborting mid-pacing GOP 1 P-frame"
+    );
+}

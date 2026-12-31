@@ -3641,6 +3641,136 @@ pub unsafe extern "C" fn vela_rfb_disconnect(handle: u64) {
     });
 }
 
+/// Stack-allocated C-ABI POD state for the single-source-of-truth `AdaptivePlayoutPacer`.
+/// Matches `VelaPlayoutPacerState` in `vela_ffi.h` byte-for-byte (112 bytes, zero heap allocs).
+pub type VelaPlayoutPacerState = vela_transport::AdaptivePlayoutPacer;
+
+/// Initializes a stack-allocated `VelaPlayoutPacerState` for `initial_fps` (clamped to `[15, 120]`).
+///
+/// # Safety
+/// `state` must be NULL (safe no-op) or a valid writable pointer to `VelaPlayoutPacerState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_init(
+    state: *mut VelaPlayoutPacerState,
+    initial_fps: u32,
+) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            state.write(vela_transport::AdaptivePlayoutPacer::new(initial_fps));
+        }
+    });
+}
+
+/// Resets an initialized `VelaPlayoutPacerState` back to its initial cadence and zero jitter.
+///
+/// # Safety
+/// `state` must be NULL (safe no-op) or a valid initialized pointer to `VelaPlayoutPacerState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_reset(state: *mut VelaPlayoutPacerState) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            (*state).reset();
+        }
+    });
+}
+
+/// Advances the playout jitter pacer for one arriving/decoded frame.
+/// Returns `true` and writes the scheduled monotonic render timestamp into `*out_render_ts_ns`
+/// when jitter smoothing is active; returns `false` on clean LAN/USB (`0.0ms` zero-tax direct
+/// presentation), idle re-anchor, or interactive low-jitter bypass.
+///
+/// # Safety
+/// `state` and `out_render_ts_ns` must be NULL (safe no-op returning `false`) or valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_compute_render_ts(
+    state: *mut VelaPlayoutPacerState,
+    now_ns: i64,
+    frame_pts_us: u64,
+    fallback_fps: u32,
+    ultra_low_latency: bool,
+    last_user_input_ns: i64,
+    out_render_ts_ns: *mut i64,
+) -> bool {
+    ffi_guard(false, || {
+        if state.is_null() || out_render_ts_ns.is_null() {
+            return false;
+        }
+        let pacer = unsafe { &mut *state };
+        match pacer.compute_render_timestamp_ns_with_mode(
+            now_ns,
+            frame_pts_us,
+            fallback_fps,
+            ultra_low_latency,
+            last_user_input_ns,
+        ) {
+            Some(ts) => {
+                unsafe {
+                    *out_render_ts_ns = ts;
+                }
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+/// Returns `true` when an already-decoded display queue (`backlog_frames > 2`) exceeds the active
+/// playout age budget and can safely skip this decoded frame to catch up to live input.
+///
+/// # Safety
+/// `state` must be NULL (returns `false`) or a valid initialized pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_should_drop_stale(
+    state: *const VelaPlayoutPacerState,
+    backlog_frames: usize,
+    frame_age_ms: u32,
+) -> bool {
+    ffi_guard(false, || {
+        if state.is_null() {
+            return false;
+        }
+        unsafe { (*state).should_drop_stale_decoded_frame(backlog_frames, frame_age_ms) }
+    })
+}
+
+/// Returns the current wall-clock decayed peak arrival jitter in milliseconds.
+///
+/// # Safety
+/// `state` must be NULL (returns `0.0`) or a valid initialized pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_peak_jitter_ms(
+    state: *const VelaPlayoutPacerState,
+) -> f64 {
+    ffi_guard(0.0, || {
+        if state.is_null() {
+            return 0.0;
+        }
+        unsafe { (*state).peak_jitter_ms() }
+    })
+}
+
+/// Returns the dynamically estimated stream cadence in FPS (`[15, 120]`).
+///
+/// # Safety
+/// `state` must be NULL (returns `60`) or a valid initialized pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_estimated_fps(
+    state: *const VelaPlayoutPacerState,
+) -> u32 {
+    ffi_guard(60, || {
+        if state.is_null() {
+            return 60;
+        }
+        unsafe { (*state).estimated_cadence_fps() }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9182,5 +9312,78 @@ mod tests {
                 Ev::VideoSplit(1, 6, b"p6".to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn playout_pacer_c_abi_zero_alloc_pod_and_null_safety() {
+        // Verify ABI layout invariant matches `vela_ffi.h` (`VelaPlayoutPacerState`).
+        assert_eq!(std::mem::size_of::<VelaPlayoutPacerState>(), 112);
+        assert_eq!(std::mem::align_of::<VelaPlayoutPacerState>(), 8);
+
+        // NULL safety across all C-ABI entrypoints.
+        unsafe {
+            vela_playout_pacer_init(std::ptr::null_mut(), 60);
+            vela_playout_pacer_reset(std::ptr::null_mut());
+            let mut out = 0i64;
+            assert!(!vela_playout_pacer_compute_render_ts(
+                std::ptr::null_mut(),
+                1_000_000_000,
+                0,
+                60,
+                false,
+                0,
+                &mut out
+            ));
+            assert!(!vela_playout_pacer_should_drop_stale(
+                std::ptr::null(),
+                3,
+                200
+            ));
+            assert_eq!(vela_playout_pacer_peak_jitter_ms(std::ptr::null()), 0.0);
+            assert_eq!(vela_playout_pacer_estimated_fps(std::ptr::null()), 60);
+        }
+
+        // Real stack-allocated POD flow: clean LAN returns false (0.0ms), 50ms spike returns true.
+        let mut state = std::mem::MaybeUninit::<VelaPlayoutPacerState>::zeroed();
+        unsafe {
+            vela_playout_pacer_init(state.as_mut_ptr(), 120);
+            let state = state.assume_init_mut();
+            let mut out_ts = 0i64;
+            assert!(!vela_playout_pacer_compute_render_ts(
+                state,
+                10_000_000_000,
+                0,
+                120,
+                false,
+                0,
+                &mut out_ts
+            ));
+            assert!(!vela_playout_pacer_compute_render_ts(
+                state,
+                10_008_333_000,
+                8_333,
+                120,
+                false,
+                0,
+                &mut out_ts
+            ));
+            assert_eq!(vela_playout_pacer_estimated_fps(state), 120);
+            assert!(vela_playout_pacer_compute_render_ts(
+                state,
+                10_066_666_000,
+                16_666,
+                120,
+                false,
+                0,
+                &mut out_ts
+            ));
+            assert!(out_ts >= 10_066_666_000);
+            assert!(vela_playout_pacer_peak_jitter_ms(state) >= 45.0);
+            assert!(!vela_playout_pacer_should_drop_stale(state, 2, 200));
+            assert!(vela_playout_pacer_should_drop_stale(state, 3, 200));
+
+            vela_playout_pacer_reset(state);
+            assert_eq!(vela_playout_pacer_peak_jitter_ms(state), 0.0);
+        }
     }
 }

@@ -2,6 +2,7 @@ import AVFoundation
 import CoreGraphics
 import CoreMedia
 import CoreVideo
+import CVelaCore
 import Foundation
 import ImageIO
 import os
@@ -2254,171 +2255,75 @@ public struct VelaViewerVideoStats: Sendable, Equatable {
     }
 }
 
-/// Wall-clock time-decay adaptive playout jitter pacer for macOS Viewer, mirroring
-/// `vela_transport::playout_pacer::AdaptivePlayoutPacer`:
+/// Single-source-of-truth adaptive playout jitter pacer for macOS Viewer, delegating directly
+/// via zero-allocation POD C-ABI (`vela_playout_pacer_*`) to `vela_transport::playout_pacer::AdaptivePlayoutPacer`.
+///
+/// Zero duplicated state-machine math in Swift — guaranteed 1:1 parity with Rust and Android NDK:
 /// - Zero-tax LAN/USB (`peakJitter < 4ms` -> `nil`, immediate 0.0ms present).
 /// - Active interactive low-jitter bypass (`peakJitter < 20ms` within `5s` of user input -> `nil`).
 /// - True min-transit anchor pull-down + bounded `<= 1.5ms` late-frame anchor nudge (no ratchet peg).
 /// - Wall-clock 250ms exponential half-life decay (FPS-independent across 30/60/120fps).
-/// - Dynamic `delta_pts` stream cadence estimation (`[15, 120]` fps).
-public struct VelaAdaptivePlayoutPacer: Sendable {
+/// - 5-sample median + EWMA dynamic `delta_pts` stream cadence estimation (`[15, 120]` fps).
+public struct VelaAdaptivePlayoutPacer: @unchecked Sendable {
     public static let jitterActivationNs: Int64 = 4_000_000
     public static let maxPlayoutDelayNs: Int64 = 65_000_000
     public static let maxScheduleAheadNs: Int64 = 80_000_000
+    public static let ullMaxPlayoutDelayNs: Int64 = 20_000_000
+    public static let ullMaxScheduleAheadNs: Int64 = 24_000_000
     public static let idleResetGapNs: Int64 = 250_000_000
     public static let interactiveInputWindowNs: Int64 = 5_000_000_000
     public static let interactiveMaxJitterNs: Double = 20_000_000.0
     public static let maxLateAnchorNudgeNs: Int64 = 1_500_000
     public static let halfLifeNs: Double = 250_000_000.0
-    private static let minCadenceFps: Int = 15
-    private static let maxCadenceFps: Int = 120
-    private static let minCadenceIntervalNs: Double = 1_000_000_000.0 / Double(maxCadenceFps)
-    private static let maxCadenceIntervalNs: Double = 1_000_000_000.0 / Double(minCadenceFps)
-    private static let ln2: Double = log(2.0)
 
-    private let initialFps: Int
-    private var hasLast: Bool = false
-    private var lastArrivalNs: Int64 = 0
-    private var lastPtsUs: UInt64 = 0
-    private var peakJitterNs: Double = 0.0
-    private var anchorArrivalNs: Int64 = 0
-    private var anchorPtsUs: UInt64 = 0
-    private var lastScheduledRenderNs: Int64 = 0
-    private var cadenceSamples: UInt64 = 0
-    private var cadenceIntervalNs: Double
+    private var state = VelaPlayoutPacerState()
 
     public init(initialFps: Int = 60) {
-        let clamped = max(Self.minCadenceFps, min(Self.maxCadenceFps, initialFps))
-        self.initialFps = clamped
-        self.cadenceIntervalNs = 1_000_000_000.0 / Double(clamped)
+        let clamped = UInt32(max(0, initialFps))
+        vela_playout_pacer_init(&state, clamped)
     }
 
     public mutating func reset() {
-        self = Self(initialFps: initialFps)
+        vela_playout_pacer_reset(&state)
     }
 
     public var peakJitterMs: Double {
-        peakJitterNs / 1_000_000.0
+        withUnsafePointer(to: state) { vela_playout_pacer_peak_jitter_ms($0) }
     }
 
     internal var debugAnchorArrivalNsForTesting: Int64 {
-        anchorArrivalNs
+        state.anchor_arrival_ns
     }
 
     public var estimatedCadenceFps: Int {
-        let fps = Int((1_000_000_000.0 / max(1.0, cadenceIntervalNs)).rounded())
-        return max(Self.minCadenceFps, min(Self.maxCadenceFps, fps))
+        Int(withUnsafePointer(to: state) { vela_playout_pacer_estimated_fps($0) })
     }
 
     public func shouldDropStaleDecodedFrame(backlogFrames: Int, frameAgeMs: Int) -> Bool {
-        guard backlogFrames > 2 else { return false }
-        let playoutDelayMs = (peakJitterNs < Double(Self.jitterActivationNs))
-            ? 0
-            : min(65, max(0, Int((peakJitterNs * 1.15) / 1_000_000.0)))
-        let frameIntervalMs = Int((cadenceIntervalNs / 1_000_000.0).rounded())
-        let budgetMs = max(40, min(140, playoutDelayMs + frameIntervalMs * 2))
-        return frameAgeMs > budgetMs
+        guard backlogFrames >= 0, frameAgeMs >= 0 else { return false }
+        return withUnsafePointer(to: state) {
+            vela_playout_pacer_should_drop_stale($0, backlogFrames, UInt32(frameAgeMs))
+        }
     }
 
     public mutating func computeRenderTimestampNs(
         nowNs: Int64,
         framePtsUs: UInt64,
         fallbackFps: Int = 60,
+        ultraLowLatency: Bool = false,
         lastUserInputNs: Int64 = 0
     ) -> Int64? {
-        let dtPtsNs: Int64 = if hasLast && framePtsUs >= lastPtsUs {
-            Int64(min(UInt64(Int64.max / 1000), framePtsUs - lastPtsUs)) * 1_000
-        } else {
-            0
-        }
-        let dtArrivalNs: Int64 = hasLast ? (nowNs &- lastArrivalNs) : 0
-        if !hasLast || dtArrivalNs < 0 || dtArrivalNs > Self.idleResetGapNs || dtPtsNs <= 0 || dtPtsNs > Self.idleResetGapNs {
-            if hasLast {
-                decayPeakJitter(dtArrivalNs: dtArrivalNs)
-            }
-            hasLast = true
-            anchorArrivalNs = nowNs
-            anchorPtsUs = framePtsUs
-            lastScheduledRenderNs = 0
-            lastArrivalNs = nowNs
-            lastPtsUs = framePtsUs
-            return nil
-        }
-
-        if dtPtsNs >= 6_000_000 && dtPtsNs <= 100_000_000 {
-            let clamped = max(Self.minCadenceIntervalNs, min(Self.maxCadenceIntervalNs, Double(dtPtsNs)))
-            cadenceSamples &+= 1
-            cadenceIntervalNs = (cadenceSamples <= 3)
-                ? clamped
-                : (cadenceIntervalNs * 0.65 + clamped * 0.35)
-        }
-
-        decayPeakJitter(dtArrivalNs: dtArrivalNs)
-        let excessNs = max(Int64(0), dtArrivalNs - dtPtsNs)
-        peakJitterNs = min(Double(Self.maxPlayoutDelayNs), max(Double(excessNs), peakJitterNs))
-        lastArrivalNs = nowNs
-        lastPtsUs = framePtsUs
-
-        // Zero-tax LAN/USB invariant: clean low-jitter paths always present immediately (0ms).
-        if peakJitterNs < Double(Self.jitterActivationNs) {
-            lastScheduledRenderNs = nowNs
-            return nil
-        }
-
-        // Active interactive input bypass: brief 4-19ms LAN retransmission spikes during active
-        // mouse/keyboard/scroll/gamepad input must never yank Viewer out of 0ms direct IOSurface.
-        let inputAgeNs = nowNs &- lastUserInputNs
-        let interactiveRecent = lastUserInputNs > 0
-            && inputAgeNs >= -1_000_000_000
-            && inputAgeNs < Self.interactiveInputWindowNs
-        if interactiveRecent && peakJitterNs < Self.interactiveMaxJitterNs {
-            lastScheduledRenderNs = nowNs
-            return nil
-        }
-
-        let playoutDelayNs = min(Self.maxPlayoutDelayNs, max(0, Int64(peakJitterNs * 1.15)))
-        let ptsOffsetNs: Int64 = framePtsUs >= anchorPtsUs
-            ? Int64(min(UInt64(Int64.max / 1000), framePtsUs - anchorPtsUs)) * 1_000
-            : 0
-        // True min-transit anchor pull-down: pull `anchorArrivalNs` down immediately whenever an
-        // on-time/early frame proves a lower transit baseline, preventing permanent ratchet lag.
-        let minTransitAnchorNs = nowNs &- ptsOffsetNs
-        if minTransitAnchorNs < anchorArrivalNs {
-            anchorArrivalNs = minTransitAnchorNs
-        }
-        var ptsTargetNs = anchorArrivalNs &+ ptsOffsetNs &+ playoutDelayNs
-        if ptsTargetNs < nowNs {
-            // Render late frame immediately while nudging `anchorArrivalNs` upward by at most 1.5ms
-            // instead of snapping the baseline up by the entire stall duration.
-            let lateByNs = nowNs &- ptsTargetNs
-            anchorArrivalNs &+= min(lateByNs, Self.maxLateAnchorNudgeNs)
-            ptsTargetNs = nowNs
-        }
-        let effectiveIntervalNs: Int64 = if cadenceSamples > 0 {
-            Int64(cadenceIntervalNs.rounded())
-        } else {
-            1_000_000_000 / Int64(max(Self.minCadenceFps, min(Self.maxCadenceFps, fallbackFps)))
-        }
-        let minIntervalNs = (effectiveIntervalNs * 85) / 100
-        let minSpacedNs = (lastScheduledRenderNs > 0) ? (lastScheduledRenderNs &+ minIntervalNs) : nowNs
-        let scheduledNs = min(nowNs &+ Self.maxScheduleAheadNs, max(nowNs, max(ptsTargetNs, minSpacedNs)))
-        lastScheduledRenderNs = scheduledNs
-        return scheduledNs
-    }
-
-    private mutating func decayPeakJitter(dtArrivalNs: Int64) {
-        guard peakJitterNs > 0 else {
-            peakJitterNs = 0
-            return
-        }
-        if dtArrivalNs > 0 {
-            peakJitterNs *= exp(-Self.ln2 * Double(dtArrivalNs) / Self.halfLifeNs)
-            if peakJitterNs < 1_000.0 {
-                peakJitterNs = 0
-            }
-        } else if dtArrivalNs < 0 {
-            peakJitterNs *= 0.5
-        }
+        var outTs: Int64 = 0
+        let paced = vela_playout_pacer_compute_render_ts(
+            &state,
+            nowNs,
+            framePtsUs,
+            UInt32(max(0, fallbackFps)),
+            ultraLowLatency,
+            lastUserInputNs,
+            &outTs
+        )
+        return paced ? outTs : nil
     }
 }
 

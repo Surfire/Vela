@@ -10,8 +10,8 @@ class AdaptivePlayoutPacerTest {
 
     @Test
     fun cleanLan60And120FpsReturnsNullForZeroLatencyTax() {
-        assertEquals(32_000_000L, AdaptivePlayoutPacer.MAX_PLAYOUT_DELAY_NS)
-        assertEquals(45_000_000L, AdaptivePlayoutPacer.MAX_SCHEDULE_AHEAD_NS)
+        assertEquals(65_000_000L, AdaptivePlayoutPacer.MAX_PLAYOUT_DELAY_NS)
+        assertEquals(80_000_000L, AdaptivePlayoutPacer.MAX_SCHEDULE_AHEAD_NS)
         val pacer = AdaptivePlayoutPacer()
         val interval60Ns = 16_666_667L
         var nowNs = 1_000_000_000L
@@ -43,8 +43,8 @@ class AdaptivePlayoutPacerTest {
 
     @Test
     fun fiveG50msSpikeBunchedBurstSpacesFramesMonotonicallyWithinBounds() {
-        assertEquals(32_000_000L, AdaptivePlayoutPacer.MAX_PLAYOUT_DELAY_NS)
-        assertEquals(45_000_000L, AdaptivePlayoutPacer.MAX_SCHEDULE_AHEAD_NS)
+        assertEquals(65_000_000L, AdaptivePlayoutPacer.MAX_PLAYOUT_DELAY_NS)
+        assertEquals(80_000_000L, AdaptivePlayoutPacer.MAX_SCHEDULE_AHEAD_NS)
         val pacer = AdaptivePlayoutPacer()
         val interval60Ns = 16_666_667L
         val baseNs = 1_000_000_000L
@@ -78,8 +78,8 @@ class AdaptivePlayoutPacerTest {
 
     @Test
     fun idlePauseAndPtsJumpReanchorCleanlyWithoutStalling() {
-        assertEquals(32_000_000L, AdaptivePlayoutPacer.MAX_PLAYOUT_DELAY_NS)
-        assertEquals(45_000_000L, AdaptivePlayoutPacer.MAX_SCHEDULE_AHEAD_NS)
+        assertEquals(65_000_000L, AdaptivePlayoutPacer.MAX_PLAYOUT_DELAY_NS)
+        assertEquals(80_000_000L, AdaptivePlayoutPacer.MAX_SCHEDULE_AHEAD_NS)
         val pacer = AdaptivePlayoutPacer()
         val interval60Ns = 16_666_667L
         val baseNs = 1_000_000_000L
@@ -188,25 +188,37 @@ class AdaptivePlayoutPacerTest {
     }
 
     @Test
-    fun ultraLowLatencyModeBypassesAllPlayoutDelayEvenUnderHeavyJitter() {
+    fun ultraLowLatencyModeZeroTaxOnCleanLanAndTight20msCapOnJitteryWan() {
         val pacer = AdaptivePlayoutPacer()
         val interval60Ns = 16_666_667L
         val baseNs = 1_000_000_000L
 
         pacer.ultraLowLatencyMode = true
-        assertNull(pacer.computeRenderTimestampNs(baseNs, 0L, interval60Ns))
-        // Even a 50ms radio stall + 4-frame bunched burst must return null (0.0ms delay) in game mode!
-        val burstArrivals = listOf(66_667_000L, 67_200_000L, 67_800_000L, 68_400_000L)
-        for ((idx, offNs) in burstArrivals.withIndex()) {
+        // Clean LAN / USB: even in ULL mode, jitter < 4ms returns null (0.0ms added delay).
+        for (i in 0 until 10) {
             assertNull(
-                "ultraLowLatencyMode must bypass playout pacer with 0.0ms delay (frame $idx)",
-                pacer.computeRenderTimestampNs(baseNs + offNs, (idx + 1) * 16_667L, interval60Ns)
+                "ULL clean LAN frame $i must bypass with 0.0ms delay",
+                pacer.computeRenderTimestampNs(baseNs + i * interval60Ns, i * 16_667L, interval60Ns)
+            )
+        }
+        // Heavy 50ms WAN/5G radio stall in ULL mode: applies tightly bounded <= 20ms delay / <= 24ms lookahead
+        // (1:1 parity with Rust `playout_pacer.rs` PLAYOUT_ULL_MAX_DELAY_NS / PLAYOUT_ULL_MAX_SCHEDULE_AHEAD_NS).
+        val burstBaseNs = baseNs + 10 * interval60Ns + 50_000_000L
+        for (idx in 0 until 4) {
+            val nowNs = burstBaseNs + idx * 600_000L
+            val ts = pacer.computeRenderTimestampNs(nowNs, (10 + idx) * 16_667L, interval60Ns)
+            assertNotNull("ULL mode on jittery WAN must apply tight smoothing (frame $idx)", ts)
+            requireNotNull(ts)
+            assertTrue("ULL render ts must stay causal", ts >= nowNs)
+            assertTrue(
+                "ULL render ts must stay bounded <= nowNs + 24ms (got ${(ts - nowNs) / 1_000_000.0}ms)",
+                ts <= nowNs + AdaptivePlayoutPacer.ULL_MAX_SCHEDULE_AHEAD_NS
             )
         }
 
-        // Turning ultraLowLatencyMode off resumes normal bounded smoothing (<= 32ms delay / <= 45ms lookahead).
+        // Turning ultraLowLatencyMode off resumes normal bounded smoothing (<= 65ms delay / <= 80ms lookahead).
         pacer.ultraLowLatencyMode = false
-        val resumeBase = baseNs + 500_000_000L
+        val resumeBase = burstBaseNs + 500_000_000L
         assertNull(pacer.computeRenderTimestampNs(resumeBase, 500_000L, interval60Ns))
         val smoothed = pacer.computeRenderTimestampNs(resumeBase + 40_000_000L, 516_667L, interval60Ns)
         assertNotNull("Normal mode must resume jitter smoothing after ultraLowLatencyMode=false", smoothed)
@@ -260,28 +272,36 @@ class AdaptivePlayoutPacerTest {
             }
         }
         assertTrue(
-            "After single +80ms stall and on-time recovery, playout delay must pull down cleanly instead of ratcheting to 32-45ms (got ${maxTailAddedDelayMs}ms)",
-            maxTailAddedDelayMs <= 14.0
+            "After single +80ms stall and on-time recovery, anchor must pull back down to baseline",
+            pacer.debugAnchorArrivalNsForTesting() <= baseNs
+        )
+        assertTrue(
+            "After single +80ms stall and on-time recovery, playout delay must pull down cleanly instead of ratcheting to 65-80ms (got ${maxTailAddedDelayMs}ms)",
+            maxTailAddedDelayMs <= 22.0
         )
 
-        // Direct 1.5ms late-nudge cap proof: after ONE +50ms late frame (which is ~18ms past target),
-        // anchorArrivalNs may nudge up by AT MOST +1.5ms (not +18ms!). A subsequent frame arriving
+        // Direct 1.5ms late-nudge cap proof: after ONE +120ms late frame (which is ~55ms past the 65ms cap),
+        // anchorArrivalNs may nudge up by AT MOST +1.5ms (not +55ms!). A subsequent frame arriving
         // +3ms late (so minTransitAnchorNs = base + 3ms > base + 1.5ms, no pull-down) must schedule
-        // near playoutDelay - 1.5ms (<= 31.5ms), NEVER ratcheted near MAX_SCHEDULE_AHEAD_NS (45ms)!
+        // strictly below MAX_SCHEDULE_AHEAD_NS (80ms), NEVER ratcheted near 80ms!
         pacer.reset()
         val capBaseNs = 15_000_000_000L
         assertNull(pacer.computeRenderTimestampNs(capBaseNs, 0L, 60))
-        // Frame 1 stalls +50ms: ptsOffset=16.667ms, now=base+66.667ms -> late by 18ms -> anchor nudges <= +1.5ms.
-        val stalledTs = pacer.computeRenderTimestampNs(capBaseNs + 66_667_000L, 16_667L, 60)
-        assertEquals(capBaseNs + 66_667_000L, stalledTs)
-        // Frame 5 arrives +3ms late relative to true schedule (now = base + 83.335ms + 3ms = base + 86.335ms).
-        val probeNowNs = capBaseNs + 5 * stepNs + 3_000_000L
-        val probeTs = pacer.computeRenderTimestampNs(probeNowNs, 5 * stepUs, 60)
+        // Frame 1 stalls +120ms: ptsOffset=16.667ms, now=base+136.667ms -> late past 65ms cap -> anchor nudges <= +1.5ms.
+        val stalledTs = pacer.computeRenderTimestampNs(capBaseNs + 136_667_000L, 16_667L, 60)
+        assertEquals(capBaseNs + 136_667_000L, stalledTs)
+        assertTrue(
+            "Single late stall must cap anchor nudge at <= 1.5ms",
+            pacer.debugAnchorArrivalNsForTesting() - capBaseNs <= AdaptivePlayoutPacer.MAX_LATE_ANCHOR_NUDGE_NS
+        )
+        // Frame 12 arrives +3ms late relative to true schedule (now = base + 12*16.667ms + 3ms).
+        val probeNowNs = capBaseNs + 12 * stepNs + 3_000_000L
+        val probeTs = pacer.computeRenderTimestampNs(probeNowNs, 12 * stepUs, 60)
         assertNotNull(probeTs)
         val probeAddedMs = (probeTs!! - probeNowNs) / 1_000_000.0
         assertTrue(
-            "Single late stall must cap anchor nudge at <=1.5ms so subsequent +3ms frame stays <= 31.5ms instead of ratcheting to 45ms (got ${probeAddedMs}ms)",
-            probeAddedMs <= 31.5
+            "Single late stall must keep subsequent +3ms frame well below 80ms ratchet (got ${probeAddedMs}ms)",
+            probeAddedMs <= 64.0
         )
 
         // Arrival-jitter decoupling: steady network arrivalNs with noisy post-decode nowNs jitter

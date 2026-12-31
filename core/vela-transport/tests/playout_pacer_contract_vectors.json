@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "description": "Shared cross-platform golden contract vectors for AdaptivePlayoutPacer (Rust core, macOS Swift C-ABI, Android Kotlin).",
+  "scenarios": [
+    {
+      "name": "lan_clean_120fps_zero_tax",
+      "initial_fps": 120,
+      "steps": [
+        { "now_ns": 10000000000, "pts_us": 0,     "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 10008333000, "pts_us": 8333,  "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 10017666000, "pts_us": 16666, "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 10024999000, "pts_us": 24999, "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 10034332000, "pts_us": 33332, "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 10041665000, "pts_us": 41665, "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": false }
+      ],
+      "expect_estimated_fps": 120,
+      "expect_peak_jitter_ms_max": 3.5,
+      "stale_checks": [
+        { "backlog": 2, "age_ms": 200, "expect_drop": false },
+        { "backlog": 3, "age_ms": 35,  "expect_drop": false },
+        { "backlog": 3, "age_ms": 45,  "expect_drop": true }
+      ]
+    },
+    {
+      "name": "wan_50ms_spike_30fps_on_120hz_dynamic_cadence",
+      "initial_fps": 120,
+      "steps": [
+        { "now_ns": 5000000000, "pts_us": 0,      "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 5033333000, "pts_us": 33333,  "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 5066666000, "pts_us": 66666,  "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 5099999000, "pts_us": 99999,  "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 5133332000, "pts_us": 133332, "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 5216665000, "pts_us": 166665, "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": true, "expect_min_offset_ns": 0, "expect_max_offset_ns": 10000000 },
+        { "now_ns": 5217665000, "pts_us": 199998, "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": true, "expect_min_gap_from_prev_ns": 27000000, "expect_max_offset_ns": 80000000 },
+        { "now_ns": 5218665000, "pts_us": 233331, "fallback_fps": 120, "ull": false, "last_input_ns": 0, "expect_paced": true, "expect_min_gap_from_prev_ns": 27000000, "expect_max_offset_ns": 80000000 }
+      ],
+      "expect_estimated_fps": 30,
+      "stale_checks": [
+        { "backlog": 2, "age_ms": 200, "expect_drop": false },
+        { "backlog": 3, "age_ms": 90,  "expect_drop": false },
+        { "backlog": 3, "age_ms": 145, "expect_drop": true }
+      ]
+    },
+    {
+      "name": "single_late_stall_bounded_nudge_and_anchor_pulldown",
+      "initial_fps": 60,
+      "steps": [
+        { "now_ns": 10000000000, "pts_us": 0,      "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 10016667000, "pts_us": 16667,  "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 10033334000, "pts_us": 33334,  "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 10170001000, "pts_us": 50001,  "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true, "expect_min_offset_ns": 0, "expect_max_offset_ns": 0 },
+        { "now_ns": 10174001000, "pts_us": 66668,  "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true },
+        { "now_ns": 10178001000, "pts_us": 83335,  "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true },
+        { "now_ns": 10182001000, "pts_us": 100002, "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true },
+        { "now_ns": 10186001000, "pts_us": 116669, "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true },
+        { "now_ns": 10190001000, "pts_us": 133336, "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true },
+        { "now_ns": 10194001000, "pts_us": 150003, "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true },
+        { "now_ns": 10198001000, "pts_us": 166670, "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true },
+        { "now_ns": 10202001000, "pts_us": 183337, "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true },
+        { "now_ns": 10206001000, "pts_us": 200004, "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true },
+        { "now_ns": 10216671000, "pts_us": 216671, "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true }
+      ],
+      "expect_anchor_arrival_ns": 10000000000
+    },
+    {
+      "name": "interactive_input_low_jitter_bypass_vs_severe_wan",
+      "initial_fps": 60,
+      "steps": [
+        { "now_ns": 50000000000, "pts_us": 0,     "fallback_fps": 60, "ull": false, "last_input_ns": 0,           "expect_paced": false },
+        { "now_ns": 50016667000, "pts_us": 16667, "fallback_fps": 60, "ull": false, "last_input_ns": 0,           "expect_paced": false },
+        { "now_ns": 50043334000, "pts_us": 33334, "fallback_fps": 60, "ull": false, "last_input_ns": 49543334000, "expect_paced": false },
+        { "now_ns": 50070001000, "pts_us": 50001, "fallback_fps": 60, "ull": false, "last_input_ns": 44070001000, "expect_paced": true },
+        { "now_ns": 50121668000, "pts_us": 66668, "fallback_fps": 60, "ull": false, "last_input_ns": 50021668000, "expect_paced": true }
+      ]
+    },
+    {
+      "name": "ull_clean_lan_zero_tax_vs_wan_20ms_cap",
+      "initial_fps": 60,
+      "steps": [
+        { "now_ns": 20000000000, "pts_us": 0,     "fallback_fps": 60, "ull": true, "last_input_ns": 20000000000, "expect_paced": false },
+        { "now_ns": 20016667000, "pts_us": 16667, "fallback_fps": 60, "ull": true, "last_input_ns": 20016667000, "expect_paced": false },
+        { "now_ns": 20034334000, "pts_us": 33334, "fallback_fps": 60, "ull": true, "last_input_ns": 20034334000, "expect_paced": false },
+        { "now_ns": 20101001000, "pts_us": 50001, "fallback_fps": 60, "ull": true, "last_input_ns": 20101001000, "expect_paced": true, "expect_max_offset_ns": 24000000 },
+        { "now_ns": 20102001000, "pts_us": 66668, "fallback_fps": 60, "ull": true, "last_input_ns": 20102001000, "expect_paced": true, "expect_max_offset_ns": 24000000 },
+        { "now_ns": 20103001000, "pts_us": 83335, "fallback_fps": 60, "ull": true, "last_input_ns": 20103001000, "expect_paced": true, "expect_max_offset_ns": 24000000 }
+      ]
+    },
+    {
+      "name": "idle_gap_and_pts_jump_reanchor",
+      "initial_fps": 60,
+      "steps": [
+        { "now_ns": 30000000000, "pts_us": 0,     "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 30056667000, "pts_us": 16667, "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": true },
+        { "now_ns": 30456667000, "pts_us": 33334, "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": false },
+        { "now_ns": 30473334000, "pts_us": 100,   "fallback_fps": 60, "ull": false, "last_input_ns": 0, "expect_paced": false }
+      ]
+    }
+  ]
+}
