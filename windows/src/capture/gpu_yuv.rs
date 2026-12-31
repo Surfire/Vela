@@ -1375,8 +1375,6 @@ float4 ps_rot270(VsOut i) : SV_Target {
         applied_vp_rect: Option<DirtyRect>,
         pub(crate) color_profile: CaptureColorProfile,
         pub(crate) src_is_fp16: bool,
-        pub(crate) src_w: u32,
-        pub(crate) src_h: u32,
         pub(crate) dst_w: u32,
         pub(crate) dst_h: u32,
     }
@@ -1768,8 +1766,6 @@ float4 ps_rot270(VsOut i) : SV_Target {
         hdr_rtv: Option<ID3D11RenderTargetView>,
         hdr_shader: Option<HdrShaderConverter>,
         pub(crate) src_is_fp16: bool,
-        pub(crate) src_w: u32,
-        pub(crate) src_h: u32,
         pub(crate) dst_w: u32,
         pub(crate) dst_h: u32,
     }
@@ -1895,8 +1891,6 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 hdr_rtv,
                 hdr_shader,
                 src_is_fp16,
-                src_w,
-                src_h,
                 dst_w,
                 dst_h,
             })
