@@ -39,10 +39,10 @@ class E2eLiveSmokeAuditTests(unittest.TestCase):
     def test_rc7_clean_lan_fixture_passes_all_gates(self) -> None:
         win_lines = [
             "2026-04-06T22:00:00Z INFO [abr] mode=StreamPerFrame target=45000kbps wire=45000kbps gain=1.00x 60fps rtt=1ms cwnd=256KiB send=34000kbps lost=2/25000 cong=0 rtc(loss=0.0% acked=0k fec=0% rtx=0 pli=0 locked=false) reason=healthy",
-            "2026-04-06T22:00:10Z INFO [vela-win-capture] 59.9 fps (target=60 bitrate=45000kbps enc_avg=410us enc_max=1520us kf=1(req=0) max_kb=240 drops=disp:0/ref:0 total=600 stills=0)",
-            "2026-04-06T22:00:20Z INFO [vela-win-capture] 59.8 fps (target=60 bitrate=45000kbps enc_avg=405us enc_max=1480us kf=0(req=0) max_kb=168 drops=disp:0/ref:0 total=1200 stills=0)",
-            "2026-04-06T22:00:30Z INFO [vela-win-capture] 59.9 fps (target=60 bitrate=45000kbps enc_avg=415us enc_max=1610us kf=0(req=0) max_kb=172 drops=disp:0/ref:0 total=1800 stills=0)",
-            "2026-04-06T22:00:40Z INFO [vela-win-capture] 59.8 fps (target=60 bitrate=45000kbps enc_avg=400us enc_max=1550us kf=1(req=0) max_kb=230 drops=disp:0/ref:0 total=2400 stills=0)",
+            "2026-04-06T22:00:10Z INFO [vela-win-capture] 59.9 fps (target=60 bitrate=45000kbps enc_avg=410us enc_max=1520us kf=1(req=0) max_kb=240 drops=disp:0/ref:0 total=600 refines=2)",
+            "2026-04-06T22:00:20Z INFO [vela-win-capture] 59.8 fps (target=60 bitrate=45000kbps enc_avg=405us enc_max=1480us kf=0(req=0) max_kb=168 drops=disp:0/ref:0 total=1200 refines=4)",
+            "2026-04-06T22:00:30Z INFO [vela-win-capture] 59.9 fps (target=60 bitrate=45000kbps enc_avg=415us enc_max=1610us kf=0(req=0) max_kb=172 drops=disp:0/ref:0 total=1800 refines=4)",
+            "2026-04-06T22:00:40Z INFO [vela-win-capture] 59.8 fps (target=60 bitrate=45000kbps enc_avg=400us enc_max=1550us kf=1(req=0) max_kb=230 drops=disp:0/ref:0 total=2400 refines=6)",
             "2026-04-06T22:00:41Z INFO [vela-win-input] mode=raw dpi_pct=100 uipi_drops=0 focus_drops=0 cum_recovered=0 last_err=0",
         ]
         mac_lines = [
