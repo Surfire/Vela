@@ -78,6 +78,10 @@ object VelaAppPrefs {
     private const val KEY_GAMEPAD_RUMBLE_INTENSITY = "gamepad_rumble_intensity"
     private const val KEY_GAMEPAD_PHONE_RUMBLE_FALLBACK = "gamepad_phone_rumble_fallback"
     private const val KEY_VIRTUAL_GAMEPAD_CONFIG = "virtual_gamepad_config"
+    private const val KEY_VIRTUAL_DISPLAY_RESOLUTION_MODE = "virtual_display_resolution_mode"
+    private const val KEY_CUSTOM_VIRTUAL_DISPLAY_WIDTH = "custom_virtual_display_width"
+    private const val KEY_CUSTOM_VIRTUAL_DISPLAY_HEIGHT = "custom_virtual_display_height"
+    private const val KEY_CUSTOM_VIRTUAL_DISPLAY_SCALE = "custom_virtual_display_scale"
     const val DEFAULT_REMOTE_AUDIO_ENABLED: Boolean = true
     const val DEFAULT_CLIPBOARD_SYNC_ENABLED: Boolean = true
     const val DEFAULT_P2P_ENABLED: Boolean = true
@@ -97,6 +101,10 @@ object VelaAppPrefs {
     const val DEFAULT_GAMEPAD_RUMBLE_ENABLED: Boolean = true
     const val DEFAULT_GAMEPAD_RUMBLE_INTENSITY: Float = 0.85f
     const val DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK: Boolean = true
+    val DEFAULT_VIRTUAL_DISPLAY_RESOLUTION_MODE: VirtualDisplayResolutionMode = VirtualDisplayResolutionMode.AUTO
+    const val DEFAULT_CUSTOM_VIRTUAL_DISPLAY_WIDTH: Int = CustomVirtualDisplayResolution.DEFAULT_WIDTH
+    const val DEFAULT_CUSTOM_VIRTUAL_DISPLAY_HEIGHT: Int = CustomVirtualDisplayResolution.DEFAULT_HEIGHT
+    const val DEFAULT_CUSTOM_VIRTUAL_DISPLAY_SCALE: Int = CustomVirtualDisplayResolution.DEFAULT_SCALE
     const val UPDATE_CHECK_INTERVAL_MS: Long = 24L * 60L * 60L * 1000L
 
     fun loadDisplayZoomPreset(context: Context): DisplayZoomPreset {
@@ -110,6 +118,46 @@ object VelaAppPrefs {
             .putString(KEY_DISPLAY_ZOOM_PRESET, preset.key)
             .apply()
     }
+
+    internal fun getVirtualDisplayResolutionMode(prefs: SharedPreferences): VirtualDisplayResolutionMode =
+        VirtualDisplayResolutionMode.fromKey(
+            prefs.getString(KEY_VIRTUAL_DISPLAY_RESOLUTION_MODE, DEFAULT_VIRTUAL_DISPLAY_RESOLUTION_MODE.key)
+        )
+
+    internal fun setVirtualDisplayResolutionMode(prefs: SharedPreferences, mode: VirtualDisplayResolutionMode) {
+        prefs.edit().putString(KEY_VIRTUAL_DISPLAY_RESOLUTION_MODE, mode.key).apply()
+    }
+
+    fun getVirtualDisplayResolutionMode(context: Context): VirtualDisplayResolutionMode =
+        getVirtualDisplayResolutionMode(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setVirtualDisplayResolutionMode(context: Context, mode: VirtualDisplayResolutionMode) =
+        setVirtualDisplayResolutionMode(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), mode)
+
+    internal fun getCustomVirtualDisplayResolution(prefs: SharedPreferences): CustomVirtualDisplayResolution =
+        CustomVirtualDisplayResolution(
+            width = prefs.getInt(KEY_CUSTOM_VIRTUAL_DISPLAY_WIDTH, DEFAULT_CUSTOM_VIRTUAL_DISPLAY_WIDTH),
+            height = prefs.getInt(KEY_CUSTOM_VIRTUAL_DISPLAY_HEIGHT, DEFAULT_CUSTOM_VIRTUAL_DISPLAY_HEIGHT),
+            scale = prefs.getInt(KEY_CUSTOM_VIRTUAL_DISPLAY_SCALE, DEFAULT_CUSTOM_VIRTUAL_DISPLAY_SCALE)
+        ).normalized()
+
+    internal fun setCustomVirtualDisplayResolution(
+        prefs: SharedPreferences,
+        resolution: CustomVirtualDisplayResolution
+    ) {
+        val normalized = resolution.normalized()
+        prefs.edit()
+            .putInt(KEY_CUSTOM_VIRTUAL_DISPLAY_WIDTH, normalized.width)
+            .putInt(KEY_CUSTOM_VIRTUAL_DISPLAY_HEIGHT, normalized.height)
+            .putInt(KEY_CUSTOM_VIRTUAL_DISPLAY_SCALE, normalized.scale)
+            .apply()
+    }
+
+    fun getCustomVirtualDisplayResolution(context: Context): CustomVirtualDisplayResolution =
+        getCustomVirtualDisplayResolution(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setCustomVirtualDisplayResolution(context: Context, resolution: CustomVirtualDisplayResolution) =
+        setCustomVirtualDisplayResolution(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), resolution)
 
     fun loadDefaultDirectTouch(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

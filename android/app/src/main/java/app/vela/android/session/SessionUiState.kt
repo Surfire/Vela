@@ -7,7 +7,9 @@ import app.vela.android.input.GamepadHardwareProfile
 import app.vela.android.input.GamepadRumbleCommand
 import app.vela.android.input.GamepadTargetKind
 import app.vela.android.input.TouchpadTuningConfig
+import app.vela.android.prefs.CustomVirtualDisplayResolution
 import app.vela.android.prefs.VelaAppPrefs
+import app.vela.android.prefs.VirtualDisplayResolutionMode
 import app.vela.android.service.KeepaliveHealthStatus
 import app.vela.android.transport.UsbTransportMode
 import app.vela.android.ui.VirtualGamepadConfig
@@ -419,6 +421,8 @@ data class SessionUiState(
     val isPortrait: Boolean = true,
     val preferredRefreshHz: Int = VelaAppPrefs.DEFAULT_PREFERRED_REFRESH_HZ,
     val displayPlacement: String = VelaAppPrefs.DEFAULT_PHONE_DISPLAY_PLACEMENT,
+    val virtualDisplayResolutionMode: VirtualDisplayResolutionMode = VelaAppPrefs.DEFAULT_VIRTUAL_DISPLAY_RESOLUTION_MODE,
+    val customVirtualDisplayResolution: CustomVirtualDisplayResolution = CustomVirtualDisplayResolution(),
     val clientCursorEnabled: Boolean = VelaAppPrefs.DEFAULT_CLIENT_CURSOR_ENABLED,
     val videoColorMode: String = VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE,
     val swapCtrlAndCmd: Boolean = VelaAppPrefs.DEFAULT_SWAP_CTRL_CMD,

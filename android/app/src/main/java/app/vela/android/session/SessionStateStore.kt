@@ -2,7 +2,9 @@ package app.vela.android.session
 
 import app.vela.android.input.GamepadEmulationMode
 import app.vela.android.input.TouchpadTuningConfig
+import app.vela.android.prefs.CustomVirtualDisplayResolution
 import app.vela.android.prefs.VelaAppPrefs
+import app.vela.android.prefs.VirtualDisplayResolutionMode
 import app.vela.android.service.KeepaliveHealthStatus
 import app.vela.android.transport.UsbTransportMode
 import app.vela.android.ui.VirtualGamepadConfig
@@ -119,7 +121,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         gamepadRumbleEnabled: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_ENABLED,
         gamepadRumbleIntensity: Float = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_INTENSITY,
         gamepadPhoneRumbleFallback: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK,
-        usbTransportMode: UsbTransportMode = VelaAppPrefs.DEFAULT_USB_TRANSPORT_MODE
+        usbTransportMode: UsbTransportMode = VelaAppPrefs.DEFAULT_USB_TRANSPORT_MODE,
+        virtualDisplayResolutionMode: VirtualDisplayResolutionMode = VelaAppPrefs.DEFAULT_VIRTUAL_DISPLAY_RESOLUTION_MODE,
+        customVirtualDisplayResolution: CustomVirtualDisplayResolution = CustomVirtualDisplayResolution()
     ) {
         rttWindow.reset()
         _state.update {
@@ -131,6 +135,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 remoteAudioEnabled = remoteAudioEnabled,
                 preferredRefreshHz = preferredRefreshHz,
                 displayPlacement = displayPlacement,
+                virtualDisplayResolutionMode = virtualDisplayResolutionMode,
+                customVirtualDisplayResolution = customVirtualDisplayResolution.normalized(),
                 clientCursorEnabled = clientCursorEnabled,
                 videoColorMode = videoColorMode,
                 swapCtrlAndCmd = swapCtrlAndCmd,
@@ -819,6 +825,23 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
 
     fun setDisplayPlacement(placement: String) {
         _state.update { it.copy(displayPlacement = placement) }
+    }
+
+    fun setVirtualDisplayResolutionMode(mode: VirtualDisplayResolutionMode) {
+        _state.update {
+            if (it.virtualDisplayResolutionMode == mode) it else it.copy(virtualDisplayResolutionMode = mode)
+        }
+    }
+
+    fun setCustomVirtualDisplayResolution(resolution: CustomVirtualDisplayResolution) {
+        val normalized = resolution.normalized()
+        _state.update {
+            if (it.customVirtualDisplayResolution == normalized) {
+                it
+            } else {
+                it.copy(customVirtualDisplayResolution = normalized)
+            }
+        }
     }
 
     fun setClientCursorEnabled(enabled: Boolean) {
