@@ -10,6 +10,7 @@ use super::gpu_yuv::{CaptureColorProfile, YUV_RING_SLOTS};
 use anyhow::Result;
 use bytes::Bytes;
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use vela_protocol::{
     VIDEO_FLAG_CHROMA_444, VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_TEN_BIT, VideoCodec, VideoFrameHeader,
@@ -826,12 +827,202 @@ where
     }
 }
 
+/// Cache key identifying a discovered hardware Media Foundation encoder MFT.
+///
+/// Keyed by `(adapter_luid, codec, is_ten_bit)` so multi-GPU hosts, HEVC vs H.264, and 10-bit
+/// P010 HDR vs 8-bit NV12 SDR keep independent entries (preventing a 10-bit rejection on an
+/// 8-bit-only GPU encoder from invalidating the warm 8-bit cache entry).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HwMftCacheKey {
+    pub(crate) adapter_luid: Option<u64>,
+    pub(crate) codec: VideoCodec,
+    pub(crate) is_ten_bit: bool,
+}
+
+/// Cached hardware MFT CLSID metadata (plain value type — never holds COM pointers across threads).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CachedHwMftEntry<Id> {
+    pub(crate) clsid: Id,
+    pub(crate) tier: MftEnumTier,
+    pub(crate) expect_dxgi_zero_copy: bool,
+}
+
+/// Records whether an MFT open used the cached CLSID fast-path or fell back to tiered enumeration.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MftCacheOutcome {
+    Hit,
+    Miss,
+    InvalidatedFallback,
+}
+
+/// Classifies a cached hardware MFT fast-path open failure so drivers that require `IMFActivate`
+/// metadata are not re-cached for bare `CoCreateInstance`, while transient/configure failures
+/// simply invalidate the entry and fall back cleanly.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CachedOpenFailure {
+    DirectCreateUnsupported,
+    ConfigureOrTransient,
+}
+
+/// Process-local cache of discovered hardware MFT CLSIDs keyed by `(adapter_luid, codec, is_ten_bit)`.
+///
+/// Eliminates the ~400ms `MFTEnum2` driver enumeration stall on every DRS resolution switch and
+/// portrait/landscape rotation while remaining 100% `Send + Sync` (stores only `Copy` CLSIDs,
+/// never COM `IMFActivate`/`IMFTransform` pointers).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct HwMftClsidCache<Id: Copy + Eq> {
+    entries: Vec<(HwMftCacheKey, CachedHwMftEntry<Id>)>,
+    direct_activate_blocked: Vec<Id>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<Id: Copy + Eq> HwMftClsidCache<Id> {
+    const MAX_ENTRIES: usize = 32;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            direct_activate_blocked: Vec::new(),
+        }
+    }
+
+    pub(crate) fn get(&self, key: HwMftCacheKey) -> Option<CachedHwMftEntry<Id>> {
+        self.entries
+            .iter()
+            .find_map(|(k, v)| (*k == key).then_some(*v))
+    }
+
+    pub(crate) fn insert(&mut self, key: HwMftCacheKey, entry: CachedHwMftEntry<Id>) {
+        if !entry.tier.is_hardware() || self.direct_activate_blocked.contains(&entry.clsid) {
+            return;
+        }
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            *existing = entry;
+            return;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, entry));
+    }
+
+    pub(crate) fn invalidate(&mut self, key: HwMftCacheKey) -> Option<CachedHwMftEntry<Id>> {
+        self.entries
+            .iter()
+            .position(|(k, _)| *k == key)
+            .map(|idx| self.entries.remove(idx).1)
+    }
+
+    pub(crate) fn mark_direct_activate_unsupported(&mut self, clsid: Id) {
+        self.entries.retain(|(_, entry)| entry.clsid != clsid);
+        if !self.direct_activate_blocked.contains(&clsid) {
+            if self.direct_activate_blocked.len() >= Self::MAX_ENTRIES {
+                self.direct_activate_blocked.remove(0);
+            }
+            self.direct_activate_blocked.push(clsid);
+        }
+    }
+}
+
+/// Attempts to open a hardware MFT directly from `cache` before paying the ~400ms tiered
+/// `MFTEnum2`/`MFTEnumEx` enumeration cost.
+///
+/// On cached open failure, invalidates the stale entry (and blocks direct-create re-caching when
+/// the driver does not support bare `CoCreateInstance`) and falls back seamlessly to the full
+/// `SameAdapterHardware -> AnyAdapterHardware -> Software` lazy tiered enumeration.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_open_mft_with_cache<
+    Id,
+    Cand,
+    Out,
+    E,
+    OpenCachedFn,
+    EnumFn,
+    OpenCandFn,
+    CancelFn,
+>(
+    cache: &Mutex<HwMftClsidCache<Id>>,
+    key: HwMftCacheKey,
+    tiers: &[MftEnumTier],
+    mut open_cached: OpenCachedFn,
+    mut enumerate_tier: EnumFn,
+    mut open_candidate: OpenCandFn,
+    mut is_cancelled: CancelFn,
+) -> std::result::Result<(Out, MftEnumTier, MftCacheOutcome), MftLazyOpenError<E>>
+where
+    Id: Copy + Eq,
+    OpenCachedFn: FnMut(CachedHwMftEntry<Id>) -> std::result::Result<Out, CachedOpenFailure>,
+    EnumFn: FnMut(MftEnumTier) -> Vec<(Option<Id>, Cand)>,
+    OpenCandFn: FnMut(MftEnumTier, Cand) -> std::result::Result<(Out, bool), E>,
+    CancelFn: FnMut() -> bool,
+{
+    if is_cancelled() {
+        return Err(MftLazyOpenError::Cancelled);
+    }
+
+    let cached_entry = cache.lock().unwrap_or_else(|e| e.into_inner()).get(key);
+    let mut cache_outcome = MftCacheOutcome::Miss;
+    if let Some(entry) = cached_entry {
+        match open_cached(entry) {
+            Ok(out) => return Ok((out, entry.tier, MftCacheOutcome::Hit)),
+            Err(CachedOpenFailure::DirectCreateUnsupported) => {
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_direct_activate_unsupported(entry.clsid);
+                cache_outcome = MftCacheOutcome::InvalidatedFallback;
+            }
+            Err(CachedOpenFailure::ConfigureOrTransient) => {
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invalidate(key);
+                cache_outcome = MftCacheOutcome::InvalidatedFallback;
+            }
+        }
+    }
+
+    let ((out, winning_clsid, expect_dxgi_zero_copy), tier) = try_open_mft_tiers_lazy(
+        tiers,
+        |tier| {
+            enumerate_tier(tier)
+                .into_iter()
+                .map(|(id_opt, cand)| (id_opt, (id_opt, cand)))
+                .collect()
+        },
+        |tier, (id_opt, cand)| open_candidate(tier, cand).map(|(out, zc)| (out, id_opt, zc)),
+        is_cancelled,
+    )?;
+
+    if tier.is_hardware()
+        && let Some(clsid) = winning_clsid
+    {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            key,
+            CachedHwMftEntry {
+                clsid,
+                tier,
+                expect_dxgi_zero_copy,
+            },
+        );
+    }
+
+    Ok((out, tier, cache_outcome))
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
     use super::{
-        AsyncMftEventKind, AsyncMftOutput, AsyncMftPipelineState, MftEnumTier, MftLazyOpenError,
-        MftPipelineBackend, PersistentDxgiSampleCache, PersistentInputRing,
-        PersistentOutputSampleCache, make_video_header, mft_enum_tiers, try_open_mft_tiers_lazy,
+        AsyncMftEventKind, AsyncMftOutput, AsyncMftPipelineState, CachedOpenFailure, HwMftCacheKey,
+        HwMftClsidCache, MftCacheOutcome, MftEnumTier, MftLazyOpenError, MftPipelineBackend,
+        PersistentDxgiSampleCache, PersistentInputRing, PersistentOutputSampleCache,
+        make_video_header, mft_enum_tiers, try_open_mft_tiers_lazy, try_open_mft_with_cache,
         vui_descriptor_for_profile,
     };
     use crate::capture::gpu_yuv::win32::{GpuYuvConverter, create_d3d11_device};
@@ -845,7 +1036,10 @@ pub(crate) mod win32 {
     use std::time::{Duration, Instant};
     use vela_protocol::VideoCodec;
     use windows::Graphics::Capture::GraphicsCaptureSession;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{
+        CLASS_E_CLASSNOTAVAILABLE, CloseHandle, E_NOINTERFACE, HANDLE, REGDB_E_CLASSNOTREG,
+        WAIT_OBJECT_0,
+    };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA,
         D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext,
@@ -887,7 +1081,8 @@ pub(crate) mod win32 {
         eAVEncCommonRateControlMode_CBR, eAVEncH265VProfile_Main_420_10,
     };
     use windows::Win32::System::Com::{
-        COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
     use windows::Win32::System::Variant::VARIANT;
@@ -1258,6 +1453,178 @@ pub(crate) mod win32 {
             out.push((clsid, act));
         }
         out
+    }
+
+    struct OpenedMftCandidate {
+        mft: IMFTransform,
+        is_hw: bool,
+        is_async: bool,
+        dxgi_zero_copy: bool,
+    }
+
+    fn hw_mft_clsid_cache() -> &'static Mutex<HwMftClsidCache<GUID>> {
+        static CACHE: OnceLock<Mutex<HwMftClsidCache<GUID>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HwMftClsidCache::new()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_configured_encoder_mft_cached(
+        tiers: &[MftEnumTier],
+        adapter_luid: Option<u64>,
+        dxgi_manager: Option<&IMFDXGIDeviceManager>,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        codec: VideoCodec,
+        color_profile: CaptureColorProfile,
+        is_wan: bool,
+        is_cancelled: impl FnMut() -> bool,
+        enum_ms: &std::cell::Cell<u64>,
+        activate_ms: &std::cell::Cell<u64>,
+        cfg_ms: &std::cell::Cell<u64>,
+    ) -> std::result::Result<
+        (OpenedMftCandidate, MftEnumTier, MftCacheOutcome),
+        MftLazyOpenError<anyhow::Error>,
+    > {
+        let cache_key = HwMftCacheKey {
+            adapter_luid,
+            codec,
+            is_ten_bit: color_profile.is_ten_bit(),
+        };
+        try_open_mft_with_cache(
+            hw_mft_clsid_cache(),
+            cache_key,
+            tiers,
+            |entry| {
+                let act_t0 = Instant::now();
+                let mft_res: windows_core::Result<IMFTransform> =
+                    unsafe { CoCreateInstance(&entry.clsid, None, CLSCTX_INPROC_SERVER) };
+                activate_ms.set(
+                    activate_ms
+                        .get()
+                        .saturating_add(act_t0.elapsed().as_millis() as u64),
+                );
+                let mft_try = match mft_res {
+                    Ok(mft) => mft,
+                    Err(err) => {
+                        let code = err.code();
+                        tracing::debug!(
+                            "[vela-win-capture] cached HW MFT CoCreateInstance failed (codec={codec:?} profile={} hr=0x{:08x}); falling back to tiered enum",
+                            color_profile.label(),
+                            code.0 as u32,
+                        );
+                        if code == REGDB_E_CLASSNOTREG
+                            || code == CLASS_E_CLASSNOTAVAILABLE
+                            || code == E_NOINTERFACE
+                        {
+                            return Err(CachedOpenFailure::DirectCreateUnsupported);
+                        }
+                        return Err(CachedOpenFailure::ConfigureOrTransient);
+                    }
+                };
+                let cfg_t0 = Instant::now();
+                let cfg_res = configure_mft(
+                    &mft_try,
+                    dxgi_manager,
+                    width,
+                    height,
+                    fps,
+                    bitrate_bps,
+                    codec,
+                    color_profile,
+                    is_wan,
+                );
+                cfg_ms.set(
+                    cfg_ms
+                        .get()
+                        .saturating_add(cfg_t0.elapsed().as_millis() as u64),
+                );
+                match cfg_res {
+                    Ok((is_async, zc)) => {
+                        if entry.expect_dxgi_zero_copy && dxgi_manager.is_some() && !zc {
+                            shutdown_mft_cleanly(&mft_try);
+                            tracing::debug!(
+                                "[vela-win-capture] cached HW MFT lost DXGI zero-copy without IMFActivate (codec={codec:?} profile={}); falling back to tiered enum",
+                                color_profile.label(),
+                            );
+                            return Err(CachedOpenFailure::DirectCreateUnsupported);
+                        }
+                        Ok(OpenedMftCandidate {
+                            mft: mft_try,
+                            is_hw: entry.tier.is_hardware(),
+                            is_async,
+                            dxgi_zero_copy: zc,
+                        })
+                    }
+                    Err(err) => {
+                        shutdown_mft_cleanly(&mft_try);
+                        tracing::debug!(
+                            "[vela-win-capture] cached HW MFT configure_mft failed (codec={codec:?} profile={} err={err:#}); invalidating cache and falling back to tiered enum",
+                            color_profile.label(),
+                        );
+                        Err(CachedOpenFailure::ConfigureOrTransient)
+                    }
+                }
+            },
+            |tier| {
+                let t0 = Instant::now();
+                let cands = enumerate_video_encoder_tier(codec, adapter_luid, tier);
+                enum_ms.set(
+                    enum_ms
+                        .get()
+                        .saturating_add(t0.elapsed().as_millis() as u64),
+                );
+                cands
+            },
+            |tier, act| {
+                let act_t0 = Instant::now();
+                let act_res = unsafe { act.ActivateObject::<IMFTransform>() };
+                activate_ms.set(
+                    activate_ms
+                        .get()
+                        .saturating_add(act_t0.elapsed().as_millis() as u64),
+                );
+                let mft_try = act_res.map_err(anyhow::Error::from)?;
+                let cfg_t0 = Instant::now();
+                let cfg_res = configure_mft(
+                    &mft_try,
+                    dxgi_manager,
+                    width,
+                    height,
+                    fps,
+                    bitrate_bps,
+                    codec,
+                    color_profile,
+                    is_wan,
+                );
+                cfg_ms.set(
+                    cfg_ms
+                        .get()
+                        .saturating_add(cfg_t0.elapsed().as_millis() as u64),
+                );
+                match cfg_res {
+                    Ok((is_async, zc)) => Ok((
+                        OpenedMftCandidate {
+                            mft: mft_try,
+                            is_hw: tier.is_hardware(),
+                            is_async,
+                            dxgi_zero_copy: zc,
+                        },
+                        zc,
+                    )),
+                    Err(e) => {
+                        shutdown_mft_cleanly(&mft_try);
+                        tracing::debug!(
+                            "[vela-win-capture] candidate {codec:?} (profile={} tier={tier:?}) configure_mft failed ({e:#}); trying next candidate",
+                            color_profile.label()
+                        );
+                        Err(e)
+                    }
+                }
+            },
+            is_cancelled,
+        )
     }
 
     pub(crate) fn find_video_encoder_mft(codec: VideoCodec) -> Result<(IMFTransform, bool)> {
@@ -1840,9 +2207,9 @@ pub(crate) mod win32 {
             }
             let open_started = Instant::now();
             let mut yuv_ms: u64 = 0;
-            let mut enum_ms: u64 = 0;
-            let mut activate_ms: u64 = 0;
-            let mut cfg_ms: u64 = 0;
+            let enum_ms = std::cell::Cell::new(0u64);
+            let activate_ms = std::cell::Cell::new(0u64);
+            let cfg_ms = std::cell::Cell::new(0u64);
 
             let dxgi_manager = create_dxgi_device_manager(device);
             let adapter_luid = query_device_adapter_luid(device);
@@ -1866,60 +2233,34 @@ pub(crate) mod win32 {
                 yuv_ms = yuv_ms.saturating_add(yuv_t0.elapsed().as_millis() as u64);
                 match p010_res {
                     Ok(p010_conv) => {
-                        let open_res = try_open_mft_tiers_lazy(
+                        let open_res = open_configured_encoder_mft_cached(
                             tiers,
-                            |tier| {
-                                let t0 = Instant::now();
-                                let cands = enumerate_video_encoder_tier(
-                                    VideoCodec::Hevc,
-                                    adapter_luid,
-                                    tier,
-                                );
-                                enum_ms = enum_ms.saturating_add(t0.elapsed().as_millis() as u64);
-                                cands
-                            },
-                            |tier, act| {
-                                let act_t0 = Instant::now();
-                                let mft_try = unsafe { act.ActivateObject::<IMFTransform>() }
-                                    .map_err(anyhow::Error::from)?;
-                                activate_ms =
-                                    activate_ms.saturating_add(act_t0.elapsed().as_millis() as u64);
-                                let cfg_t0 = Instant::now();
-                                let cfg_res = configure_mft(
-                                    &mft_try,
-                                    dxgi_manager.as_ref(),
-                                    u32::from(enc_width),
-                                    u32::from(enc_height),
-                                    fps,
-                                    bitrate_bps,
-                                    VideoCodec::Hevc,
-                                    desired_profile,
-                                    is_wan,
-                                );
-                                cfg_ms = cfg_ms.saturating_add(cfg_t0.elapsed().as_millis() as u64);
-                                match cfg_res {
-                                    Ok((is_async, zc)) => {
-                                        Ok((mft_try, tier.is_hardware(), is_async, zc))
-                                    }
-                                    Err(err) => {
-                                        shutdown_mft_cleanly(&mft_try);
-                                        Err(err)
-                                    }
-                                }
-                            },
+                            adapter_luid,
+                            dxgi_manager.as_ref(),
+                            u32::from(enc_width),
+                            u32::from(enc_height),
+                            fps,
+                            bitrate_bps,
+                            VideoCodec::Hevc,
+                            desired_profile,
+                            is_wan,
                             is_cancelled,
+                            &enum_ms,
+                            &activate_ms,
+                            &cfg_ms,
                         );
                         match open_res {
-                            Ok(((mft_try, hw_try, is_async, zc), tier)) => {
+                            Ok((opened, tier, cache_outcome)) => {
                                 ten_bit_setup = Some((
                                     Some(p010_conv),
-                                    mft_try,
+                                    opened.mft,
                                     VideoCodec::Hevc,
                                     desired_profile,
-                                    hw_try,
-                                    is_async,
-                                    zc,
+                                    opened.is_hw,
+                                    opened.is_async,
+                                    opened.dxgi_zero_copy,
                                     tier,
+                                    cache_outcome,
                                 ));
                             }
                             Err(MftLazyOpenError::Cancelled) => {
@@ -1957,6 +2298,7 @@ pub(crate) mod win32 {
                 is_async_mft,
                 zc_raw,
                 selected_tier,
+                cache_outcome,
             ) = if let Some(s) = ten_bit_setup {
                 s
             } else {
@@ -1990,51 +2332,33 @@ pub(crate) mod win32 {
                     None
                 };
                 for codec_try in attempt_codecs {
-                    let open_res = try_open_mft_tiers_lazy(
+                    let open_res = open_configured_encoder_mft_cached(
                         tiers,
-                        |tier| {
-                            let t0 = Instant::now();
-                            let cands = enumerate_video_encoder_tier(codec_try, adapter_luid, tier);
-                            enum_ms = enum_ms.saturating_add(t0.elapsed().as_millis() as u64);
-                            cands
-                        },
-                        |tier, act| {
-                            let act_t0 = Instant::now();
-                            let mft_try = unsafe { act.ActivateObject::<IMFTransform>() }
-                                .map_err(anyhow::Error::from)?;
-                            activate_ms =
-                                activate_ms.saturating_add(act_t0.elapsed().as_millis() as u64);
-                            let cfg_t0 = Instant::now();
-                            let cfg_res = configure_mft(
-                                &mft_try,
-                                mgr_arg,
-                                u32::from(enc_width),
-                                u32::from(enc_height),
-                                fps,
-                                bitrate_bps,
-                                codec_try,
-                                sdr_profile,
-                                is_wan,
-                            );
-                            cfg_ms = cfg_ms.saturating_add(cfg_t0.elapsed().as_millis() as u64);
-                            match cfg_res {
-                                Ok((is_async, zc)) => {
-                                    Ok((mft_try, tier.is_hardware(), is_async, zc))
-                                }
-                                Err(e) => {
-                                    shutdown_mft_cleanly(&mft_try);
-                                    tracing::debug!(
-                                        "[vela-win-capture] candidate {codec_try:?} (tier={tier:?}) configure_mft failed ({e:#}); trying next candidate"
-                                    );
-                                    Err(e)
-                                }
-                            }
-                        },
+                        adapter_luid,
+                        mgr_arg,
+                        u32::from(enc_width),
+                        u32::from(enc_height),
+                        fps,
+                        bitrate_bps,
+                        codec_try,
+                        sdr_profile,
+                        is_wan,
                         is_cancelled,
+                        &enum_ms,
+                        &activate_ms,
+                        &cfg_ms,
                     );
                     match open_res {
-                        Ok(((mft_try, hw_try, is_async, zc), tier)) => {
-                            selected = Some((mft_try, codec_try, hw_try, is_async, zc, tier));
+                        Ok((opened, tier, cache_outcome)) => {
+                            selected = Some((
+                                opened.mft,
+                                codec_try,
+                                opened.is_hw,
+                                opened.is_async,
+                                opened.dxgi_zero_copy,
+                                tier,
+                                cache_outcome,
+                            ));
                             break;
                         }
                         Err(MftLazyOpenError::Cancelled) => {
@@ -2051,7 +2375,7 @@ pub(crate) mod win32 {
                     }
                 }
                 match selected {
-                    Some((mft_s, codec_s, hw_s, async_s, zc_s, tier_s)) => (
+                    Some((mft_s, codec_s, hw_s, async_s, zc_s, tier_s, cache_s)) => (
                         gpu_conv,
                         mft_s,
                         codec_s,
@@ -2060,6 +2384,7 @@ pub(crate) mod win32 {
                         async_s,
                         zc_s,
                         tier_s,
+                        cache_s,
                     ),
                     None => {
                         return Err(last_err
@@ -2069,17 +2394,32 @@ pub(crate) mod win32 {
             };
 
             let total_open_ms = open_started.elapsed().as_millis() as u64;
+            let enum_ms = enum_ms.get();
+            let activate_ms = activate_ms.get();
+            let cfg_ms = cfg_ms.get();
             if total_open_ms >= 500 {
                 tracing::warn!(
-                    "[vela-win-capture] slow MfEncoderSession::open: total={}ms (yuv={}ms enum={}ms activate={}ms cfg={}ms tier={:?} codec={:?} hw={})",
+                    "[vela-win-capture] slow MfEncoderSession::open: total={}ms (yuv={}ms enum={}ms activate={}ms cfg={}ms tier={:?} cache={:?} codec={:?} hw={})",
                     total_open_ms,
                     yuv_ms,
                     enum_ms,
                     activate_ms,
                     cfg_ms,
                     selected_tier,
+                    cache_outcome,
                     active_codec,
                     is_hw_encoder
+                );
+            } else if cache_outcome == MftCacheOutcome::Hit {
+                tracing::debug!(
+                    "[vela-win-capture] fast MfEncoderSession::open via cached HW MFT CLSID: total={}ms (yuv={}ms enum={}ms activate={}ms cfg={}ms tier={:?} codec={:?})",
+                    total_open_ms,
+                    yuv_ms,
+                    enum_ms,
+                    activate_ms,
+                    cfg_ms,
+                    selected_tier,
+                    active_codec
                 );
             }
 
@@ -2861,10 +3201,11 @@ pub fn apply_gop_with_fallback<F: FnMut(u32) -> bool>(
 pub const MF_TARGET_MAX_IDR_BYTES: u32 = 120 * 1024;
 /// Minimum Media Foundation VBV buffer size (`1.5 * MF_TARGET_MAX_IDR_BYTES = 180 KiB`).
 pub const MF_MIN_VBV_BUFFER_BYTES: u32 = MF_TARGET_MAX_IDR_BYTES * 3 / 2;
-/// Maximum Media Foundation VBV buffer size (`768 KiB`): bounds high-bitrate 50 Mbps LAN
-/// single-frame IDR spikes to ~250–380 KB so 10GbE->2.5GbE switch egress rings never overflow
-/// on 600–744 KB bursts while preserving rich texture headroom.
-pub const MF_MAX_VBV_BUFFER_BYTES: u32 = 768 * 1024;
+/// Maximum Media Foundation VBV buffer size (`256 KiB`): tightly bounds high-bitrate
+/// 35–60 Mbps LAN cold-start IDR spikes well below Wi-Fi AP / switch egress ring overflow
+/// (eliminating the 448–503 KB first-frame bursts observed at 768 KiB VBV) while preserving
+/// >3x–6x headroom over average LAN frame sizes and leaving <= 8 Mbps WAN VBV untouched.
+pub const MF_MAX_VBV_BUFFER_BYTES: u32 = 256 * 1024;
 
 /// Returns `Some(new_gop_frames)` when the desired `CODECAPI_AVEncMPVGOPSize` actually changes
 /// across a live path transition (`LAN/USB <-> WAN`), or `None` when GOP is unchanged.
@@ -2931,7 +3272,7 @@ pub fn compute_mf_vbv_caps(bitrate_bps: u32) -> (u32, u32, u32) {
         .saturating_mul(num)
         .saturating_div(20)
         .clamp(mean_bps, max_cap);
-    // max(0.25s VBV = mean_bps / 32, 1.5 * target_max_idr_bytes = 180 KiB), capped at 768 KiB.
+    // max(0.25s VBV = mean_bps / 32, 1.5 * target_max_idr_bytes = 180 KiB), capped at 256 KiB.
     let vbv_bytes = (mean_bps / 32).clamp(MF_MIN_VBV_BUFFER_BYTES, MF_MAX_VBV_BUFFER_BYTES);
     (mean_bps, max_bps, vbv_bytes)
 }
@@ -2983,23 +3324,25 @@ mod tests {
         assert_eq!(max_8m, 9_200_000);
         assert_eq!(vbv_8m, 250_000);
 
-        // >= 10 Mbps: relaxed 1.35x headroom for rapid camera pans
+        // >= 10 Mbps: relaxed 1.35x peak rate headroom for rapid camera pans, with VBV capped at
+        // 256 KiB so 35–60 Mbps LAN never emits 450–503 KB cold-start IDR bursts onto Wi-Fi APs.
         let (mean_10m, max_10m, vbv_10m) = compute_mf_vbv_caps(10_000_000);
         assert_eq!(mean_10m, 10_000_000);
         assert_eq!(max_10m, 13_500_000);
-        assert_eq!(vbv_10m, 312_500);
+        assert_eq!(vbv_10m, MF_MAX_VBV_BUFFER_BYTES);
+        assert_eq!(vbv_10m, 256 * 1024);
 
         let (mean_mid, max_mid, vbv_mid) = compute_mf_vbv_caps(16_000_000);
         assert_eq!(mean_mid, 16_000_000);
         assert_eq!(max_mid, 21_600_000);
-        assert_eq!(vbv_mid, 500_000);
+        assert_eq!(vbv_mid, MF_MAX_VBV_BUFFER_BYTES);
 
-        // 50 Mbps & 60 Mbps LAN: capped at 768 KiB to prevent 600–744 KB IDR bursts on 10G->2.5G LAN.
+        // 50 Mbps & 60 Mbps LAN: capped at 256 KiB to prevent cold-start IDR micro-bursts.
         let (mean_50m, max_50m, vbv_50m) = compute_mf_vbv_caps(50_000_000);
         assert_eq!(mean_50m, 50_000_000);
         assert_eq!(max_50m, 67_500_000);
         assert_eq!(vbv_50m, MF_MAX_VBV_BUFFER_BYTES);
-        assert_eq!(vbv_50m, 768 * 1024);
+        assert_eq!(vbv_50m, 256 * 1024);
 
         let (mean_high, max_high, vbv_high) = compute_mf_vbv_caps(120_000_000);
         assert_eq!(mean_high, 60_000_000);
@@ -3728,22 +4071,26 @@ mod tests {
         }
         assert_eq!(compute_mf_gop_frames(60, false), 1_800);
 
-        // 2. High-bitrate 50 Mbps / 60 Mbps VBV stays strictly <= 768 KiB while preserving the
+        // 2. High-bitrate 35–60 Mbps VBV stays strictly <= 256 KiB while preserving the
         //    180 KiB floor on 2 Mbps WAN and remaining monotonically non-decreasing across rates.
         let (_, _, vbv_2m) = compute_mf_vbv_caps(2_000_000);
+        let (_, _, vbv_35m) = compute_mf_vbv_caps(35_000_000);
+        let (_, _, vbv_40m) = compute_mf_vbv_caps(40_000_000);
         let (_, _, vbv_50m) = compute_mf_vbv_caps(50_000_000);
         let (_, _, vbv_60m) = compute_mf_vbv_caps(60_000_000);
         assert_eq!(vbv_2m, 180 * 1024);
         assert!(
-            vbv_50m <= 768 * 1024,
-            "50 Mbps VBV must be <= 768 KiB, got {vbv_50m}"
+            vbv_50m <= 256 * 1024,
+            "50 Mbps VBV must be <= 256 KiB, got {vbv_50m}"
         );
-        assert_eq!(vbv_50m, 768 * 1024);
-        assert_eq!(vbv_60m, 768 * 1024);
+        assert_eq!(vbv_35m, 256 * 1024);
+        assert_eq!(vbv_40m, 256 * 1024);
+        assert_eq!(vbv_50m, 256 * 1024);
+        assert_eq!(vbv_60m, 256 * 1024);
 
         let mut prev_vbv = 0u32;
         for kbps in [
-            500u32, 2_000, 6_000, 8_000, 10_000, 16_000, 25_000, 50_000, 60_000,
+            500u32, 2_000, 6_000, 8_000, 10_000, 16_000, 25_000, 35_000, 40_000, 50_000, 60_000,
         ] {
             let (_, _, vbv) = compute_mf_vbv_caps(kbps * 1_000);
             assert!(
@@ -3754,6 +4101,215 @@ mod tests {
             assert!(vbv <= MF_MAX_VBV_BUFFER_BYTES);
             prev_vbv = vbv;
         }
+    }
+
+    #[test]
+    fn exam_rc8_lan_vbv_cap_bounds_cold_start_bursts_while_preserving_wan() {
+        // Reproduces v0.9.0-rc.7 field logs: at 35–40 Mbps LAN with 768 KiB VBV, NVENC emitted
+        // 503,028 B and 448,792 B first-frame IDRs (~12x avg 120fps frame), triggering immediate
+        // Wi-Fi packet loss (`lost=84/546`, `lost=92/578`).
+        assert_eq!(MF_MIN_VBV_BUFFER_BYTES, 180 * 1024);
+        assert_eq!(MF_MAX_VBV_BUFFER_BYTES, 256 * 1024);
+
+        // WAN rates (<= 8 Mbps) preserve exact prior VBV behavior.
+        assert_eq!(compute_mf_vbv_caps(500_000).2, 180 * 1024);
+        assert_eq!(compute_mf_vbv_caps(2_000_000).2, 180 * 1024);
+        assert_eq!(compute_mf_vbv_caps(6_000_000).2, 187_500);
+        assert_eq!(compute_mf_vbv_caps(8_000_000).2, 250_000);
+
+        // High-bitrate LAN (35–60 Mbps) stays strictly <= 256 KiB (3x tighter than rc.7's 768 KiB)
+        // while keeping full mean_bps and 1.35x peak rate headroom for sustained quality.
+        for lan_bps in [35_000_000u32, 40_000_000, 50_000_000, 60_000_000] {
+            let (mean, max, vbv) = compute_mf_vbv_caps(lan_bps);
+            assert_eq!(mean, lan_bps);
+            assert!(max >= mean);
+            assert_eq!(vbv, 256 * 1024);
+        }
+    }
+
+    #[test]
+    fn exam_rc8_hw_mft_clsid_cache_skips_enum_on_drs_switch_and_invalidates_on_failure() {
+        // Reproduces v0.9.0-rc.7 field logs where every DRS resolution switch and portrait/landscape
+        // flip paid 390–435ms inside `MFTEnum2` (`SameAdapterHardware` enum).
+        let cache: Mutex<HwMftClsidCache<u32>> = Mutex::new(HwMftClsidCache::new());
+        let key_hevc_sdr = HwMftCacheKey {
+            adapter_luid: Some(0x0000_0000_0001_2345),
+            codec: VideoCodec::Hevc,
+            is_ten_bit: false,
+        };
+        let key_hevc_hdr = HwMftCacheKey {
+            adapter_luid: Some(0x0000_0000_0001_2345),
+            codec: VideoCodec::Hevc,
+            is_ten_bit: true,
+        };
+        let key_h264_sdr = HwMftCacheKey {
+            adapter_luid: Some(0x0000_0000_0001_2345),
+            codec: VideoCodec::H264,
+            is_ten_bit: false,
+        };
+        let key_other_gpu = HwMftCacheKey {
+            adapter_luid: Some(0x0000_0000_0009_9999),
+            codec: VideoCodec::Hevc,
+            is_ten_bit: false,
+        };
+
+        // 1. Cold open: cache miss runs SameAdapterHardware enumeration and caches winning CLSID.
+        let mut enum_calls = 0usize;
+        let (out1, tier1, outcome1) = try_open_mft_with_cache(
+            &cache,
+            key_hevc_sdr,
+            mft_enum_tiers(true),
+            |_entry| panic!("cold open must not invoke open_cached"),
+            |tier| {
+                enum_calls += 1;
+                assert_eq!(tier, MftEnumTier::SameAdapterHardware);
+                vec![(Some(0xAA01u32), "nvenc-hevc")]
+            },
+            |_tier, cand| Ok::<(&str, bool), &str>((cand, true)),
+            || false,
+        )
+        .expect("cold open should succeed");
+        assert_eq!(out1, "nvenc-hevc");
+        assert_eq!(tier1, MftEnumTier::SameAdapterHardware);
+        assert_eq!(outcome1, MftCacheOutcome::Miss);
+        assert_eq!(enum_calls, 1);
+
+        // 2. Subsequent DRS switches & rotations hit the cached CLSID with ZERO enumeration calls.
+        let mut direct_opens = 0usize;
+        for _ in 0..3 {
+            let (out, tier, outcome) = try_open_mft_with_cache(
+                &cache,
+                key_hevc_sdr,
+                mft_enum_tiers(true),
+                |entry| {
+                    direct_opens += 1;
+                    assert_eq!(entry.clsid, 0xAA01);
+                    assert_eq!(entry.tier, MftEnumTier::SameAdapterHardware);
+                    assert!(entry.expect_dxgi_zero_copy);
+                    Ok::<&str, CachedOpenFailure>("nvenc-hevc-cached")
+                },
+                |_tier| panic!("cache hit MUST skip MFTEnum2 completely"),
+                |_tier, _cand: &str| -> std::result::Result<(&str, bool), &str> {
+                    panic!("cache hit MUST skip IMFActivate path")
+                },
+                || false,
+            )
+            .expect("cached open should succeed");
+            assert_eq!(out, "nvenc-hevc-cached");
+            assert_eq!(tier, MftEnumTier::SameAdapterHardware);
+            assert_eq!(outcome, MftCacheOutcome::Hit);
+        }
+        assert_eq!(direct_opens, 3);
+
+        // 3. Different codec, bit-depth (10-bit vs 8-bit), and adapter LUID keys are isolated.
+        {
+            let guard = cache.lock().unwrap();
+            assert!(guard.get(key_hevc_sdr).is_some());
+            assert!(guard.get(key_hevc_hdr).is_none());
+            assert!(guard.get(key_h264_sdr).is_none());
+            assert!(guard.get(key_other_gpu).is_none());
+        }
+
+        // 4. Configure/transient failure on cached CLSID invalidates the entry and falls back to
+        //    tiered enumeration, caching the newly working hardware CLSID.
+        let mut fallback_enums = Vec::new();
+        let (out_fb, tier_fb, outcome_fb) = try_open_mft_with_cache(
+            &cache,
+            key_hevc_sdr,
+            mft_enum_tiers(true),
+            |entry| {
+                assert_eq!(entry.clsid, 0xAA01);
+                Err::<&str, CachedOpenFailure>(CachedOpenFailure::ConfigureOrTransient)
+            },
+            |tier| {
+                fallback_enums.push(tier);
+                match tier {
+                    MftEnumTier::SameAdapterHardware => vec![(Some(0xAA01u32), "nvenc-busy")],
+                    MftEnumTier::AnyAdapterHardware => vec![(Some(0xBB02u32), "qsv-hevc")],
+                    MftEnumTier::Software => panic!("software tier should not be reached"),
+                }
+            },
+            |_tier, cand| {
+                if cand == "qsv-hevc" {
+                    Ok((cand, true))
+                } else {
+                    Err("still busy")
+                }
+            },
+            || false,
+        )
+        .expect("fallback should succeed on Tier 2 HW");
+        assert_eq!(out_fb, "qsv-hevc");
+        assert_eq!(tier_fb, MftEnumTier::AnyAdapterHardware);
+        assert_eq!(outcome_fb, MftCacheOutcome::InvalidatedFallback);
+        assert_eq!(
+            fallback_enums,
+            vec![
+                MftEnumTier::SameAdapterHardware,
+                MftEnumTier::AnyAdapterHardware
+            ]
+        );
+        assert_eq!(
+            cache.lock().unwrap().get(key_hevc_sdr).map(|e| e.clsid),
+            Some(0xBB02)
+        );
+
+        // 5. DirectCreateUnsupported (e.g. REGDB_E_CLASSNOTREG for IMFActivate-only proxy MFT)
+        //    invalidates the entry AND prevents re-caching that CLSID on fallback.
+        let (out_proxy, tier_proxy, outcome_proxy) = try_open_mft_with_cache(
+            &cache,
+            key_hevc_sdr,
+            mft_enum_tiers(true),
+            |entry| {
+                assert_eq!(entry.clsid, 0xBB02);
+                Err::<&str, CachedOpenFailure>(CachedOpenFailure::DirectCreateUnsupported)
+            },
+            |_tier| vec![(Some(0xBB02u32), "proxy-hw-mft")],
+            |_tier, cand| Ok::<(&str, bool), &str>((cand, true)),
+            || false,
+        )
+        .expect("IMFActivate fallback should succeed");
+        assert_eq!(out_proxy, "proxy-hw-mft");
+        assert_eq!(tier_proxy, MftEnumTier::SameAdapterHardware);
+        assert_eq!(outcome_proxy, MftCacheOutcome::InvalidatedFallback);
+        assert!(
+            cache.lock().unwrap().get(key_hevc_sdr).is_none(),
+            "CLSID that failed CoCreateInstance with DirectCreateUnsupported must not re-poison cache"
+        );
+
+        // 6. Software fallback MUST NEVER be cached.
+        let (out_sw, tier_sw, outcome_sw) = try_open_mft_with_cache(
+            &cache,
+            key_h264_sdr,
+            mft_enum_tiers(true),
+            |_entry| panic!("no cached entry for H264"),
+            |tier| match tier {
+                MftEnumTier::Software => vec![(Some(0xCC03u32), "ms-sw-h264")],
+                _ => Vec::new(),
+            },
+            |_tier, cand| Ok::<(&str, bool), &str>((cand, false)),
+            || false,
+        )
+        .expect("software fallback should succeed");
+        assert_eq!(out_sw, "ms-sw-h264");
+        assert_eq!(tier_sw, MftEnumTier::Software);
+        assert_eq!(outcome_sw, MftCacheOutcome::Miss);
+        assert!(
+            cache.lock().unwrap().get(key_h264_sdr).is_none(),
+            "Software tier must never be inserted into the hardware MFT CLSID cache"
+        );
+
+        // 7. Cooperative cancellation aborts before touching cache or enumeration.
+        let cancel_res = try_open_mft_with_cache(
+            &cache,
+            key_hevc_sdr,
+            mft_enum_tiers(true),
+            |_entry| panic!("cancelled call must not invoke open_cached"),
+            |_tier| panic!("cancelled call must not enumerate"),
+            |_tier, _cand: &str| Ok::<(&str, bool), &str>(("never", false)),
+            || true,
+        );
+        assert!(matches!(cancel_res, Err(MftLazyOpenError::Cancelled)));
     }
 
     #[test]
