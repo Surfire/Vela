@@ -5,6 +5,34 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0-rc.10] - 2027-01-01
+
+> **Vela v0.9.0-rc.10 候选版（build 68）：彻底修复 macOS 全屏浮动条浅色模式下拉菜单不可读问题、双端（macOS + Android）新增虚拟屏固定游戏分辨率预设与自定义 `W×H` 分辨率锁定、Windows 宿主新增可选且崩溃自愈的「串流时临时将虚拟屏设为主屏」以根除低刷物理主屏劫持游戏 V-Sync（同时覆盖 Mac 与手机）、修复 Windows `VelaHostService` 自动静默更新遇临时网络异常死等 6 小时的退避与 Prerelease 轮询机制，并彻底修复安卓 OLED 端因硬编码宽色域窗口导致的 SDR 画面发暗发灰问题**
+
+### 核心更新（简体中文）
+
+- **macOS Viewer 全屏浮动条浅色/深色可读性根治（#153）**
+  - 为 `fullScreenFloatingHud` 固定 `.environment(\.colorScheme, .dark)`，并将全屏紧凑态下拉菜单（目标显示器 / 分辨率模式 / 刷新率）从受 AppKit 浅色主题覆写的 `.menuStyle(.borderlessButton)` 替换为高对比亮白描边胶囊按钮 + `chevron.down` 标识，浅色与深色系统主题下清晰可读；新增 `testExamRc10FullScreenHudDarkColorSchemeAndReadableMenus` 静态契约门禁。
+- **macOS & Android 双端虚拟屏固定分辨率预设与自定义 `W×H` 锁定（#153）**
+  - **macOS**：扩展 `VelaViewerDisplayMode` 新增 `1920×1200`、`2560×1600`、`3440×1440`、`3840×2160 @ 100%` 预设及可按主机持久化的 `custom` 自定义分辨率（支持 `1280–3840 × 720–2400` 偶数像素与 `100% / 200%` 缩放）；所有固定预设与自定义模式均强制 `adaptsToWindowResize == false`，进入全屏、拖拽窗口或 UAC 返回均不再漂移升格。
+  - **Android**：在高级显示设置中新增「虚拟屏分辨率」（`自动` / `1080p` / `1200p` / `2K 1440p` / `2.5K 1600p` / `自定义 W×H`）并持久化，手机串流 PC 游戏可直接锁定 1:1 标准 16:9 / 16:10 分辨率与 100% DPI，消除双重非整数缩放与高刷码率稀释。
+- **Windows 宿主可选「串流时临时将虚拟屏设为主屏」与崩溃自愈（#153）**
+  - 新增默认关闭的 `virtual_display_as_primary` 宿主选项与设置开关；串流切入虚拟屏时先通过 `DisplayLease` 原子落盘原主屏与全屏坐标（Write-Before-Mutate），再经 Win32 `CDS_SET_PRIMARY` 原子切换坐标原点，解决实体低刷显示器（如 4K@30Hz 电视）劫持 DX12/游戏 V-Sync 帧节奏的问题（同时覆盖 Mac 与手机串流）；断开连接、切回实体屏或异常崩溃重启时严格在卸载虚拟屏前恢复原主屏并做实机拓扑验收。
+- **Windows 自动静默更新失败快速重试与 Prerelease 轮询提速（#153）**
+  - 将 `drive_service_auto_updater_loop` 的准备结果拆分为强类型 `ServiceUpdatePrepareOutcome`（`Prepared` / `UpToDate` / `TransientError`），遇到临时网络或下载失败不再与“已是最新”混为一谈而死等 6 小时，改为 `5m → 15m → 30m → 60m` 有界指数重试并在恢复后清零；同时按通道动态读取轮询周期（`Prerelease` 每 60 分钟、`Stable` 每 6 小时，切换通道即时生效无需重启服务）。
+- **Android SDR 画面发暗/发灰根治与色彩空间对齐（#153）**
+  - 移除 `SessionActivity.onCreate()` 无条件硬编码的 `COLOR_MODE_WIDE_COLOR_GAMUT`，改为按协商色域动态决策（默认 SDR BT.709 使用 `COLOR_MODE_DEFAULT`，Display P3 使用 `WIDE_COLOR_GAMUT`，HDR10 PQ/HLG 使用 `COLOR_MODE_HDR`），消除 OLED 手机上 SurfaceFlinger 对 BT.709 SDR 流的色域钳位与亮度压低；同时为 Java `MediaCodec` 回退路径的 `VideoCodecConfigKey` 补齐 `colorRange` 键对齐。
+
+### Highlights (English)
+
+- **macOS Fullscreen Floating HUD Contrast Fix (#153)**: Pins `.environment(\.colorScheme, .dark)` on `fullScreenFloatingHud` and replaces `.menuStyle(.borderlessButton)` on compact HUD dropdowns with high-contrast bordered white pills + `chevron.down`, backed by `testExamRc10FullScreenHudDarkColorSchemeAndReadableMenus`.
+- **Virtual Display Fixed Gaming Presets & Custom `W×H` on macOS & Android (#153)**: Adds `1920×1200`, `2560×1600`, `3440×1440`, `3840×2160 @ 100%`, and per-host persistent `custom` resolution (`1280–3840 × 720–2400`, `100%/200%` scale) on macOS (all locked against fullscreen/window/UAC drift), plus `auto` / `1080p` / `1200p` / `1440p` / `1600p` / `custom` presets in Android's Advanced Display settings to eliminate double fractional resampling in mobile PC gaming.
+- **Windows Opt-In Crash-Safe Temporary Primary Virtual Display (#153)**: Adds opt-in `virtual_display_as_primary` (default `false`) with write-before-mutate `DisplayLease` persistence, atomic Win32 `CDS_SET_PRIMARY` origin shifting, and verified primary restoration before VDD detach on disconnect, switch-to-physical, or crash recovery (benefiting both macOS and Android clients).
+- **Windows Silent Auto-Updater Retry Backoff & Channel Cadence (#153)**: Introduces typed `ServiceUpdatePrepareOutcome` (`Prepared` / `UpToDate` / `TransientError`), dynamic channel polling (`Prerelease = 60m`, `Stable = 6h`), and bounded exponential failure retry (`5m -> 15m -> 30m -> 60m`) so transient network errors no longer stall background updates for 6 hours.
+- **Android SDR Color/Brightness Fidelity (#153)**: Replaces unconditional `COLOR_MODE_WIDE_COLOR_GAMUT` in `SessionActivity.onCreate()` with dynamic `VideoColorSpaceSpec.resolveDesiredWindowColorMode` (`COLOR_MODE_DEFAULT` for SDR BT.709, `COLOR_MODE_WIDE_COLOR_GAMUT` for Display P3, `COLOR_MODE_HDR` for HDR10 PQ/HLG) and adds `colorRange` to Java `VideoCodecConfigKey`.
+
+---
+
 ## [0.9.0-rc.9] - 2027-01-01
 
 > **Vela v0.9.0-rc.9 候选版（build 67）：彻底根治 macOS Viewer 全屏模式下顶部悬浮状态栏常驻无法自动收起与系统顶部菜单栏自动隐藏问题（抽离纯核心无饥饿状态机 `VelaFullScreenHudStateMachine`、消除连续 `mouseMoved` 重置定时器的饥饿环路、移除覆盖全屏的 `VStack + Spacer()` 错位 `.onHover` 陷阱、补齐原生 `willUseFullScreenPresentationOptions([.fullScreen, .autoHideMenuBar, .autoHideDock])`），并新增高频仿真单测与 SwiftUI 布局静态契约门禁防止同类回归**
