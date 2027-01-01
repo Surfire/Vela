@@ -30,10 +30,12 @@ pub mod lease;
 
 pub use lease::{
     DISPLAY_LEASE_STORE_VERSION, DisplayLease, DisplayLeaseStatus, DisplayLeaseStore,
-    LeaseReclaimOutcome, PENDING_ATTACH_LEASE_KEY, can_safely_reclaim_lease_detach,
-    load_display_leases_from, monitor_matches_restored_snapshot, reconcile_single_lease_with_ops,
-    recover_orphaned_leases_at_with_ops, remove_display_lease_at,
-    resolve_pending_attach_orphan_device, save_display_leases_to, upsert_display_lease_at,
+    LeaseReclaimOutcome, PENDING_ATTACH_LEASE_KEY, SavedMonitorPosition,
+    can_safely_reclaim_lease_detach, load_display_leases_from, monitor_matches_restored_snapshot,
+    reconcile_single_lease_with_ops, reconcile_single_lease_with_primary_ops,
+    recover_orphaned_leases_at_with_ops, recover_orphaned_leases_at_with_primary_ops,
+    remove_display_lease_at, resolve_pending_attach_orphan_device, save_display_leases_to,
+    upsert_display_lease_at,
 };
 
 /// Official SudoMaker SudoVDA releases page surfaced in guided installer UI.
@@ -1689,7 +1691,7 @@ pub fn recover_orphaned_leases_excluding(
 ) -> LeaseReclaimOutcome {
     let lease_path = config::vdd_display_lease_path(crate::service::is_running_as_system());
     let desktop_unavailable = crate::lock_screen::probe_lock_state().state.is_isolated();
-    recover_orphaned_leases_at_with_ops(
+    recover_orphaned_leases_at_with_primary_ops(
         &lease_path,
         exclude_active_device,
         desktop_unavailable,
@@ -1702,14 +1704,42 @@ pub fn recover_orphaned_leases_excluding(
             else {
                 return true;
             };
-            if vdd_mon.is_primary {
-                return true;
-            }
-            let Some(primary_work) = crate::display::primary_monitor_work_area().or_else(|| {
-                find_primary_monitor(live_monitors)
-                    .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
-            }) else {
-                return false;
+            let dest_work = if vdd_mon.is_primary {
+                // Only evacuate from a primary VDD when Vela temporarily promoted it and the
+                // original physical primary monitor is still live as a safe evacuation target.
+                if !lease.pending_primary_restore {
+                    return true;
+                }
+                let Some(orig_primary) = lease
+                    .original_primary_device
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return true;
+                };
+                let Some(orig_mon) = live_monitors
+                    .iter()
+                    .find(|m| !m.is_virtual && m.device_name.eq_ignore_ascii_case(orig_primary))
+                else {
+                    return true;
+                };
+                (
+                    orig_mon.left,
+                    orig_mon.top,
+                    i32::from(orig_mon.width),
+                    i32::from(orig_mon.height),
+                )
+            } else {
+                let Some(primary_work) =
+                    crate::display::primary_monitor_work_area().or_else(|| {
+                        find_primary_monitor(live_monitors)
+                            .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
+                    })
+                else {
+                    return false;
+                };
+                primary_work
             };
             let vdd_bounds = (
                 vdd_mon.left,
@@ -1717,11 +1747,52 @@ pub fn recover_orphaned_leases_excluding(
                 i32::from(vdd_mon.width),
                 i32::from(vdd_mon.height),
             );
-            let (_count, verified) = crate::windows_mgr::evacuate_windows_from_monitor_verified(
-                vdd_bounds,
-                primary_work,
-            );
+            let (_count, verified) =
+                crate::windows_mgr::evacuate_windows_from_monitor_verified(vdd_bounds, dest_work);
             verified
+        },
+        |lease, live_monitors| {
+            #[cfg(windows)]
+            {
+                let Some(orig_primary) = lease
+                    .original_primary_device
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return true;
+                };
+                let Some(targets) = plan_restore_original_primary(
+                    live_monitors,
+                    orig_primary,
+                    &lease.original_monitor_positions,
+                ) else {
+                    return true;
+                };
+                if let Err(err) = windows_impl::apply_monitor_primary_layout_win32(&targets) {
+                    warn!(
+                        "Orphan DisplayLease '{}': failed to restore original primary '{}': {err:#}",
+                        lease.device_name, orig_primary
+                    );
+                    return false;
+                }
+                poll_until_monitor_is_primary_interruptible(
+                    orig_primary,
+                    std::time::Duration::from_millis(600),
+                    std::time::Duration::from_millis(30),
+                    enumerate_monitors,
+                    || false,
+                )
+                .is_some()
+                    || !enumerate_monitors()
+                        .iter()
+                        .any(|m| m.device_name.eq_ignore_ascii_case(orig_primary))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (lease, live_monitors);
+                true
+            }
         },
         |lease| {
             #[cfg(windows)]
@@ -2304,6 +2375,166 @@ pub fn can_safely_detach_virtual_display(
     target.is_virtual && !target.is_primary
 }
 
+/// Plans promoting a non-primary virtual monitor (`target_device`) to Windows primary at `(0, 0)`
+/// while shifting every other active monitor by `(-vx, -vy)` so exact relative multi-monitor
+/// adjacency is preserved.
+///
+/// Guard rails:
+/// - Requires at least 2 active monitors (`monitors.len() >= 2`).
+/// - `target_device` must exist, be virtual (`is_virtual == true`), and NOT already be primary.
+/// - A distinct current primary monitor must exist.
+///
+/// Returns `(original_primary_device, saved_original_positions, promoted_positions)`.
+pub fn plan_promote_monitor_to_primary(
+    monitors: &[MonitorDescriptor],
+    target_device: &str,
+) -> Option<(String, Vec<SavedMonitorPosition>, Vec<SavedMonitorPosition>)> {
+    let needle = target_device.trim();
+    if needle.is_empty() || monitors.len() < 2 {
+        return None;
+    }
+    let target = monitors
+        .iter()
+        .find(|m| m.device_name.eq_ignore_ascii_case(needle))?;
+    if !target.is_virtual || target.is_primary {
+        return None;
+    }
+    let cur_primary = monitors
+        .iter()
+        .find(|m| m.is_primary && !m.device_name.eq_ignore_ascii_case(&target.device_name))?;
+    let original_primary_device = cur_primary.device_name.clone();
+
+    let saved_original_positions: Vec<SavedMonitorPosition> = monitors
+        .iter()
+        .map(|m| SavedMonitorPosition {
+            device_name: m.device_name.clone(),
+            pos_x: m.left,
+            pos_y: m.top,
+            is_primary: m.is_primary,
+        })
+        .collect();
+
+    let (vx, vy) = (target.left, target.top);
+    let mut promoted_positions = Vec::with_capacity(monitors.len());
+    promoted_positions.push(SavedMonitorPosition {
+        device_name: target.device_name.clone(),
+        pos_x: 0,
+        pos_y: 0,
+        is_primary: true,
+    });
+    for m in monitors {
+        if m.device_name.eq_ignore_ascii_case(&target.device_name) {
+            continue;
+        }
+        promoted_positions.push(SavedMonitorPosition {
+            device_name: m.device_name.clone(),
+            pos_x: m.left.saturating_sub(vx),
+            pos_y: m.top.saturating_sub(vy),
+            is_primary: false,
+        });
+    }
+
+    Some((
+        original_primary_device,
+        saved_original_positions,
+        promoted_positions,
+    ))
+}
+
+/// Plans restoring `original_primary_device` back to Windows primary at `(0, 0)` and restoring
+/// every other still-active monitor in `live_monitors` to its saved pre-promotion `(pos_x, pos_y)`
+/// (or cleanly shifted relative to `original_primary_device`'s current origin if a monitor was
+/// newly attached while streaming).
+///
+/// Returns `None` if `original_primary_device` is empty or no longer present in `live_monitors`.
+pub fn plan_restore_original_primary(
+    live_monitors: &[MonitorDescriptor],
+    original_primary_device: &str,
+    saved_positions: &[SavedMonitorPosition],
+) -> Option<Vec<SavedMonitorPosition>> {
+    let needle = original_primary_device.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let orig_live = live_monitors
+        .iter()
+        .find(|m| m.device_name.eq_ignore_ascii_case(needle))?;
+    let (ox, oy) = (orig_live.left, orig_live.top);
+    let (saved_ox, saved_oy) = saved_positions
+        .iter()
+        .find(|s| s.device_name.eq_ignore_ascii_case(&orig_live.device_name))
+        .map(|s| (s.pos_x, s.pos_y))
+        .unwrap_or((0, 0));
+
+    let mut targets = Vec::with_capacity(live_monitors.len());
+    targets.push(SavedMonitorPosition {
+        device_name: orig_live.device_name.clone(),
+        pos_x: 0,
+        pos_y: 0,
+        is_primary: true,
+    });
+    for m in live_monitors {
+        if m.device_name.eq_ignore_ascii_case(&orig_live.device_name) {
+            continue;
+        }
+        let (pos_x, pos_y) = if let Some(saved) = saved_positions
+            .iter()
+            .find(|s| s.device_name.eq_ignore_ascii_case(&m.device_name))
+        {
+            (
+                saved.pos_x.saturating_sub(saved_ox),
+                saved.pos_y.saturating_sub(saved_oy),
+            )
+        } else {
+            (m.left.saturating_sub(ox), m.top.saturating_sub(oy))
+        };
+        targets.push(SavedMonitorPosition {
+            device_name: m.device_name.clone(),
+            pos_x,
+            pos_y,
+            is_primary: false,
+        });
+    }
+    Some(targets)
+}
+
+/// Polls `probe` in bounded intervals until `device_name` is reported as `is_primary == true`,
+/// stopping immediately if `is_cancelled()` becomes `true`.
+pub fn poll_until_monitor_is_primary_interruptible<F, FCancel>(
+    device_name: &str,
+    max_wait: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut probe: F,
+    mut is_cancelled: FCancel,
+) -> Option<MonitorDescriptor>
+where
+    F: FnMut() -> Vec<MonitorDescriptor>,
+    FCancel: FnMut() -> bool,
+{
+    let needle = device_name.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + max_wait;
+    let step = poll_interval.max(std::time::Duration::from_millis(5));
+    loop {
+        if is_cancelled() {
+            return None;
+        }
+        if let Some(m) = probe()
+            .into_iter()
+            .find(|m| m.device_name.eq_ignore_ascii_case(needle) && m.is_primary)
+        {
+            return Some(m);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::sleep((deadline - now).min(step));
+    }
+}
+
 /// Selects a guaranteed-safe native unrotated landscape `(width, height, refresh_hz)` for
 /// re-attaching a previously detached virtual display before applying the client's target
 /// portrait/high-DPI/custom mode. Avoids `DISP_CHANGE_BADMODE` when re-attaching directly into
@@ -2874,6 +3105,7 @@ pub struct VirtualDisplayManager {
     op_in_flight: AtomicUsize,
     op_generation: AtomicU64,
     auto_detach_virtual_display: AtomicBool,
+    virtual_display_as_primary: AtomicBool,
     lease_generation: AtomicU64,
     state: Mutex<ManagerState>,
     recovery_in_progress: AtomicBool,
@@ -2916,6 +3148,7 @@ impl VirtualDisplayManager {
             op_in_flight: AtomicUsize::new(0),
             op_generation: AtomicU64::new(0),
             auto_detach_virtual_display: AtomicBool::new(true),
+            virtual_display_as_primary: AtomicBool::new(false),
             lease_generation: AtomicU64::new(1),
             state: Mutex::new(ManagerState::default()),
             recovery_in_progress: AtomicBool::new(false),
@@ -3041,6 +3274,29 @@ impl VirtualDisplayManager {
     /// Returns whether virtual display auto-detach on disconnect is enabled.
     pub fn auto_detach_virtual_display(&self) -> bool {
         self.auto_detach_virtual_display.load(Ordering::Relaxed)
+    }
+
+    /// Configures whether the virtual display should be temporarily promoted to Windows primary
+    /// monitor during active streaming sessions (opt-in, defaults to `false`).
+    pub fn set_virtual_display_as_primary(&self, enabled: bool) {
+        self.virtual_display_as_primary
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether temporary virtual display primary promotion is enabled.
+    pub fn virtual_display_as_primary(&self) -> bool {
+        self.virtual_display_as_primary.load(Ordering::Relaxed)
+    }
+
+    /// Returns the original Windows physical primary monitor device name saved when Vela
+    /// temporarily promoted the virtual display to primary during the active session.
+    pub fn original_primary_device_name(&self) -> Option<String> {
+        self.state.lock().ok().and_then(|g| {
+            g.active_lease
+                .as_ref()
+                .filter(|l| l.pending_primary_restore)
+                .and_then(|l| l.original_primary_device.clone())
+        })
     }
 
     /// Returns the last virtual display Win32 device name auto-detached by this manager.
@@ -3394,7 +3650,7 @@ impl VirtualDisplayManager {
             }
             None
         };
-        let active_lease = guard.active_lease.take();
+        let mut active_lease = guard.active_lease.take();
         #[cfg(windows)]
         let mut saved_devmodes = std::mem::take(&mut guard.original_devmodes);
 
@@ -3409,6 +3665,53 @@ impl VirtualDisplayManager {
         drop(guard);
 
         let lease_path = config::vdd_display_lease_path(crate::service::is_running_as_system());
+
+        // Step 1.5 (STRICTLY BEFORE detach and mode/DPI restore): restore original Windows primary
+        // monitor if Vela temporarily promoted the virtual display during this session.
+        if let Some(ref mut lease) = active_lease
+            && lease.pending_primary_restore
+        {
+            #[cfg(windows)]
+            if !simulated {
+                let (next_guard, restored) =
+                    self.try_restore_original_primary_win32(op_guard, my_gen, lease);
+                op_guard = next_guard;
+                if !restored {
+                    lease.status = DisplayLeaseStatus::PendingRetry;
+                    lease.updated_unix_ms = config::current_unix_ms();
+                    let _ = upsert_display_lease_at(&lease_path, lease);
+                    if let Ok(mut g) = self.state.lock() {
+                        for (k, v) in &snapshots {
+                            g.snapshots.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        for (k, dm) in saved_devmodes {
+                            g.original_devmodes.entry(k).or_insert(dm);
+                        }
+                        if let Some(dev) = detach_candidate {
+                            g.detach_candidate_device = Some(dev);
+                            g.detach_candidate_created_by_vela = detach_candidate_created_by_vela;
+                        }
+                        g.active_lease = Some(lease.clone());
+                    }
+                    warn!(
+                        "DisplayLease '{}': primary monitor restore deferred; refusing to detach or reset mode while VDD may still be primary",
+                        lease.device_name
+                    );
+                    return if snapshots.is_empty() {
+                        None
+                    } else {
+                        Some(SnapshotRestoreStatus::Failed)
+                    };
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = simulated;
+                lease.pending_primary_restore = false;
+                lease.original_primary_device = None;
+                lease.original_monitor_positions.clear();
+            }
+        }
 
         if snapshots.is_empty() {
             #[cfg(windows)]
@@ -3426,11 +3729,14 @@ impl VirtualDisplayManager {
                     lease.updated_unix_ms = config::current_unix_ms();
                     let _ = upsert_display_lease_at(&lease_path, &lease);
                 }
-            } else if let Some(ref lease) = active_lease {
+            } else if let Some(mut lease) = active_lease {
                 if !allow_detach {
-                    // Mid-session switch / handover: keep lease active in memory if still needed.
+                    // Mid-session switch / handover: keep lease active in memory and sync cleared
+                    // primary-restore flag to disk if still pending anything.
+                    lease.updated_unix_ms = config::current_unix_ms();
+                    let _ = upsert_display_lease_at(&lease_path, &lease);
                     if let Ok(mut g) = self.state.lock() {
-                        g.active_lease = Some(lease.clone());
+                        g.active_lease = Some(lease);
                     }
                 } else {
                     remove_display_lease_at(&lease_path, &lease.store_key());
@@ -3619,6 +3925,93 @@ impl VirtualDisplayManager {
         };
 
         Some(status)
+    }
+
+    #[cfg(windows)]
+    fn try_restore_original_primary_win32<'a>(
+        &'a self,
+        op_guard: std::sync::MutexGuard<'a, ()>,
+        my_gen: u64,
+        lease: &mut DisplayLease,
+    ) -> (std::sync::MutexGuard<'a, ()>, bool) {
+        if !lease.pending_primary_restore {
+            return (op_guard, true);
+        }
+        let Some(orig_primary) = lease
+            .original_primary_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            lease.pending_primary_restore = false;
+            lease.original_primary_device = None;
+            lease.original_monitor_positions.clear();
+            return (op_guard, true);
+        };
+
+        let live_monitors = enumerate_monitors();
+        let already_satisfied = live_monitors
+            .iter()
+            .find(|m| m.device_name.eq_ignore_ascii_case(&orig_primary))
+            .is_none_or(|m| m.is_primary);
+        if already_satisfied {
+            lease.pending_primary_restore = false;
+            lease.original_primary_device = None;
+            lease.original_monitor_positions.clear();
+            return (op_guard, true);
+        }
+
+        let Some(targets) = plan_restore_original_primary(
+            &live_monitors,
+            &orig_primary,
+            &lease.original_monitor_positions,
+        ) else {
+            lease.pending_primary_restore = false;
+            lease.original_primary_device = None;
+            lease.original_monitor_positions.clear();
+            return (op_guard, true);
+        };
+
+        if let Err(err) = windows_impl::apply_monitor_primary_layout_win32(&targets) {
+            warn!(
+                "Failed to restore original Windows primary monitor '{}' (from virtual '{}'): {err:#}",
+                orig_primary, lease.device_name
+            );
+            return (op_guard, false);
+        }
+
+        let (op_guard, verified_primary) = self.with_unlocked_poll(op_guard, || {
+            poll_until_monitor_is_primary_interruptible(
+                &orig_primary,
+                std::time::Duration::from_millis(600),
+                std::time::Duration::from_millis(30),
+                enumerate_monitors,
+                || self.op_generation.load(Ordering::Acquire) != my_gen,
+            )
+        });
+
+        let confirmed = verified_primary.is_some()
+            || enumerate_monitors()
+                .iter()
+                .find(|m| m.device_name.eq_ignore_ascii_case(&orig_primary))
+                .is_none_or(|m| m.is_primary);
+        if confirmed {
+            info!(
+                "Restored original Windows primary monitor '{}' (released temporary primary '{}')",
+                orig_primary, lease.device_name
+            );
+            lease.pending_primary_restore = false;
+            lease.original_primary_device = None;
+            lease.original_monitor_positions.clear();
+            (op_guard, true)
+        } else {
+            warn!(
+                "Original Windows primary monitor '{}' was still not primary in live topology after layout commit",
+                orig_primary
+            );
+            (op_guard, false)
+        }
     }
 
     #[cfg(windows)]
@@ -3931,6 +4324,9 @@ impl VirtualDisplayManager {
                 auto_detach_allowed: self.auto_detach_virtual_display(),
                 pre_existing_virtual_devices: pre_existing_virtuals.clone(),
                 original_snapshot: None,
+                original_primary_device: None,
+                original_monitor_positions: Vec::new(),
+                pending_primary_restore: false,
                 status: DisplayLeaseStatus::PendingAttach,
                 pending_window_evacuation: true,
                 pending_mode_restore: false,
@@ -4125,7 +4521,7 @@ impl VirtualDisplayManager {
             }
         }
 
-        let (target, is_virtual) = match virtual_mon {
+        let (mut target, is_virtual) = match virtual_mon {
             Some(vm) => (vm, true),
             None if self.allow_physical_resize => match primary.clone() {
                 Some(pm) => (pm, false),
@@ -4157,7 +4553,7 @@ impl VirtualDisplayManager {
         // an existing Vela lease) vs a user's pre-existing virtual display (NEVER auto-detached!).
         let prior_disk_lease = load_display_leases_from(&lease_path)
             .remove(&normalize_device_key(&target.device_name));
-        let prior_mem_created = self
+        let (prior_mem_created, prior_mem_primary_restore) = self
             .state
             .lock()
             .ok()
@@ -4165,10 +4561,39 @@ impl VirtualDisplayManager {
                 g.active_lease.as_ref().and_then(|l| {
                     l.device_name
                         .eq_ignore_ascii_case(&target.device_name)
-                        .then_some(l.created_by_vela)
+                        .then(|| {
+                            (
+                                l.created_by_vela,
+                                l.pending_primary_restore.then(|| {
+                                    (
+                                        l.original_primary_device.clone(),
+                                        l.original_monitor_positions.clone(),
+                                    )
+                                }),
+                            )
+                        })
                 })
             })
-            .unwrap_or(false);
+            .unwrap_or((false, None));
+        let prior_primary_restore = prior_mem_primary_restore.or_else(|| {
+            prior_disk_lease
+                .as_ref()
+                .filter(|l| l.pending_primary_restore)
+                .map(|l| {
+                    (
+                        l.original_primary_device.clone(),
+                        l.original_monitor_positions.clone(),
+                    )
+                })
+        });
+        let (
+            saved_original_primary_device,
+            saved_original_monitor_positions,
+            saved_pending_primary_restore,
+        ) = match prior_primary_restore {
+            Some((orig_dev, orig_pos)) => (orig_dev, orig_pos, true),
+            None => (None, Vec::new(), false),
+        };
         let created_by_vela = is_virtual
             && (attached_by_vela_now
                 || prior_mem_created
@@ -4219,7 +4644,7 @@ impl VirtualDisplayManager {
             }
         }
         let auto_detach_allowed = created_by_vela && self.auto_detach_virtual_display();
-        let active_lease_record = DisplayLease {
+        let mut active_lease_record = DisplayLease {
             lease_id: prior_disk_lease
                 .as_ref()
                 .map(|l| l.lease_id.clone())
@@ -4233,6 +4658,9 @@ impl VirtualDisplayManager {
             auto_detach_allowed,
             pre_existing_virtual_devices: pre_existing_virtuals,
             original_snapshot: lease_snapshot_for_disk.clone(),
+            original_primary_device: saved_original_primary_device,
+            original_monitor_positions: saved_original_monitor_positions,
+            pending_primary_restore: saved_pending_primary_restore,
             status: DisplayLeaseStatus::Active,
             pending_window_evacuation: is_virtual,
             pending_mode_restore: lease_snapshot_for_disk
@@ -4244,6 +4672,29 @@ impl VirtualDisplayManager {
             pending_detach: auto_detach_allowed,
             updated_unix_ms: config::current_unix_ms(),
         };
+        if active_lease_record.pending_primary_restore && !self.virtual_display_as_primary() {
+            let (next_guard, restored) =
+                self.try_restore_original_primary_win32(op_guard, my_gen, &mut active_lease_record);
+            op_guard = next_guard;
+            if self.op_generation.load(Ordering::Acquire) != my_gen {
+                return VirtualDisplayResult::FallbackPhysical {
+                    driver_detected: driver,
+                    monitor: primary,
+                    reason: "virtual display primary restore superseded by newer display operation"
+                        .to_string(),
+                };
+            }
+            if restored {
+                monitors = enumerate_monitors();
+                if let Some(refreshed) = monitors
+                    .iter()
+                    .find(|m| m.device_name.eq_ignore_ascii_case(&target.device_name))
+                    .cloned()
+                {
+                    target = refreshed;
+                }
+            }
+        }
         if let Err(err) = upsert_display_lease_at(&lease_path, &active_lease_record) {
             warn!(
                 "Failed to persist Active DisplayLease to {} before mode/DPI mutation: {err:#}",
@@ -4260,12 +4711,14 @@ impl VirtualDisplayManager {
 
         let modes = windows_impl::enumerate_modes_win32(&target.device_name);
         let main_bounds = compute_physical_desktop_bounds(&monitors).unwrap_or((0, 0, 1920, 1080));
+        // Keep an already-primary virtual display anchored at `(0, 0)` while resizing/rotating so
+        // Win32 GDI never rejects non-zero coordinates for the active primary monitor.
         let apply_plan = build_mode_apply_plan(
             &modes,
             norm,
             main_bounds,
             (target.left, target.top),
-            is_virtual,
+            is_virtual && !target.is_primary,
         );
         info!(
             "VDD mode selection for '{}': enumerated={} modes, requested={}x{}@{}Hz ({:?}), plan_steps={}, primary={:?}",
@@ -4392,7 +4845,7 @@ impl VirtualDisplayManager {
             };
         }
 
-        let Some(final_monitor) = final_monitor_opt else {
+        let Some(mut final_monitor) = final_monitor_opt else {
             let live_monitors = enumerate_monitors();
             let live_primary = find_primary_monitor(&live_monitors).or(primary);
             warn!(
@@ -4427,6 +4880,108 @@ impl VirtualDisplayManager {
                 ),
             };
         };
+
+        // Opt-in temporary primary promotion (write-before-mutate): persist original primary and
+        // multi-monitor layout into DisplayLease BEFORE mutating Windows primary, then verify via
+        // live `enumerate_monitors()`. Failures log a clear warning without breaking streaming.
+        if is_virtual && self.virtual_display_as_primary() && !final_monitor.is_primary {
+            let live_monitors = enumerate_monitors();
+            if let Some((orig_primary, saved_positions, promoted_positions)) =
+                plan_promote_monitor_to_primary(&live_monitors, &final_monitor.device_name)
+            {
+                let mut lease_for_promote = None;
+                if let Ok(mut guard) = self.state.lock()
+                    && let Some(ref mut lease) = guard.active_lease
+                {
+                    lease.device_name = final_monitor.device_name.clone();
+                    lease.original_primary_device = Some(orig_primary.clone());
+                    lease.original_monitor_positions = saved_positions;
+                    lease.pending_primary_restore = true;
+                    lease.updated_unix_ms = config::current_unix_ms();
+                    lease_for_promote = Some(lease.clone());
+                }
+                if let Some(ref lease) = lease_for_promote
+                    && let Err(err) = upsert_display_lease_at(&lease_path, lease)
+                {
+                    warn!(
+                        "Failed to persist pending_primary_restore DisplayLease before promoting '{}': {err:#}",
+                        final_monitor.device_name
+                    );
+                }
+
+                match windows_impl::apply_monitor_primary_layout_win32(&promoted_positions) {
+                    Ok(()) => {
+                        let (next_guard, promoted_mon) = self.with_unlocked_poll(op_guard, || {
+                            poll_until_monitor_is_primary_interruptible(
+                                &final_monitor.device_name,
+                                std::time::Duration::from_millis(600),
+                                std::time::Duration::from_millis(30),
+                                enumerate_monitors,
+                                || self.op_generation.load(Ordering::Acquire) != my_gen,
+                            )
+                        });
+                        op_guard = next_guard;
+                        let _ = &op_guard;
+
+                        if self.op_generation.load(Ordering::Acquire) != my_gen {
+                            return VirtualDisplayResult::FallbackPhysical {
+                                driver_detected: driver,
+                                monitor: primary,
+                                reason: "virtual display primary promotion superseded by newer display operation"
+                                    .to_string(),
+                            };
+                        }
+
+                        if let Some(promoted) = promoted_mon {
+                            info!(
+                                "Temporarily promoted virtual display '{}' to Windows primary (saved original primary '{}')",
+                                promoted.device_name, orig_primary
+                            );
+                            final_monitor = promoted;
+                        } else {
+                            warn!(
+                                "Virtual display '{}' primary promotion returned ok but live OS enumeration did not confirm primary; continuing streaming",
+                                final_monitor.device_name
+                            );
+                            let check_live = enumerate_monitors();
+                            let orig_still_primary = check_live.iter().any(|m| {
+                                m.device_name.eq_ignore_ascii_case(&orig_primary) && m.is_primary
+                            });
+                            if orig_still_primary
+                                && let Ok(mut guard) = self.state.lock()
+                                && let Some(ref mut lease) = guard.active_lease
+                            {
+                                lease.pending_primary_restore = false;
+                                lease.original_primary_device = None;
+                                lease.original_monitor_positions.clear();
+                                lease.updated_unix_ms = config::current_unix_ms();
+                                let _ = upsert_display_lease_at(&lease_path, lease);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            "Failed to temporarily promote virtual display '{}' to Windows primary (original '{}'): {err:#}; continuing streaming without primary promotion",
+                            final_monitor.device_name, orig_primary
+                        );
+                        let check_live = enumerate_monitors();
+                        let orig_still_primary = check_live.iter().any(|m| {
+                            m.device_name.eq_ignore_ascii_case(&orig_primary) && m.is_primary
+                        });
+                        if orig_still_primary
+                            && let Ok(mut guard) = self.state.lock()
+                            && let Some(ref mut lease) = guard.active_lease
+                        {
+                            lease.pending_primary_restore = false;
+                            lease.original_primary_device = None;
+                            lease.original_monitor_positions.clear();
+                            lease.updated_unix_ms = config::current_unix_ms();
+                            let _ = upsert_display_lease_at(&lease_path, lease);
+                        }
+                    }
+                }
+            }
+        }
 
         // Always report the actual OS monitor DPI readback (`final_monitor.scale`), never lying
         // with `norm.scale` when CCD clamped `desired_rel` to `max_scale_rel`.
@@ -4495,9 +5050,10 @@ mod windows_impl {
     use super::{
         CcdVirtualPathCandidate, DISPLAY_CLASS_REGISTRY_SUBKEY, DisplayModeCandidate,
         DisplaySnapshot, SESSION_MANAGER_REGISTRY_SUBKEY, SUDOVDA_REGISTRY_SUBKEY,
-        VddDevnodeEvidence, VddDriverKind, VddProbeEvidence, compute_relative_dpi_scale_step,
-        detect_driver_kind, devmode_already_matches, disp_change_code_name,
-        filter_vdd_pending_rename_entries, parse_utf16_multi_sz, rank_ccd_virtual_path_candidates,
+        SavedMonitorPosition, VddDevnodeEvidence, VddDriverKind, VddProbeEvidence,
+        compute_relative_dpi_scale_step, detect_driver_kind, devmode_already_matches,
+        disp_change_code_name, filter_vdd_pending_rename_entries, parse_utf16_multi_sz,
+        rank_ccd_virtual_path_candidates,
     };
     use crate::display::{
         enumerate_monitors, is_monitor_capture_ready, is_virtual_display_adapter,
@@ -4526,12 +5082,12 @@ mod windows_impl {
         POINTL,
     };
     use windows::Win32::Graphics::Gdi::{
-        CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
+        CDS_NORESET, CDS_SET_PRIMARY, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
         DEVMODE_DISPLAY_ORIENTATION, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
         DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
         DM_DISPLAYORIENTATION, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, EDS_ROTATEDMODE,
         ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
-        ENUM_REGISTRY_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsExW,
+        ENUM_REGISTRY_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsExW, EnumDisplaySettingsW,
     };
     use windows::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ,
@@ -5331,6 +5887,86 @@ mod windows_impl {
         }
 
         best.map(|(_, dev)| dev)
+    }
+
+    /// Atomically promotes a target monitor to Windows primary at `(0, 0)` and shifts every active
+    /// monitor to its planned desktop coordinates via staged `ChangeDisplaySettingsExW` followed by
+    /// a single `ChangeDisplaySettingsExW(NULL, NULL, NULL, 0, NULL)` commit.
+    pub fn apply_monitor_primary_layout_win32(
+        targets: &[SavedMonitorPosition],
+    ) -> anyhow::Result<()> {
+        if targets.is_empty() {
+            anyhow::bail!("empty monitor layout target list");
+        }
+        // Stage the new primary at (0, 0) first, then every secondary monitor with CDS_NORESET,
+        // and commit atomically once all devices are staged.
+        let ordered = targets
+            .iter()
+            .filter(|t| t.is_primary)
+            .chain(targets.iter().filter(|t| !t.is_primary));
+
+        for target in ordered {
+            let dev_w = to_wide_null(&target.device_name);
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let ok = unsafe {
+                EnumDisplaySettingsW(
+                    PCWSTR::from_raw(dev_w.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut dm,
+                )
+                .as_bool()
+            };
+            if !ok {
+                anyhow::bail!(
+                    "EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS) failed for '{}'",
+                    target.device_name
+                );
+            }
+            dm.Anonymous1.Anonymous2.dmPosition = POINTL {
+                x: target.pos_x,
+                y: target.pos_y,
+            };
+            dm.dmFields = DM_POSITION;
+            let primary_flag = if target.is_primary {
+                CDS_SET_PRIMARY
+            } else {
+                CDS_TYPE(0)
+            };
+            let staged = unsafe {
+                ChangeDisplaySettingsExW(
+                    PCWSTR::from_raw(dev_w.as_ptr()),
+                    Some(&raw const dm),
+                    None,
+                    CDS_UPDATEREGISTRY | CDS_NORESET | primary_flag,
+                    None,
+                )
+            };
+            if staged != DISP_CHANGE_SUCCESSFUL {
+                anyhow::bail!(
+                    "ChangeDisplaySettingsExW stage failed for '{}' (pos=({}, {}), primary={}): code={} ({})",
+                    target.device_name,
+                    target.pos_x,
+                    target.pos_y,
+                    target.is_primary,
+                    staged.0,
+                    disp_change_code_name(staged.0)
+                );
+            }
+        }
+
+        let committed =
+            unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+        if committed != DISP_CHANGE_SUCCESSFUL {
+            anyhow::bail!(
+                "ChangeDisplaySettingsExW atomic primary layout commit failed: code={} ({})",
+                committed.0,
+                disp_change_code_name(committed.0)
+            );
+        }
+        Ok(())
     }
 
     /// Detaches a non-primary virtual display from the Windows desktop topology via documented
@@ -8197,6 +8833,9 @@ mod tests {
                 auto_detach_allowed: true,
                 pre_existing_virtual_devices: Vec::new(),
                 original_snapshot: None,
+                original_primary_device: None,
+                original_monitor_positions: Vec::new(),
+                pending_primary_restore: false,
                 status: DisplayLeaseStatus::Active,
                 pending_window_evacuation: true,
                 pending_mode_restore: false,
@@ -8496,5 +9135,270 @@ mod tests {
                 "scale=2 must map to 200% DPI for CCD range ({min_rel}..={max_rel})"
             );
         }
+    }
+
+    #[test]
+    fn plan_promote_monitor_to_primary_enforces_guardrails_and_shifts_all_monitors() {
+        let phys_tv = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY1".into(),
+            adapter_string: "4K 30Hz TV".into(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 2160,
+            scale: 2,
+            refresh_hz: 30,
+        };
+        let phys_side = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY2".into(),
+            adapter_string: "Side Monitor".into(),
+            is_primary: false,
+            is_virtual: false,
+            left: -1920,
+            top: 120,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            refresh_hz: 60,
+        };
+        let vdd_mon = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY6".into(),
+            adapter_string: "SudoMaker Virtual Display".into(),
+            is_primary: false,
+            is_virtual: true,
+            left: 3840,
+            top: 2160,
+            width: 2560,
+            height: 1600,
+            scale: 2,
+            refresh_hz: 120,
+        };
+
+        // Guard rails:
+        // 1. Single monitor -> None
+        assert!(
+            plan_promote_monitor_to_primary(std::slice::from_ref(&vdd_mon), r"\\.\DISPLAY6")
+                .is_none()
+        );
+        // 2. Physical target -> None
+        assert!(
+            plan_promote_monitor_to_primary(&[phys_tv.clone(), vdd_mon.clone()], r"\\.\DISPLAY1")
+                .is_none()
+        );
+        // 3. Unknown target -> None
+        assert!(
+            plan_promote_monitor_to_primary(&[phys_tv.clone(), vdd_mon.clone()], r"\\.\DISPLAY9")
+                .is_none()
+        );
+        // 4. Already-primary virtual monitor -> None
+        let mut already_primary_vdd = vdd_mon.clone();
+        already_primary_vdd.is_primary = true;
+        already_primary_vdd.left = 0;
+        already_primary_vdd.top = 0;
+        assert!(
+            plan_promote_monitor_to_primary(
+                &[already_primary_vdd, phys_side.clone()],
+                r"\\.\DISPLAY6"
+            )
+            .is_none()
+        );
+
+        // Valid 3-monitor promotion: shifts every monitor by (-3840, -2160) so DISPLAY6 lands at (0, 0).
+        let (orig_primary, saved, promoted) = plan_promote_monitor_to_primary(
+            &[phys_tv.clone(), phys_side.clone(), vdd_mon.clone()],
+            r"\\.\DISPLAY6",
+        )
+        .expect("promotion plan must succeed");
+
+        assert_eq!(orig_primary, r"\\.\DISPLAY1");
+        assert_eq!(
+            saved,
+            vec![
+                SavedMonitorPosition {
+                    device_name: r"\\.\DISPLAY1".into(),
+                    pos_x: 0,
+                    pos_y: 0,
+                    is_primary: true,
+                },
+                SavedMonitorPosition {
+                    device_name: r"\\.\DISPLAY2".into(),
+                    pos_x: -1920,
+                    pos_y: 120,
+                    is_primary: false,
+                },
+                SavedMonitorPosition {
+                    device_name: r"\\.\DISPLAY6".into(),
+                    pos_x: 3840,
+                    pos_y: 2160,
+                    is_primary: false,
+                },
+            ]
+        );
+        assert_eq!(
+            promoted,
+            vec![
+                SavedMonitorPosition {
+                    device_name: r"\\.\DISPLAY6".into(),
+                    pos_x: 0,
+                    pos_y: 0,
+                    is_primary: true,
+                },
+                SavedMonitorPosition {
+                    device_name: r"\\.\DISPLAY1".into(),
+                    pos_x: -3840,
+                    pos_y: -2160,
+                    is_primary: false,
+                },
+                SavedMonitorPosition {
+                    device_name: r"\\.\DISPLAY2".into(),
+                    pos_x: -5760,
+                    pos_y: -2040,
+                    is_primary: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_restore_original_primary_restores_saved_layout_and_shifts_newly_attached_monitors() {
+        let saved = vec![
+            SavedMonitorPosition {
+                device_name: r"\\.\DISPLAY1".into(),
+                pos_x: 0,
+                pos_y: 0,
+                is_primary: true,
+            },
+            SavedMonitorPosition {
+                device_name: r"\\.\DISPLAY2".into(),
+                pos_x: -1920,
+                pos_y: 120,
+                is_primary: false,
+            },
+            SavedMonitorPosition {
+                device_name: r"\\.\DISPLAY6".into(),
+                pos_x: 3840,
+                pos_y: 2160,
+                is_primary: false,
+            },
+        ];
+
+        // While streaming: DISPLAY6 is primary at (0,0), DISPLAY1 is at (-3840,-2160),
+        // DISPLAY2 was unplugged, and DISPLAY7 was newly hot-plugged at (2560, 0).
+        let live_while_streaming = vec![
+            MonitorDescriptor {
+                device_name: r"\\.\DISPLAY6".into(),
+                adapter_string: "SudoMaker Virtual Display".into(),
+                is_primary: true,
+                is_virtual: true,
+                left: 0,
+                top: 0,
+                width: 2560,
+                height: 1600,
+                scale: 2,
+                refresh_hz: 120,
+            },
+            MonitorDescriptor {
+                device_name: r"\\.\DISPLAY1".into(),
+                adapter_string: "4K 30Hz TV".into(),
+                is_primary: false,
+                is_virtual: false,
+                left: -3840,
+                top: -2160,
+                width: 3840,
+                height: 2160,
+                scale: 2,
+                refresh_hz: 30,
+            },
+            MonitorDescriptor {
+                device_name: r"\\.\DISPLAY7".into(),
+                adapter_string: "Hotplugged HDMI".into(),
+                is_primary: false,
+                is_virtual: false,
+                left: 2560,
+                top: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                refresh_hz: 60,
+            },
+        ];
+
+        let restored =
+            plan_restore_original_primary(&live_while_streaming, r"\\.\DISPLAY1", &saved)
+                .expect("restore plan must succeed when original primary is present");
+        assert_eq!(
+            restored,
+            vec![
+                SavedMonitorPosition {
+                    device_name: r"\\.\DISPLAY1".into(),
+                    pos_x: 0,
+                    pos_y: 0,
+                    is_primary: true,
+                },
+                SavedMonitorPosition {
+                    device_name: r"\\.\DISPLAY6".into(),
+                    pos_x: 3840,
+                    pos_y: 2160,
+                    is_primary: false,
+                },
+                // Newly attached DISPLAY7 shifted relative to DISPLAY1's current (-3840, -2160).
+                SavedMonitorPosition {
+                    device_name: r"\\.\DISPLAY7".into(),
+                    pos_x: 6400,
+                    pos_y: 2160,
+                    is_primary: false,
+                },
+            ]
+        );
+
+        // Missing original primary returns None cleanly.
+        assert!(
+            plan_restore_original_primary(&live_while_streaming, r"\\.\DISPLAY99", &saved)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn virtual_display_as_primary_toggle_defaults_false_and_poll_verifies_primary() {
+        let mgr = VirtualDisplayManager::new();
+        assert!(
+            !mgr.virtual_display_as_primary(),
+            "virtual_display_as_primary must default to false (opt-in)"
+        );
+        mgr.set_virtual_display_as_primary(true);
+        assert!(mgr.virtual_display_as_primary());
+        mgr.set_virtual_display_as_primary(false);
+        assert!(!mgr.virtual_display_as_primary());
+
+        let mut probes = 0usize;
+        let found = poll_until_monitor_is_primary_interruptible(
+            r"\\.\DISPLAY6",
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(5),
+            || {
+                probes += 1;
+                vec![MonitorDescriptor {
+                    device_name: r"\\.\DISPLAY6".into(),
+                    is_primary: probes >= 2,
+                    is_virtual: true,
+                    ..MonitorDescriptor::default()
+                }]
+            },
+            || false,
+        );
+        assert!(found.is_some());
+        assert_eq!(probes, 2);
+
+        // Cancellation exits immediately without waiting.
+        let cancelled = poll_until_monitor_is_primary_interruptible(
+            r"\\.\DISPLAY6",
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(5),
+            Vec::new,
+            || true,
+        );
+        assert!(cancelled.is_none());
     }
 }

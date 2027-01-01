@@ -965,6 +965,13 @@ impl HostPlatform for LiveWindowsPlatform {
         self.prefer_virtual()
     }
 
+    fn virtual_display_as_primary(&self) -> bool {
+        self.config
+            .read()
+            .map(|c| c.virtual_display_as_primary)
+            .unwrap_or(false)
+    }
+
     fn virtual_display_supported(&self) -> bool {
         self.vdd.detected_driver().is_available()
             || display::enumerate_monitors().iter().any(|m| m.is_virtual)
@@ -1009,6 +1016,12 @@ impl HostPlatform for LiveWindowsPlatform {
             let _ = self.vdd.restore_and_release();
             self.refresh_current_geometry(None);
             return None;
+        }
+        if let Ok(cfg) = self.config.read() {
+            self.vdd
+                .set_auto_detach_virtual_display(cfg.auto_detach_virtual_display);
+            self.vdd
+                .set_virtual_display_as_primary(cfg.virtual_display_as_primary);
         }
         let res = self.vdd.ensure_display(spec);
         self.refresh_current_geometry(None);
@@ -1349,15 +1362,33 @@ impl HostPlatform for LiveWindowsPlatform {
         else {
             return 0;
         };
-        if vdd_mon.is_primary {
-            return 0;
-        }
-        let primary_work_area = display::primary_monitor_work_area().or_else(|| {
-            display::find_primary_monitor(&monitors)
-                .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
-        });
-        let Some(primary_work_area) = primary_work_area else {
-            return 0;
+        let dest_work_area = if vdd_mon.is_primary {
+            // If Vela temporarily promoted this VDD to primary, evacuate windows onto the saved
+            // original physical primary monitor before restoring primary status. Never evacuate
+            // windows off a user's genuinely permanent primary virtual display.
+            let Some(orig_primary) = self.vdd.original_primary_device_name() else {
+                return 0;
+            };
+            let Some(orig_mon) = monitors
+                .iter()
+                .find(|m| !m.is_virtual && m.device_name.eq_ignore_ascii_case(&orig_primary))
+            else {
+                return 0;
+            };
+            (
+                orig_mon.left,
+                orig_mon.top,
+                i32::from(orig_mon.width),
+                i32::from(orig_mon.height),
+            )
+        } else {
+            let Some(primary_work_area) = display::primary_monitor_work_area().or_else(|| {
+                display::find_primary_monitor(&monitors)
+                    .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
+            }) else {
+                return 0;
+            };
+            primary_work_area
         };
         let vdd_bounds = (
             vdd_mon.left,
@@ -1365,8 +1396,7 @@ impl HostPlatform for LiveWindowsPlatform {
             i32::from(vdd_mon.width),
             i32::from(vdd_mon.height),
         );
-        vela_win::windows_mgr::evacuate_windows_from_monitor_verified(vdd_bounds, primary_work_area)
-            .0
+        vela_win::windows_mgr::evacuate_windows_from_monitor_verified(vdd_bounds, dest_work_area).0
     }
 
     fn focus_window(&self, window_id: u32) {
@@ -2766,6 +2796,7 @@ fn main() -> Result<()> {
 
     let vdd = Arc::new(VirtualDisplayManager::new());
     vdd.set_auto_detach_virtual_display(cfg.auto_detach_virtual_display);
+    vdd.set_virtual_display_as_primary(cfg.virtual_display_as_primary);
     let host_name = pairing::detect_host_name();
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
 
@@ -3048,6 +3079,9 @@ fn main() -> Result<()> {
                         .to_string();
                         vdd_ref.set_auto_detach_virtual_display(
                             reloaded.auto_detach_virtual_display,
+                        );
+                        vdd_ref.set_virtual_display_as_primary(
+                            reloaded.virtual_display_as_primary,
                         );
                         if let Ok(mut guard) = cfg_ref.write() {
                             *guard = reloaded;
@@ -4358,6 +4392,7 @@ mod windows_shell {
                         .store(saved.prefer_virtual_display, Ordering::Relaxed);
                     if let Some(ref vdd) = self.vdd {
                         vdd.set_auto_detach_virtual_display(saved.auto_detach_virtual_display);
+                        vdd.set_virtual_display_as_primary(saved.virtual_display_as_primary);
                     }
                     self.viewer_is_zh
                         .store(saved.language != "en", Ordering::Relaxed);
