@@ -5,6 +5,36 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0-rc.8] - 2027-01-01
+
+> **Vela v0.9.0-rc.8 候选版（build 66）：全面根治 `rc.7` 24 小时实机日志暴露的 5 项流媒体与宿主性能问题（LAN 超大 IDR 码流微突发封顶 + Windows NVENC VBV 768 KiB → 256 KiB、纯局域网 AAudio 环形缓冲延迟漂移收紧、WAN `ProbeUp` 硬丢包墙零分配记忆退避、Windows 硬件 MFT CLSID 缓存消除 400ms DRS 切分辨率停顿、以及宿主日志降噪与 LAN/WAN 分桶实机冒烟审计），同步合并 Android 9（API 28）兼容与 TV Manifest 清理、本地 Pre-commit 门禁及开源发布 SLSA 构建溯源**
+
+### 核心更新（简体中文）
+
+- **LAN 超大 IDR 微突发平滑与 Windows VBV 封顶（根治高码率关键帧突发抖动）**
+  - `core/vela-transport/src/video_order.rs` 对 LAN/USB `StreamPerFrame` 超过 120 KiB 的超大 IDR 帧封顶发送速率 `<= 120 Mbps`（动态铺平至最多 `45ms`，按 `16 KiB` 分片交错让路高优音频与输入包），普通小 P 帧保持 `0.0ms` 零税直通，并补齐 `stream_burst_pacer.rs` 回归测试。
+  - Windows `windows/src/capture/mf_encoder.rs` 将高码率局域网 `MF_MAX_VBV_BUFFER_BYTES` 由 `768 KiB` 收紧至 `256 KiB`（不触碰 WAN 低码率 VBV），直接削峰 NVENC 超大关键帧尖刺。
+- **纯局域网 AAudio 播放延迟漂移收紧（零牺牲 5G 抗抖动）**
+  - `core/vela-transport/src/playout_pacer.rs` 与 `core/vela-ffi/src/android_aaudio.rs` 区分孤立单次抖动与持续抖动事件，并将干净局域网软追赶裕度收紧至原生包周期（`12ms`/`20ms`），使 Mac 20ms LAN 稳态压至 `<= 28.9ms`、Win 10ms LAN 压至 `<= 21.0ms`，同时 5G `E21b` 210 秒压测保持 **0 欠载**。
+- **WAN `ProbeUp` 硬丢包墙零分配记忆与指数退避**
+  - `core/vela-transport/src/rtc/gcc.rs` 新增 4 标量零堆分配丢包墙记忆（150 秒 TTL 到期自动重置探速间隔 `<= 10s`；首次撞墙封顶 `8s`，连续撞墙退避 `16s..60s`），彻底终结广域网反复顶墙探速抖动；全部 `29/29` 拥塞考题、`6/6` `hot_path_zero_alloc` 与连续 `5/5` `mobile_5g_60ms_spikes_perf_gate` 全绿。
+- **Windows 硬件 MFT CLSID 缓存（消除 DRS/横竖屏切换 400ms 枚举停顿）**
+  - `windows/src/capture/mf_encoder.rs` 新增按 `(adapter_luid, codec, is_ten_bit)` 索引的 `HwMftClsidCache`，通过 `CoCreateInstance` 直接激活硬件编码器绕过重复 `MFTEnum2` 400ms 阻塞；遇到不兼容 CLSID 自动拉黑失效并完整回退既有分层枚举。
+- **日志降噪、实机冒烟分桶审计与 Android 9（API 28）兼容**
+  - Windows `windows/src/main.rs` 接入 `DEFAULT_TRACING_ENV_FILTER` 静音 `iroh` `pkarr` / `net_report` 背景刷屏日志（仍完全尊重 `RUST_LOG` 覆写）；macOS `CapturePipeline.swift` 在 `AllowFrameReordering == false` 时将 Apple Silicon HEVC 不支持 `AllowOpenGOP`（`-12900`）降级为 `INFO` 日志。
+  - `scripts/e2e-live-smoke-audit.py` 升级为按 `StreamPerFrame`（LAN）与 `VelaRtc`（WAN）分桶审计，避免跨模式误报。
+  - 合并 Android `minSdk 29 → 28`（支持 Android 9+ 旧设备与电视盒子 Manifest 清理，#149）、`.githooks/pre-commit` 本地钩子安装脚本（#75）及开源版发布制品 SLSA 构建溯源鉴证（#76）。
+
+### Highlights (English)
+
+- **LAN Oversized IDR Burst Cap & Windows 256 KiB VBV Ceiling**: Caps oversized `>120 KiB` LAN/USB `StreamPerFrame` IDR bursts to `<= 120 Mbps` (dynamic spread up to `45ms` in `16 KiB` audio-interleaving chunks while keeping normal P-frames at `0.0ms` zero-tax; covered by `stream_burst_pacer.rs`) and tightens Windows `MF_MAX_VBV_BUFFER_BYTES` from `768 KiB` to `256 KiB` (preserving WAN VBV).
+- **Clean-LAN AAudio Ring Latency Tightening (Zero 5G Regression)**: Differentiates isolated jitter episodes from recurring spikes and tightens clean-LAN soft-catchup headroom to native packet cadence (`12ms`/`20ms`), settling Mac LAN `<= 28.9ms` and Windows LAN `<= 21.0ms` while keeping 210s 5G `E21b` at **0 underruns**.
+- **Zero-Alloc WAN `ProbeUp` Loss-Wall Memory & Backoff**: Adds 4-scalar zero-allocation loss-wall memory in `GccController` (150s TTL resetting `probe_interval <= 10s`, first hit capped at `8s`, repeated hits backing off `16s..60s`), passing 29/29 congestion exams, 6/6 `hot_path_zero_alloc`, and 5/5 consecutive `mobile_5g_60ms_spikes_perf_gate`.
+- **Windows Hardware MFT CLSID Cache**: Caches verified hardware MFT CLSIDs per `(adapter_luid, codec, is_ten_bit)` and activates via `CoCreateInstance`, eliminating ~400ms `MFTEnum2` stalls on DRS/orientation switches with automatic invalidation/blocklisting fallback.
+- **Log/Audit Hygiene, Android 9 (API 28) Support & Supply-Chain Hardening**: Quiets `iroh` `pkarr`/`net_report` spam in Windows default tracing filter (honoring `RUST_LOG`), downgrades expected Apple Silicon HEVC `AllowOpenGOP` `-12900` notices to `INFO`, upgrades `e2e-live-smoke-audit.py` to mode-aware LAN vs WAN bucketing, lowers Android `minSdk` to 28 with TV manifest hygiene (#149), adds tracked `.githooks/pre-commit` tooling (#75), and enables SLSA build provenance for public releases (#76).
+
+---
+
 ## [0.9.0-rc.7] - 2026-12-31
 
 > **Vela v0.9.0-rc.7 候选版（build 65）：合并落地本轮 4 项架构与性能彻底升级——单流内容感知码率与两阶段非关键帧渐进精修引擎 `VisionEngine`（彻底移除解锁态空闲 `StillOverlay` PNG 旁路，Windows 侧净删 1,200+ 行，100% 保留锁屏与 Agent 按需快照）、根治 macOS 低频动态画面 3 秒强制 IDR 与帧间抖动、LAN `StreamPerFrame` 微突发平滑与音频保护、三端统一 `AdaptivePlayoutPacer` C-ABI POD 与热路径零分配架构守护（同步修复 GCC 窗口 `O(N)` 扫描/重分配）、以及发布前实机黑盒冒烟审计门禁**
