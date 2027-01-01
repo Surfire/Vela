@@ -5,6 +5,28 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0-rc.9] - 2027-01-01
+
+> **Vela v0.9.0-rc.9 候选版（build 67）：彻底根治 macOS Viewer 全屏模式下顶部悬浮状态栏常驻无法自动收起与系统顶部菜单栏自动隐藏问题（抽离纯核心无饥饿状态机 `VelaFullScreenHudStateMachine`、消除连续 `mouseMoved` 重置定时器的饥饿环路、移除覆盖全屏的 `VStack + Spacer()` 错位 `.onHover` 陷阱、补齐原生 `willUseFullScreenPresentationOptions([.fullScreen, .autoHideMenuBar, .autoHideDock])`），并新增高频仿真单测与 SwiftUI 布局静态契约门禁防止同类回归**
+
+### 核心更新（简体中文）
+
+- **macOS Viewer 全屏顶部状态栏与系统菜单栏自动隐藏根治（#152）**
+  - 在 `VelaHostCore` 抽离纯值类型状态机 `VelaFullScreenHudStateMachine`，将画布顶边触碰（`isTopEdgeHovered`）与胶囊悬停（`isHudHovered`）解耦为独立状态；对 `VelaViewerCanvasNSView.updateFullScreenTopEdgeHover` 增加边沿去重并在 FPS Raw Mouse 捕获期间抑制顶边唤醒；非悬停态已排期的自动隐藏定时器绝不再被高频 `mouseMoved` 取消重置（彻底根除定时器饥饿）。
+  - 将 `VelaDesktopViewerWindow` 的 `fullScreenFloatingHud` 由全屏高度 `VStack { ...; Spacer() }.onHover` 重构为 `.overlay(alignment: .top)`，使 `.onHover` 严格限定在顶部胶囊区域，不再被胶囊下方画布区域反复拉回悬停态。
+  - `VelaDesktopViewerWindowController` 补齐 `window(_:willUseFullScreenPresentationOptions:)` 显式返回 `[.fullScreen, .autoHideMenuBar, .autoHideDock]`，确保 `LSUIElement` 动态切换 `.regular` 后原生全屏稳定自动隐藏系统顶部菜单栏与程序坞。
+  - 新增永久错题回归测试 `testExamRc9FullScreenHudStateMachineNeverStarvesAutoHideOnContinuousMouseMoves`（连续 1,000 次非顶边 `mouseMoved` 零饥饿压测）与 `testExamRc9FullScreenHudLayoutAndPresentationOptionsStaticContract`（静态校验禁止 `VStack + Spacer()` `.onHover` 反模式与强制保留全屏菜单栏委托）。
+
+### Highlights (English)
+
+- **macOS Viewer Full-Screen Floating HUD & Menu Bar Auto-Hide Fix (#152)**:
+  - Extracts a pure deterministic `VelaFullScreenHudStateMachine` in `VelaHostCore` decoupling top-edge hover (`isTopEdgeHovered`) from capsule hover (`isHudHovered`), edge-deduplicates `VelaViewerCanvasNSView.updateFullScreenTopEdgeHover`, suppresses top-edge reveal during Raw FPS Mouse capture, and makes hide timer arming idempotent so continuous remote `mouseMoved` events (60–1000 Hz) can never cancel or starve auto-hide.
+  - Replaces the full-screen `VStack { fullScreenFloatingHud; Spacer() }.onHover` trap in `VelaDesktopViewerWindow` with `.overlay(alignment: .top)` so `.onHover` binds strictly to the capsule.
+  - Implements `window(_:willUseFullScreenPresentationOptions:)` returning `[.fullScreen, .autoHideMenuBar, .autoHideDock]` on `VelaDesktopViewerWindowController` for reliable native menu bar and dock auto-hiding.
+  - Adds permanent `testExamRc9*` unit (1,000 continuous `mouseMoved` simulation) and static layout/presentation-options contract exams in `VelaDesktopClientTests`.
+
+---
+
 ## [0.9.0-rc.8] - 2027-01-01
 
 > **Vela v0.9.0-rc.8 候选版（build 66）：全面根治 `rc.7` 24 小时实机日志暴露的 5 项流媒体与宿主性能问题（LAN 超大 IDR 码流微突发封顶 + Windows NVENC VBV 768 KiB → 256 KiB、纯局域网 AAudio 环形缓冲延迟漂移收紧、WAN `ProbeUp` 硬丢包墙零分配记忆退避、Windows 硬件 MFT CLSID 缓存消除 400ms DRS 切分辨率停顿、以及宿主日志降噪与 LAN/WAN 分桶实机冒烟审计），同步合并 Android 9（API 28）兼容与 TV Manifest 清理、本地 Pre-commit 门禁及开源发布 SLSA 构建溯源**
