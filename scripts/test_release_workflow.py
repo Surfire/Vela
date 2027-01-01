@@ -135,9 +135,14 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
                     text,
                 )
                 self.assertIn(
-                    "cargo nextest run --manifest-path core/Cargo.toml --locked -p vela-transport "
+                    "cargo nextest run --manifest-path core/Cargo.toml --locked --workspace "
                     "--test rtc_quic_e2e_perf_gate --test-threads=1",
                     text,
+                )
+                self.assertNotIn(
+                    "-p vela-transport --test rtc_quic_e2e_perf_gate",
+                    text,
+                    f"{workflow.name} must reuse --workspace build artifacts to avoid secondary iroh/quinn recompile bloat",
                 )
 
     def test_release_yml_shares_ci_caches_and_supports_verified_ci_skip(self) -> None:
@@ -150,6 +155,11 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
         self.assertIn("force_full_checks:", text)
         self.assertIn("scripts/check-verified-ci.py verify-release-ci", text)
         self.assertIn("VELA_SKIP_GRADLE_ASSEMBLE=1", text)
+        for manifest in (REPO_ROOT / "core" / "Cargo.toml", REPO_ROOT / "windows" / "Cargo.toml"):
+            manifest_text = manifest.read_text(encoding="utf-8")
+            release_section = manifest_text.split("[profile.release]", 1)[1]
+            self.assertIn('lto = "thin"', release_section)
+            self.assertNotIn("codegen-units = 1\n", release_section)
 
     def test_package_macos_script_syntax_and_hdiutil_retry(self) -> None:
         proc = subprocess.run(
