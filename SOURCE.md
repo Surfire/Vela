@@ -62,7 +62,7 @@ cargo build --manifest-path windows/Cargo.toml --locked --release
 iscc /DMyAppVersion=<VERSION> /DMySourceExe=windows\target\release\vela-win.exe /DMyOutputDir=dist windows\installer\vela.iss
 ```
 
-### 4. Android Client (Android 10+ `arm64-v8a`, JDK 17 + Android SDK API 36 + NDK 27+)
+### 4. Android Client (Android 9+ / API 28+ `arm64-v8a`, JDK 17 + Android SDK API 36 + NDK 27+)
 ```sh
 ./scripts/build-rust-android.sh
 (cd android && ./gradlew :app:assembleRelease)

@@ -129,7 +129,7 @@ min_sdk_match = re.search(r'\bminSdk\s*=\s*(\d+)', gradle_text)
 
 version = os.environ.get('VELA_VERSION') or (ver_match.group(1) if ver_match else '0.1.0')
 version_code = int(os.environ.get('VELA_VERSION_CODE') or (code_match.group(1) if code_match else '1'))
-min_sdk = int(min_sdk_match.group(1)) if min_sdk_match else 29
+min_sdk = int(min_sdk_match.group(1)) if min_sdk_match else 28
 
 apk_path = work / 'Vela-android-arm64.apk'
 digest = hashlib.sha256()

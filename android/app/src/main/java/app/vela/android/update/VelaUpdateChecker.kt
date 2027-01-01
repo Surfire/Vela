@@ -1046,7 +1046,7 @@ object VelaUpdateChecker {
             if (!isValidSha256Hex(sha256)) return null
 
             val notes = obj.optString("notes", "").trim()
-            val minSdk = obj.optInt("min_sdk", 29).coerceAtLeast(1)
+            val minSdk = obj.optInt("min_sdk", 28).coerceAtLeast(1)
             val normalizedVersion = if (version.startsWith("v", ignoreCase = true)) {
                 version.substring(1)
             } else {

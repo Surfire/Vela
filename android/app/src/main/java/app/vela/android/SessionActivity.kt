@@ -318,7 +318,7 @@ internal fun applyCanvasSystemGestureExclusion(
     virtualGamepadVisible: Boolean,
     sdkInt: Int = Build.VERSION.SDK_INT
 ) {
-    if (sdkInt < Build.VERSION_CODES.Q) return
+    if (sdkInt < Build.VERSION_CODES.Q || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
     canvasRoot.systemGestureExclusionRects = computeCanvasSystemGestureExclusionRects(
         preset = preset,
         virtualGamepadVisible = virtualGamepadVisible
