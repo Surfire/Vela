@@ -322,7 +322,7 @@ impl AudioRingSim {
     fn new() -> Self {
         Self {
             target_ms: AUDIO_ADAPTIVE_MIN_TARGET_MS as f64,
-            soft_extra_ms: 25.0,
+            soft_extra_ms: 16.0,
             burst_cadence_ms: 10.0,
             buffered_ms: 0.0,
             tracker: AdaptiveAudioJitterTracker::new(),
@@ -386,16 +386,17 @@ impl AudioRingSim {
             self.started = true;
             self.last_drain_ms = now_ms;
         }
+        let trim_extra = (self.soft_extra_ms / 2.0).clamp(6.0, 18.0);
         let trim_ceil = self.target_ms + self.soft_extra_ms;
         if self.buffered_ms > trim_ceil {
             // Smooth ~3% soft-catchup decimation (mirroring android_aaudio.rs) instead of
             // cliff-dropping buffer right before a late burst arrives.
-            self.buffered_ms = (self.buffered_ms - 1.5).max(self.target_ms + 18.0);
+            self.buffered_ms = (self.buffered_ms - 1.5).max(self.target_ms + trim_extra);
         }
         let hard_ceil = (self.target_ms + 75.0).clamp(80.0, 175.0);
         if self.buffered_ms > hard_ceil {
             self.buffered_ms =
-                (self.target_ms + 18.0).min(AUDIO_ADAPTIVE_MAX_TARGET_MS as f64 + 18.0);
+                (self.target_ms + trim_extra).min(AUDIO_ADAPTIVE_MAX_TARGET_MS as f64 + 18.0);
         }
         if count_stats {
             self.packets_received += 1;
@@ -3456,5 +3457,152 @@ fn exam_e21f_adversarial_finite_policer_modest_recovery_and_hugging_and_collapse
         r3.final_target_kbps,
         r3.p95_queue_delay_ms,
         r3.steady_tail_loss_pct
+    );
+}
+
+#[test]
+fn exam_rc7_clean_lan_audio_ring_stays_low_and_recovers_after_startup_spike() {
+    // Part 1: Clean 4ms Mac LAN sending 20ms (960-frame) Opus chunks with +/-1.5ms Wi-Fi jitter
+    // and an initial 40ms startup drift -> ring MUST settle <= 34ms (not 45-64ms!) with 0 underruns.
+    let mut mac_ring = AudioRingSim::new();
+    let mut rng = SplitMix64::new(0x0C70_AA01);
+    let mut pts_ms = 0.0f64;
+    // Initial 2 extra bunched packets simulating startup clock drift (~40ms extra in ring).
+    for i in 0..2u64 {
+        pts_ms += 20.0;
+        mac_ring.on_packet(1_000.0 + i as f64, pts_ms, 20.0, false);
+    }
+    let mut mac_tail_max_ms = 0.0f64;
+    for step in 0..1_000u64 {
+        pts_ms += 20.0;
+        let jitter = rng.next_range(-1.5, 1.5);
+        let now_ms = 1_040.0 + step as f64 * 20.0 + jitter;
+        mac_ring.on_packet(now_ms, pts_ms, 20.0, step >= 50);
+        if step >= 500 {
+            mac_tail_max_ms = mac_tail_max_ms.max(mac_ring.buffered_ms);
+        }
+    }
+    eprintln!(
+        "[EXAM:rc7_mac_lan_audio] target={:.1}ms soft_extra={:.1}ms tail_max_ring={:.1}ms underruns={}",
+        mac_ring.target_ms, mac_ring.soft_extra_ms, mac_tail_max_ms, mac_ring.underruns
+    );
+    assert_eq!(
+        mac_ring.underruns, 0,
+        "rc7 Mac LAN 20ms audio must have 0 underruns"
+    );
+    assert!(
+        mac_ring.target_ms <= 12.0 && mac_tail_max_ms <= 34.0,
+        "rc7 Mac LAN 20ms audio ring drifted too high: target={:.1}ms tail_max={:.1}ms (> 34ms)",
+        mac_ring.target_ms,
+        mac_tail_max_ms
+    );
+
+    // Part 2: Clean 4ms Windows LAN sending 10ms frames suffers ONE cold-start IDR packet-loss
+    // burst at t=1.5s (55ms late arrival -> underruns + 50ms bunched refill), then runs cleanly
+    // for 18s -> ring MUST recover cleanly back to <= 24ms (not stuck at 62-71ms!).
+    let mut win_ring = AudioRingSim::new();
+    let mut w_pts = 0.0f64;
+    let mut w_tail_max_ms = 0.0f64;
+    for i in 0..2_000u64 {
+        w_pts += 10.0;
+        let base_ms = 1_000.0 + i as f64 * 10.0;
+        let arr_ms = if (150..155).contains(&i) {
+            // Cold-start 503 KB IDR stalls 5 packets by ~55ms, then delivers them bunched.
+            1_000.0 + 150.0 * 10.0 + 55.0 + (i - 150) as f64 * 0.5
+        } else {
+            base_ms + rng.next_range(-1.0, 1.0)
+        };
+        win_ring.on_packet(arr_ms, w_pts, 10.0, i >= 20);
+        if i >= 1_800 {
+            w_tail_max_ms = w_tail_max_ms.max(win_ring.buffered_ms);
+        }
+    }
+    eprintln!(
+        "[EXAM:rc7_win_lan_audio] target={:.1}ms soft_extra={:.1}ms tail_max_ring={:.1}ms underruns={}",
+        win_ring.target_ms, win_ring.soft_extra_ms, w_tail_max_ms, win_ring.underruns
+    );
+    assert!(
+        win_ring.target_ms <= 12.0 && w_tail_max_ms <= 24.0,
+        "rc7 Win LAN 10ms audio stayed inflated after cold-start burst: target={:.1}ms tail_max={:.1}ms (> 24ms)",
+        win_ring.target_ms,
+        w_tail_max_ms
+    );
+}
+
+#[test]
+fn exam_rc7_probe_up_does_not_recrash_same_cellular_wall_every_23s() {
+    // Exact replay of real 2027-01-01T03:56 rc.7 cellular incident:
+    // ~5.5 Mbps real cellular policer ceiling (24 pkts buffer, 34ms RTT +/- 5ms jitter, MFT
+    // overshoot 1.35x, 128 kbps audio) over 180s. In rc.7, ProbeUp climbed 3756 -> 5228
+    // (wire=6636k) -> 12.9% loss (pli=6), then 23s later climbed 3822 -> 5713 (wire=7240k) ->
+    // 13.3% loss (pli=7)! With loss-wall memory + exponential probe backoff + overshoot bounding,
+    // steady-state wire budget MUST NOT overshoot into repeated 6.6-7.2 Mbps crashes!
+    let mut ch = ChannelPhase::clean(0.0, 5_500_000.0, 24 * RTC_MAX_DATAGRAM_BYTES, 34.0);
+    ch.jitter_one_way_ms = 5.0;
+
+    let r = run_closed_loop_exam(&ExamConfig {
+        name: "RC7_0356_5_5M_cellular_wall_180s",
+        seed: 0x0C70_0356,
+        total_secs: 180.0,
+        warmup_secs: 8.0,
+        max_fps: 60,
+        initial_kbps: 7_000,
+        encoder_overshoot: 1.35,
+        idr_multiplier: 6.0,
+        idr_min_bytes: 55_000,
+        idr_max_bytes: 110_000,
+        audio_kbps: 128,
+        audio_burst_period_ms: 20,
+        gamepad_ull: true,
+        channel_phases: vec![ch],
+        ..Default::default()
+    });
+    r.print_summary();
+
+    let post_warmup_max_wire = r
+        .timeline
+        .iter()
+        .filter(|s| s.t_sec >= 20.0)
+        .map(|s| s.wire_budget_kbps)
+        .max()
+        .unwrap_or(0);
+    let severe_loss_seconds = r
+        .timeline
+        .iter()
+        .filter(|s| s.t_sec >= 20.0 && s.loss_rate >= 0.08)
+        .count();
+    eprintln!(
+        "[EXAM:rc7_0356_extra] post_warmup_max_wire={}k severe_loss_secs={} probe_up_entries={} pli={}",
+        post_warmup_max_wire, severe_loss_seconds, r.probe_up_entries, r.pli_measured
+    );
+
+    assert!(
+        post_warmup_max_wire <= 6_500,
+        "rc7 03:56: ProbeUp still overshot 5.5M cellular wall to {}k (> 6500k; live hit 7240k!)",
+        post_warmup_max_wire
+    );
+    assert!(
+        severe_loss_seconds <= 1,
+        "rc7 03:56: ProbeUp kept re-crashing into >=8% loss ({severe_loss_seconds} seconds in 160s!)"
+    );
+    assert!(
+        r.pli_measured <= 2,
+        "rc7 03:56: repeated cellular wall crashes triggered pli={} (> 2)",
+        r.pli_measured
+    );
+    assert!(
+        r.steady_tail_loss_pct < 2.5,
+        "rc7 03:56: steady tail loss {:.2}% >= 2.5%",
+        r.steady_tail_loss_pct
+    );
+    assert!(
+        r.wire_utilization_pct >= 55.0,
+        "rc7 03:56: over-throttled 5.5M link to {:.1}% utilization (< 55%)",
+        r.wire_utilization_pct
+    );
+    assert!(
+        r.active_delivered_fps >= 50.0,
+        "rc7 03:56: active FPS dropped to {:.1} (< 50)",
+        r.active_delivered_fps
     );
 }

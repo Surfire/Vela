@@ -57,11 +57,17 @@ pub(crate) const AAUDIO_MAX_TARGET_MS: usize =
 const AAUDIO_WAN_REPRIME_MIN_MS: usize = 20;
 /// Target AAudio HAL buffer size in hardware bursts (2 bursts = lowest stable double-buffered HAL).
 pub(crate) const AAUDIO_HAL_BUFFER_BURSTS: i32 = 2;
-/// Moderate latency drift above `target_ms + 25ms` engages smooth ~3% linear micro-decimation.
-const SOFT_CATCHUP_START_EXTRA_MS: usize = 25;
-/// Severe Wi-Fi stall burst above `(target_ms + 75ms).clamp(80, 150)` engages 5ms OLA trim.
+/// Minimum clean-LAN headroom (`12ms`, matching 10ms host frames) above `target_ms` before
+/// smooth ~3% linear micro-decimation soft catch-up engages.
+const SOFT_CATCHUP_MIN_EXTRA_MS: usize = 12;
+/// Default headroom (`16ms`) above `target_ms` before smooth ~3% linear micro-decimation engages
+/// when no adaptive cadence hint is supplied.
+const SOFT_CATCHUP_START_EXTRA_MS: usize = 16;
+/// Severe Wi-Fi stall burst above `(target_ms + 75ms).clamp(80, 175)` engages 5ms OLA trim.
 const HARD_TRIM_EXTRA_MS: usize = 75;
-/// Post-trim cushion above the live adaptive target watermark.
+/// Maximum post-trim cushion (`18ms`) above the live adaptive target watermark; on clean LAN
+/// scales proportionally to `soft_extra_ms / 2` (down to `6ms`) so 10ms/20ms LAN streams never
+/// stall soft catch-up at `target + 18ms`.
 const TRIM_TARGET_EXTRA_MS: usize = 18;
 /// Maximum consecutive missing sequence numbers concealed with Opus PLC before hard resync.
 const MAX_PLC_FRAMES: u32 = 4;
@@ -412,8 +418,10 @@ impl AaudioSharedState {
     ) -> (usize, usize, usize, usize) {
         let clamped_ms = target_ms.clamp(AAUDIO_MIN_TARGET_MS, AAUDIO_MAX_TARGET_MS);
         let preroll = ((sr * clamped_ms) / 1000 * ch).min(PCM16_RING_CAPACITY / 4);
-        let trim_ms = clamped_ms + TRIM_TARGET_EXTRA_MS;
-        let soft_ms = clamped_ms + soft_extra_ms.max(SOFT_CATCHUP_START_EXTRA_MS);
+        let clamped_soft_extra = soft_extra_ms.max(SOFT_CATCHUP_MIN_EXTRA_MS);
+        let trim_extra_ms = (clamped_soft_extra / 2).clamp(6, TRIM_TARGET_EXTRA_MS);
+        let trim_ms = clamped_ms + trim_extra_ms;
+        let soft_ms = clamped_ms + clamped_soft_extra;
         let max_ms = (clamped_ms + HARD_TRIM_EXTRA_MS).clamp(80, 175);
         let max_lat = ((sr * max_ms) / 1000 * ch).min(PCM16_RING_CAPACITY * 3 / 4);
         let trim_target = ((sr * trim_ms) / 1000 * ch).max(preroll).min(max_lat);
@@ -2389,5 +2397,186 @@ mod tests {
         assert_eq!(state.target_watermark_ms(), AAUDIO_INITIAL_TARGET_MS);
         assert_eq!(pipe.jitter_tracker.peak_late_ms(), 0.0);
         assert_eq!(pipe.jitter_tracker.underrun_cushion_ms(), 0.0);
+    }
+
+    #[test]
+    fn clean_lan_mac_20ms_and_win_10ms_keep_tight_ring_latency_and_recover_from_startup_burst() {
+        // Part 1: Clean 4ms Mac LAN sending 20ms (960-frame) chunks with 0 underruns.
+        // Even if AAudio HAL starts draining 40ms late (leaving 2 extra 20ms chunks queued),
+        // tighter soft-catchup (`target=8..12ms + soft_extra=20ms = 28..32ms`) smoothly drains the
+        // ring down to <= 34ms with 0 underruns (live rc.7 hovered at 45-64ms!), AND a single
+        // isolated 35ms hiccup recovers cleanly back to <= 34ms within 15s (live spiked to 94.3ms!).
+        let mac_state = Arc::new(AaudioSharedState::with_preroll(2, 48_000));
+        let mut mac_pipe = NativeAudioPipeline::new(Arc::clone(&mac_state), 48_000, 2);
+        let pcm_20ms = vec![0x20u8; 960 * 2 * 2];
+        let mut cb_4ms = vec![0i16; 192 * 2];
+
+        // Inject initial 40ms HAL warm-up backlog (2 clean 20ms chunks before AAudio starts draining).
+        for i in 0..2u32 {
+            let hdr = AudioFrameHeader {
+                seq: i + 1,
+                pts_us: u64::from(i + 1) * 20_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Pcm16,
+            };
+            assert_eq!(
+                mac_pipe.ingest_frame(hdr, &pcm_20ms, 1_000 + u64::from(i) * 20),
+                DirectAudioOutcome::Consumed
+            );
+        }
+        // Stream 4 seconds of steady 20ms macOS LAN chunks drained by 4ms AAudio callbacks.
+        let mut mac_tail_peak_ms = 0.0f32;
+        for step in 0..200u32 {
+            let seq = step + 3;
+            let now_ms = 1_040 + u64::from(step) * 20;
+            let hdr = AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 20_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Pcm16,
+            };
+            assert_eq!(
+                mac_pipe.ingest_frame(hdr, &pcm_20ms, now_ms),
+                DirectAudioOutcome::Consumed
+            );
+            if step >= 150 {
+                let ring_ms = f32::from(mac_state.telemetry_snapshot().ring_ms_x10) / 10.0;
+                mac_tail_peak_ms = mac_tail_peak_ms.max(ring_ms);
+            }
+            for _ in 0..5 {
+                assert!(mac_state.render_callback_buffer(&mut cb_4ms));
+            }
+        }
+        assert_eq!(
+            mac_state.underrun_callbacks.load(Ordering::Relaxed),
+            0,
+            "clean 20ms Mac LAN must have 0 underruns"
+        );
+        assert!(
+            mac_tail_peak_ms <= 34.0,
+            "clean 20ms Mac LAN ring peak must stay <= 34ms (not 49-64ms!), got {mac_tail_peak_ms:.1}ms"
+        );
+
+        // Single isolated 35ms Mac LAN hiccup + bunched catch-up must recover back <= 34ms in 15s.
+        let mut mac_now_ms = 1_040 + 200 * 20;
+        let mut mac_post_hiccup_peak_ms = 0.0f32;
+        for step in 0..800u32 {
+            let mac_seq = 203 + step;
+            let arr_ms = if step == 0 {
+                mac_now_ms + 35
+            } else {
+                mac_now_ms
+            };
+            let hdr = AudioFrameHeader {
+                seq: mac_seq,
+                pts_us: u64::from(mac_seq) * 20_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Pcm16,
+            };
+            assert_eq!(
+                mac_pipe.ingest_frame(hdr, &pcm_20ms, arr_ms),
+                DirectAudioOutcome::Consumed
+            );
+            if step >= 750 {
+                let ring_ms = f32::from(mac_state.telemetry_snapshot().ring_ms_x10) / 10.0;
+                mac_post_hiccup_peak_ms = mac_post_hiccup_peak_ms.max(ring_ms);
+            }
+            for _ in 0..5 {
+                assert!(mac_state.render_callback_buffer(&mut cb_4ms));
+            }
+            mac_now_ms += 20;
+        }
+        assert!(
+            mac_post_hiccup_peak_ms <= 34.0,
+            "clean 20ms Mac LAN must recover <= 34ms after an isolated hiccup, got {mac_post_hiccup_peak_ms:.1}ms"
+        );
+
+        // Part 2: Clean 10ms Windows LAN after an isolated cold-start IDR burst (3 underruns +
+        // 45ms late spike) recovers within 15s back to <= 24ms peak ring depth!
+        let win_state = Arc::new(AaudioSharedState::with_preroll(2, 48_000));
+        let mut win_pipe = NativeAudioPipeline::new(Arc::clone(&win_state), 48_000, 2);
+        let pcm_10ms = vec![0x10u8; 480 * 2 * 2];
+        let mut seq = 1u32;
+        let mut now_ms = 1_000u64;
+        for _ in 0..50 {
+            let hdr = AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 10_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Pcm16,
+            };
+            assert_eq!(
+                win_pipe.ingest_frame(hdr, &pcm_10ms, now_ms),
+                DirectAudioOutcome::Consumed
+            );
+            for _ in 0..2 {
+                assert!(win_state.render_callback_buffer(&mut cb_4ms));
+            }
+            let mut cb_2ms = vec![0i16; 96 * 2];
+            assert!(win_state.render_callback_buffer(&mut cb_2ms));
+            seq += 1;
+            now_ms += 10;
+        }
+        // Cold-start IDR loss burst causes 3 underruns and 45ms late arrival + 50ms bunched refill.
+        win_state.underrun_callbacks.fetch_add(3, Ordering::Relaxed);
+        now_ms += 45;
+        for _ in 0..5 {
+            let hdr = AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 10_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Pcm16,
+            };
+            assert_eq!(
+                win_pipe.ingest_frame(hdr, &pcm_10ms, now_ms),
+                DirectAudioOutcome::Consumed
+            );
+            seq += 1;
+            now_ms += 1;
+        }
+        assert!(
+            win_state.target_watermark_ms() >= 40,
+            "cold-start burst should temporarily raise protection watermark"
+        );
+        // 16 seconds of clean 10ms LAN arrivals: must decay back to <= 12ms target and <= 24ms ring!
+        let mut cb_2ms = vec![0i16; 96 * 2];
+        let mut win_tail_peak_ms = 0.0f32;
+        for step in 0..1_600u32 {
+            now_ms += 10;
+            let hdr = AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 10_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Pcm16,
+            };
+            assert_eq!(
+                win_pipe.ingest_frame(hdr, &pcm_10ms, now_ms),
+                DirectAudioOutcome::Consumed
+            );
+            if step >= 1_500 {
+                let ring_ms = f32::from(win_state.telemetry_snapshot().ring_ms_x10) / 10.0;
+                win_tail_peak_ms = win_tail_peak_ms.max(ring_ms);
+            }
+            for _ in 0..2 {
+                assert!(win_state.render_callback_buffer(&mut cb_4ms));
+            }
+            assert!(win_state.render_callback_buffer(&mut cb_2ms));
+            seq += 1;
+        }
+        assert!(
+            win_state.target_watermark_ms() <= 12,
+            "clean 10ms Windows LAN target must recover to <= 12ms after isolated startup burst, got {}ms",
+            win_state.target_watermark_ms()
+        );
+        assert!(
+            win_tail_peak_ms <= 24.0,
+            "clean 10ms Windows LAN ring must recover to <= 24ms (not 62-71ms!), got {win_tail_peak_ms:.1}ms"
+        );
     }
 }

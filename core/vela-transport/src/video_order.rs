@@ -239,15 +239,28 @@ pub const STREAM_BURST_IDLE_CHUNK_BYTES: usize = 24 * 1024;
 /// Maximum fraction (`45%`) of one frame interval that a large `StreamPerFrame` P-frame may spread
 /// across, ensuring frame `N` finishes pacing well ahead of frame `N + 1`.
 pub const STREAM_BURST_MAX_PFRAME_SPREAD_RATIO: f64 = 0.45;
-/// Hard ceiling (`12ms`) on micro-burst spread for large `StreamPerFrame` keyframes (IDRs).
+/// Hard ceiling (`12ms`) on micro-burst spread for normal `StreamPerFrame` keyframes (`<= 120 KiB`).
 pub const STREAM_BURST_MAX_IDR_SPREAD: Duration = Duration::from_millis(12);
-/// Minimum wire pacing rate (`120 Mbps`) for `StreamPerFrame` micro-burst smoothing so clean LAN
-/// links never experience artificial bitrate throttling while eliminating 10 Gbps line-rate walls.
+/// Payload threshold (`120 KiB`) above which an oversized cold-start / resize IDR switches from
+/// the `12ms` normal-IDR spread cap to the Wi-Fi-safe dynamic spread cap so a `450–600 KB` IDR is
+/// never crushed into `12ms` at `300+ Mbps`.
+pub const STREAM_BURST_OVERSIZED_IDR_THRESHOLD_BYTES: usize = 120 * 1024;
+/// Upper ceiling (`45ms`) on micro-burst spread for oversized `StreamPerFrame` keyframes
+/// (`> 120 KiB`), bounding peak Wi-Fi burst rate to `<= 120 Mbps` for up to `600+ KiB` IDRs while
+/// keeping interactive resize/cold-start latency bounded.
+pub const STREAM_BURST_MAX_OVERSIZED_IDR_SPREAD: Duration = Duration::from_millis(45);
+/// Minimum wire pacing rate (`120 Mbps`) for `StreamPerFrame` P-frame micro-burst smoothing so
+/// clean LAN links never experience artificial bitrate throttling while eliminating 10 Gbps walls.
 pub const STREAM_BURST_MIN_PACING_KBPS: u32 = 120_000;
+/// Minimum wire pacing rate (`96 Mbps`) for `StreamPerFrame` IDR micro-burst smoothing: keeps
+/// normal `<= 120 KiB` IDRs `<= 10.3ms` (`<= 12ms`) while scaling gently with lower LAN targets.
+pub const STREAM_BURST_MIN_IDR_PACING_KBPS: u32 = 96_000;
 /// Maximum wire pacing rate (`300 Mbps`) for large `StreamPerFrame` P-frames.
 pub const STREAM_BURST_MAX_PFRAME_PACING_KBPS: u32 = 300_000;
-/// Maximum wire pacing rate (`240 Mbps`) for large `StreamPerFrame` IDRs (keeps 10GbE->2.5GbE safe).
-pub const STREAM_BURST_MAX_IDR_PACING_KBPS: u32 = 240_000;
+/// Wi-Fi-safe maximum wire pacing rate (`120 Mbps`) for `StreamPerFrame` IDRs (prevents
+/// `450–600 KB` cold-start/resize IDRs from blasting consumer Wi-Fi routers at `335+ Mbps` and
+/// starving 10ms audio).
+pub const STREAM_BURST_MAX_IDR_PACING_KBPS: u32 = 120_000;
 
 /// Zero-allocation pacing plan for a single `StreamPerFrame` video frame.
 ///
@@ -281,9 +294,13 @@ impl StreamBurstPacerPlan {
 /// Computes a deterministic, zero-allocation micro-burst pacing plan for `StreamPerFrame`.
 ///
 /// - Normal frames (`<= 16 KiB` with active audio, `<= 24 KiB` without audio): zero-tax fast path.
-/// - Large IDRs / high-entropy P-frames (`100–700 KiB`): splits writes into `<= 16–24 KiB` chunks
-///   paced with deadline-anchored intervals (`<= 12ms` IDR, `<= 45%` of frame interval for P-frame)
-///   so asymmetric LAN switch queues never tail-drop and 10ms audio is never starved.
+/// - Normal IDRs (`<= 120 KiB`): paced smoothly within `<= 12ms` at `96..=120 Mbps`.
+/// - Oversized cold-start/resize IDRs (`> 120 KiB`, e.g. `250–600 KiB`): paced strictly at a
+///   Wi-Fi-safe `min(target * 3, 120 Mbps)` ceiling (clamped to `[96, 120] Mbps`) with dynamic
+///   spread up to `45ms` in `16 KiB` audio-interleaving chunks instead of crushing into `12ms` at
+///   `335+ Mbps`.
+/// - Large P-frames: splits writes into `<= 16–24 KiB` chunks bounded to `<= 45%` of one frame
+///   interval so asymmetric LAN switch queues never tail-drop and 10ms audio is never starved.
 pub fn compute_stream_burst_pacer_plan(
     payload_bytes: usize,
     is_keyframe: bool,
@@ -309,14 +326,18 @@ pub fn compute_stream_burst_pacer_plan(
     let fps = u64::from(target_fps.clamp(30, 120));
     let frame_interval_us = 1_000_000u64 / fps;
     let max_spread_us = if is_keyframe {
-        STREAM_BURST_MAX_IDR_SPREAD.as_micros() as u64
+        if payload_bytes > STREAM_BURST_OVERSIZED_IDR_THRESHOLD_BYTES {
+            STREAM_BURST_MAX_OVERSIZED_IDR_SPREAD.as_micros() as u64
+        } else {
+            STREAM_BURST_MAX_IDR_SPREAD.as_micros() as u64
+        }
     } else {
         ((frame_interval_us as f64) * STREAM_BURST_MAX_PFRAME_SPREAD_RATIO).round() as u64
     };
 
     let pacing_kbps = if is_keyframe {
         target_bitrate_kbps.saturating_mul(3).clamp(
-            STREAM_BURST_MIN_PACING_KBPS,
+            STREAM_BURST_MIN_IDR_PACING_KBPS,
             STREAM_BURST_MAX_IDR_PACING_KBPS,
         )
     } else {
@@ -328,8 +349,18 @@ pub fn compute_stream_burst_pacer_plan(
     // Wire bits = payload_bytes * 8; pacing_kbps bits/ms == pacing_kbps / 1000 bits/us.
     // natural_spread_us = (payload_bytes * 8 * 1000) / pacing_kbps.
     let natural_spread_us = ((payload_bytes as u128) * 8_000) / u128::from(pacing_kbps.max(1));
+    let clamped_to_max = natural_spread_us >= u128::from(max_spread_us);
     let total_spread_us = (natural_spread_us.min(u128::from(max_spread_us)) as u64).max(intervals);
-    let inter_chunk_us = (total_spread_us / intervals).max(1);
+    let inter_chunk_us = if clamped_to_max {
+        (total_spread_us / intervals).max(1)
+    } else {
+        let ceil_us = total_spread_us.div_ceil(intervals).max(1);
+        if ceil_us.saturating_mul(intervals) <= max_spread_us {
+            ceil_us
+        } else {
+            (total_spread_us / intervals).max(1)
+        }
+    };
     let actual_total_us = inter_chunk_us.saturating_mul(intervals);
 
     StreamBurstPacerPlan {
@@ -1689,5 +1720,70 @@ mod tests {
                 .frame_id,
             4
         );
+    }
+
+    #[test]
+    fn stream_burst_pacer_bounds_500kb_oversized_idr_to_wifi_safe_rate_with_zero_small_frame_tax() {
+        // 1. Small P-frames stay strictly 0.0ms zero-tax.
+        let small_p_audio = compute_stream_burst_pacer_plan(
+            STREAM_BURST_AUDIO_CHUNK_BYTES,
+            false,
+            true,
+            40_000,
+            120,
+        );
+        assert!(!small_p_audio.is_paced());
+        assert_eq!(small_p_audio.total_spread, Duration::ZERO);
+
+        let small_p_idle = compute_stream_burst_pacer_plan(
+            STREAM_BURST_IDLE_CHUNK_BYTES,
+            false,
+            false,
+            40_000,
+            120,
+        );
+        assert!(!small_p_idle.is_paced());
+        assert_eq!(small_p_idle.total_spread, Duration::ZERO);
+
+        // 2. Normal <= 120 KiB IDRs stay fast (<= 12ms) and Wi-Fi-safe (<= 120 Mbps).
+        let normal_idr = compute_stream_burst_pacer_plan(120 * 1024, true, true, 40_000, 120);
+        assert!(normal_idr.is_paced());
+        assert_eq!(normal_idr.chunk_bytes, STREAM_BURST_AUDIO_CHUNK_BYTES);
+        assert!(
+            normal_idr.total_spread <= STREAM_BURST_MAX_IDR_SPREAD,
+            "120 KiB normal IDR spread {:?} exceeded 12ms",
+            normal_idr.total_spread
+        );
+
+        // 3. Real rc.7 oversized 503 KB & 448 KB Windows LAN IDRs MUST NOT be crushed into 12ms
+        //    (335 Mbps peak burst!): must spread cleanly at <= 120 Mbps (<= 45ms) using 16 KiB chunks.
+        for &(idr_bytes, target_kbps) in &[
+            (503_028usize, 35_000u32),
+            (503_028, 40_000),
+            (503_028, 80_000),
+            (448_792, 40_000),
+            (600 * 1024, 45_000),
+        ] {
+            let plan = compute_stream_burst_pacer_plan(idr_bytes, true, true, target_kbps, 120);
+            assert!(plan.is_paced());
+            assert_eq!(plan.chunk_bytes, STREAM_BURST_AUDIO_CHUNK_BYTES);
+            assert!(
+                plan.total_spread > STREAM_BURST_MAX_IDR_SPREAD,
+                "oversized {idr_bytes}B IDR @ {target_kbps}k must not be crushed into 12ms ({:?})",
+                plan.total_spread
+            );
+            assert!(
+                plan.total_spread <= STREAM_BURST_MAX_OVERSIZED_IDR_SPREAD,
+                "oversized {idr_bytes}B IDR spread {:?} exceeded 45ms cap",
+                plan.total_spread
+            );
+            let effective_burst_kbps =
+                ((idr_bytes as u128) * 8_000) / plan.total_spread.as_micros().max(1);
+            assert!(
+                effective_burst_kbps <= u128::from(STREAM_BURST_MAX_IDR_PACING_KBPS),
+                "oversized {idr_bytes}B IDR @ {target_kbps}k burst rate {effective_burst_kbps} kbps exceeded {} kbps Wi-Fi-safe ceiling",
+                STREAM_BURST_MAX_IDR_PACING_KBPS
+            );
+        }
     }
 }
