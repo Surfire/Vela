@@ -410,8 +410,9 @@ impl AbrController {
         } else {
             loss_rate > 0.02 || sample.congestion_events_delta >= 2
         };
-        let lan_micro_drop_noise =
-            lan_flat_active && sample.lost_packets_delta <= 4 && loss_rate < 0.005;
+        let lan_micro_drop_noise = lan_flat_active
+            && ((loss_rate < 0.008 && sample.congestion_events_delta <= 2)
+                || (sample.lost_packets_delta <= 4 && loss_rate < 0.005));
         let mild_loss = !severe_loss
             && !lan_micro_drop_noise
             && if low_rtt_flat_active || lan_flat_active {
@@ -462,10 +463,13 @@ impl AbrController {
             if traffic {
                 self.awaiting_media = false;
             } else if sample.rtt >= crate::rate_control::STARTUP_HIGH_RTT_THRESHOLD
-                || (1..=ABR_COLD_START_CWND_GRACE_MAX_BYTES).contains(&sample.cwnd_bytes)
+                || (sample.rtt >= Duration::from_millis(15)
+                    && (1..=ABR_COLD_START_CWND_GRACE_MAX_BYTES).contains(&sample.cwnd_bytes))
             {
                 // The handshake can overestimate a path. Use the existing weak-path
                 // seed until capture starts, without lowering an established session.
+                // Exempt sub-15ms LAN (`sample.rtt < 15ms`) where BBR's 16 KiB initial
+                // cwnd already paces >60-120 Mbps and is not a weak path.
                 self.current_kbps = self
                     .current_kbps
                     .min(crate::rate_control::STARTUP_RELAY_OR_UNKNOWN_KBPS);
@@ -645,15 +649,14 @@ impl AbrController {
 
                 // On flat-delay LAN (`!non_lan_path`), a tiny 1ms-BDP cwnd (16–24 KB) divided by a
                 // transient 14–16ms Wi-Fi jitter `ewma_rtt_ms` underestimates link capacity by 10x
-                // (`50,000 -> 5,000 kbps`). Anchor zero-loss / micro-drop LAN CWND pacing to
-                // `baseline_rtt_ms` while inflation stays below 25ms, keeping genuine lossy/WAN
+                // (`50,000 -> 5,000 kbps`). Anchor LAN CWND pacing to `baseline_rtt_ms` while
+                // inflation stays below 25ms and loss stays below 1.5%, keeping genuine lossy/WAN
                 // paths untouched.
-                let effective_rtt_ms =
-                    if !non_lan_path && (zero_loss || lan_micro_drop_noise) && inflation < 25.0 {
-                        self.baseline_rtt_ms.max(1.0)
-                    } else {
-                        self.ewma_rtt_ms.max(self.baseline_rtt_ms).max(0.5)
-                    };
+                let effective_rtt_ms = if !non_lan_path && inflation < 25.0 && loss_rate < 0.015 {
+                    self.baseline_rtt_ms.max(1.0)
+                } else {
+                    self.ewma_rtt_ms.max(self.baseline_rtt_ms).max(0.5)
+                };
                 let rtt_sec = (effective_rtt_ms / 1000.0).max(0.0005);
                 let cwnd_pacing_kbps = ((effective_cwnd_bytes as f64) * 8.0 / rtt_sec) / 1000.0;
                 let cwnd_cap_kbps = (cwnd_pacing_kbps * ABR_CWND_VIDEO_HEADROOM_RATIO)
@@ -686,7 +689,12 @@ impl AbrController {
             } else {
                 self.max_kbps
             };
-            if (did_loss_or_congestion_backoff || did_cwnd_cap) && send_kbps >= 1_000 {
+            let should_latch_ceiling =
+                non_lan_path || ref_stalled || loss_rate >= 0.015 || inflation >= 20.0;
+            if (did_loss_or_congestion_backoff || did_cwnd_cap)
+                && should_latch_ceiling
+                && send_kbps >= 1_000
+            {
                 let candidate = self.current_kbps.clamp(ceiling_floor, ceiling_max);
                 let prev = self
                     .non_lan_measured_ceiling_kbps
@@ -2276,5 +2284,150 @@ mod tests {
             recovered.target_bitrate_kbps, 38_000,
             "active zero-loss LAN recovery should step +3_000 kbps/s instead of +1_250"
         );
+    }
+
+    #[test]
+    fn exam_rc7_lan_5pkt_microburst_holds_bitrate_without_cwnd_collapse_or_120s_ceiling_latch() {
+        let mut abr = AbrController::with_caps(50_000, 50_000, 60);
+        let mut t = Instant::now();
+        // Establish 1ms wired 10GbE -> 2.5GbE LAN baseline at 50 Mbps.
+        for _ in 0..4 {
+            t += Duration::from_millis(250);
+            abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(1),
+                    sent_packets_delta: 1_000,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    cwnd_bytes: 256 * 1024,
+                    actual_send_kbps: Some(46_000),
+                },
+                false,
+            );
+        }
+        assert_eq!(abr.current_action().target_bitrate_kbps, 50_000);
+        assert_eq!(abr.measured_ceiling_kbps(), None);
+
+        // 5-packet and 7-packet switch micro-bursts (< 0.8% loss, cong <= 2) with brief RTT bump
+        // (`12ms` -> `ewma_rtt_ms` inflated to ~4-6ms) and small 1ms-BDP cwnd (`24 KiB`):
+        // previously `lost > 4` flipped `effective_rtt_ms` to `ewma_rtt_ms`, collapsing cwnd_cap
+        // and latching the 120s `non_lan_measured_ceiling_kbps`!
+        for &(lost, cong, rtt_ms) in &[(5u64, 1u64, 12u64), (7, 2, 14), (6, 2, 10)] {
+            t += Duration::from_millis(250);
+            let act = abr.on_network_sample_at(
+                t,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(rtt_ms),
+                    sent_packets_delta: 1_000,
+                    lost_packets_delta: lost,
+                    congestion_events_delta: cong,
+                    cwnd_bytes: 24 * 1024,
+                    actual_send_kbps: Some(45_000),
+                },
+                false,
+            );
+            assert_eq!(
+                act.target_bitrate_kbps, 50_000,
+                "wired LAN {lost}/1000 micro-burst must hold 50 Mbps without CWND collapse"
+            );
+            assert_eq!(
+                abr.measured_ceiling_kbps(),
+                None,
+                "wired LAN micro-burst must never latch 120s bottleneck ceiling"
+            );
+        }
+
+        // Moderate flat-delay LAN loss (0.9% = 9/1000, < 1.5% and inflation < 20ms) gently steps
+        // down via mild_loss without CWND collapse to ewma_rtt_ms or latching the 120s ceiling.
+        t += Duration::from_millis(250);
+        let moderate = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(12),
+                sent_packets_delta: 1_000,
+                lost_packets_delta: 9,
+                congestion_events_delta: 1,
+                cwnd_bytes: 24 * 1024,
+                actual_send_kbps: Some(45_000),
+            },
+            false,
+        );
+        assert_eq!(
+            moderate.target_bitrate_kbps, 42_500,
+            "0.9% LAN loss should apply gentle 0.85x mild backoff without CWND collapse"
+        );
+        assert_eq!(
+            abr.measured_ceiling_kbps(),
+            None,
+            "sub-1.5% flat-delay LAN tick must not latch 120s ceiling"
+        );
+
+        // Genuine sustained LAN congestion (>= 1.5% loss) MUST still back off and latch ceiling.
+        t += Duration::from_secs(1);
+        let severe = abr.on_network_sample_at(
+            t,
+            TransportStatsSample {
+                rtt: Duration::from_millis(10),
+                sent_packets_delta: 1_000,
+                lost_packets_delta: 20, // 2.0% real loss
+                congestion_events_delta: 2,
+                cwnd_bytes: 256 * 1024,
+                actual_send_kbps: Some(40_000),
+            },
+            false,
+        );
+        assert!(severe.target_bitrate_kbps < 40_000);
+        assert!(
+            abr.measured_ceiling_kbps().is_some(),
+            "real >= 1.5% LAN congestion must still latch bottleneck ceiling"
+        );
+    }
+
+    #[test]
+    fn exam_rc7_lan_sub15ms_awaiting_media_16kib_cwnd_exempt_from_weak_path_clamp() {
+        let mut abr = AbrController::with_caps(35_000, 50_000, 120);
+        let t0 = Instant::now();
+
+        // On sub-15ms LAN before frame #1 (`awaiting_media == true`), BBR's 16 KiB initial cwnd
+        // MUST NOT clamp 35 Mbps / 60fps down to 4 Mbps / 30fps!
+        for rtt_ms in [1u64, 2, 8, 14] {
+            abr.reset_for_path(35_000, 60);
+            let act = abr.on_network_sample_at(
+                t0,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(rtt_ms),
+                    cwnd_bytes: 16 * 1024,
+                    actual_send_kbps: Some(0),
+                    ..Default::default()
+                },
+                false,
+            );
+            assert_eq!(
+                act.target_bitrate_kbps, 35_000,
+                "sub-15ms LAN ({rtt_ms}ms) with 16 KiB initial cwnd must not clamp before frame #1"
+            );
+            assert_eq!(act.target_fps, 60);
+        }
+
+        // Non-LAN (>= 15ms) with <= 24 KiB initial cwnd MUST still clamp to weak-path 4 Mbps / 30fps.
+        for rtt_ms in [15u64, 45, 120] {
+            abr.reset_for_path(20_000, 60);
+            let act = abr.on_network_sample_at(
+                t0,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(rtt_ms),
+                    cwnd_bytes: 16 * 1024,
+                    actual_send_kbps: Some(0),
+                    ..Default::default()
+                },
+                false,
+            );
+            assert_eq!(
+                act.target_bitrate_kbps, 4_000,
+                "non-LAN ({rtt_ms}ms) with 16 KiB initial cwnd must still clamp to 4 Mbps"
+            );
+            assert_eq!(act.target_fps, 30);
+        }
     }
 }

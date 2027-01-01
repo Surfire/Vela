@@ -36,15 +36,17 @@ typedef struct VelaUpdaterWatchdogHandle VelaUpdaterWatchdogHandle;
 /// - CURSOR_UPDATE: 30-byte big-endian `CursorUpdateHeader` body + optional PNG bytes
 /// - BINARY_ASSET: 15-byte big-endian `AssetFrameHeader` body + raw asset bytes
 /// - FILE_RECEIVED: UTF-8 JSON `{"transfer_id":...,"path":"...","size_bytes":...,"sha256_hex":"..."}`
-#define VELA_CLIENT_EVENT_CONNECTED     1
-#define VELA_CLIENT_EVENT_DISCONNECTED  2
-#define VELA_CLIENT_EVENT_CONTROL_JSON  3
-#define VELA_CLIENT_EVENT_VIDEO_FRAME   4
-#define VELA_CLIENT_EVENT_STILL_FRAME   5
-#define VELA_CLIENT_EVENT_AUDIO_FRAME   6
-#define VELA_CLIENT_EVENT_CURSOR_UPDATE 7
-#define VELA_CLIENT_EVENT_BINARY_ASSET  8
-#define VELA_CLIENT_EVENT_FILE_RECEIVED 9
+/// - DISPOSABLE_SKIPPED: packed big-endian `(gop_id: uint32_t, frame_id: uint32_t)` pairs (`N * 8` bytes)
+#define VELA_CLIENT_EVENT_CONNECTED          1
+#define VELA_CLIENT_EVENT_DISCONNECTED       2
+#define VELA_CLIENT_EVENT_CONTROL_JSON       3
+#define VELA_CLIENT_EVENT_VIDEO_FRAME        4
+#define VELA_CLIENT_EVENT_STILL_FRAME        5
+#define VELA_CLIENT_EVENT_AUDIO_FRAME        6
+#define VELA_CLIENT_EVENT_CURSOR_UPDATE      7
+#define VELA_CLIENT_EVENT_BINARY_ASSET       8
+#define VELA_CLIENT_EVENT_FILE_RECEIVED      9
+#define VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED 10
 
 /// Event kinds pushed from Rust `vela-rfb` Apple Screen Sharing (RFB 3.8/3.889) client.
 /// - CONNECTED: `width`/`height` framebuffer size; `data`/`data_len` optional UTF-8 server name
@@ -584,6 +586,160 @@ bool vela_rfb_set_paused(uint64_t handle, bool paused);
 /// callbacks so `user_ctx` is never accessed after return, and shuts down the runtime.
 /// Safe no-op for `0` or already-disconnected handles.
 void vela_rfb_disconnect(uint64_t handle);
+
+// --- Single-Source-of-Truth Zero-Allocation Adaptive Playout Pacer C-ABI ---
+
+/// Fixed-layout POD state matching `vela_transport::AdaptivePlayoutPacer` byte-for-byte
+/// (112 bytes, zero heap allocations, value-copyable across Swift/C/Rust).
+typedef struct VelaPlayoutPacerState {
+    uint32_t initial_fps;
+    uint8_t has_last;
+    uint8_t cadence_window_len;
+    uint8_t cadence_window_cursor;
+    uint8_t _pad0;
+    int64_t last_arrival_ns;
+    uint64_t last_pts_us;
+    double peak_jitter_ns;
+    int64_t anchor_arrival_ns;
+    uint64_t anchor_pts_us;
+    int64_t last_scheduled_render_ns;
+    int64_t cadence_window[5];
+    uint64_t cadence_samples;
+    double cadence_interval_ns;
+} VelaPlayoutPacerState;
+
+/// Initializes `state` for `initial_fps` (clamped to `[15, 120]`). NULL is a safe no-op.
+void vela_playout_pacer_init(VelaPlayoutPacerState *state, uint32_t initial_fps);
+
+/// Resets `state` to its initial cadence and zero jitter. NULL is a safe no-op.
+void vela_playout_pacer_reset(VelaPlayoutPacerState *state);
+
+/// Advances the playout jitter pacer for one frame. Returns `true` and writes `*out_render_ts_ns`
+/// when smoothing is active; returns `false` on clean LAN/USB (`0.0ms` immediate present), idle
+/// re-anchor, or active interactive low-jitter bypass.
+bool vela_playout_pacer_compute_render_ts(
+    VelaPlayoutPacerState *state,
+    int64_t now_ns,
+    uint64_t frame_pts_us,
+    uint32_t fallback_fps,
+    bool ultra_low_latency,
+    int64_t last_user_input_ns,
+    int64_t *out_render_ts_ns
+);
+
+/// Returns `true` when an already-decoded display queue (`backlog_frames > 2`) exceeds the active
+/// playout age budget and can safely drop this decoded frame to catch up.
+bool vela_playout_pacer_should_drop_stale(
+    const VelaPlayoutPacerState *state,
+    size_t backlog_frames,
+    uint32_t frame_age_ms
+);
+
+/// Returns the current wall-clock decayed peak arrival jitter in milliseconds.
+double vela_playout_pacer_peak_jitter_ms(const VelaPlayoutPacerState *state);
+
+/// Returns the dynamically estimated stream cadence in FPS (`[15, 120]`).
+uint32_t vela_playout_pacer_estimated_fps(const VelaPlayoutPacerState *state);
+
+// --- Single-Source-of-Truth Content-Aware Budget & Progressive Refinement C-ABI ---
+
+#define VELA_VISION_SCENE_STATIC        0
+#define VELA_VISION_SCENE_UI_LOCAL_EDIT 1
+#define VELA_VISION_SCENE_SCROLL_PAN    2
+#define VELA_VISION_SCENE_HIGH_MOTION   3
+#define VELA_VISION_SCENE_SCENE_CUT     4
+
+#define VELA_VISION_REFINE_NONE  0
+#define VELA_VISION_REFINE_PASS1 1
+#define VELA_VISION_REFINE_PASS2 2
+
+/// Fixed-layout POD encoding directive matching `vela_transport::VisionDirective` (16 bytes).
+typedef struct VelaVisionDirective {
+    uint8_t scene_class;
+    uint8_t refine_pass;
+    uint8_t is_refinement_frame;
+    uint8_t max_qp_hint;
+    uint32_t effective_bitrate_kbps;
+    uint32_t max_frame_bytes_hint;
+    uint16_t novelty_permille;
+    uint16_t moved_permille;
+} VelaVisionDirective;
+
+/// Fixed-layout POD state matching `vela_transport::VisionEngine` (296 bytes, zero heap allocs).
+typedef struct VelaVisionState {
+    uint16_t width;
+    uint16_t height;
+    uint8_t target_fps;
+    uint8_t has_prev_luma;
+    uint8_t refine_stage_done;
+    uint8_t needs_refine;
+    uint8_t last_scene_class;
+    uint8_t last_was_high_motion;
+    uint8_t _pad0[6];
+    int64_t last_motion_ns;
+    int64_t last_frame_ns;
+    uint32_t last_encoded_bytes;
+    uint16_t ema_novelty_permille;
+    uint16_t ema_moved_permille;
+    uint8_t prev_luma[256];
+} VelaVisionState;
+
+/// Initializes `state` for `width x height @ target_fps`. NULL is a safe no-op.
+void vela_vision_init(VelaVisionState *state, uint16_t width, uint16_t height, uint8_t target_fps);
+
+/// Resets `state` cleanly. NULL is a safe no-op.
+void vela_vision_reset(VelaVisionState *state);
+
+/// Updates geometry and target FPS on `state`. NULL is a safe no-op.
+void vela_vision_set_geometry(
+    VelaVisionState *state,
+    uint16_t width,
+    uint16_t height,
+    uint8_t target_fps
+);
+
+/// Evaluates one frame using a 16x16 (256-byte) sparse luma probe and writes `*out_directive`.
+bool vela_vision_on_frame_luma(
+    VelaVisionState *state,
+    int64_t now_ns,
+    const uint8_t *luma_16x16,
+    uint32_t network_budget_kbps,
+    bool is_lan,
+    VelaVisionDirective *out_directive
+);
+
+/// Evaluates one frame using OS-native changed/moved surface ratios in permille (`0..=1000`).
+bool vela_vision_on_frame_rects(
+    VelaVisionState *state,
+    int64_t now_ns,
+    uint16_t changed_permille,
+    uint16_t moved_permille,
+    uint32_t network_budget_kbps,
+    bool is_lan,
+    VelaVisionDirective *out_directive
+);
+
+/// Records encoded frame feedback for the progressive refinement controller.
+void vela_vision_on_encoded(
+    VelaVisionState *state,
+    uint32_t encoded_bytes,
+    bool was_keyframe,
+    bool was_refinement
+);
+
+/// Returns milliseconds until the next progressive refinement poll (`-1` if none pending, `0` if due).
+int32_t vela_vision_next_refine_delay_ms(const VelaVisionState *state, int64_t now_ns);
+
+/// Polls whether a single-stream progressive refinement P-frame should be emitted right now.
+/// Returns `true` iff `out_directive->is_refinement_frame != 0`.
+bool vela_vision_poll_refine(
+    VelaVisionState *state,
+    int64_t now_ns,
+    uint32_t network_budget_kbps,
+    bool is_lan,
+    uint32_t pacer_queue_delay_ms,
+    VelaVisionDirective *out_directive
+);
 
 #ifdef __cplusplus
 }

@@ -21,13 +21,14 @@ pub mod tls;
 mod unlock;
 pub mod usb_bridge;
 mod video_order;
+pub mod vision;
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -69,10 +70,11 @@ pub use framing::{
 };
 pub use p2p::VELA_P2P_ALPN;
 pub use playout_pacer::{
-    AUDIO_ADAPTIVE_MAX_TARGET_MS, AUDIO_ADAPTIVE_MIN_TARGET_MS, AdaptivePlayoutPacer,
-    PLAYOUT_IDLE_RESET_GAP_NS, PLAYOUT_JITTER_ACTIVATION_NS, PLAYOUT_JITTER_HALF_LIFE_NS,
-    PLAYOUT_MAX_CADENCE_FPS, PLAYOUT_MAX_DELAY_NS, PLAYOUT_MAX_SCHEDULE_AHEAD_NS,
-    PLAYOUT_MIN_CADENCE_FPS, PLAYOUT_ULL_MAX_DELAY_NS, PLAYOUT_ULL_MAX_SCHEDULE_AHEAD_NS,
+    AUDIO_ADAPTIVE_MAX_TARGET_MS, AUDIO_ADAPTIVE_MIN_TARGET_MS, AdaptiveAudioJitterTracker,
+    AdaptivePlayoutPacer, PLAYOUT_IDLE_RESET_GAP_NS, PLAYOUT_JITTER_ACTIVATION_NS,
+    PLAYOUT_JITTER_HALF_LIFE_NS, PLAYOUT_MAX_CADENCE_FPS, PLAYOUT_MAX_DELAY_NS,
+    PLAYOUT_MAX_LATE_ANCHOR_NUDGE_NS, PLAYOUT_MAX_SCHEDULE_AHEAD_NS, PLAYOUT_MIN_CADENCE_FPS,
+    PLAYOUT_ULL_MAX_DELAY_NS, PLAYOUT_ULL_MAX_SCHEDULE_AHEAD_NS,
     compute_adaptive_audio_soft_catchup_extra_ms, compute_adaptive_audio_target_ms,
 };
 pub use rate_control::{
@@ -96,7 +98,18 @@ pub use usb_bridge::{
     DEFAULT_USB_BRIDGE_PORT, MAX_USB_BRIDGE_PACKET_BYTES, UsbBridgeClient, UsbBridgePeerTracker,
     UsbBridgeServer,
 };
-pub use video_order::ReceivedMedia;
+pub use video_order::{
+    ReceivedMedia, STREAM_BURST_AUDIO_CHUNK_BYTES, STREAM_BURST_IDLE_CHUNK_BYTES,
+    STREAM_BURST_MAX_IDR_PACING_KBPS, STREAM_BURST_MAX_IDR_SPREAD,
+    STREAM_BURST_MAX_PFRAME_PACING_KBPS, STREAM_BURST_MAX_PFRAME_SPREAD_RATIO,
+    STREAM_BURST_MIN_PACING_KBPS, StreamBurstPacerPlan, compute_stream_burst_pacer_plan,
+};
+pub use vision::{
+    VISION_LUMA_GRID_DIM, VISION_LUMA_GRID_LEN, VISION_REFINE_PASS1_DELAY_NS,
+    VISION_REFINE_PASS1_MAX_QP, VISION_REFINE_PASS2_DELAY_NS, VISION_REFINE_PASS2_MAX_QP,
+    VisionDirective, VisionEngine, VisionRefinePass, VisionSceneClass,
+    estimate_luma_change_and_pan,
+};
 
 // Internal re-exports preserved for sibling modules (`p2p.rs`, `rtc/mod.rs`).
 #[allow(unused_imports)]
@@ -119,6 +132,8 @@ use video_order::{InFlightStream, ResetOnDropStream, SendVideoState, VideoReorde
 
 /// Decoder hints are optional. Keep two Android continuity windows even if never drained.
 const MAX_SKIPPED_DISPOSABLE_IDS: usize = 128;
+/// Recent host audio activity window (1.5s) keeping `StreamPerFrame` micro-burst chunks <= 16 KiB.
+const STREAM_BURST_AUDIO_ACTIVE_WINDOW_MS: u64 = 1_500;
 
 /// Authorization hook invoked inside `accept_file_stream` with `(transfer_id, size_bytes)`
 /// BEFORE any temporary file is created on disk.
@@ -268,7 +283,13 @@ pub struct VelaSession {
     rtc_pacer_queue_delay_ms: Arc<AtomicU32>,
     rtc_cwnd_floor: Arc<AtomicU64>,
     rtc_cwnd_srtt_tracker: Arc<std::sync::Mutex<RtcCwndFloorSrttTracker>>,
-    rtc_last_shard_at: Arc<std::sync::Mutex<Option<Instant>>>,
+    session_started_at: Instant,
+    last_audio_tx_elapsed_ms: AtomicU64,
+    audio_bitrate_kbps_cached: AtomicU32,
+    stream_pacing_target_kbps: AtomicU32,
+    stream_pacing_target_fps: AtomicU8,
+    rtc_last_shard_elapsed_ms: Arc<AtomicU64>,
+    rtc_estimated_jitter_us: Arc<AtomicU64>,
     rtc_quic_loss_state: std::sync::Mutex<(u64, u64, f64, Instant)>,
     path_epoch: Arc<AtomicU64>,
     last_path_identity: std::sync::Mutex<(PathIdentity, PathSwitchHysteresis)>,
@@ -354,10 +375,13 @@ impl VelaSession {
         let rtc_pacer_queue_delay_ms = Arc::new(AtomicU32::new(0));
         let rtc_cwnd_srtt_tracker =
             Arc::new(std::sync::Mutex::new(RtcCwndFloorSrttTracker::default()));
-        let rtc_last_shard_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let rtc_last_shard_elapsed_ms =
+            Arc::new(AtomicU64::new(session_tasks::RTC_LAST_SHARD_NONE));
+        let rtc_estimated_jitter_us = Arc::new(AtomicU64::new(0));
 
         let task_handles = session_tasks::spawn_session_tasks(session_tasks::SessionTaskInputs {
             conn: conn.clone(),
+            session_started_at: rtc_epoch,
             audio_tx,
             video_tx,
             still_tx,
@@ -383,7 +407,8 @@ impl VelaSession {
             rtc_pacer_queue_delay_ms: rtc_pacer_queue_delay_ms.clone(),
             rtc_cwnd_floor: rtc_cwnd_floor.clone(),
             rtc_cwnd_srtt_tracker: rtc_cwnd_srtt_tracker.clone(),
-            rtc_last_shard_at: rtc_last_shard_at.clone(),
+            rtc_last_shard_elapsed_ms: rtc_last_shard_elapsed_ms.clone(),
+            rtc_estimated_jitter_us: rtc_estimated_jitter_us.clone(),
             path_epoch: path_epoch.clone(),
         });
 
@@ -448,7 +473,13 @@ impl VelaSession {
             rtc_pacer_queue_delay_ms,
             rtc_cwnd_floor,
             rtc_cwnd_srtt_tracker,
-            rtc_last_shard_at,
+            session_started_at: rtc_epoch,
+            last_audio_tx_elapsed_ms: AtomicU64::new(0),
+            audio_bitrate_kbps_cached: AtomicU32::new(0),
+            stream_pacing_target_kbps: AtomicU32::new(ABR_DEFAULT_MAX_KBPS),
+            stream_pacing_target_fps: AtomicU8::new(ABR_DEFAULT_MAX_FPS),
+            rtc_last_shard_elapsed_ms,
+            rtc_estimated_jitter_us,
             rtc_quic_loss_state: std::sync::Mutex::new((0, 0, 0.0, Instant::now())),
             path_epoch,
             last_path_identity: std::sync::Mutex::new((
@@ -622,6 +653,9 @@ impl VelaSession {
             sender.pacer_rate_bps()
         };
         self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+        self.stream_pacing_target_kbps
+            .store(kbps, Ordering::Relaxed);
+        self.stream_pacing_target_fps.store(fps, Ordering::Relaxed);
     }
 
     /// Host-friendly path-change reset entry point that does **not** force a UDP socket rebind.
@@ -654,6 +688,10 @@ impl VelaSession {
         };
         self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
         self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+        self.stream_pacing_target_kbps
+            .store(policy.initial_bitrate_kbps, Ordering::Relaxed);
+        self.stream_pacing_target_fps
+            .store(policy.initial_fps, Ordering::Relaxed);
         if !reset {
             return None;
         }
@@ -661,6 +699,7 @@ impl VelaSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_on_roam(now);
+        self.rtc_estimated_jitter_us.store(0, Ordering::Relaxed);
         let (lost, sent, _, _) = self.conn.stats_snapshot_with_path();
         *self
             .rtc_quic_loss_state
@@ -762,11 +801,14 @@ impl VelaSession {
     ) {
         let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
         sender.set_peer_capabilities(version, max_datagram_bytes, fec_schemes, adaptive_enabled);
+        let active_rtc = sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc;
         if sender.take_pending_stream_exit_idr() {
             self.pending_stream_roam_idr.store(true, Ordering::Release);
         }
-        self.rtc_peer_capable
-            .store(sender.router().is_peer_rtc_capable(), Ordering::Release);
+        let capable = sender.router().is_peer_rtc_capable();
+        drop(sender);
+        self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+        self.rtc_peer_capable.store(capable, Ordering::Release);
     }
 
     /// Returns `true` once the remote peer has advertised compatible `vela-rtc` capabilities
@@ -780,9 +822,12 @@ impl VelaSession {
     pub fn set_rtc_routing_policy(&self, policy: rtc::RtcRoutingPolicy) {
         let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
         sender.set_routing_policy(policy);
+        let active_rtc = sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc;
         if sender.take_pending_stream_exit_idr() {
             self.pending_stream_roam_idr.store(true, Ordering::Release);
         }
+        drop(sender);
+        self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
     }
 
     /// Updates the unified maximum bitrate & frame-rate caps across BOTH `StreamPerFrame` and
@@ -816,10 +861,30 @@ impl VelaSession {
     /// `0` when muted) so the unified rate controller deducts it accurately across the full video
     /// target bitrate range.
     pub fn set_audio_bitrate_kbps(&self, kbps: u32) {
+        self.audio_bitrate_kbps_cached
+            .store(kbps, Ordering::Relaxed);
         self.rtc_sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_audio_bitrate_kbps(kbps);
+    }
+
+    /// Lock-free check indicating whether host audio is currently active (either configured with
+    /// non-zero bitrate or transmitted within the last 1.5s), bounding `StreamPerFrame` micro-burst
+    /// video chunks to `16 KiB` so 10ms audio never queues behind large video frames.
+    #[inline]
+    fn is_audio_tx_recently_active(&self, now: Instant) -> bool {
+        if self.audio_bitrate_kbps_cached.load(Ordering::Relaxed) > 0 {
+            return true;
+        }
+        let last_ms = self.last_audio_tx_elapsed_ms.load(Ordering::Relaxed);
+        if last_ms == 0 {
+            return false;
+        }
+        let now_ms = now
+            .saturating_duration_since(self.session_started_at)
+            .as_millis() as u64;
+        now_ms.saturating_sub(last_ms) <= STREAM_BURST_AUDIO_ACTIVE_WINDOW_MS
     }
 
     /// Returns the currently accounted audio wire bitrate in kbps.
@@ -843,10 +908,16 @@ impl VelaSession {
         if ref_stalled && self.pending_stream_roam_idr.load(Ordering::Acquire) {
             return self.current_abr_action();
         }
-        self.rtc_sender
+        let action = self
+            .rtc_sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .on_stream_sample(Instant::now(), sample, ref_stalled)
+            .on_stream_sample(Instant::now(), sample, ref_stalled);
+        self.stream_pacing_target_kbps
+            .store(action.target_bitrate_kbps, Ordering::Relaxed);
+        self.stream_pacing_target_fps
+            .store(action.target_fps, Ordering::Relaxed);
+        action
     }
 
     /// Epoch-guarded [`Self::on_stream_abr_sample`]: samples captured before a path switch are ignored.
@@ -859,10 +930,16 @@ impl VelaSession {
         if ref_stalled && self.pending_stream_roam_idr.load(Ordering::Acquire) {
             return self.current_abr_action();
         }
-        self.rtc_sender
+        let action = self
+            .rtc_sender
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .on_stream_sample_for_epoch(epoch, Instant::now(), sample, ref_stalled)
+            .on_stream_sample_for_epoch(epoch, Instant::now(), sample, ref_stalled);
+        self.stream_pacing_target_kbps
+            .store(action.target_bitrate_kbps, Ordering::Relaxed);
+        self.stream_pacing_target_fps
+            .store(action.target_fps, Ordering::Relaxed);
+        action
     }
 
     /// Returns the single authoritative `AbrAction` for whichever transport mode is currently active.
@@ -881,6 +958,9 @@ impl VelaSession {
             sender.pacer_rate_bps()
         };
         self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
+        self.stream_pacing_target_kbps
+            .store(kbps, Ordering::Relaxed);
+        self.stream_pacing_target_fps.store(fps, Ordering::Relaxed);
     }
 
     /// Compatibility alias forwarding to [`Self::set_abr_caps`].
@@ -1023,6 +1103,7 @@ impl VelaSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_on_roam(now);
+        self.rtc_estimated_jitter_us.store(0, Ordering::Relaxed);
         self.rtc_cwnd_srtt_tracker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1214,7 +1295,8 @@ impl VelaSession {
             let serial_guard = self.rtc_send_serial.lock().await;
             let now = Instant::now();
             let raw_rtt = self.conn.rtt();
-            let rtt = if self.is_via_usb_bridge() && raw_rtt == QUIC_INITIAL_RTT {
+            let is_usb = self.is_via_usb_bridge();
+            let rtt = if is_usb && raw_rtt == QUIC_INITIAL_RTT {
                 Duration::from_millis(1)
             } else {
                 raw_rtt
@@ -1228,11 +1310,21 @@ impl VelaSession {
                 .observe(now, rtt);
 
             // Phase 1 (brief lock): evaluate mode & snapshot FEC/ULP encode parameters.
+            // Do not let unmeasured synthetic `QUIC_INITIAL_RTT` (50ms default before first ACK)
+            // trigger `AutoPreferRtcOnWan` frame-#1 WAN cold-start into `VelaRtc` on direct LAN.
             let (step, active_rtc, pacing_bps, exited_rtc_needs_idr) = {
                 let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                 let prev_mode = sender.video_transport_mode();
-                let mode =
-                    sender.evaluate_mode_with_seed(now, rtt, quic_loss_rate, conn_max_dgram, None);
+                let mode = if should_defer_wan_cold_start_on_unmeasured_rtt(
+                    raw_rtt,
+                    is_usb,
+                    sender.router().policy(),
+                    prev_mode,
+                ) {
+                    prev_mode
+                } else {
+                    sender.evaluate_mode_with_seed(now, rtt, quic_loss_rate, conn_max_dgram, None)
+                };
                 let entered_rtc = prev_mode == rtc::VideoTransportMode::StreamPerFrame
                     && mode == rtc::VideoTransportMode::VelaRtc;
                 let active = mode == rtc::VideoTransportMode::VelaRtc;
@@ -1488,16 +1580,27 @@ impl VelaSession {
             return Ok(needs_idr);
         }
 
-        // Assign strictly decreasing priority per frame_id so QUIC finishes frame N before N+1
-        // instead of round-robinning small P-frames ahead of a larger IDR/P-frame at 120fps.
-        // Clamp below `i32::MAX / 2` so `StillFrame` (`-(i32::MAX / 2)`) stays strictly lower.
-        let video_priority = -(header.frame_id.min((i32::MAX / 2 - 1) as u32) as i32);
+        // Assign strictly higher priority to newer GOP epochs so a recovery GOP IDR (and its
+        // frames) strictly outranks any draining prior-GOP IDR, while preserving strictly
+        // decreasing priority per frame within the active GOP and keeping `StillFrame`
+        // (`-(i32::MAX / 2)`) strictly lower than all video frames.
+        let rel_frame_id = header
+            .frame_id
+            .saturating_sub(state.active_gop_base_frame_id);
+        let video_priority = compute_video_stream_priority(captured_epoch, rel_frame_id);
         uni.set_priority(video_priority);
+        let pacer_plan = compute_stream_burst_pacer_plan(
+            payload_bytes,
+            header.is_keyframe(),
+            self.is_audio_tx_recently_active(now),
+            self.stream_pacing_target_kbps.load(Ordering::Relaxed),
+            self.stream_pacing_target_fps.load(Ordering::Relaxed),
+        );
         let handle = tokio::spawn(async move {
             // `ResetOnDropStream` ensures that if this task is aborted (stalled disposable frame
             // or obsolete GOP), QUIC explicitly sends `RESET_STREAM(1)` instead of an implicit FIN.
             let mut guard = ResetOnDropStream::new(uni);
-            if guard.write_all(&head).await.is_ok() && guard.write_all(&payload).await.is_ok() {
+            if guard.write_paced(&head, &payload, pacer_plan).await.is_ok() {
                 guard.finish_and_await_delivery().await;
             } else {
                 guard.reset(1);
@@ -1768,6 +1871,9 @@ impl VelaSession {
                 vela_protocol::ProtocolError::MessageTooLarge(payload.len()),
             ));
         }
+        let elapsed_ms = (self.session_started_at.elapsed().as_millis() as u64).max(1);
+        self.last_audio_tx_elapsed_ms
+            .store(elapsed_ms, Ordering::Relaxed);
         if (self.peer_media_flags() & MEDIA_CAP_AUDIO_DATAGRAM_V1) != 0 {
             if self.try_send_audio_red_datagram(DatagramKind::AudioFrame, header, &payload)? {
                 return Ok(());
@@ -2836,17 +2942,13 @@ impl VelaSession {
     }
 
     fn active_video_reorder_timeout(&self) -> Duration {
-        let rtc_rx_active = self
-            .rtc_last_shard_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-        if rtc_rx_active || self.video_transport_mode() == rtc::VideoTransportMode::VelaRtc {
-            let jitter = self
-                .rtc_receiver
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .estimated_jitter();
+        let now_elapsed_ms = self.session_started_at.elapsed().as_millis() as u64;
+        let last_shard_ms = self.rtc_last_shard_elapsed_ms.load(Ordering::Relaxed);
+        let rtc_rx_active = last_shard_ms != session_tasks::RTC_LAST_SHARD_NONE
+            && now_elapsed_ms.saturating_sub(last_shard_ms) < 2_000;
+        if rtc_rx_active || self.rtc_active_mode.load(Ordering::Relaxed) {
+            let jitter =
+                Duration::from_micros(self.rtc_estimated_jitter_us.load(Ordering::Relaxed));
             compute_rtc_video_reorder_timeout(self.conn.rtt(), jitter)
         } else {
             compute_video_reorder_timeout(self.conn.rtt())
@@ -2990,6 +3092,47 @@ impl VelaSession {
             }
         }
     }
+}
+
+const STILL_FRAME_PRIORITY: i32 = -(i32::MAX / 2);
+const VIDEO_PRIORITY_MIN: i32 = STILL_FRAME_PRIORITY + 1;
+const VIDEO_PRIORITY_MAX: i32 = i32::MAX - 16;
+const VIDEO_PRIORITY_FRAME_SLOTS: u32 = 16_384; // 1 << 14 (>2.2 min @ 120fps per GOP)
+const VIDEO_PRIORITY_MAX_GOP_SLOT: u64 = ((VIDEO_PRIORITY_MAX as i64
+    - VIDEO_PRIORITY_MIN as i64
+    - (VIDEO_PRIORITY_FRAME_SLOTS as i64 - 1))
+    / VIDEO_PRIORITY_FRAME_SLOTS as i64) as u64;
+
+/// Computes the QUIC unidirectional stream priority for a `StreamPerFrame` video frame.
+///
+/// Guarantees:
+/// - Strictly above `StillFrame` / `BinaryAsset` (`-(i32::MAX / 2)`) and `FileTransfer` (`i32::MIN + 1`).
+/// - Strictly below `RtcCapabilities` (`i32::MAX - 2`), Control (`i32::MAX - 1`), and Audio/Input/Cursor (`i32::MAX`).
+/// - Newer GOP epochs strictly outrank draining prior-GOP IDRs (`(g + 1, f) > (g, 0)`).
+/// - Within a single GOP epoch, priority strictly decreases with `relative_frame_id` (`(g, f) > (g, f + 1)`).
+pub(crate) fn compute_video_stream_priority(gop_rank: u64, relative_frame_id: u32) -> i32 {
+    let gop_slot = gop_rank.min(VIDEO_PRIORITY_MAX_GOP_SLOT) as i64;
+    let inv_frame = (VIDEO_PRIORITY_FRAME_SLOTS - 1)
+        .saturating_sub(relative_frame_id.min(VIDEO_PRIORITY_FRAME_SLOTS - 1))
+        as i64;
+    let raw =
+        VIDEO_PRIORITY_MIN as i64 + gop_slot * (VIDEO_PRIORITY_FRAME_SLOTS as i64) + inv_frame;
+    raw.clamp(VIDEO_PRIORITY_MIN as i64, VIDEO_PRIORITY_MAX as i64) as i32
+}
+
+/// Returns `true` when `send_video_frame` should defer `AutoPreferRtcOnWan` frame-#1 WAN
+/// cold-start routing because `conn.rtt()` is still the unmeasured synthetic `QUIC_INITIAL_RTT`
+/// (50ms placeholder before the first real ACK sample arrives on a non-USB path).
+pub(crate) fn should_defer_wan_cold_start_on_unmeasured_rtt(
+    raw_rtt: Duration,
+    is_via_usb_bridge: bool,
+    policy: rtc::RtcRoutingPolicy,
+    current_mode: rtc::VideoTransportMode,
+) -> bool {
+    !is_via_usb_bridge
+        && raw_rtt == QUIC_INITIAL_RTT
+        && policy == rtc::RtcRoutingPolicy::AutoPreferRtcOnWan
+        && current_mode == rtc::VideoTransportMode::StreamPerFrame
 }
 
 /// Pure predicate for proactive downlink `1x` audio RED floor (`0.005`) on WAN `VelaRtc` paths:
@@ -3361,5 +3504,248 @@ mod tests {
             ),
             0.005
         );
+    }
+
+    #[test]
+    fn exam_rc7_synthetic_quic_initial_rtt_does_not_false_flap_lan_to_vela_rtc() {
+        use rtc::{RtcRoutingPolicy, RtcSenderEngine, VideoTransportMode};
+
+        // Unmeasured synthetic `QUIC_INITIAL_RTT` (50ms) on non-USB `AutoPreferRtcOnWan` in
+        // `StreamPerFrame` MUST defer cold-start switch until a real RTT sample arrives.
+        assert!(should_defer_wan_cold_start_on_unmeasured_rtt(
+            QUIC_INITIAL_RTT,
+            false,
+            RtcRoutingPolicy::AutoPreferRtcOnWan,
+            VideoTransportMode::StreamPerFrame,
+        ));
+        // USB bridge (already mapped to 1ms), explicit policies, already-active VelaRtc, and any
+        // real measured RTT (even 15ms, 35ms, 49ms, 51ms, 150ms) MUST NOT be deferred.
+        assert!(!should_defer_wan_cold_start_on_unmeasured_rtt(
+            QUIC_INITIAL_RTT,
+            true,
+            RtcRoutingPolicy::AutoPreferRtcOnWan,
+            VideoTransportMode::StreamPerFrame,
+        ));
+        assert!(!should_defer_wan_cold_start_on_unmeasured_rtt(
+            QUIC_INITIAL_RTT,
+            false,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            VideoTransportMode::StreamPerFrame,
+        ));
+        assert!(!should_defer_wan_cold_start_on_unmeasured_rtt(
+            QUIC_INITIAL_RTT,
+            false,
+            RtcRoutingPolicy::AutoPreferRtcOnWan,
+            VideoTransportMode::VelaRtc,
+        ));
+        for measured_ms in [2u64, 15, 35, 49, 51, 150] {
+            assert!(!should_defer_wan_cold_start_on_unmeasured_rtt(
+                Duration::from_millis(measured_ms),
+                false,
+                RtcRoutingPolicy::AutoPreferRtcOnWan,
+                VideoTransportMode::StreamPerFrame,
+            ));
+        }
+
+        // End-to-end router check: deferring frame #1 on synthetic 50ms followed by a real 2ms LAN
+        // sample keeps `StreamPerFrame` with 0 mode switches, while a real 30ms WAN sample enters
+        // `VelaRtc` cleanly on the very first measured sample.
+        let t0 = Instant::now();
+        let mut lan_sender =
+            RtcSenderEngine::new(35_000, 50_000, 60, RtcRoutingPolicy::AutoPreferRtcOnWan, t0);
+        lan_sender.set_peer_capabilities(1, 1080, 0x03, true);
+        if !should_defer_wan_cold_start_on_unmeasured_rtt(
+            QUIC_INITIAL_RTT,
+            false,
+            lan_sender.router().policy(),
+            lan_sender.video_transport_mode(),
+        ) {
+            lan_sender.evaluate_mode_with_seed(t0, QUIC_INITIAL_RTT, 0.0, Some(1150), None);
+        }
+        assert_eq!(
+            lan_sender.video_transport_mode(),
+            VideoTransportMode::StreamPerFrame
+        );
+        let mode_after_ack = lan_sender.evaluate_mode_with_seed(
+            t0 + Duration::from_millis(16),
+            Duration::from_millis(2),
+            0.0,
+            Some(1150),
+            None,
+        );
+        assert_eq!(mode_after_ack, VideoTransportMode::StreamPerFrame);
+        assert_eq!(lan_sender.telemetry().mode_switches, 0);
+
+        let mut wan_sender =
+            RtcSenderEngine::new(8_000, 50_000, 60, RtcRoutingPolicy::AutoPreferRtcOnWan, t0);
+        wan_sender.set_peer_capabilities(1, 1080, 0x03, true);
+        let wan_mode = wan_sender.evaluate_mode_with_seed(
+            t0 + Duration::from_millis(16),
+            Duration::from_millis(30),
+            0.0,
+            Some(1150),
+            None,
+        );
+        assert_eq!(wan_mode, VideoTransportMode::VelaRtc);
+    }
+
+    #[tokio::test]
+    async fn exam_rc7_atomic_reorder_timeout_never_locks_rtc_receiver_mutex() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server = VelaServer::bind((Ipv4Addr::LOCALHOST, 0).into(), None).unwrap();
+            let addr = server.local_addr().unwrap();
+            let fp = server.fingerprint_hex();
+            let connect = async {
+                let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                    .await
+                    .unwrap();
+                client
+                    .send_control(&ControlMessage::Ping { ts_us: 1 })
+                    .await
+                    .unwrap();
+                client
+            };
+            let (sender, client) = tokio::join!(server.accept(), connect);
+            let sender = sender.unwrap();
+
+            // Hold BOTH `rtc_receiver` (simulating active RS `fec::decode_block` on another OS
+            // thread) AND `rtc_sender` mutexes while exercising `active_video_reorder_timeout()`
+            // AND a live `recv_media().await` frame delivery!
+            let rx_mutex = client.rtc_receiver.clone();
+            let tx_mutex = client.rtc_sender.clone();
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let lock_holder = std::thread::spawn(move || {
+                let _rx_guard = rx_mutex.lock().unwrap();
+                let _tx_guard = tx_mutex.lock().unwrap();
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+            locked_rx.recv().unwrap();
+
+            // 1. Clean LAN (`RTC_LAST_SHARD_NONE`, `rtc_active_mode = false`): StreamPerFrame timeout.
+            assert_eq!(
+                client.active_video_reorder_timeout(),
+                compute_video_reorder_timeout(client.conn.rtt())
+            );
+
+            // 2. Active `vela-rtc` shard arrival + published jitter: lock-free RTC timeout!
+            let now_ms = client.session_started_at.elapsed().as_millis() as u64;
+            client
+                .rtc_last_shard_elapsed_ms
+                .store(now_ms, Ordering::Relaxed);
+            client
+                .rtc_estimated_jitter_us
+                .store(80_000, Ordering::Relaxed);
+            assert_eq!(
+                client.active_video_reorder_timeout(),
+                compute_rtc_video_reorder_timeout(client.conn.rtt(), Duration::from_millis(80))
+            );
+
+            // 3. Live `recv_media().await` completes immediately without touching `rtc_receiver`!
+            let hdr = VideoFrameHeader {
+                gop_id: 1,
+                frame_id: 0,
+                pts_us: 16_666,
+                width: 1280,
+                height: 720,
+                codec: VideoCodec::Hevc,
+                flags: VIDEO_FLAG_KEYFRAME,
+            };
+            sender
+                .send_video_frame(hdr, Bytes::from_static(b"lock-free-media"))
+                .await
+                .unwrap();
+            match client.recv_media().await.unwrap() {
+                ReceivedMedia::Video { header, payload } => {
+                    assert_eq!(header, hdr);
+                    assert_eq!(&payload[..], b"lock-free-media");
+                }
+                other => panic!("expected Video while rtc_receiver locked, got {other:?}"),
+            }
+
+            let _ = release_tx.send(());
+            lock_holder.join().unwrap();
+            client.close();
+            server.close();
+        })
+        .await
+        .expect("atomic reorder timeout and recv_media must never contend on rtc_receiver mutex");
+    }
+
+    #[test]
+    fn exam_rc7_stream_per_frame_newer_gop_idr_outranks_draining_prior_gop_idr() {
+        // 1. Strict ordering across GOP epochs and within each GOP.
+        let gop1_idr = compute_video_stream_priority(1, 0);
+        let gop1_p1 = compute_video_stream_priority(1, 1);
+        let gop1_p3600 = compute_video_stream_priority(1, 3_600);
+        let gop2_idr = compute_video_stream_priority(2, 0);
+        let gop2_p1 = compute_video_stream_priority(2, 1);
+        let gop2_p3600 = compute_video_stream_priority(2, 3_600);
+
+        assert!(
+            gop2_idr > gop1_idr,
+            "newer recovery GOP IDR ({gop2_idr}) must strictly outrank draining prior-GOP IDR ({gop1_idr})"
+        );
+        assert!(
+            gop2_p1 > gop1_idr && gop2_p3600 > gop1_idr,
+            "active recovery GOP frames must strictly outrank draining prior-GOP IDR"
+        );
+        assert!(gop1_idr > gop1_p1 && gop1_p1 > gop1_p3600);
+        assert!(gop2_idr > gop2_p1 && gop2_p1 > gop2_p3600);
+
+        // 2. Priority band bounds: strictly above StillFrame/BinaryAsset, strictly below Control/RtcCaps.
+        let min_video = compute_video_stream_priority(0, u32::MAX);
+        let max_video = compute_video_stream_priority(u64::MAX, 0);
+        assert!(
+            min_video > STILL_FRAME_PRIORITY,
+            "lowest video priority ({min_video}) must stay strictly above StillFrame ({STILL_FRAME_PRIORITY})"
+        );
+        assert!(
+            max_video < i32::MAX - 2,
+            "highest video priority ({max_video}) must stay strictly below RtcCapabilities"
+        );
+
+        // 3. Even with globally monotonic non-zero `frame_id`s across GOPs, `SendVideoState`
+        //    anchors `active_gop_base_frame_id` so GOP 2 IDR (frame_id=180) outranks GOP 1 IDR
+        //    (frame_id=0) and GOP 2 P-frame (frame_id=181) ranks strictly below GOP 2 IDR.
+        let mut state = SendVideoState::default();
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(2);
+        let mk = |gop_id, frame_id, flags| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: u64::from(frame_id) * 16_666,
+            width: 2560,
+            height: 1440,
+            codec: VideoCodec::Hevc,
+            flags,
+        };
+        let (ep1, _) = state
+            .prepare_frame(&mk(1, 0, VIDEO_FLAG_KEYFRAME), t0, rtt)
+            .unwrap();
+        let p_g1_idr =
+            compute_video_stream_priority(ep1, 0u32.saturating_sub(state.active_gop_base_frame_id));
+        let (ep2, _) = state
+            .prepare_frame(
+                &mk(2, 180, VIDEO_FLAG_KEYFRAME),
+                t0 + Duration::from_millis(50),
+                rtt,
+            )
+            .unwrap();
+        let p_g2_idr = compute_video_stream_priority(
+            ep2,
+            180u32.saturating_sub(state.active_gop_base_frame_id),
+        );
+        let (ep2_p, _) = state
+            .prepare_frame(&mk(2, 181, 0), t0 + Duration::from_millis(66), rtt)
+            .unwrap();
+        let p_g2_p1 = compute_video_stream_priority(
+            ep2_p,
+            181u32.saturating_sub(state.active_gop_base_frame_id),
+        );
+        assert!(p_g2_idr > p_g1_idr);
+        assert!(p_g2_idr > p_g2_p1);
+        assert!(p_g2_p1 > p_g1_idr);
     }
 }

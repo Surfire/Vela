@@ -130,15 +130,26 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
             with self.subTest(workflow=workflow.name):
                 text = workflow.read_text(encoding="utf-8")
                 self.assertIn(
-                    "cargo test --manifest-path core/Cargo.toml --locked --workspace "
-                    "-- --skip wan_150ms_1pct_perf_gate --skip eu240_2pct_perf_gate --skip mobile_5g_60ms_spikes_perf_gate",
+                    "cargo nextest run --manifest-path core/Cargo.toml --locked --workspace --no-fail-fast "
+                    "-E 'not (test(wan_150ms_1pct_perf_gate) | test(eu240_2pct_perf_gate) | test(mobile_5g_60ms_spikes_perf_gate))'",
                     text,
                 )
                 self.assertIn(
-                    "cargo test --manifest-path core/Cargo.toml --locked -p vela-transport "
-                    "--test rtc_quic_e2e_perf_gate -- --test-threads=1",
+                    "cargo nextest run --manifest-path core/Cargo.toml --locked -p vela-transport "
+                    "--test rtc_quic_e2e_perf_gate --test-threads=1",
                     text,
                 )
+
+    def test_release_yml_shares_ci_caches_and_supports_verified_ci_skip(self) -> None:
+        text = RELEASE_YML.read_text(encoding="utf-8")
+        self.assertIn('shared-key: "macos-ffi"', text)
+        self.assertIn('shared-key: "android-ffi"', text)
+        self.assertIn('shared-key: "windows-host"', text)
+        self.assertIn("gradle/actions/setup-gradle@v4", text)
+        self.assertIn("path: macos/.build", text)
+        self.assertIn("force_full_checks:", text)
+        self.assertIn("scripts/check-verified-ci.py verify-release-ci", text)
+        self.assertIn("VELA_SKIP_GRADLE_ASSEMBLE=1", text)
 
     def test_package_macos_script_syntax_and_hdiutil_retry(self) -> None:
         proc = subprocess.run(
@@ -152,6 +163,28 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
         self.assertIn("until /usr/bin/hdiutil create ", text)
         self.assertIn("sync", text)
         self.assertIn('sleep "$dmg_delay"', text)
+
+    def test_release_yml_scopes_write_permissions_and_attests_release_assets(self) -> None:
+        text = RELEASE_YML.read_text(encoding="utf-8")
+        top = text.split("\njobs:", 1)[0]
+        self.assertIn("contents: read", top)
+        self.assertNotIn("contents: write", top)
+        self.assertNotIn("id-token: write", top)
+        self.assertNotIn("attestations: write", top)
+
+        pub_start = text.index("\n  publish:\n")
+        build_section = text[:pub_start]
+        pub_section = text[pub_start:]
+        self.assertNotIn("contents: write", build_section)
+        self.assertNotIn("id-token: write", build_section)
+        self.assertNotIn("attestations: write", build_section)
+
+        pub_header = pub_section.split("\n    steps:", 1)[0]
+        self.assertIn("contents: write", pub_header)
+        self.assertIn("id-token: write", pub_header)
+        self.assertIn("attestations: write", pub_header)
+        self.assertRegex(pub_section, r"uses:\s*actions/attest-build-provenance@[0-9a-f]{40}\b")
+        self.assertIn("subject-path: release-assets/*", pub_section)
 
     @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "arm64", "needs Apple Silicon macOS")
     def test_community_package_preserves_signed_bundle_identity(self) -> None:

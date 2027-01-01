@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "description": "Shared cross-platform golden contract vectors for VisionEngine (Rust core & macOS Swift C-ABI).",
+  "scenarios": [
+    {
+      "name": "scroll_pan_low_novelty_then_two_pass_lan_refine",
+      "width": 2560,
+      "height": 1440,
+      "target_fps": 60,
+      "events": [
+        { "kind": "rects", "now_ns": 1000000000, "changed": 820, "moved": 820, "budget_kbps": 30000, "is_lan": true, "expect_scene": 2, "expect_max_novelty": 40, "expect_next_delay_ms": 120 },
+        { "kind": "poll",  "now_ns": 1060000000, "budget_kbps": 30000, "is_lan": true, "queue_delay_ms": 0, "expect_refine": false, "expect_pass": 0 },
+        { "kind": "poll",  "now_ns": 1130000000, "budget_kbps": 30000, "is_lan": true, "queue_delay_ms": 12, "expect_refine": false, "expect_pass": 0 },
+        { "kind": "poll",  "now_ns": 1140000000, "budget_kbps": 30000, "is_lan": true, "queue_delay_ms": 0, "expect_refine": true, "expect_pass": 1, "expect_max_qp": 24 },
+        { "kind": "poll",  "now_ns": 1250000000, "budget_kbps": 30000, "is_lan": true, "queue_delay_ms": 0, "expect_refine": false, "expect_pass": 0 },
+        { "kind": "poll",  "now_ns": 1330000000, "budget_kbps": 30000, "is_lan": true, "queue_delay_ms": 0, "expect_refine": true, "expect_pass": 2, "expect_max_qp": 18 },
+        { "kind": "poll",  "now_ns": 2000000000, "budget_kbps": 30000, "is_lan": true, "queue_delay_ms": 0, "expect_refine": false, "expect_pass": 0, "expect_next_delay_ms": -1 }
+      ]
+    },
+    {
+      "name": "cursor_blink_never_thrashes_converged_screen",
+      "width": 2560,
+      "height": 1440,
+      "target_fps": 60,
+      "events": [
+        { "kind": "rects", "now_ns": 2000000000, "changed": 700, "moved": 0, "budget_kbps": 25000, "is_lan": true, "expect_scene": 4, "expect_min_novelty": 650 },
+        { "kind": "rects", "now_ns": 2050000000, "changed": 8,   "moved": 0, "budget_kbps": 25000, "is_lan": true, "expect_scene": 1 },
+        { "kind": "poll",  "now_ns": 2125000000, "budget_kbps": 25000, "is_lan": true, "queue_delay_ms": 0, "expect_refine": true, "expect_pass": 1 },
+        { "kind": "rects", "now_ns": 2250000000, "changed": 10,  "moved": 0, "budget_kbps": 25000, "is_lan": true, "expect_scene": 1 },
+        { "kind": "poll",  "now_ns": 2330000000, "budget_kbps": 25000, "is_lan": true, "queue_delay_ms": 0, "expect_refine": true, "expect_pass": 2 },
+        { "kind": "rects", "now_ns": 2850000000, "changed": 12,  "moved": 0, "budget_kbps": 25000, "is_lan": true, "expect_scene": 1, "expect_next_delay_ms": -1 },
+        { "kind": "poll",  "now_ns": 3100000000, "budget_kbps": 25000, "is_lan": true, "queue_delay_ms": 0, "expect_refine": false, "expect_pass": 0 }
+      ]
+    },
+    {
+      "name": "tight_wan_runs_pass1_only_and_skips_pass2",
+      "width": 1920,
+      "height": 1080,
+      "target_fps": 60,
+      "events": [
+        { "kind": "rects", "now_ns": 5000000000, "changed": 400, "moved": 0, "budget_kbps": 4000, "is_lan": false, "expect_scene": 3 },
+        { "kind": "poll",  "now_ns": 5130000000, "budget_kbps": 4000, "is_lan": false, "queue_delay_ms": 0, "expect_refine": true, "expect_pass": 1, "expect_next_delay_ms": -1 },
+        { "kind": "poll",  "now_ns": 5500000000, "budget_kbps": 4000, "is_lan": false, "queue_delay_ms": 0, "expect_refine": false, "expect_pass": 0 }
+      ]
+    },
+    {
+      "name": "new_motion_preempts_pass2_and_rearms_cycle",
+      "width": 2560,
+      "height": 1440,
+      "target_fps": 60,
+      "events": [
+        { "kind": "rects", "now_ns": 8000000000, "changed": 500, "moved": 0, "budget_kbps": 40000, "is_lan": true, "expect_scene": 4 },
+        { "kind": "poll",  "now_ns": 8130000000, "budget_kbps": 40000, "is_lan": true, "queue_delay_ms": 0, "expect_refine": true, "expect_pass": 1 },
+        { "kind": "rects", "now_ns": 8200000000, "changed": 250, "moved": 0, "budget_kbps": 40000, "is_lan": true, "expect_scene": 3, "expect_next_delay_ms": 120 },
+        { "kind": "poll",  "now_ns": 8260000000, "budget_kbps": 40000, "is_lan": true, "queue_delay_ms": 0, "expect_refine": false, "expect_pass": 0 },
+        { "kind": "poll",  "now_ns": 8330000000, "budget_kbps": 40000, "is_lan": true, "queue_delay_ms": 0, "expect_refine": true, "expect_pass": 1 }
+      ]
+    }
+  ]
+}

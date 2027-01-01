@@ -850,4 +850,244 @@ class RemoteCursorOverlayViewTest {
         )
         assertEquals(0.62f, view.currentXNorm, 1e-5f)
     }
+
+    @Test
+    fun exam_rc5_5g_rtt_spike_958ms_never_snaps_cursor_backward_at_500ms() {
+        // Reproduces v0.9.0-rc.5 5G field log (2026-12-30T09:16:45Z): baseline RTT was 31ms
+        // (old fallback = max(500ms, 3*31+180) = 500ms), then 5G spiked to 958ms right after
+        // finger lift. Because NO physical host mouse moved after prediction, the cursor MUST NOT
+        // snap backward to pre-swipe x=0.20 at +500ms or +958ms!
+        val lastLocalMs = 10_000L
+        val preSwipeHostMs = 9_900L
+        val baselineRttMs = 31L
+
+        // At +500ms (old bug threshold): MUST hold predicted x=0.78!
+        val at500 = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = 0.78f,
+            currentYNorm = 0.50f,
+            currentVisible = true,
+            hostVisible = true,
+            hostXNorm = 0.20f,
+            hostYNorm = 0.50f,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + 500L,
+            liveRttMs = baselineRttMs,
+            hostUpdateAtMs = preSwipeHostMs,
+            localInputSeq = 42,
+            hostEchoSeq = 41,
+            hostMovedAfterPrediction = false
+        )
+        assertEquals(0.78f, at500.xNorm, 1e-6f)
+        assertTrue("in-flight 5G echo must keep holding past 500ms", at500.nextDelayMs >= 1_500L)
+
+        // At +958ms (live 5G RTT spike): STILL holds x=0.78!
+        val at958 = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = at500.xNorm,
+            currentYNorm = at500.yNorm,
+            currentVisible = true,
+            hostVisible = true,
+            hostXNorm = 0.20f,
+            hostYNorm = 0.50f,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + 958L,
+            liveRttMs = baselineRttMs,
+            hostUpdateAtMs = preSwipeHostMs,
+            localInputSeq = 42,
+            hostEchoSeq = 41,
+            hostMovedAfterPrediction = false
+        )
+        assertEquals(0.78f, at958.xNorm, 1e-6f)
+
+        // When delayed causal echo seq=42 finally lands at +970ms -> zero-wait immediate reconcile!
+        val arrived = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = at958.xNorm,
+            currentYNorm = at958.yNorm,
+            currentVisible = true,
+            hostVisible = true,
+            hostXNorm = 0.77f,
+            hostYNorm = 0.50f,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + 970L,
+            liveRttMs = baselineRttMs,
+            hostUpdateAtMs = lastLocalMs + 970L,
+            localInputSeq = 42,
+            hostEchoSeq = 42,
+            hostMovedAfterPrediction = false
+        )
+        assertEquals(0.77f, arrived.xNorm, 1e-6f)
+        assertEquals(0L, arrived.nextDelayMs)
+    }
+
+    @Test
+    fun exam_rc5_real_physical_host_mouse_motion_and_focus_notice_reconcile_promptly() {
+        // 1. When physical host mouse independently moved AFTER local prediction, fallback stays fast (500ms).
+        val lastLocalMs = 20_000L
+        val fastSnap = RemoteCursorOverlayView.stepDeferredReconcile(
+            currentXNorm = 0.80f,
+            currentYNorm = 0.50f,
+            currentVisible = true,
+            hostVisible = true,
+            hostXNorm = 0.30f,
+            hostYNorm = 0.50f,
+            lastLocalPredictionMs = lastLocalMs,
+            nowMs = lastLocalMs + 500L,
+            liveRttMs = 30L,
+            hostUpdateAtMs = lastLocalMs + 40L,
+            localInputSeq = 60,
+            hostEchoSeq = 55,
+            hostMovedAfterPrediction = true
+        )
+        assertEquals(0.30f, fastSnap.xNorm, 1e-6f)
+        assertEquals(0L, fastSnap.nextDelayMs)
+
+        // 2. When host emits FocusRequiredNotice (genuine physical HID active), onFocusRequiredNotice()
+        //    reconciles to authoritative host cursor immediately (0ms wait!).
+        val view = RemoteCursorOverlayView(ApplicationProvider.getApplicationContext())
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.25f,
+            yNorm = 0.35f,
+            shapeHash = 1L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 70
+        )
+        view.applyLocalDelta(0.40f, 0.10f, inputSeq = 71)
+        assertEquals(0.65f, view.currentXNorm, 1e-5f)
+
+        view.onFocusRequiredNotice()
+        assertEquals(0.25f, view.currentXNorm, 1e-5f)
+        assertEquals(0.35f, view.currentYNorm, 1e-5f)
+        assertEquals(0, view.currentLastLocalInputSeq)
+    }
+
+    @Test
+    fun exam_rc5_drs_same_orientation_resize_preserves_cursor_prediction_hold() {
+        // Same-monitor, same-orientation DRS scaling (2600x1200 -> 1920x886 -> 1600x738 -> 1280x590):
+        // normalized [0, 1] cursor space is invariant -> MUST NOT reset local prediction hold!
+        assertFalse(
+            RemoteCursorOverlayView.shouldResetPredictionOnDisplayChanged(
+                prevWidth = 2600,
+                prevHeight = 1200,
+                incomingWidth = 1920,
+                incomingHeight = 886,
+                isDisplaySwitchTransition = false,
+                isRotationTransition = false
+            )
+        )
+        assertFalse(
+            RemoteCursorOverlayView.shouldResetPredictionOnDisplayChanged(
+                prevWidth = 1600,
+                prevHeight = 738,
+                incomingWidth = 1280,
+                incomingHeight = 590,
+                isDisplaySwitchTransition = false,
+                isRotationTransition = false
+            )
+        )
+
+        // Real display switch or orientation flip MUST reset local prediction hold!
+        assertTrue(
+            RemoteCursorOverlayView.shouldResetPredictionOnDisplayChanged(
+                prevWidth = 2600,
+                prevHeight = 1200,
+                incomingWidth = 1200,
+                incomingHeight = 2600,
+                isDisplaySwitchTransition = false,
+                isRotationTransition = false
+            )
+        )
+        assertTrue(
+            RemoteCursorOverlayView.shouldResetPredictionOnDisplayChanged(
+                prevWidth = 1920,
+                prevHeight = 1080,
+                incomingWidth = 2560,
+                incomingHeight = 1440,
+                isDisplaySwitchTransition = true,
+                isRotationTransition = false
+            )
+        )
+        assertTrue(
+            RemoteCursorOverlayView.shouldResetPredictionOnDisplayChanged(
+                prevWidth = 1920,
+                prevHeight = 1080,
+                incomingWidth = 1080,
+                incomingHeight = 1920,
+                isDisplaySwitchTransition = false,
+                isRotationTransition = true
+            )
+        )
+    }
+
+    @Test
+    fun exam_rc5_direct_touch_button_never_poisons_causal_input_seq() {
+        val view = RemoteCursorOverlayView(ApplicationProvider.getApplicationContext())
+
+        // Establish causal sync at (0.30, 0.50) with seq=20
+        view.applyLocalPosition(0.30f, 0.50f, inputSeq = 20)
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.30f,
+            yNorm = 0.50f,
+            shapeHash = 1L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 20
+        )
+        assertEquals(20, view.currentLastLocalInputSeq)
+        assertEquals(20, view.currentLastEchoedInputSeq)
+
+        // Direct-touch click at (0.80, 0.40) sends PointerButton (no wire input_seq):
+        // MUST move cursor locally WITHOUT writing a phantom unsent seq into lastLocalInputSeq!
+        view.applyLocalPosition(0.80f, 0.40f, inputSeq = 0, expectCausalSeq = false)
+        assertEquals(0.80f, view.currentXNorm, 1e-5f)
+        assertEquals(0.40f, view.currentYNorm, 1e-5f)
+        assertEquals(
+            "PointerButton without wire input_seq must not pollute lastLocalInputSeq",
+            0,
+            view.currentLastLocalInputSeq
+        )
+
+        // Stale pre-click host echo (seq=20 at x=0.30) arriving right after tap MUST NOT snap cursor back!
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.30f,
+            yNorm = 0.50f,
+            shapeHash = 1L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 20
+        )
+        assertEquals(0.80f, view.currentXNorm, 1e-5f)
+
+        // Subsequent swipe with seq=21 resumes exact causal tracking cleanly!
+        view.applyLocalDelta(0.05f, 0.0f, inputSeq = 21)
+        assertEquals(21, view.currentLastLocalInputSeq)
+        view.updateFromHost(
+            visible = true,
+            hotX = 0,
+            hotY = 0,
+            width = 32,
+            height = 32,
+            xNorm = 0.85f,
+            yNorm = 0.40f,
+            shapeHash = 1L,
+            decodedBitmap = null,
+            inBounds = true,
+            inputEchoSeq = 21
+        )
+        assertEquals(0.85f, view.currentXNorm, 1e-5f)
+    }
 }

@@ -1238,8 +1238,13 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(CapturePipeline.maxFrameDelayCount, 0)
         XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalFrames, 3600)
         XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalSeconds, 60.0)
-        XCTAssertEqual(CapturePipeline.idleStillDelayMs, 250)
-        XCTAssertFalse(CapturePipeline.autoStillOverlayEnabled, "SCScreenshotManager 250ms auto-still must stay disabled by default to prevent macOS replayd/TCC 2-3fps feedback storms")
+        // Legacy SCScreenshotManager unlocked auto-still PNG path is removed in favor of
+        // single-stream progressive refinement P-frames (+120ms Pass 1, +320ms Pass 2).
+        XCTAssertEqual(VelaVisionEngine.refinePass1DelayMs, 120)
+        XCTAssertEqual(VelaVisionEngine.refinePass2DelayMs, 320)
+        XCTAssertEqual(VelaVisionEngine.lumaGridDim, 16)
+        XCTAssertEqual(VelaVisionEngine.lumaGridLen, 256)
+        XCTAssertEqual(VelaVisionEngine.lumaSampleMinIntervalNs, 66_000_000)
 
         // Verify VBV DataRateLimits (1.35x / 0.5s >= 6 Mbps; tightened 1.15x / 0.20s < 6 Mbps)
         XCTAssertEqual(CapturePipeline.dataRateLimitBurstMultiplier, 1.35, accuracy: 0.001)
@@ -7349,9 +7354,9 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {
-        // 1. defaultVersion & defaultBuild synced to "0.9.0" / "63"
+        // 1. defaultVersion & defaultBuild synced to "0.9.0" / "65"
         XCTAssertEqual(VelaUpdater.defaultVersion, "0.9.0")
-        XCTAssertEqual(VelaUpdater.defaultBuild, "63")
+        XCTAssertEqual(VelaUpdater.defaultBuild, "65")
 
         // 2. github.com pinned to /surfire/vela/releases/ in isAllowedDownloadURL
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-macos-arm64.zip")!))

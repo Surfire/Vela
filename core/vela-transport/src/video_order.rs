@@ -54,6 +54,9 @@ pub(crate) struct SendVideoState {
     /// Timestamp when the current `active_gop`'s in-flight IDR was observed finished, so same-GOP
     /// P-frames queued behind a legitimately draining IDR aren't falsely flagged stalled at 200ms.
     pub(crate) active_gop_idr_finished_at: Option<(u32, Instant)>,
+    /// Starting `frame_id` of `active_gop` (usually `0`), used to compute strictly decreasing
+    /// per-GOP relative frame priorities even if a host emits globally monotonic `frame_id`s.
+    pub(crate) active_gop_base_frame_id: u32,
 }
 
 impl SendVideoState {
@@ -106,6 +109,7 @@ impl SendVideoState {
             self.active_gop = Some(header.gop_id);
             self.gop_epoch = self.gop_epoch.wrapping_add(1);
             self.active_gop_idr_finished_at = None;
+            self.active_gop_base_frame_id = header.frame_id;
             // Abort obsolete P-frames and expired prior IDRs from older GOPs so they never block
             // bandwidth, while letting any actively draining prior IDR still within its size/RTT
             // budget finish cleanly instead of triggering a RESET_STREAM(1) abort spiral.
@@ -133,6 +137,7 @@ impl SendVideoState {
 
         if self.active_gop.is_none() {
             self.active_gop = Some(header.gop_id);
+            self.active_gop_base_frame_id = header.frame_id;
         }
 
         // Pass 1: prune completed tasks and detect whether the current GOP's IDR is actively
@@ -224,6 +229,117 @@ impl SendVideoState {
     }
 }
 
+/// Maximum single-burst video chunk size (`16 KiB`) on `StreamPerFrame` when real-time audio is
+/// active, guaranteeing 10ms Opus audio frames interleave smoothly without queueing behind a large
+/// IDR or high-entropy P-frame burst.
+pub const STREAM_BURST_AUDIO_CHUNK_BYTES: usize = 16 * 1024;
+/// Maximum single-burst video chunk size (`24 KiB`) on `StreamPerFrame` when audio is inactive,
+/// keeping bursts strictly below shallow 64–128 KiB asymmetric LAN (10GbE -> 2.5GbE) switch queues.
+pub const STREAM_BURST_IDLE_CHUNK_BYTES: usize = 24 * 1024;
+/// Maximum fraction (`45%`) of one frame interval that a large `StreamPerFrame` P-frame may spread
+/// across, ensuring frame `N` finishes pacing well ahead of frame `N + 1`.
+pub const STREAM_BURST_MAX_PFRAME_SPREAD_RATIO: f64 = 0.45;
+/// Hard ceiling (`12ms`) on micro-burst spread for large `StreamPerFrame` keyframes (IDRs).
+pub const STREAM_BURST_MAX_IDR_SPREAD: Duration = Duration::from_millis(12);
+/// Minimum wire pacing rate (`120 Mbps`) for `StreamPerFrame` micro-burst smoothing so clean LAN
+/// links never experience artificial bitrate throttling while eliminating 10 Gbps line-rate walls.
+pub const STREAM_BURST_MIN_PACING_KBPS: u32 = 120_000;
+/// Maximum wire pacing rate (`300 Mbps`) for large `StreamPerFrame` P-frames.
+pub const STREAM_BURST_MAX_PFRAME_PACING_KBPS: u32 = 300_000;
+/// Maximum wire pacing rate (`240 Mbps`) for large `StreamPerFrame` IDRs (keeps 10GbE->2.5GbE safe).
+pub const STREAM_BURST_MAX_IDR_PACING_KBPS: u32 = 240_000;
+
+/// Zero-allocation pacing plan for a single `StreamPerFrame` video frame.
+///
+/// Small frames (`payload_bytes <= chunk_bytes`) return `is_paced() == false` and execute a direct
+/// single `write_all` with `0.0ms` added latency and zero timer syscalls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamBurstPacerPlan {
+    pub chunk_bytes: usize,
+    pub chunk_count: usize,
+    pub inter_chunk_delay: Duration,
+    pub total_spread: Duration,
+}
+
+impl StreamBurstPacerPlan {
+    #[inline]
+    pub const fn zero_tax(payload_bytes: usize) -> Self {
+        Self {
+            chunk_bytes: payload_bytes,
+            chunk_count: 1,
+            inter_chunk_delay: Duration::ZERO,
+            total_spread: Duration::ZERO,
+        }
+    }
+
+    #[inline]
+    pub const fn is_paced(&self) -> bool {
+        self.chunk_count > 1 && !self.inter_chunk_delay.is_zero()
+    }
+}
+
+/// Computes a deterministic, zero-allocation micro-burst pacing plan for `StreamPerFrame`.
+///
+/// - Normal frames (`<= 16 KiB` with active audio, `<= 24 KiB` without audio): zero-tax fast path.
+/// - Large IDRs / high-entropy P-frames (`100–700 KiB`): splits writes into `<= 16–24 KiB` chunks
+///   paced with deadline-anchored intervals (`<= 12ms` IDR, `<= 45%` of frame interval for P-frame)
+///   so asymmetric LAN switch queues never tail-drop and 10ms audio is never starved.
+pub fn compute_stream_burst_pacer_plan(
+    payload_bytes: usize,
+    is_keyframe: bool,
+    audio_active: bool,
+    target_bitrate_kbps: u32,
+    target_fps: u8,
+) -> StreamBurstPacerPlan {
+    let chunk_bytes = if audio_active {
+        STREAM_BURST_AUDIO_CHUNK_BYTES
+    } else {
+        STREAM_BURST_IDLE_CHUNK_BYTES
+    };
+    if payload_bytes <= chunk_bytes {
+        return StreamBurstPacerPlan::zero_tax(payload_bytes);
+    }
+
+    let chunk_count = payload_bytes.div_ceil(chunk_bytes);
+    let intervals = (chunk_count - 1) as u64;
+    if intervals == 0 {
+        return StreamBurstPacerPlan::zero_tax(payload_bytes);
+    }
+
+    let fps = u64::from(target_fps.clamp(30, 120));
+    let frame_interval_us = 1_000_000u64 / fps;
+    let max_spread_us = if is_keyframe {
+        STREAM_BURST_MAX_IDR_SPREAD.as_micros() as u64
+    } else {
+        ((frame_interval_us as f64) * STREAM_BURST_MAX_PFRAME_SPREAD_RATIO).round() as u64
+    };
+
+    let pacing_kbps = if is_keyframe {
+        target_bitrate_kbps.saturating_mul(3).clamp(
+            STREAM_BURST_MIN_PACING_KBPS,
+            STREAM_BURST_MAX_IDR_PACING_KBPS,
+        )
+    } else {
+        target_bitrate_kbps.saturating_mul(4).clamp(
+            STREAM_BURST_MIN_PACING_KBPS,
+            STREAM_BURST_MAX_PFRAME_PACING_KBPS,
+        )
+    };
+    // Wire bits = payload_bytes * 8; pacing_kbps bits/ms == pacing_kbps / 1000 bits/us.
+    // natural_spread_us = (payload_bytes * 8 * 1000) / pacing_kbps.
+    let natural_spread_us = ((payload_bytes as u128) * 8_000) / u128::from(pacing_kbps.max(1));
+    let total_spread_us = (natural_spread_us.min(u128::from(max_spread_us)) as u64).max(intervals);
+    let inter_chunk_us = (total_spread_us / intervals).max(1);
+    let actual_total_us = inter_chunk_us.saturating_mul(intervals);
+
+    StreamBurstPacerPlan {
+        chunk_bytes,
+        chunk_count,
+        inter_chunk_delay: Duration::from_micros(inter_chunk_us),
+        total_spread: Duration::from_micros(actual_total_us),
+    }
+}
+
 /// RAII guard guaranteeing that any aborted/cancelled video `QuicSendStream` explicitly emits
 /// QUIC `RESET_STREAM(1)` instead of implicitly finishing a truncated stream on `Drop`.
 pub(crate) struct ResetOnDropStream(Option<QuicSendStream>);
@@ -239,6 +355,43 @@ impl ResetOnDropStream {
         } else {
             Err(TransportError::Closed)
         }
+    }
+
+    /// Writes `head` + `payload` using either the zero-tax direct fast path (`!plan.is_paced()`)
+    /// or deadline-anchored micro-burst chunk pacing (`plan.is_paced()`). Because every `.await`
+    /// runs while `self` holds the `QuicSendStream`, task abortion on obsolete GOPs or expired
+    /// disposable frames still triggers immediate `Drop` -> `RESET_STREAM(1)`.
+    pub(crate) async fn write_paced(
+        &mut self,
+        head: &[u8],
+        payload: &[u8],
+        plan: StreamBurstPacerPlan,
+    ) -> Result<(), TransportError> {
+        if !plan.is_paced() || payload.len() <= plan.chunk_bytes {
+            self.write_all(head).await?;
+            return self.write_all(payload).await;
+        }
+
+        let start = Instant::now();
+        let first_end = plan.chunk_bytes.min(payload.len());
+        self.write_all(head).await?;
+        self.write_all(&payload[..first_end]).await?;
+
+        let mut offset = first_end;
+        let mut chunk_idx = 1u32;
+        while offset < payload.len() {
+            let deadline = start + plan.inter_chunk_delay.saturating_mul(chunk_idx);
+            if let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                && !remaining.is_zero()
+            {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+            }
+            let end = offset.saturating_add(plan.chunk_bytes).min(payload.len());
+            self.write_all(&payload[offset..end]).await?;
+            offset = end;
+            chunk_idx = chunk_idx.saturating_add(1);
+        }
+        Ok(())
     }
 
     /// Marks the stream finished (FIN queued) and awaits peer acknowledgment of all buffered data

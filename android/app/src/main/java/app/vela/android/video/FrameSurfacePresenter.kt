@@ -435,24 +435,33 @@ internal data class PendingVideoFrame(
     val payload: ByteArray,
     val renderEpoch: Long = 0L,
     val keyframeReceivedNs: Long = 0L,
-    val isDisposable: Boolean = false
+    val isDisposable: Boolean = false,
+    val receivedAtNs: Long = 0L
 )
 
 /** Decode-thread only. Associate a release with its exact input even when the next display
  * restarts presentation timestamps while the previous display still has buffers in flight.
  */
 internal class KotlinCodecOutputs {
-    data class Frame(val ptsUs: Long, val gopStartNs: Long, val renderEpoch: Long)
+    data class Frame(
+        val ptsUs: Long,
+        val gopStartNs: Long,
+        val renderEpoch: Long,
+        val receivedAtNs: Long = 0L
+    )
 
     private val inFlight = ArrayDeque<Frame>(32)
     private var gopStartNs = 0L
+
+    val inFlightCount: Int
+        get() = inFlight.size
 
     fun register(frame: PendingVideoFrame): Long {
         if (frame.isKeyframe) gopStartNs = frame.keyframeReceivedNs
         var ptsUs = frame.ptsUs
         while (inFlight.any { it.ptsUs == ptsUs }) ptsUs++
         if (inFlight.size == 32) inFlight.removeFirst()
-        inFlight.addLast(Frame(ptsUs, gopStartNs, frame.renderEpoch))
+        inFlight.addLast(Frame(ptsUs, gopStartNs, frame.renderEpoch, frame.receivedAtNs))
         return ptsUs
     }
 
@@ -467,6 +476,58 @@ internal class KotlinCodecOutputs {
         gopStartNs = 0L
     }
 }
+
+internal enum class InputBufferDrainOutcome {
+    QUEUED,
+    SKIPPED_DISPOSABLE,
+    RESET_GOP_REQUEST_KEYFRAME
+}
+
+/**
+ * Pure JVM-testable input feeding guard for `FrameSurfacePresenter.drainInputQueueLocked()`:
+ * - Copies & queues payload when [inputBuffer] is non-null and large enough.
+ * - When [inputBuffer] is null or undersized, returns the empty buffer cleanly:
+ *   - For keyframes or reference P-frames (`isKeyframe || !isDisposable`), clears [pendingFrames],
+ *     resets [continuityGate], and invokes [onRequestKeyframe] so GOP continuity is never silently
+ *     corrupted.
+ *   - For purely disposable non-keyframes (`isDisposable && !isKeyframe`), preserves GOP continuity.
+ */
+internal inline fun feedCodecInputBuffer(
+    frame: PendingVideoFrame,
+    inputBuffer: java.nio.ByteBuffer?,
+    pendingFrames: BoundedVideoFrameQueue,
+    continuityGate: KotlinVideoContinuityGate,
+    queuePayload: (payloadSize: Int, isKeyframe: Boolean) -> Unit,
+    queueEmptyInput: (ptsUs: Long) -> Unit,
+    onRequestKeyframe: () -> Unit
+): InputBufferDrainOutcome {
+    if (inputBuffer != null && inputBuffer.capacity() >= frame.payload.size) {
+        inputBuffer.clear()
+        inputBuffer.put(frame.payload)
+        queuePayload(frame.payload.size, frame.isKeyframe)
+        return InputBufferDrainOutcome.QUEUED
+    }
+    queueEmptyInput(frame.ptsUs)
+    if (!frame.isDisposable || frame.isKeyframe) {
+        pendingFrames.clear()
+        continuityGate.reset()
+        onRequestKeyframe()
+        return InputBufferDrainOutcome.RESET_GOP_REQUEST_KEYFRAME
+    }
+    return InputBufferDrainOutcome.SKIPPED_DISPOSABLE
+}
+
+/**
+ * Pure JVM-testable stale decoded output shedding gate: only drops already-decoded display
+ * buffers (never encoded reference P-frames before decode, and never the first frame of an epoch)
+ * when decoded/in-flight backlog exceeds 2 frames and age exceeds the active playout budget.
+ */
+internal fun shouldDropDecodedOutputForCatchup(
+    pacer: AdaptivePlayoutPacer,
+    firstFrameAlreadyRendered: Boolean,
+    backlogFrames: Int,
+    frameAgeMs: Int
+): Boolean = firstFrameAlreadyRendered && pacer.shouldDropStaleDecodedFrame(backlogFrames, frameAgeMs)
 
 /**
  * Pure JVM-testable epoch gate ensuring `FrameSurfacePresenter.onFirstFrameRendered` fires ONLY
@@ -492,6 +553,10 @@ internal class KotlinFirstFrameTracker {
     }
 
     fun isEpochCurrent(candidateEpoch: Long): Boolean = candidateEpoch == epoch
+
+    @Synchronized
+    fun hasRendered(candidateEpoch: Long): Boolean =
+        candidateEpoch == epoch && firstFrameNotifiedForEpoch
 
     @Synchronized
     fun tryMarkRendered(candidateEpoch: Long, outputActuallyRendered: Boolean): Boolean {
@@ -1434,6 +1499,7 @@ internal class FrameSurfacePresenter(
         keyframeReceivedNs: Long
     ) {
         if (released.get()) return
+        val receivedAtNs = System.nanoTime()
         val submitEpoch = firstFrameTracker.currentEpoch
         decodeHandler.post {
             if (released.get() || !firstFrameTracker.isEpochCurrent(submitEpoch) || activeStillGuard !== guard) return@post
@@ -1488,7 +1554,8 @@ internal class FrameSurfacePresenter(
                     payload = payload,
                     renderEpoch = submitEpoch,
                     keyframeReceivedNs = keyframeReceivedNs,
-                    isDisposable = isDisposable
+                    isDisposable = isDisposable,
+                    receivedAtNs = receivedAtNs
                 )
             )
             if (enqueueResult == EnqueueResult.DROPPED_DISPOSABLE) {
@@ -1645,14 +1712,22 @@ internal class FrameSurfacePresenter(
             val inIdx = availableInputIndices.removeFirst()
             val frame = pendingFrames.pollFirst() ?: break
             try {
-                val buf = mc.getInputBuffer(inIdx)
-                if (buf != null && buf.capacity() >= frame.payload.size) {
-                    buf.clear()
-                    buf.put(frame.payload)
-                    val mcFlags = if (frame.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                    mc.queueInputBuffer(inIdx, 0, frame.payload.size, codecOutputs.register(frame), mcFlags)
-                } else {
-                    mc.queueInputBuffer(inIdx, 0, 0, frame.ptsUs, 0)
+                val outcome = feedCodecInputBuffer(
+                    frame = frame,
+                    inputBuffer = mc.getInputBuffer(inIdx),
+                    pendingFrames = pendingFrames,
+                    continuityGate = continuityGate,
+                    queuePayload = { size, isKeyframe ->
+                        val mcFlags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                        mc.queueInputBuffer(inIdx, 0, size, codecOutputs.register(frame), mcFlags)
+                    },
+                    queueEmptyInput = { ptsUs ->
+                        mc.queueInputBuffer(inIdx, 0, 0, ptsUs, 0)
+                    },
+                    onRequestKeyframe = onRequestKeyframe
+                )
+                if (outcome == InputBufferDrainOutcome.RESET_GOP_REQUEST_KEYFRAME) {
+                    return
                 }
             } catch (_: Throwable) {
                 releaseCodecLocked()
@@ -1849,6 +1924,7 @@ internal class FrameSurfacePresenter(
                                     try {
                                         val hasPicture = info.size > 0 &&
                                             (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                                        val inFlightBeforeTake = codecOutputs.inFlightCount
                                         val meta = if (hasPicture) codecOutputs.takeForRendering(
                                             info.presentationTimeUs,
                                             firstFrameTracker.currentEpoch
@@ -1857,11 +1933,30 @@ internal class FrameSurfacePresenter(
                                             activeCodec.releaseOutputBuffer(index, false)
                                             return
                                         }
+                                        val nowNs = System.nanoTime()
+                                        val decodedBacklog = inFlightBeforeTake + pendingFrames.size
+                                        val frameAgeMs = if (meta.receivedAtNs > 0L) {
+                                            ((nowNs - meta.receivedAtNs).coerceAtLeast(0L) / 1_000_000L).toInt()
+                                        } else {
+                                            0
+                                        }
+                                        if (shouldDropDecodedOutputForCatchup(
+                                                pacer = playoutPacer,
+                                                firstFrameAlreadyRendered = firstFrameTracker.hasRendered(meta.renderEpoch),
+                                                backlogFrames = decodedBacklog,
+                                                frameAgeMs = frameAgeMs
+                                            )
+                                        ) {
+                                            activeCodec.releaseOutputBuffer(index, false)
+                                            return
+                                        }
                                         val fallbackFps = targetRefreshHz.roundToInt().coerceIn(30, 120)
+                                        val arrivalNs = if (meta.receivedAtNs > 0L) meta.receivedAtNs else nowNs
                                         val renderTsNs = playoutPacer.computeRenderTimestampNs(
-                                            System.nanoTime(),
-                                            info.presentationTimeUs,
-                                            fallbackFps
+                                            nowNs = nowNs,
+                                            ptsUs = info.presentationTimeUs,
+                                            fallbackFps = fallbackFps,
+                                            arrivalNs = arrivalNs
                                         )
                                         if (renderTsNs != null) {
                                             activeCodec.releaseOutputBuffer(index, renderTsNs)

@@ -32,16 +32,20 @@ APK_SIGNED_GRADLE="$APK_RELEASE_DIR/app-release.apk"
 APK_UNSIGNED_GRADLE="$APK_RELEASE_DIR/app-release-unsigned.apk"
 TARGET_APK="$WORK/Vela-android-arm64.apk"
 
-# Remove any stale release APKs from previous runs so they can never be packaged by mistake.
-rm -f "$APK_RELEASE_DIR"/*.apk
+if [ "${VELA_SKIP_GRADLE_ASSEMBLE:-0}" = "1" ]; then
+    echo "[vela] Reusing pre-assembled Android release APK (VELA_SKIP_GRADLE_ASSEMBLE=1)..."
+else
+    # Remove any stale release APKs from previous runs so they can never be packaged by mistake.
+    rm -f "$APK_RELEASE_DIR"/*.apk
 
-echo "[vela] Building Android release APK..."
-(
-    cd "$ROOT/android"
-    VELA_VERSION_NAME="${VELA_VERSION:-${VELA_VERSION_NAME:-}}" \
-    VELA_VERSION_CODE="${VELA_VERSION_CODE:-}" \
-    ./gradlew :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
-)
+    echo "[vela] Building Android release APK..."
+    (
+        cd "$ROOT/android"
+        VELA_VERSION_NAME="${VELA_VERSION:-${VELA_VERSION_NAME:-}}" \
+        VELA_VERSION_CODE="${VELA_VERSION_CODE:-}" \
+        ./gradlew :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
+    )
+fi
 
 find_apksigner() {
     if command -v apksigner >/dev/null 2>&1; then
@@ -125,7 +129,7 @@ min_sdk_match = re.search(r'\bminSdk\s*=\s*(\d+)', gradle_text)
 
 version = os.environ.get('VELA_VERSION') or (ver_match.group(1) if ver_match else '0.1.0')
 version_code = int(os.environ.get('VELA_VERSION_CODE') or (code_match.group(1) if code_match else '1'))
-min_sdk = int(min_sdk_match.group(1)) if min_sdk_match else 29
+min_sdk = int(min_sdk_match.group(1)) if min_sdk_match else 28
 
 apk_path = work / 'Vela-android-arm64.apk'
 digest = hashlib.sha256()

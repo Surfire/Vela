@@ -89,6 +89,7 @@ pub const VELA_CLIENT_EVENT_AUDIO_FRAME: u32 = 6;
 pub const VELA_CLIENT_EVENT_CURSOR_UPDATE: u32 = 7;
 pub const VELA_CLIENT_EVENT_BINARY_ASSET: u32 = 8;
 pub const VELA_CLIENT_EVENT_FILE_RECEIVED: u32 = 9;
+pub const VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED: u32 = 10;
 
 pub const VELA_RFB_EVENT_CONNECTED: u32 = 1;
 pub const VELA_RFB_EVENT_FRAME_RGBA: u32 = 2;
@@ -2770,29 +2771,9 @@ pub unsafe extern "C" fn vela_client_connect(
             while let Ok(item) = media_sess.recv_media().await {
                 match item {
                     ReceivedMedia::Video { header, payload } => {
+                        let skipped = media_sess.take_skipped_disposable_frames();
                         let split = *media_split_cb.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some((cb_fn, ud)) = split {
-                            media_cb.barrier.run(|| {
-                                cb_fn(
-                                    ud as *mut c_void,
-                                    header.gop_id,
-                                    header.frame_id,
-                                    header.pts_us,
-                                    header.width,
-                                    header.height,
-                                    header.codec as u8,
-                                    header.flags,
-                                    payload.as_ptr(),
-                                    payload.len(),
-                                );
-                            });
-                        } else {
-                            let mut buf =
-                                BytesMut::with_capacity(VideoFrameHeader::WIRE_LEN + payload.len());
-                            header.encode_body(&mut buf);
-                            buf.extend_from_slice(&payload);
-                            media_cb.emit(VELA_CLIENT_EVENT_VIDEO_FRAME, &buf);
-                        }
+                        emit_client_video_with_skips(&media_cb, split, &skipped, header, &payload);
                     }
                     ReceivedMedia::Still { header, payload } => {
                         let mut buf =
@@ -2937,6 +2918,53 @@ pub unsafe extern "C" fn vela_client_connect(
             video_split_cb,
         }))
     })
+}
+
+/// Packs confirmed skipped disposable `(gop_id, frame_id)` pairs into big-endian 8-byte records
+/// for `VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED` (`10`).
+fn pack_skipped_disposable_frames(skipped: &[(u32, u32)]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(skipped.len().saturating_mul(8));
+    for &(gop_id, frame_id) in skipped {
+        buf.extend_from_slice(&gop_id.to_be_bytes());
+        buf.extend_from_slice(&frame_id.to_be_bytes());
+    }
+    buf
+}
+
+/// Emits `VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED` (only when `!skipped.is_empty()`, 0 tax on LAN)
+/// strictly BEFORE delivering the incoming video frame to either the split or unified C callback.
+fn emit_client_video_with_skips(
+    media_cb: &CallbackCtx,
+    split: Option<(VelaClientVideoSplitCallbackFn, usize)>,
+    skipped: &[(u32, u32)],
+    header: VideoFrameHeader,
+    payload: &[u8],
+) {
+    if !skipped.is_empty() {
+        let skip_buf = pack_skipped_disposable_frames(skipped);
+        media_cb.emit(VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED, &skip_buf);
+    }
+    if let Some((cb_fn, ud)) = split {
+        media_cb.barrier.run(|| {
+            cb_fn(
+                ud as *mut c_void,
+                header.gop_id,
+                header.frame_id,
+                header.pts_us,
+                header.width,
+                header.height,
+                header.codec as u8,
+                header.flags,
+                payload.as_ptr(),
+                payload.len(),
+            );
+        });
+    } else {
+        let mut buf = BytesMut::with_capacity(VideoFrameHeader::WIRE_LEN + payload.len());
+        header.encode_body(&mut buf);
+        buf.extend_from_slice(payload);
+        media_cb.emit(VELA_CLIENT_EVENT_VIDEO_FRAME, &buf);
+    }
 }
 
 /// Registers (or clears when `cb` is NULL) a zero-concat split-slice video callback on a live
@@ -3611,6 +3639,328 @@ pub unsafe extern "C" fn vela_rfb_disconnect(handle: u64) {
         h.rt.shutdown();
         drop(h);
     });
+}
+
+/// Stack-allocated C-ABI POD state for the single-source-of-truth `AdaptivePlayoutPacer`.
+/// Matches `VelaPlayoutPacerState` in `vela_ffi.h` byte-for-byte (112 bytes, zero heap allocs).
+pub type VelaPlayoutPacerState = vela_transport::AdaptivePlayoutPacer;
+
+/// Initializes a stack-allocated `VelaPlayoutPacerState` for `initial_fps` (clamped to `[15, 120]`).
+///
+/// # Safety
+/// `state` must be NULL (safe no-op) or a valid writable pointer to `VelaPlayoutPacerState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_init(
+    state: *mut VelaPlayoutPacerState,
+    initial_fps: u32,
+) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            state.write(vela_transport::AdaptivePlayoutPacer::new(initial_fps));
+        }
+    });
+}
+
+/// Resets an initialized `VelaPlayoutPacerState` back to its initial cadence and zero jitter.
+///
+/// # Safety
+/// `state` must be NULL (safe no-op) or a valid initialized pointer to `VelaPlayoutPacerState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_reset(state: *mut VelaPlayoutPacerState) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            (*state).reset();
+        }
+    });
+}
+
+/// Advances the playout jitter pacer for one arriving/decoded frame.
+/// Returns `true` and writes the scheduled monotonic render timestamp into `*out_render_ts_ns`
+/// when jitter smoothing is active; returns `false` on clean LAN/USB (`0.0ms` zero-tax direct
+/// presentation), idle re-anchor, or interactive low-jitter bypass.
+///
+/// # Safety
+/// `state` and `out_render_ts_ns` must be NULL (safe no-op returning `false`) or valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_compute_render_ts(
+    state: *mut VelaPlayoutPacerState,
+    now_ns: i64,
+    frame_pts_us: u64,
+    fallback_fps: u32,
+    ultra_low_latency: bool,
+    last_user_input_ns: i64,
+    out_render_ts_ns: *mut i64,
+) -> bool {
+    ffi_guard(false, || {
+        if state.is_null() || out_render_ts_ns.is_null() {
+            return false;
+        }
+        let pacer = unsafe { &mut *state };
+        match pacer.compute_render_timestamp_ns_with_mode(
+            now_ns,
+            frame_pts_us,
+            fallback_fps,
+            ultra_low_latency,
+            last_user_input_ns,
+        ) {
+            Some(ts) => {
+                unsafe {
+                    *out_render_ts_ns = ts;
+                }
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+/// Returns `true` when an already-decoded display queue (`backlog_frames > 2`) exceeds the active
+/// playout age budget and can safely skip this decoded frame to catch up to live input.
+///
+/// # Safety
+/// `state` must be NULL (returns `false`) or a valid initialized pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_should_drop_stale(
+    state: *const VelaPlayoutPacerState,
+    backlog_frames: usize,
+    frame_age_ms: u32,
+) -> bool {
+    ffi_guard(false, || {
+        if state.is_null() {
+            return false;
+        }
+        unsafe { (*state).should_drop_stale_decoded_frame(backlog_frames, frame_age_ms) }
+    })
+}
+
+/// Returns the current wall-clock decayed peak arrival jitter in milliseconds.
+///
+/// # Safety
+/// `state` must be NULL (returns `0.0`) or a valid initialized pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_peak_jitter_ms(
+    state: *const VelaPlayoutPacerState,
+) -> f64 {
+    ffi_guard(0.0, || {
+        if state.is_null() {
+            return 0.0;
+        }
+        unsafe { (*state).peak_jitter_ms() }
+    })
+}
+
+/// Returns the dynamically estimated stream cadence in FPS (`[15, 120]`).
+///
+/// # Safety
+/// `state` must be NULL (returns `60`) or a valid initialized pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_playout_pacer_estimated_fps(
+    state: *const VelaPlayoutPacerState,
+) -> u32 {
+    ffi_guard(60, || {
+        if state.is_null() {
+            return 60;
+        }
+        unsafe { (*state).estimated_cadence_fps() }
+    })
+}
+
+/// Stack-allocated C-ABI POD state for the single-source-of-truth `VisionEngine`
+/// (`296` bytes, 8-byte aligned, zero heap allocations).
+pub type VelaVisionState = vela_transport::VisionEngine;
+
+/// Stack-allocated C-ABI POD encoding directive returned by `vela_vision_*` (`16` bytes).
+pub type VelaVisionDirective = vela_transport::VisionDirective;
+
+/// Initializes a stack-allocated `VelaVisionState`. NULL is a safe no-op.
+///
+/// # Safety
+/// `state` must be NULL or a valid writable pointer to `VelaVisionState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_init(
+    state: *mut VelaVisionState,
+    width: u16,
+    height: u16,
+    target_fps: u8,
+) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            state.write(vela_transport::VisionEngine::new(width, height, target_fps));
+        }
+    });
+}
+
+/// Resets an initialized `VelaVisionState` cleanly. NULL is a safe no-op.
+///
+/// # Safety
+/// `state` must be NULL or a valid initialized pointer to `VelaVisionState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_reset(state: *mut VelaVisionState) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            (*state).reset();
+        }
+    });
+}
+
+/// Updates active geometry / target FPS on an initialized `VelaVisionState`. NULL is a safe no-op.
+///
+/// # Safety
+/// `state` must be NULL or a valid initialized pointer to `VelaVisionState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_set_geometry(
+    state: *mut VelaVisionState,
+    width: u16,
+    height: u16,
+    target_fps: u8,
+) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            (*state).set_geometry(width, height, target_fps);
+        }
+    });
+}
+
+/// Evaluates one frame using a 16×16 (`256`-byte) sparse luma probe and writes `*out_directive`.
+///
+/// # Safety
+/// `state`, `luma_16x16`, and `out_directive` must be valid non-NULL pointers (NULL returns `false`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_on_frame_luma(
+    state: *mut VelaVisionState,
+    now_ns: i64,
+    luma_16x16: *const u8,
+    network_budget_kbps: u32,
+    is_lan: bool,
+    out_directive: *mut VelaVisionDirective,
+) -> bool {
+    ffi_guard(false, || {
+        if state.is_null() || luma_16x16.is_null() || out_directive.is_null() {
+            return false;
+        }
+        let grid = unsafe { &*(luma_16x16 as *const [u8; vela_transport::VISION_LUMA_GRID_LEN]) };
+        let directive =
+            unsafe { (*state).on_frame_luma(now_ns, grid, network_budget_kbps, is_lan) };
+        unsafe {
+            out_directive.write(directive);
+        }
+        true
+    })
+}
+
+/// Evaluates one frame using OS-native changed/moved area ratios in permille (`0..=1000`).
+///
+/// # Safety
+/// `state` and `out_directive` must be valid non-NULL pointers (NULL returns `false`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_on_frame_rects(
+    state: *mut VelaVisionState,
+    now_ns: i64,
+    changed_permille: u16,
+    moved_permille: u16,
+    network_budget_kbps: u32,
+    is_lan: bool,
+    out_directive: *mut VelaVisionDirective,
+) -> bool {
+    ffi_guard(false, || {
+        if state.is_null() || out_directive.is_null() {
+            return false;
+        }
+        let directive = unsafe {
+            (*state).on_frame_rects(
+                now_ns,
+                changed_permille,
+                moved_permille,
+                network_budget_kbps,
+                is_lan,
+            )
+        };
+        unsafe {
+            out_directive.write(directive);
+        }
+        true
+    })
+}
+
+/// Records encoded frame output feedback for the progressive refinement controller.
+///
+/// # Safety
+/// `state` must be NULL (no-op) or a valid initialized pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_on_encoded(
+    state: *mut VelaVisionState,
+    encoded_bytes: u32,
+    was_keyframe: bool,
+    was_refinement: bool,
+) {
+    ffi_guard((), || {
+        if state.is_null() {
+            return;
+        }
+        unsafe {
+            (*state).on_encoded(encoded_bytes, was_keyframe, was_refinement);
+        }
+    });
+}
+
+/// Returns milliseconds until the next progressive refinement poll (`-1` if none pending, `0` if due).
+///
+/// # Safety
+/// `state` must be NULL (returns `-1`) or a valid initialized pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_next_refine_delay_ms(
+    state: *const VelaVisionState,
+    now_ns: i64,
+) -> i32 {
+    ffi_guard(-1, || {
+        if state.is_null() {
+            return -1;
+        }
+        unsafe { (*state).next_refine_delay_ms(now_ns) }
+    })
+}
+
+/// Polls whether a single-stream progressive refinement P-frame should be emitted right now.
+/// Returns `true` iff `out_directive->is_refinement_frame != 0`.
+///
+/// # Safety
+/// `state` and `out_directive` must be valid non-NULL pointers (NULL returns `false`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_vision_poll_refine(
+    state: *mut VelaVisionState,
+    now_ns: i64,
+    network_budget_kbps: u32,
+    is_lan: bool,
+    pacer_queue_delay_ms: u32,
+    out_directive: *mut VelaVisionDirective,
+) -> bool {
+    ffi_guard(false, || {
+        if state.is_null() || out_directive.is_null() {
+            return false;
+        }
+        let directive = unsafe {
+            (*state).poll_refine(now_ns, network_budget_kbps, is_lan, pacer_queue_delay_ms)
+        };
+        unsafe {
+            out_directive.write(directive);
+        }
+        directive.is_refinement_frame != 0
+    })
 }
 
 #[cfg(test)]
@@ -9008,5 +9358,333 @@ mod tests {
         });
 
         unsafe { vela_server_stop(handle) };
+    }
+
+    #[test]
+    fn exam_rc7_client_event_disposable_skipped_packing_and_ordering_before_video() {
+        assert_eq!(VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED, 10);
+        assert!(pack_skipped_disposable_frames(&[]).is_empty());
+        let packed = pack_skipped_disposable_frames(&[(1, 3), (0x0102_0304, 0x0506_0708)]);
+        assert_eq!(
+            packed,
+            vec![
+                0, 0, 0, 1, 0, 0, 0, 3, // (1, 3) BE
+                1, 2, 3, 4, 5, 6, 7, 8, // (0x01020304, 0x05060708) BE
+            ]
+        );
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Skipped(Vec<(u32, u32)>),
+            VideoUnified(u32, u32, Vec<u8>),
+            VideoSplit(u32, u32, Vec<u8>),
+        }
+
+        struct Recorder {
+            events: Mutex<Vec<Ev>>,
+        }
+
+        extern "C" fn unified_cb(userdata: *mut c_void, kind: u32, data: *const u8, len: usize) {
+            let rec = unsafe { &*(userdata as *const Recorder) };
+            let bytes = if data.is_null() || len == 0 {
+                &[]
+            } else {
+                unsafe { slice::from_raw_parts(data, len) }
+            };
+            match kind {
+                VELA_CLIENT_EVENT_DISPOSABLE_SKIPPED => {
+                    assert_eq!(bytes.len() % 8, 0);
+                    let mut pairs = Vec::with_capacity(bytes.len() / 8);
+                    let mut idx = 0;
+                    while idx + 8 <= bytes.len() {
+                        pairs.push((
+                            u32::from_be_bytes([
+                                bytes[idx],
+                                bytes[idx + 1],
+                                bytes[idx + 2],
+                                bytes[idx + 3],
+                            ]),
+                            u32::from_be_bytes([
+                                bytes[idx + 4],
+                                bytes[idx + 5],
+                                bytes[idx + 6],
+                                bytes[idx + 7],
+                            ]),
+                        ));
+                        idx += 8;
+                    }
+                    rec.events.lock().unwrap().push(Ev::Skipped(pairs));
+                }
+                VELA_CLIENT_EVENT_VIDEO_FRAME => {
+                    let hdr = VideoFrameHeader::decode_body(&bytes[..VideoFrameHeader::WIRE_LEN])
+                        .unwrap();
+                    rec.events.lock().unwrap().push(Ev::VideoUnified(
+                        hdr.gop_id,
+                        hdr.frame_id,
+                        bytes[VideoFrameHeader::WIRE_LEN..].to_vec(),
+                    ));
+                }
+                other => panic!("unexpected event kind {other}"),
+            }
+        }
+
+        extern "C" fn split_cb(
+            userdata: *mut c_void,
+            gop_id: u32,
+            frame_id: u32,
+            _pts_us: u64,
+            _width: u16,
+            _height: u16,
+            _codec: u8,
+            _flags: u8,
+            payload: *const u8,
+            payload_len: usize,
+        ) {
+            let rec = unsafe { &*(userdata as *const Recorder) };
+            let bytes = if payload.is_null() || payload_len == 0 {
+                Vec::new()
+            } else {
+                unsafe { slice::from_raw_parts(payload, payload_len) }.to_vec()
+            };
+            rec.events
+                .lock()
+                .unwrap()
+                .push(Ev::VideoSplit(gop_id, frame_id, bytes));
+        }
+
+        let rec = Arc::new(Recorder {
+            events: Mutex::new(Vec::new()),
+        });
+        let ctx = CallbackCtx {
+            cb: unified_cb,
+            userdata: Arc::as_ptr(&rec) as usize,
+            barrier: Arc::new(CallbackBarrier::new()),
+        };
+        let mk_hdr = |gop_id, frame_id| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: u64::from(frame_id) * 16_666,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags: if frame_id == 0 { 0x01 } else { 0 },
+        };
+
+        // 1. Clean LAN (empty skipped): ZERO DISPOSABLE_SKIPPED emitted (both unified & split).
+        emit_client_video_with_skips(&ctx, None, &[], mk_hdr(1, 0), b"idr");
+        emit_client_video_with_skips(
+            &ctx,
+            Some((split_cb, Arc::as_ptr(&rec) as usize)),
+            &[],
+            mk_hdr(1, 1),
+            b"p1",
+        );
+
+        // 2. Non-empty skipped: DISPOSABLE_SKIPPED MUST fire strictly BEFORE unified video callback.
+        emit_client_video_with_skips(&ctx, None, &[(1, 2), (1, 3)], mk_hdr(1, 4), b"p4");
+
+        // 3. Non-empty skipped: DISPOSABLE_SKIPPED MUST fire strictly BEFORE split video callback.
+        emit_client_video_with_skips(
+            &ctx,
+            Some((split_cb, Arc::as_ptr(&rec) as usize)),
+            &[(1, 5)],
+            mk_hdr(1, 6),
+            b"p6",
+        );
+
+        let recorded = rec.events.lock().unwrap();
+        assert_eq!(
+            *recorded,
+            vec![
+                Ev::VideoUnified(1, 0, b"idr".to_vec()),
+                Ev::VideoSplit(1, 1, b"p1".to_vec()),
+                Ev::Skipped(vec![(1, 2), (1, 3)]),
+                Ev::VideoUnified(1, 4, b"p4".to_vec()),
+                Ev::Skipped(vec![(1, 5)]),
+                Ev::VideoSplit(1, 6, b"p6".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn playout_pacer_c_abi_zero_alloc_pod_and_null_safety() {
+        // Verify ABI layout invariant matches `vela_ffi.h` (`VelaPlayoutPacerState`).
+        assert_eq!(std::mem::size_of::<VelaPlayoutPacerState>(), 112);
+        assert_eq!(std::mem::align_of::<VelaPlayoutPacerState>(), 8);
+
+        // NULL safety across all C-ABI entrypoints.
+        unsafe {
+            vela_playout_pacer_init(std::ptr::null_mut(), 60);
+            vela_playout_pacer_reset(std::ptr::null_mut());
+            let mut out = 0i64;
+            assert!(!vela_playout_pacer_compute_render_ts(
+                std::ptr::null_mut(),
+                1_000_000_000,
+                0,
+                60,
+                false,
+                0,
+                &mut out
+            ));
+            assert!(!vela_playout_pacer_should_drop_stale(
+                std::ptr::null(),
+                3,
+                200
+            ));
+            assert_eq!(vela_playout_pacer_peak_jitter_ms(std::ptr::null()), 0.0);
+            assert_eq!(vela_playout_pacer_estimated_fps(std::ptr::null()), 60);
+        }
+
+        // Real stack-allocated POD flow: clean LAN returns false (0.0ms), 50ms spike returns true.
+        let mut state = std::mem::MaybeUninit::<VelaPlayoutPacerState>::zeroed();
+        unsafe {
+            vela_playout_pacer_init(state.as_mut_ptr(), 120);
+            let state = state.assume_init_mut();
+            let mut out_ts = 0i64;
+            assert!(!vela_playout_pacer_compute_render_ts(
+                state,
+                10_000_000_000,
+                0,
+                120,
+                false,
+                0,
+                &mut out_ts
+            ));
+            assert!(!vela_playout_pacer_compute_render_ts(
+                state,
+                10_008_333_000,
+                8_333,
+                120,
+                false,
+                0,
+                &mut out_ts
+            ));
+            assert_eq!(vela_playout_pacer_estimated_fps(state), 120);
+            assert!(vela_playout_pacer_compute_render_ts(
+                state,
+                10_066_666_000,
+                16_666,
+                120,
+                false,
+                0,
+                &mut out_ts
+            ));
+            assert!(out_ts >= 10_066_666_000);
+            assert!(vela_playout_pacer_peak_jitter_ms(state) >= 45.0);
+            assert!(!vela_playout_pacer_should_drop_stale(state, 2, 200));
+            assert!(vela_playout_pacer_should_drop_stale(state, 3, 200));
+
+            vela_playout_pacer_reset(state);
+            assert_eq!(vela_playout_pacer_peak_jitter_ms(state), 0.0);
+        }
+    }
+
+    #[test]
+    fn vision_engine_c_abi_pod_layout_null_safety_and_refine_flow() {
+        assert_eq!(std::mem::size_of::<VelaVisionState>(), 296);
+        assert_eq!(std::mem::align_of::<VelaVisionState>(), 8);
+        assert_eq!(std::mem::size_of::<VelaVisionDirective>(), 16);
+        assert_eq!(std::mem::align_of::<VelaVisionDirective>(), 4);
+
+        // NULL safety across all C-ABI entrypoints.
+        unsafe {
+            vela_vision_init(std::ptr::null_mut(), 2560, 1440, 60);
+            vela_vision_reset(std::ptr::null_mut());
+            vela_vision_set_geometry(std::ptr::null_mut(), 1920, 1080, 60);
+            vela_vision_on_encoded(std::ptr::null_mut(), 12_000, false, false);
+            assert_eq!(
+                vela_vision_next_refine_delay_ms(std::ptr::null(), 1_000),
+                -1
+            );
+            let mut dir = VelaVisionDirective::default();
+            let grid = [0u8; 256];
+            assert!(!vela_vision_on_frame_luma(
+                std::ptr::null_mut(),
+                1_000,
+                grid.as_ptr(),
+                25_000,
+                true,
+                &mut dir
+            ));
+            assert!(!vela_vision_on_frame_rects(
+                std::ptr::null_mut(),
+                1_000,
+                500,
+                0,
+                25_000,
+                true,
+                &mut dir
+            ));
+            assert!(!vela_vision_poll_refine(
+                std::ptr::null_mut(),
+                1_000,
+                25_000,
+                true,
+                0,
+                &mut dir
+            ));
+        }
+
+        // Real POD flow: scroll -> idle -> Pass1 (+120ms) -> Pass2 (+320ms) -> converged (-1).
+        let mut state = std::mem::MaybeUninit::<VelaVisionState>::zeroed();
+        unsafe {
+            vela_vision_init(state.as_mut_ptr(), 2560, 1440, 60);
+            let state = state.assume_init_mut();
+            let mut dir = VelaVisionDirective::default();
+            assert!(vela_vision_on_frame_rects(
+                state,
+                1_000_000_000,
+                800,
+                800,
+                25_000,
+                true,
+                &mut dir
+            ));
+            assert_eq!(
+                dir.scene_class,
+                vela_transport::VisionSceneClass::ScrollPan as u8
+            );
+            assert_eq!(vela_vision_next_refine_delay_ms(state, 1_000_000_000), 120);
+
+            // Congestion (`pacer_queue_delay_ms > 0`) suppresses refinement.
+            assert!(!vela_vision_poll_refine(
+                state,
+                1_150_000_000,
+                25_000,
+                true,
+                15,
+                &mut dir
+            ));
+            // Clean queue emits Pass 1 at >= +120ms.
+            assert!(vela_vision_poll_refine(
+                state,
+                1_150_000_000,
+                25_000,
+                true,
+                0,
+                &mut dir
+            ));
+            assert_eq!(
+                dir.refine_pass,
+                vela_transport::VisionRefinePass::Pass1 as u8
+            );
+            assert_eq!(dir.max_qp_hint, vela_transport::VISION_REFINE_PASS1_MAX_QP);
+
+            // Clean queue emits Pass 2 at >= +320ms.
+            assert!(vela_vision_poll_refine(
+                state,
+                1_350_000_000,
+                25_000,
+                true,
+                0,
+                &mut dir
+            ));
+            assert_eq!(
+                dir.refine_pass,
+                vela_transport::VisionRefinePass::Pass2 as u8
+            );
+            assert_eq!(dir.max_qp_hint, vela_transport::VISION_REFINE_PASS2_MAX_QP);
+            assert_eq!(vela_vision_next_refine_delay_ms(state, 1_400_000_000), -1);
+        }
     }
 }

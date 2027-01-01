@@ -275,7 +275,7 @@ impl GccController {
             overuse_time_ms: 0.0,
             overuse_counter: 0,
             consecutive_drx_spikes: 0,
-            rtt_window: VecDeque::with_capacity(64),
+            rtt_window: VecDeque::with_capacity(128),
             baseline_rtt_ms: 0.0,
             prev_rtt_ms: None,
             rtt_jitter_ewma_ms: 0.0,
@@ -287,7 +287,7 @@ impl GccController {
             in_startup: true,
             observed_loss_rate: 0.0,
             last_acked_receive_kbps: None,
-            btl_bw_window: VecDeque::with_capacity(64),
+            btl_bw_window: VecDeque::with_capacity(128),
             ceiling_kbps: None,
             proven_bottleneck_kbps: None,
             bottleneck_disproven_ticks: 0,
@@ -679,7 +679,9 @@ impl GccController {
             self.rtt_jitter_ewma_ms += (delta - self.rtt_jitter_ewma_ms) / 16.0;
         }
         self.prev_rtt_ms = Some(rtt_ms);
-        self.rtt_window.push_back((now, rtt_ms));
+        // 200ms-bucketed monotonic min-deque over `BASELINE_RTT_WINDOW` (20s):
+        // guarantees `len <= 102 < 128` (zero heap reallocations in steady state) and O(1) min lookup.
+        const RTT_BUCKET_INTERVAL: Duration = Duration::from_millis(200);
         while let Some(&(ts, _)) = self.rtt_window.front() {
             if now.saturating_duration_since(ts) > crate::abr::BASELINE_RTT_WINDOW
                 && self.rtt_window.len() > 1
@@ -689,11 +691,29 @@ impl GccController {
                 break;
             }
         }
+        let (bucket_ts, bucket_val) = if let Some(&(back_ts, back_val)) = self.rtt_window.back()
+            && now.saturating_duration_since(back_ts) < RTT_BUCKET_INTERVAL
+        {
+            self.rtt_window.pop_back();
+            (back_ts, back_val.min(rtt_ms))
+        } else {
+            (now, rtt_ms)
+        };
+        while let Some(&(_, back_val)) = self.rtt_window.back() {
+            if back_val >= bucket_val {
+                self.rtt_window.pop_back();
+            } else {
+                break;
+            }
+        }
+        if self.rtt_window.len() < self.rtt_window.capacity() {
+            self.rtt_window.push_back((bucket_ts, bucket_val));
+        }
         let window_min = self
             .rtt_window
-            .iter()
+            .front()
             .map(|&(_, v)| v)
-            .fold(f64::INFINITY, f64::min);
+            .unwrap_or(bucket_val);
         self.baseline_rtt_ms = window_min.max(0.5);
 
         // Step-function handover re-anchor: if RTT jumps > 2.5x baseline (+>= 80ms) and stays
@@ -1068,7 +1088,9 @@ impl GccController {
 
     #[allow(clippy::too_many_arguments)]
     fn record_btl_bw(&mut self, now: Instant, acked_kbps: u32) -> u32 {
-        self.btl_bw_window.push_back((now, acked_kbps));
+        // 200ms-bucketed monotonic max-deque over `BBR_BTL_BW_WINDOW` (10s):
+        // guarantees `len <= 52 < 128` (zero heap reallocations in steady state) and O(1) max lookup.
+        const BW_BUCKET_INTERVAL: Duration = Duration::from_millis(200);
         while let Some(&(ts, _)) = self.btl_bw_window.front() {
             if now.saturating_duration_since(ts) > BBR_BTL_BW_WINDOW && self.btl_bw_window.len() > 1
             {
@@ -1077,15 +1099,32 @@ impl GccController {
                 break;
             }
         }
+        let (bucket_ts, bucket_bw) = if let Some(&(back_ts, back_bw)) = self.btl_bw_window.back()
+            && now.saturating_duration_since(back_ts) < BW_BUCKET_INTERVAL
+        {
+            self.btl_bw_window.pop_back();
+            (back_ts, back_bw.max(acked_kbps))
+        } else {
+            (now, acked_kbps)
+        };
+        while let Some(&(_, back_bw)) = self.btl_bw_window.back() {
+            if back_bw <= bucket_bw {
+                self.btl_bw_window.pop_back();
+            } else {
+                break;
+            }
+        }
+        if self.btl_bw_window.len() < self.btl_bw_window.capacity() {
+            self.btl_bw_window.push_back((bucket_ts, bucket_bw));
+        }
         self.btl_bw_window
-            .iter()
+            .front()
             .map(|&(_, bw)| bw)
-            .max()
-            .unwrap_or(acked_kbps)
+            .unwrap_or(bucket_bw)
     }
 
     fn current_btl_bw(&self) -> Option<u32> {
-        self.btl_bw_window.iter().map(|&(_, bw)| bw).max()
+        self.btl_bw_window.front().map(|&(_, bw)| bw)
     }
 
     /// Clean 4-state BBR-Media wire-budget estimator (`Startup / Cruise / ProbeUp / Drain`):

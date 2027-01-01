@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreImage
 import CoreMedia
 import CoreVideo
+import CVelaCore
 import Foundation
 import ImageIO
 import os
@@ -599,6 +600,140 @@ public struct VelaBppDrsController: Sendable, Equatable {
     }
 }
 
+/// Zero-allocation Swift wrapper over Rust `vela_transport::vision::VisionEngine` via C-ABI POD
+/// (`vela_vision_*`), providing Content-Aware Budget & Single-Stream Progressive In-Stream
+/// Refinement with guaranteed 1:1 parity across macOS and Windows Hosts.
+public struct VelaVisionEngine: @unchecked Sendable {
+    public static let lumaGridDim: Int = 16
+    public static let lumaGridLen: Int = 256
+    public static let lumaSampleMinIntervalNs: UInt64 = 66_000_000
+    public static let refinePass1DelayMs: Int = 120
+    public static let refinePass2DelayMs: Int = 320
+
+    public static let sceneStatic: UInt8 = UInt8(VELA_VISION_SCENE_STATIC)
+    public static let sceneUiLocalEdit: UInt8 = UInt8(VELA_VISION_SCENE_UI_LOCAL_EDIT)
+    public static let sceneScrollPan: UInt8 = UInt8(VELA_VISION_SCENE_SCROLL_PAN)
+    public static let sceneHighMotion: UInt8 = UInt8(VELA_VISION_SCENE_HIGH_MOTION)
+    public static let sceneSceneCut: UInt8 = UInt8(VELA_VISION_SCENE_SCENE_CUT)
+
+    public static let refineNone: UInt8 = UInt8(VELA_VISION_REFINE_NONE)
+    public static let refinePass1: UInt8 = UInt8(VELA_VISION_REFINE_PASS1)
+    public static let refinePass2: UInt8 = UInt8(VELA_VISION_REFINE_PASS2)
+
+    internal static var ffiStateSize: Int { MemoryLayout<VelaVisionState>.size }
+    internal static var ffiStateAlignment: Int { MemoryLayout<VelaVisionState>.alignment }
+    internal static var ffiDirectiveSize: Int { MemoryLayout<VelaVisionDirective>.size }
+    internal static var ffiDirectiveAlignment: Int { MemoryLayout<VelaVisionDirective>.alignment }
+
+    public struct Directive: Sendable, Equatable {
+        public let sceneClass: UInt8
+        public let refinePass: UInt8
+        public let isRefinementFrame: UInt8
+        public let maxQpHint: UInt8
+        public let effectiveBitrateKbps: UInt32
+        public let maxFrameBytesHint: UInt32
+        public let noveltyPermille: UInt16
+        public let movedPermille: UInt16
+
+        public init(
+            sceneClass: UInt8 = 0,
+            refinePass: UInt8 = 0,
+            isRefinementFrame: UInt8 = 0,
+            maxQpHint: UInt8 = 0,
+            effectiveBitrateKbps: UInt32 = CapturePipeline.minBitrateKbps,
+            maxFrameBytesHint: UInt32 = 64 * 1024,
+            noveltyPermille: UInt16 = 0,
+            movedPermille: UInt16 = 0
+        ) {
+            self.sceneClass = sceneClass
+            self.refinePass = refinePass
+            self.isRefinementFrame = isRefinementFrame
+            self.maxQpHint = maxQpHint
+            self.effectiveBitrateKbps = effectiveBitrateKbps
+            self.maxFrameBytesHint = maxFrameBytesHint
+            self.noveltyPermille = noveltyPermille
+            self.movedPermille = movedPermille
+        }
+
+        internal init(raw: VelaVisionDirective) {
+            self.sceneClass = raw.scene_class
+            self.refinePass = raw.refine_pass
+            self.isRefinementFrame = raw.is_refinement_frame
+            self.maxQpHint = raw.max_qp_hint
+            self.effectiveBitrateKbps = raw.effective_bitrate_kbps
+            self.maxFrameBytesHint = raw.max_frame_bytes_hint
+            self.noveltyPermille = raw.novelty_permille
+            self.movedPermille = raw.moved_permille
+        }
+    }
+
+    private var state = VelaVisionState()
+
+    public init(width: UInt16 = 1920, height: UInt16 = 1080, targetFps: UInt8 = 60) {
+        vela_vision_init(&state, width, height, targetFps)
+    }
+
+    public mutating func reset() {
+        vela_vision_reset(&state)
+    }
+
+    public mutating func setGeometry(width: UInt16, height: UInt16, targetFps: UInt8) {
+        vela_vision_set_geometry(&state, width, height, targetFps)
+    }
+
+    public mutating func onFrameLuma(
+        nowNs: Int64,
+        luma: [UInt8],
+        networkBudgetKbps: UInt32,
+        isLan: Bool
+    ) -> Directive {
+        var raw = VelaVisionDirective()
+        guard luma.count >= Self.lumaGridLen else {
+            return Directive(raw: raw)
+        }
+        _ = luma.withUnsafeBufferPointer { buf in
+            vela_vision_on_frame_luma(&state, nowNs, buf.baseAddress, networkBudgetKbps, isLan, &raw)
+        }
+        return Directive(raw: raw)
+    }
+
+    public mutating func onFrameRects(
+        nowNs: Int64,
+        changedPermille: UInt16,
+        movedPermille: UInt16,
+        networkBudgetKbps: UInt32,
+        isLan: Bool
+    ) -> Directive {
+        var raw = VelaVisionDirective()
+        _ = vela_vision_on_frame_rects(&state, nowNs, changedPermille, movedPermille, networkBudgetKbps, isLan, &raw)
+        return Directive(raw: raw)
+    }
+
+    public mutating func onEncoded(encodedBytes: UInt32, wasKeyframe: Bool, wasRefinement: Bool) {
+        vela_vision_on_encoded(&state, encodedBytes, wasKeyframe, wasRefinement)
+    }
+
+    public func nextRefineDelayMs(nowNs: Int64) -> Int32 {
+        withUnsafePointer(to: state) { vela_vision_next_refine_delay_ms($0, nowNs) }
+    }
+
+    public mutating func pollRefine(
+        nowNs: Int64,
+        networkBudgetKbps: UInt32,
+        isLan: Bool,
+        pacerQueueDelayMs: UInt32
+    ) -> Directive {
+        var raw = VelaVisionDirective()
+        _ = vela_vision_poll_refine(&state, nowNs, networkBudgetKbps, isLan, pacerQueueDelayMs, &raw)
+        return Directive(raw: raw)
+    }
+
+    public var lastSceneClass: UInt8 { state.last_scene_class }
+    public var needsRefine: Bool { state.needs_refine != 0 }
+    public var refineStageDone: UInt8 { state.refine_stage_done }
+    public var lastEncodedBytes: UInt32 { state.last_encoded_bytes }
+}
+
 /// Captures a target display via ScreenCaptureKit and encodes motion frames with VideoToolbox
 /// (HEVC/H.264 8-bit 4:2:0 sRGB/BT.709, or HEVC Main10 / 4:4:4 Display P3 wide-gamut).
 public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
@@ -618,10 +753,6 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public static let pacerBackpressureMaxSkipIntervalNs: UInt64 = 120_000_000
     public static let maxKeyFrameIntervalFrames: Int = 3600
     public static let maxKeyFrameIntervalSeconds: Double = 60.0
-    public static let idleStillDelayMs: Int = 250
-    // Keep off by default on macOS: SCScreenshotManager.captureImage spawns a fresh SCStream
-    // (hammering replayd/TCC ~10x/s, burning CPU on PNG encode, and self-triggering a 2-3fps loop).
-    public static let autoStillOverlayEnabled = false
 
     public static let videoFlagKeyframe: UInt8 = 0x01
     public static let videoFlagDisposable: UInt8 = 0x02
@@ -678,6 +809,121 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             return (clamped, [NSNumber(value: bytesPerWindow), NSNumber(value: windowSec)])
         }
         return (clamped, dataRateLimits(forEffectiveBitrateKbps: clamped))
+    }
+
+    /// Computes VideoToolbox `(averageBitrateKbps, dataRateLimits)` for a single-stream progressive
+    /// refinement P-frame (`Pass1` / `Pass2`) without recreating `VTCompressionSession`.
+    public static func refinementEncoderProperties(
+        for directive: VelaVisionEngine.Directive,
+        targetFps: Int = 60
+    ) -> (averageBitrateKbps: UInt32, dataRateLimits: [NSNumber]) {
+        let safeFps = Double(max(AdaptiveEncoderRateGovernor.minGovernedFps, min(120, targetFps)))
+        let kbps = max(AdaptiveEncoderRateGovernor.minEffectiveBitrateKbps, directive.effectiveBitrateKbps)
+        let bytesPerSec = Double(kbps) * 1000.0 / 8.0
+        let maxBytes = max(16 * 1024, Int(directive.maxFrameBytesHint))
+        let impliedWindow = Double(maxBytes) / max(1.0, bytesPerSec)
+        let windowSec = min(0.20, max(1.0 / safeFps, impliedWindow))
+        return (kbps, [NSNumber(value: maxBytes), NSNumber(value: windowSec)])
+    }
+
+    /// Samples a sparse 16x16 (256-byte) luma probe directly from a `CVPixelBuffer` with zero heap
+    /// allocations when `grid` is pre-allocated to 256 bytes.
+    /// Supports 8-bit/10-bit planar YCbCr (Plane 0 `Y`) and packed `32BGRA`.
+    public static func sampleSparseLuma16x16(from pixelBuffer: CVPixelBuffer, into grid: inout [UInt8]) -> Bool {
+        if grid.count != VelaVisionEngine.lumaGridLen {
+            grid = [UInt8](repeating: 0, count: VelaVisionEngine.lumaGridLen)
+        }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width > 0, height > 0 else { return false }
+
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
+            return false
+        }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        switch fmt {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+             kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+             kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+             kCVPixelFormatType_420YpCbCr8Planar,
+             kCVPixelFormatType_420YpCbCr8PlanarFullRange:
+            guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1,
+                  let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)
+            else { return false }
+            let planeW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+            let planeH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            guard planeW > 0, planeH > 0, stride >= planeW else { return false }
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            grid.withUnsafeMutableBufferPointer { dst in
+                guard let out = dst.baseAddress else { return }
+                for gy in 0..<VelaVisionEngine.lumaGridDim {
+                    let y = min(planeH - 1, ((gy * 2 + 1) * planeH) / (VelaVisionEngine.lumaGridDim * 2))
+                    let rowOff = y * stride
+                    let dstRow = gy * VelaVisionEngine.lumaGridDim
+                    for gx in 0..<VelaVisionEngine.lumaGridDim {
+                        let x = min(planeW - 1, ((gx * 2 + 1) * planeW) / (VelaVisionEngine.lumaGridDim * 2))
+                        out[dstRow + gx] = ptr[rowOff + x]
+                    }
+                }
+            }
+            return true
+
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+             kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+             kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+             kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+            guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1,
+                  let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)
+            else { return false }
+            let planeW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+            let planeH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            guard planeW > 0, planeH > 0, stride >= planeW * 2 else { return false }
+            grid.withUnsafeMutableBufferPointer { dst in
+                guard let out = dst.baseAddress else { return }
+                for gy in 0..<VelaVisionEngine.lumaGridDim {
+                    let y = min(planeH - 1, ((gy * 2 + 1) * planeH) / (VelaVisionEngine.lumaGridDim * 2))
+                    let rowOff = y * stride
+                    let dstRow = gy * VelaVisionEngine.lumaGridDim
+                    for gx in 0..<VelaVisionEngine.lumaGridDim {
+                        let x = min(planeW - 1, ((gx * 2 + 1) * planeW) / (VelaVisionEngine.lumaGridDim * 2))
+                        let sample = base.advanced(by: rowOff + x * 2).loadUnaligned(as: UInt16.self)
+                        out[dstRow + gx] = UInt8(truncatingIfNeeded: sample >> 8)
+                    }
+                }
+            }
+            return true
+
+        case kCVPixelFormatType_32BGRA:
+            guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return false }
+            let stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            guard stride >= width * 4 else { return false }
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            grid.withUnsafeMutableBufferPointer { dst in
+                guard let out = dst.baseAddress else { return }
+                for gy in 0..<VelaVisionEngine.lumaGridDim {
+                    let y = min(height - 1, ((gy * 2 + 1) * height) / (VelaVisionEngine.lumaGridDim * 2))
+                    let rowOff = y * stride
+                    let dstRow = gy * VelaVisionEngine.lumaGridDim
+                    for gx in 0..<VelaVisionEngine.lumaGridDim {
+                        let x = min(width - 1, ((gx * 2 + 1) * width) / (VelaVisionEngine.lumaGridDim * 2))
+                        let off = rowOff + x * 4
+                        let b = UInt32(ptr[off])
+                        let g = UInt32(ptr[off + 1])
+                        let r = UInt32(ptr[off + 2])
+                        out[dstRow + gx] = UInt8((77 &* r &+ 150 &* g &+ 29 &* b) >> 8)
+                    }
+                }
+            }
+            return true
+
+        default:
+            return false
+        }
     }
 
     /// Computes VideoToolbox `DataRateLimits` for a governor-scaled effective bitrate (allowing
@@ -971,26 +1217,32 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var cachedAbrTarget: (kbps: UInt32, fps: Int)?
     private var targetFps: Int = 60
     private var rateGovernor = AdaptiveEncoderRateGovernor()
+    private var visionEngine = VelaVisionEngine(width: 1260, height: 2800, targetFps: 60)
+    // Reusable 256-byte luma probe buffer accessed exclusively on `captureQueue` (0 heap allocations).
+    private var visionLumaScratch: [UInt8] = [UInt8](repeating: 0, count: VelaVisionEngine.lumaGridLen)
+    private var lastVisionSampleNs: UInt64 = 0
     private var appliedEncoderBitrateKbps: UInt32 = CapturePipeline.initialBitrateKbps
-    private var appliedPostScrollSettle: Bool = false
+    private var appliedVisionBitrateKbps: UInt32 = CapturePipeline.initialBitrateKbps
+    private var appliedVisionRefinePass: UInt8 = 0
     private var appliedTemporalBaseLayerFps: Int = 0
     private var loggedDataRateLimitsRejection: Bool = false
     private var lastLoggedGovernorStateGoverning: Bool = false
     private var activeColorModeStorage: VelaVideoColorMode = .sdr8Bit420
     private var hideCursorStorage: Bool = false
     private var audioEnabled: Bool = true
-    private var stillOverlayEnabledStorage: Bool = CapturePipeline.autoStillOverlayEnabled
     private var encoderRecoveryInFlight: Bool = false
 
-    // Lightweight private IOSurface-backed latest-frame snapshot (copied <= 4Hz so SCStream's
-    // buffer pool is NEVER starved; reused for instant static fallback IDRs & warm snapshots).
+    // Lightweight private IOSurface-backed latest-frame snapshot (reused in-place so SCStream's
+    // buffer pool is NEVER starved; used for progressive refinement P-frames, static IDRs & warm snapshots).
     private var warmSnapshotPixelBuffer: CVPixelBuffer?
     private var warmSnapshotDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
     private var warmSnapshotWidth: UInt16 = 0
     private var warmSnapshotHeight: UInt16 = 0
     private var warmSnapshotLifecycleGen: UInt64 = 0
+    private var warmSnapshotMotionGen: UInt64 = 0
     private var warmSnapshotCapturedAtNs: UInt64 = 0
     private var warmSnapshotIncludesCursor: Bool = false
+    private var lastSubmittedPtsSeconds: Double = 0.0
 
     /// Wait before synthesizing a static-screen IDR keyframe via `SCScreenshotManager` when
     /// `SCStream` emits no frames (e.g. idle desktop immediately after Android resumes from background).
@@ -1026,10 +1278,22 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         set { stateLock.withLock { pacerQueueDelayMsProviderStorage = newValue } }
     }
 
-    // Accessed exclusively on `captureQueue` to schedule a non-blocking 250ms lossless still overlay
-    // via SCScreenshotManager off SCStream's buffer pool (zero CVPixelBuffer retention!).
-    private var idleStillWorkItem: DispatchWorkItem?
-    private var idleStillTask: Task<Void, Never>?
+    // Accessed exclusively on `captureQueue` to schedule single-stream progressive refinement P-frames
+    // (+120ms Pass 1, +320ms Pass 2) using the warm private IOSurface without touching SCStream's pool.
+    private var progressiveRefineWorkItem: DispatchWorkItem?
+    // Accessed exclusively on `captureQueue`: holds AT MOST 1 latest SCStream buffer for <= 40ms
+    // so 60–120fps active motion incurs 0.0ms `memcpy` tax, then copies the exact final stopped
+    // frame into `warmSnapshotPixelBuffer` once motion pauses for 40ms and releases the pool buffer.
+    private var pendingWarmCopyWorkItem: DispatchWorkItem?
+    private var pendingWarmCopyBuffer: CVPixelBuffer?
+
+    private func cancelRefineAndWarmCopyOnCaptureQueue() {
+        progressiveRefineWorkItem?.cancel()
+        progressiveRefineWorkItem = nil
+        pendingWarmCopyWorkItem?.cancel()
+        pendingWarmCopyWorkItem = nil
+        pendingWarmCopyBuffer = nil
+    }
     // Accessed exclusively on `captureQueue` to emit a fast static-screen IDR when SCStream is idle.
     private var syntheticKeyframeWorkItem: DispatchWorkItem?
     private var syntheticKeyframeTask: Task<Void, Never>?
@@ -1105,13 +1369,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         if paused {
             stateLock.withLock {
                 warmSnapshotPixelBuffer = nil
+                warmSnapshotMotionGen = 0
                 warmSnapshotCapturedAtNs = 0
+                appliedVisionRefinePass = 0
             }
             captureQueue.async { [weak self] in
-                self?.idleStillWorkItem?.cancel()
-                self?.idleStillWorkItem = nil
-                self?.idleStillTask?.cancel()
-                self?.idleStillTask = nil
+                self?.cancelRefineAndWarmCopyOnCaptureQueue()
                 self?.syntheticKeyframeWorkItem?.cancel()
                 self?.syntheticKeyframeWorkItem = nil
                 self?.syntheticKeyframeTask?.cancel()
@@ -1128,9 +1391,15 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             targetFps = 60
             drsTargetFps = baseCaptureFps
             rateGovernor.reset()
+            visionEngine.reset()
+            lastVisionSampleNs = 0
             appliedEncoderBitrateKbps = Self.initialBitrateKbps
-            appliedPostScrollSettle = false
+            appliedVisionBitrateKbps = Self.initialBitrateKbps
+            appliedVisionRefinePass = 0
             lastLoggedGovernorStateGoverning = false
+        }
+        captureQueue.async { [weak self] in
+            self?.cancelRefineAndWarmCopyOnCaptureQueue()
         }
     }
 
@@ -1245,8 +1514,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     deinit {
         Self.unregisterActivePipeline(self)
-        idleStillWorkItem?.cancel()
-        idleStillTask?.cancel()
+        progressiveRefineWorkItem?.cancel()
+        pendingWarmCopyWorkItem?.cancel()
+        pendingWarmCopyBuffer = nil
         encoderConfigLock.lock()
         let (session, boxPtr, onInvalidated): (VTCompressionSession?, UnsafeMutableRawPointer?, (@Sendable () -> Void)?) = stateLock.withLock {
             let s = compressionSession
@@ -1282,23 +1552,6 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         stateLock.withLock { lifecycleGeneration == gen }
     }
 
-    /// Whether automatic 250ms idle lossless `StillFrame` overlay emission is enabled.
-    public var isStillOverlayEnabled: Bool {
-        stateLock.withLock { stillOverlayEnabledStorage }
-    }
-
-    public func setStillOverlayEnabled(_ enabled: Bool) {
-        stateLock.withLock { stillOverlayEnabledStorage = enabled }
-        if !enabled {
-            captureQueue.async { [weak self] in
-                self?.idleStillWorkItem?.cancel()
-                self?.idleStillWorkItem = nil
-                self?.idleStillTask?.cancel()
-                self?.idleStillTask = nil
-            }
-        }
-    }
-
     /// Stops any currently installed `SCStream` and invalidates the active `VTCompressionSession`
     /// without advancing `lifecycleGeneration` or clobbering the caller's latest desired `warmPaused` state.
     /// Called strictly inside serialized lifecycle tasks.
@@ -1314,13 +1567,19 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             warmSnapshotDisplayID = kCGNullDirectDisplay
             warmSnapshotWidth = 0
             warmSnapshotHeight = 0
+            warmSnapshotMotionGen = 0
             warmSnapshotCapturedAtNs = 0
+            lastSubmittedPtsSeconds = 0.0
+            visionEngine.reset()
+            lastVisionSampleNs = 0
+            appliedVisionRefinePass = 0
             motionGeneration &+= 1
             keyframeFallbackGeneration &+= 1
             encoderRecoveryInFlight = false
             return s
         }
         captureQueue.async { [weak self] in
+            self?.cancelRefineAndWarmCopyOnCaptureQueue()
             self?.syntheticKeyframeWorkItem?.cancel()
             self?.syntheticKeyframeWorkItem = nil
             self?.syntheticKeyframeTask?.cancel()
@@ -1685,7 +1944,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                             self.bppDrsController.setBaseGeometry(width: Int(width), height: Int(height), fps: clampedFps)
                             self.drsReconfigInFlight = false
                             self.warmSnapshotPixelBuffer = nil
+                            self.warmSnapshotMotionGen = 0
                             self.warmSnapshotCapturedAtNs = 0
+                            self.lastSubmittedPtsSeconds = 0.0
+                            self.visionEngine.reset()
+                            self.visionEngine.setGeometry(width: width, height: height, targetFps: UInt8(clamping: resolvedAbr.targetFps))
+                            self.lastVisionSampleNs = 0
+                            self.appliedVisionRefinePass = 0
+                            self.appliedVisionBitrateKbps = self.appliedEncoderBitrateKbps
                             self.targetFps = resolvedAbr.targetFps
                             self.hideCursorStorage = hideCursor
                             self.activeColorModeStorage = resolvedMode
@@ -1696,6 +1962,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                             self.lastEncodedFrameNs = 0
                             self.dimensionMismatchTracker.reset()
                             self.switchingInFlight = false
+                        }
+                        self.captureQueue.async { [weak self] in
+                            self?.cancelRefineAndWarmCopyOnCaptureQueue()
                         }
                         VelaDiagnosticLog.log("capture", "Hot-switched SCStream to displayID=\(displayID) \(width)x\(height) \(clampedFps)Hz codec=\(codec.rawValue) mode=\(resolvedMode.rawValue)")
                         return true
@@ -1739,7 +2008,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     self.bppDrsController.setBaseGeometry(width: Int(width), height: Int(height), fps: clampedFps)
                     self.drsReconfigInFlight = false
                     self.warmSnapshotPixelBuffer = nil
+                    self.warmSnapshotMotionGen = 0
                     self.warmSnapshotCapturedAtNs = 0
+                    self.lastSubmittedPtsSeconds = 0.0
+                    self.visionEngine.reset()
+                    self.visionEngine.setGeometry(width: width, height: height, targetFps: UInt8(clamping: resolvedAbr.targetFps))
+                    self.lastVisionSampleNs = 0
+                    self.appliedVisionRefinePass = 0
+                    self.appliedVisionBitrateKbps = resolvedAbr.bitrateKbps
                     self.bitrateKbps = resolvedAbr.bitrateKbps
                     self.targetFps = resolvedAbr.targetFps
                     self.hideCursorStorage = hideCursor
@@ -1749,6 +2025,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     self.loggedFirstKeyframe = false
                     self.lastEncodedFrameNs = 0
                     self.dimensionMismatchTracker.reset()
+                }
+                self.captureQueue.async { [weak self] in
+                    self?.cancelRefineAndWarmCopyOnCaptureQueue()
                 }
 
                 guard let resolvedMode = try self.configureEncoder(
@@ -1882,13 +2161,19 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     self.bppDrsController.setBaseGeometry(width: Int(width), height: Int(height), fps: clampedFps)
                     self.drsReconfigInFlight = false
                     self.warmSnapshotPixelBuffer = nil
+                    self.warmSnapshotMotionGen = 0
                     self.warmSnapshotCapturedAtNs = 0
+                    self.lastSubmittedPtsSeconds = 0.0
                     let resolvedAbr = self.resolvedStartupAbrTargetLocked(requestedFps: clampedFps)
                     self.bitrateKbps = resolvedAbr.bitrateKbps
                     self.targetFps = resolvedAbr.targetFps
                     self.rateGovernor.reset()
+                    self.visionEngine.reset()
+                    self.visionEngine.setGeometry(width: width, height: height, targetFps: UInt8(clamping: resolvedAbr.targetFps))
+                    self.lastVisionSampleNs = 0
                     self.appliedEncoderBitrateKbps = resolvedAbr.bitrateKbps
-                    self.appliedPostScrollSettle = false
+                    self.appliedVisionBitrateKbps = resolvedAbr.bitrateKbps
+                    self.appliedVisionRefinePass = 0
                     self.lastLoggedGovernorStateGoverning = false
                     self.hideCursorStorage = hideCursor
                     self.gopId &+= 1
@@ -1900,6 +2185,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     return true
                 }
                 guard stillCurrent else { return nil }
+                self.captureQueue.async { [weak self] in
+                    self?.cancelRefineAndWarmCopyOnCaptureQueue()
+                }
 
                 guard let resolvedMode = try self.configureEncoder(
                     width: Int32(width),
@@ -2352,15 +2640,15 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             nowNs: nowNs
         )
         let effectiveChanged = (decision.effectiveBitrateKbps != self.appliedEncoderBitrateKbps)
-        let settleForApply: Bool
+        let effectiveFps = min(decision.effectiveFps, self.drsTargetFps)
         if bitrateChanged || effectiveChanged {
             self.appliedEncoderBitrateKbps = decision.effectiveBitrateKbps
-            self.appliedPostScrollSettle = false
-            settleForApply = false
-        } else {
-            settleForApply = self.appliedPostScrollSettle
+            self.appliedVisionBitrateKbps = decision.effectiveBitrateKbps
+            self.appliedVisionRefinePass = 0
         }
-        let effectiveFps = min(decision.effectiveFps, self.drsTargetFps)
+        if fpsChanged {
+            self.visionEngine.setGeometry(width: self.width, height: self.height, targetFps: UInt8(clamping: effectiveFps))
+        }
         let session = self.compressionSession
         stateLock.unlock()
 
@@ -2371,7 +2659,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 applyEncoderBitrateProperties(
                     to: session,
                     effectiveBitrateKbps: decision.effectiveBitrateKbps,
-                    isPostScrollSettle: settleForApply,
+                    isPostScrollSettle: false,
                     targetFps: effectiveFps
                 )
             }
@@ -2431,6 +2719,21 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
     }
 
+    private func applyRefinementEncoderProperties(
+        to session: VTCompressionSession,
+        directive: VelaVisionEngine.Directive,
+        targetFps: Int
+    ) {
+        let profile = Self.refinementEncoderProperties(for: directive, targetFps: targetFps)
+        let bps = Int(profile.averageBitrateKbps) * 1000
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+        _ = VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_DataRateLimits,
+            value: profile.dataRateLimits as CFArray
+        )
+    }
+
     private func applyGovernorDecisionAsync(effectiveBitrateKbps: UInt32, effectiveFps: Int, expectedGen: UInt64) {
         captureQueue.async { [weak self] in
             guard let self else { return }
@@ -2441,7 +2744,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     return nil
                 }
                 self.appliedEncoderBitrateKbps = effectiveBitrateKbps
-                self.appliedPostScrollSettle = false
+                self.appliedVisionBitrateKbps = effectiveBitrateKbps
+                self.appliedVisionRefinePass = 0
                 return session
             }
             guard let session = targetSession else { return }
@@ -2552,7 +2856,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let (curFps, curBitrate) = stateLock.withLock {
             let eff = rateGovernor.effectiveBitrateKbps(forTargetBitrateKbps: bitrateKbps)
             appliedEncoderBitrateKbps = eff
-            appliedPostScrollSettle = false
+            appliedVisionBitrateKbps = eff
+            appliedVisionRefinePass = 0
             appliedTemporalBaseLayerFps = -1
             return (rateGovernor.effectiveFps(forTargetFps: effectiveCaptureTargetFpsLocked(), targetBitrateKbps: bitrateKbps), eff)
         }
@@ -2683,10 +2988,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     private func teardownEncoderLocked() {
         captureQueue.async { [weak self] in
-            self?.idleStillWorkItem?.cancel()
-            self?.idleStillWorkItem = nil
-            self?.idleStillTask?.cancel()
-            self?.idleStillTask = nil
+            self?.cancelRefineAndWarmCopyOnCaptureQueue()
         }
 
         let (session, boxPtr, onInvalidated): (VTCompressionSession?, UnsafeMutableRawPointer?, (@Sendable () -> Void)?) = stateLock.withLock {
@@ -2905,26 +3207,62 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         forceNextKeyframe = false
         motionGeneration &+= 1
         let myMotionGen = motionGeneration
-        let shouldScheduleStill = Self.autoStillOverlayEnabled && stillOverlayEnabledStorage
-        let desiredSettle = appliedEncoderBitrateKbps < Self.wanEncoderHeadroomThresholdKbps
-            && sinceLastEncodedNs != UInt64.max
-            && sinceLastEncodedNs >= Self.postScrollSettleGapNs
-        let settleTargetFps = effectiveCaptureTargetFpsLocked()
-        let settleUpdateBitrateKbps: UInt32?
-        if desiredSettle != appliedPostScrollSettle {
-            appliedPostScrollSettle = desiredSettle
-            settleUpdateBitrateKbps = appliedEncoderBitrateKbps
-        } else {
-            settleUpdateBitrateKbps = nil
-        }
+        let myLifecycleGen = lifecycleGeneration
+        let shouldProbeVision = forceKey
+            || lastVisionSampleNs == 0
+            || (nowNs >= lastVisionSampleNs && (nowNs - lastVisionSampleNs) >= VelaVisionEngine.lumaSampleMinIntervalNs)
         stateLock.unlock()
 
-        if let settleKbps = settleUpdateBitrateKbps {
+        let lumaSampled = shouldProbeVision
+            ? Self.sampleSparseLuma16x16(from: pixelBuffer, into: &visionLumaScratch)
+            : false
+
+        let nowNsI64 = Int64(clamping: nowNs)
+        let visionStep: (
+            encoderBitrateToApply: UInt32?,
+            nextRefineDelayMs: Int32,
+            needsRefine: Bool,
+            preemptExistingRefine: Bool
+        ) = stateLock.withLock {
+            guard self.lifecycleGeneration == myLifecycleGen else {
+                return (nil, -1, false, false)
+            }
+            var directive: VelaVisionEngine.Directive? = nil
+            if lumaSampled {
+                self.lastVisionSampleNs = nowNs
+                let budgetKbps = self.appliedEncoderBitrateKbps
+                let isLan = budgetKbps >= Self.wanEncoderHeadroomThresholdKbps
+                directive = self.visionEngine.onFrameLuma(
+                    nowNs: nowNsI64,
+                    luma: self.visionLumaScratch,
+                    networkBudgetKbps: budgetKbps,
+                    isLan: isLan
+                )
+            }
+
+            let targetBitrateKbps = directive?.effectiveBitrateKbps ?? self.appliedEncoderBitrateKbps
+            let mustRestoreFromRefine = self.appliedVisionRefinePass != 0
+            let contentBitrateChanged = (directive != nil) && (targetBitrateKbps != self.appliedVisionBitrateKbps)
+            let encoderBitrateToApply: UInt32?
+            if mustRestoreFromRefine || contentBitrateChanged {
+                self.appliedVisionRefinePass = 0
+                self.appliedVisionBitrateKbps = targetBitrateKbps
+                encoderBitrateToApply = targetBitrateKbps
+            } else {
+                encoderBitrateToApply = nil
+            }
+
+            let nextDelay = self.visionEngine.nextRefineDelayMs(nowNs: nowNsI64)
+            let isRealMotion = (directive?.sceneClass ?? 0) >= VelaVisionEngine.sceneScrollPan
+            return (encoderBitrateToApply, nextDelay, self.visionEngine.needsRefine, isRealMotion)
+        }
+
+        if let targetBitrateKbps = visionStep.encoderBitrateToApply {
             applyEncoderBitrateProperties(
                 to: session,
-                effectiveBitrateKbps: settleKbps,
-                isPostScrollSettle: desiredSettle,
-                targetFps: settleTargetFps
+                effectiveBitrateKbps: targetBitrateKbps,
+                isPostScrollSettle: false,
+                targetFps: governedFps
             )
         }
 
@@ -2936,19 +3274,23 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let ptsSec = CMTimeGetSeconds(pts)
+        if ptsSec.isFinite && ptsSec > 0 {
+            stateLock.withLock {
+                if ptsSec > self.lastSubmittedPtsSeconds {
+                    self.lastSubmittedPtsSeconds = ptsSec
+                }
+            }
+        }
         let frameDuration = CMTime(value: 1, timescale: CMTimeScale(governedFps))
         var frameProps: CFDictionary?
         if forceKey {
             frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
         }
-        // Zero-allocation encode-start timestamp passed via sourceFrameRefcon when opt-in telemetry is enabled.
-        let encodeStartRefcon: UnsafeMutableRawPointer?
-        if telemetry?.isEnabled == true {
-            let startUs = max(1, DispatchTime.now().uptimeNanoseconds / 1_000)
-            encodeStartRefcon = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: startUs))
-        } else {
-            encodeStartRefcon = nil
-        }
+        let encodeStartRefcon = Self.makeEncodeRefcon(
+            isRefinement: false,
+            telemetryEnabled: telemetry?.isEnabled == true
+        )
         let encodeStatus = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
@@ -2965,17 +3307,22 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             return
         }
 
-        // Update our lightweight private IOSurface snapshot at <= 4Hz (or on forced keyframes) so
-        // static fallback IDRs & on-demand snapshots never spawn cold SCScreenshotManager streams,
-        // while immediately releasing SCStream's own pool CVPixelBuffer upon return.
-        let warmCopyPlan: (shouldCopy: Bool, existing: CVPixelBuffer?, displayID: CGDirectDisplayID, w: UInt16, h: UInt16, gen: UInt64, includeCursor: Bool) = stateLock.withLock {
-            let needCopy = forceKey
+        // Keep active 60–120fps motion 0.0ms memcpy-free: copy immediately only on forced keyframes,
+        // first frame, lifecycle change, or <= 4Hz baseline. When progressive refinement is armed on
+        // fast motion, hold at most 1 latest SCStream buffer for <= 40ms (immediately overwritten on
+        // the next frame) and copy that exact final stopped frame once motion pauses for 40ms, then
+        // release the SCStream pool buffer cleanly long before Pass 1 fires at +120ms.
+        let warmCopyPlan: (shouldCopyNow: Bool, existing: CVPixelBuffer?, displayID: CGDirectDisplayID, w: UInt16, h: UInt16, gen: UInt64, includeCursor: Bool) = stateLock.withLock {
+            let needImmediate = forceKey
                 || warmSnapshotPixelBuffer == nil
                 || warmSnapshotLifecycleGen != lifecycleGeneration
                 || (nowNs >= warmSnapshotCapturedAtNs && (nowNs - warmSnapshotCapturedAtNs) >= Self.warmSnapshotMinCopyIntervalNs)
-            return (needCopy, warmSnapshotPixelBuffer, activeDisplayID, width, height, lifecycleGeneration, !hideCursorStorage)
+            return (needImmediate, warmSnapshotPixelBuffer, activeDisplayID, width, height, lifecycleGeneration, !hideCursorStorage)
         }
-        if warmCopyPlan.shouldCopy,
+        pendingWarmCopyWorkItem?.cancel()
+        pendingWarmCopyWorkItem = nil
+        pendingWarmCopyBuffer = nil
+        if warmCopyPlan.shouldCopyNow,
            let copied = Self.copyPixelBufferToPrivateIOSurface(pixelBuffer, reusing: warmCopyPlan.existing) {
             stateLock.withLock {
                 if self.lifecycleGeneration == warmCopyPlan.gen && !self.isWarmPaused {
@@ -2984,62 +3331,233 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     self.warmSnapshotWidth = warmCopyPlan.w
                     self.warmSnapshotHeight = warmCopyPlan.h
                     self.warmSnapshotLifecycleGen = warmCopyPlan.gen
+                    self.warmSnapshotMotionGen = myMotionGen
                     self.warmSnapshotCapturedAtNs = nowNs
                     self.warmSnapshotIncludesCursor = warmCopyPlan.includeCursor
                 }
             }
+        } else if visionStep.needsRefine {
+            pendingWarmCopyBuffer = pixelBuffer
+            let copyWork = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingWarmCopyWorkItem = nil
+                guard let pb = self.pendingWarmCopyBuffer else { return }
+                self.pendingWarmCopyBuffer = nil
+                let existingSnap: CVPixelBuffer? = self.stateLock.withLock {
+                    guard self.lifecycleGeneration == warmCopyPlan.gen,
+                          self.motionGeneration == myMotionGen,
+                          !self.isWarmPaused
+                    else { return nil }
+                    return self.warmSnapshotPixelBuffer
+                }
+                let stillMatches: Bool = self.stateLock.withLock {
+                    self.lifecycleGeneration == warmCopyPlan.gen
+                        && self.motionGeneration == myMotionGen
+                        && !self.isWarmPaused
+                }
+                guard stillMatches,
+                      let copied = Self.copyPixelBufferToPrivateIOSurface(pb, reusing: existingSnap)
+                else { return }
+                let copyNowNs = DispatchTime.now().uptimeNanoseconds
+                self.stateLock.withLock {
+                    if self.lifecycleGeneration == warmCopyPlan.gen
+                        && self.motionGeneration == myMotionGen
+                        && !self.isWarmPaused {
+                        self.warmSnapshotPixelBuffer = copied
+                        self.warmSnapshotDisplayID = warmCopyPlan.displayID
+                        self.warmSnapshotWidth = warmCopyPlan.w
+                        self.warmSnapshotHeight = warmCopyPlan.h
+                        self.warmSnapshotLifecycleGen = warmCopyPlan.gen
+                        self.warmSnapshotMotionGen = myMotionGen
+                        self.warmSnapshotCapturedAtNs = copyNowNs
+                        self.warmSnapshotIncludesCursor = warmCopyPlan.includeCursor
+                    }
+                }
+            }
+            pendingWarmCopyWorkItem = copyWork
+            captureQueue.asyncAfter(deadline: .now() + .milliseconds(40), execute: copyWork)
         }
 
-        // Never retain SCStream's IOSurface/CVPixelBuffer across an idle timer (keeps SCStream's
-        // 4-6 frame pool completely unstarved). Instead, capture a crisp lossless StillFrame via
-        // SCScreenshotManager on a low-priority background Task once motion settles for 250ms.
-        idleStillWorkItem?.cancel()
-        idleStillWorkItem = nil
-        idleStillTask?.cancel()
-        idleStillTask = nil
+        scheduleProgressiveRefineIfNeededLocked(
+            nowNs: nowNs,
+            expectedStream: stream,
+            lifecycleGen: myLifecycleGen,
+            preemptExisting: visionStep.preemptExistingRefine,
+            overrideDelayMs: Int(visionStep.nextRefineDelayMs)
+        )
+    }
 
-        guard shouldScheduleStill else { return }
-        let stillWork = DispatchWorkItem { [weak self, weak stream] in
-            guard let self, let expectedStream = stream else { return }
-            self.idleStillWorkItem = nil
-            let snap: (filter: SCContentFilter, width: UInt16, height: UInt16, codec: VelaVideoCodec, colorMode: VelaVideoColorMode, hideCursor: Bool, gopId: UInt32, frameId: UInt32)? = self.stateLock.withLock {
-                guard !self.isWarmPaused,
-                      self.stream === expectedStream,
-                      self.motionGeneration == myMotionGen,
-                      self.stillOverlayEnabledStorage,
-                      let filter = self.activeFilter,
-                      self.frameId > 0
-                else { return nil }
-                return (filter, self.width, self.height, self.codec, self.activeColorModeStorage, self.hideCursorStorage, self.gopId, self.frameId)
-            }
-            guard let snap else { return }
+    private static let encodeRefconRefinementBit: UInt = UInt(1) << (UInt.bitWidth - 1)
 
-            let task = Task.detached(priority: .utility) { [weak self, weak expectedStream] in
-                let cfg = SCStreamConfiguration()
-                cfg.width = Int(snap.width)
-                cfg.height = Int(snap.height)
-                cfg.showsCursor = !snap.hideCursor
-                cfg.capturesAudio = false
-                cfg.colorSpaceName = Self.colorSpaceName(for: snap.colorMode, codec: snap.codec)
-
-                guard let cgImage = try? await SCScreenshotManager.captureImage(contentFilter: snap.filter, configuration: cfg) else {
-                    return
-                }
-                guard !Task.isCancelled, let self, let expectedStream, !self.isWarmPaused else { return }
-                let stillCurrent: Bool = self.stateLock.withLock {
-                    self.stream === expectedStream && self.motionGeneration == myMotionGen && self.stillOverlayEnabledStorage
-                }
-                guard stillCurrent, let encoded = Self.encodeStillImage(cgImage) else { return }
-                let finalCurrent: Bool = self.stateLock.withLock {
-                    !self.isWarmPaused && self.stream === expectedStream && self.motionGeneration == myMotionGen && self.stillOverlayEnabledStorage
-                }
-                guard finalCurrent else { return }
-                self.callbacks.onStill(snap.gopId, snap.frameId, snap.width, snap.height, encoded.format, encoded.data)
-            }
-            self.idleStillTask = task
+    private static func makeEncodeRefcon(isRefinement: Bool, telemetryEnabled: Bool) -> UnsafeMutableRawPointer? {
+        var bits: UInt = 0
+        if telemetryEnabled {
+            let startUs = max(1, DispatchTime.now().uptimeNanoseconds / 1_000)
+            bits = UInt(truncatingIfNeeded: startUs) & ~encodeRefconRefinementBit
         }
-        idleStillWorkItem = stillWork
-        captureQueue.asyncAfter(deadline: .now() + .milliseconds(Self.idleStillDelayMs), execute: stillWork)
+        if isRefinement {
+            bits |= encodeRefconRefinementBit
+        }
+        return bits == 0 ? nil : UnsafeMutableRawPointer(bitPattern: bits)
+    }
+
+    private static func decodeEncodeRefcon(_ refcon: UnsafeMutableRawPointer?) -> (isRefinement: Bool, startUs: UInt64?) {
+        guard let refcon else { return (false, nil) }
+        let raw = UInt(bitPattern: refcon)
+        let isRefinement = (raw & encodeRefconRefinementBit) != 0
+        let tsBits = raw & ~encodeRefconRefinementBit
+        return (isRefinement, tsBits > 0 ? UInt64(tsBits) : nil)
+    }
+
+    /// Schedules or cancels single-stream progressive refinement on `captureQueue`.
+    /// Must be invoked exclusively on `captureQueue`.
+    private func scheduleProgressiveRefineIfNeededLocked(
+        nowNs: UInt64,
+        expectedStream: SCStream,
+        lifecycleGen: UInt64,
+        preemptExisting: Bool = true,
+        overrideDelayMs: Int? = nil
+    ) {
+        let computedDelayMs: Int = overrideDelayMs ?? Int(stateLock.withLock {
+            visionEngine.nextRefineDelayMs(nowNs: Int64(clamping: nowNs))
+        })
+        guard computedDelayMs >= 0 else {
+            progressiveRefineWorkItem?.cancel()
+            progressiveRefineWorkItem = nil
+            return
+        }
+        if !preemptExisting && progressiveRefineWorkItem != nil {
+            return
+        }
+        progressiveRefineWorkItem?.cancel()
+        progressiveRefineWorkItem = nil
+
+        let delayMs = max(0, computedDelayMs)
+        let work = DispatchWorkItem { [weak self, weak expectedStream] in
+            guard let self, let expectedStream else { return }
+            self.executeProgressiveRefineOnCaptureQueue(
+                expectedStream: expectedStream,
+                lifecycleGen: lifecycleGen
+            )
+        }
+        progressiveRefineWorkItem = work
+        captureQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
+    }
+
+    private func executeProgressiveRefineOnCaptureQueue(
+        expectedStream: SCStream,
+        lifecycleGen: UInt64
+    ) {
+        progressiveRefineWorkItem = nil
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let nowNsI64 = Int64(clamping: nowNs)
+        let observedPacerQueueDelayMs = pacerQueueDelayMsProvider?() ?? 0
+
+        let plan: (
+            session: VTCompressionSession,
+            pixelBuffer: CVPixelBuffer,
+            directive: VelaVisionEngine.Directive,
+            governedFps: Int,
+            nextDelayMs: Int32,
+            ptsSeconds: Double
+        )?
+        var retryDelayMs: Int? = nil
+
+        stateLock.lock()
+        guard !isWarmPaused,
+              !switchingInFlight,
+              self.stream === expectedStream,
+              self.lifecycleGeneration == lifecycleGen,
+              let session = self.compressionSession,
+              let warmPb = self.warmSnapshotPixelBuffer,
+              self.warmSnapshotLifecycleGen == lifecycleGen,
+              self.warmSnapshotMotionGen == self.motionGeneration,
+              self.warmSnapshotWidth == self.width,
+              self.warmSnapshotHeight == self.height
+        else {
+            stateLock.unlock()
+            return
+        }
+
+        let networkBudgetKbps = self.appliedEncoderBitrateKbps
+        let isLan = networkBudgetKbps >= Self.wanEncoderHeadroomThresholdKbps
+        let directive = self.visionEngine.pollRefine(
+            nowNs: nowNsI64,
+            networkBudgetKbps: networkBudgetKbps,
+            isLan: isLan,
+            pacerQueueDelayMs: observedPacerQueueDelayMs
+        )
+        let nextDelayMs = self.visionEngine.nextRefineDelayMs(nowNs: nowNsI64)
+
+        if directive.isRefinementFrame == 0 {
+            if nextDelayMs >= 0 {
+                retryDelayMs = observedPacerQueueDelayMs > 0 ? max(20, Int(nextDelayMs)) : max(1, Int(nextDelayMs))
+            }
+            plan = nil
+        } else {
+            let activeFps = self.effectiveCaptureTargetFpsLocked()
+            let governedFps = self.rateGovernor.effectiveFps(forTargetFps: activeFps, targetBitrateKbps: self.bitrateKbps)
+            self.appliedVisionRefinePass = directive.refinePass
+            self.appliedVisionBitrateKbps = directive.effectiveBitrateKbps
+            self.lastEncodedFrameNs = nowNs
+            let candidatePts = Double(nowNs) / 1_000_000_000.0
+            let monotonicPts = max(candidatePts, self.lastSubmittedPtsSeconds + 0.001)
+            self.lastSubmittedPtsSeconds = monotonicPts
+            plan = (session, warmPb, directive, governedFps, nextDelayMs, monotonicPts)
+        }
+        stateLock.unlock()
+
+        if let retryDelayMs {
+            scheduleProgressiveRefineIfNeededLocked(
+                nowNs: nowNs,
+                expectedStream: expectedStream,
+                lifecycleGen: lifecycleGen,
+                preemptExisting: true,
+                overrideDelayMs: retryDelayMs
+            )
+            return
+        }
+
+        guard let plan else { return }
+
+        applyRefinementEncoderProperties(
+            to: plan.session,
+            directive: plan.directive,
+            targetFps: plan.governedFps
+        )
+
+        let pts = CMTime(seconds: plan.ptsSeconds, preferredTimescale: 1_000_000)
+        let frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(15, plan.governedFps)))
+        let encodeRefcon = Self.makeEncodeRefcon(
+            isRefinement: true,
+            telemetryEnabled: telemetry?.isEnabled == true
+        )
+        // Strictly NON-keyframe P-frame (`frameProperties: nil`) — zero IDR overhead, zero PNG flash!
+        let status = VTCompressionSessionEncodeFrame(
+            plan.session,
+            imageBuffer: plan.pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: frameDuration,
+            frameProperties: nil,
+            sourceFrameRefcon: encodeRefcon,
+            infoFlagsOut: nil
+        )
+        if status != noErr {
+            telemetry?.recordEncodeError()
+            telemetry?.recordDroppedFrame()
+            recoverCompressionSession(reason: "VTCompressionSessionEncodeFrame(refine)", status: status)
+            return
+        }
+
+        if plan.nextDelayMs >= 0 {
+            scheduleProgressiveRefineIfNeededLocked(
+                nowNs: nowNs,
+                expectedStream: expectedStream,
+                lifecycleGen: lifecycleGen,
+                preemptExisting: true,
+                overrideDelayMs: Int(plan.nextDelayMs)
+            )
+        }
     }
 
     /// Encodes a CGImage to JPEG via ImageIO at the requested lossy quality (`0.0...1.0`).
@@ -3815,8 +4333,16 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     self.forceNextKeyframe = true
                     self.dimensionMismatchTracker.reset()
                     self.warmSnapshotPixelBuffer = nil
+                    self.warmSnapshotMotionGen = 0
                     self.warmSnapshotCapturedAtNs = 0
+                    self.visionEngine.reset()
+                    self.visionEngine.setGeometry(width: newWidth, height: newHeight, targetFps: UInt8(clamping: self.effectiveCaptureTargetFpsLocked()))
+                    self.lastVisionSampleNs = 0
+                    self.appliedVisionRefinePass = 0
                     return self.effectiveCaptureTargetFpsLocked()
+                }
+                self.captureQueue.async { [weak self] in
+                    self?.cancelRefineAndWarmCopyOnCaptureQueue()
                 }
                 if let session = self.stateLock.withLock({ self.compressionSession }) {
                     VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: appliedEffectiveFps as CFNumber)
@@ -3918,6 +4444,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         )
 
         let nowNs = DispatchTime.now().uptimeNanoseconds
+        let refInfo = Self.decodeEncodeRefcon(sourceFrameRefcon)
         let governorResult: (
             decision: AdaptiveEncoderRateGovernor.Decision,
             targetKbps: UInt32,
@@ -3927,6 +4454,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             drsResize: (w: UInt16, h: UInt16, drsFps: Int, effectiveFps: Int)?,
             drsFpsOnly: (effectiveFps: Int, effectiveBitrateKbps: UInt32)?
         ) = stateLock.withLock {
+            visionEngine.onEncoded(
+                encodedBytes: UInt32(clamping: payloadCount),
+                wasKeyframe: isKeyframe,
+                wasRefinement: refInfo.isRefinement
+            )
             let effTargetFps = effectiveCaptureTargetFpsLocked()
             let d = rateGovernor.recordEncodedFrame(
                 byteCount: payloadCount,
@@ -3976,9 +4508,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             )
         }
 
-        if let telemetry, telemetry.isEnabled, let refcon = sourceFrameRefcon {
+        if let telemetry, telemetry.isEnabled, let startUs = refInfo.startUs {
             let nowUs = nowNs / 1_000
-            let startUs = UInt64(UInt(bitPattern: refcon))
             let durationUs = UInt32(min(UInt64(UInt32.max), nowUs >= startUs ? (nowUs - startUs) : 0))
             telemetry.recordEncode(durationUs: durationUs, byteCount: payloadCount, timestampNs: nowNs)
         }

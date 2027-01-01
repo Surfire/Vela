@@ -1,0 +1,190 @@
+#!/bin/sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [ -z "$STAGED_FILES" ]; then
+  exit 0
+fi
+
+OS_NAME="$(uname -s 2>/dev/null || printf 'unknown')"
+IS_WINDOWS=0
+case "$OS_NAME" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT)
+    IS_WINDOWS=1
+    ;;
+esac
+
+PYTHON_BIN=""
+if command -v python3 >/dev/null 2>&1; then
+  PYTHON_BIN="python3"
+elif command -v python >/dev/null 2>&1; then
+  PYTHON_BIN="python"
+fi
+
+run_check() {
+  printf '[pre-commit] %s\n' "$*"
+  if ! "$@"; then
+    printf '[pre-commit] FAILED: %s\n' "$*" >&2
+    exit 1
+  fi
+}
+
+RUN_CORE_RUST=0
+RUN_WIN_RUST=0
+RUN_FFI_PARITY=0
+RUN_PY=0
+RUN_VERSION_SYNC=0
+RUN_DESIGN_TOKENS=0
+RUN_PRIVACY_SCAN=0
+STAGED_SH=""
+STAGED_BASH=""
+
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  case "$path" in
+    *.md)
+      ;;
+    *)
+      RUN_PRIVACY_SCAN=1
+      ;;
+  esac
+  case "$path" in
+    core/*)
+      RUN_CORE_RUST=1
+      ;;
+  esac
+  case "$path" in
+    windows/Cargo.toml|windows/Cargo.lock|windows/build.rs|windows/src/*|windows/*.rs)
+      RUN_WIN_RUST=1
+      ;;
+  esac
+  case "$path" in
+    core/vela-ffi/include/vela_ffi.h|macos/Sources/CVelaCore/include/vela_ffi.h)
+      RUN_FFI_PARITY=1
+      ;;
+  esac
+  case "$path" in
+    .githooks/*|scripts/install-hooks.sh|scripts/package-macos-release.sh)
+      if [ -f "$path" ]; then
+        STAGED_SH="${STAGED_SH}${STAGED_SH:+
+}${path}"
+      fi
+      ;;
+    scripts/*.sh)
+      if [ -f "$path" ]; then
+        if head -n 1 "$path" 2>/dev/null | grep -q 'bash'; then
+          STAGED_BASH="${STAGED_BASH}${STAGED_BASH:+
+}${path}"
+        else
+          STAGED_SH="${STAGED_SH}${STAGED_SH:+
+}${path}"
+        fi
+      fi
+      ;;
+  esac
+  case "$path" in
+    scripts/*.py|benchmarks/vela-bench/*.py)
+      RUN_PY=1
+      ;;
+  esac
+  case "$path" in
+    scripts/check-version-sync.py|core/Cargo.toml|windows/Cargo.toml|windows/installer/vela.iss|android/app/build.gradle.kts|scripts/build-macos-app.sh|site/*|packaging/*)
+      RUN_VERSION_SYNC=1
+      ;;
+  esac
+  case "$path" in
+    scripts/check-design-tokens.py|site/*|windows/ui/*|macos/*|android/*|docs/brand/*)
+      RUN_DESIGN_TOKENS=1
+      ;;
+  esac
+done <<EOF
+$STAGED_FILES
+EOF
+
+if [ "$RUN_FFI_PARITY" -eq 1 ]; then
+  printf '[pre-commit] cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h\n'
+  if ! cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h; then
+    diff -u core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h || true
+    printf '[pre-commit] FAILED: cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h\n' >&2
+    exit 1
+  fi
+fi
+
+if [ -n "$STAGED_SH" ]; then
+  while IFS= read -r sh_file; do
+    [ -n "$sh_file" ] || continue
+    run_check sh -n "$sh_file"
+  done <<EOF
+$STAGED_SH
+EOF
+fi
+
+if [ -n "$STAGED_BASH" ]; then
+  if command -v bash >/dev/null 2>&1; then
+    while IFS= read -r bash_file; do
+      [ -n "$bash_file" ] || continue
+      run_check bash -n "$bash_file"
+    done <<EOF
+$STAGED_BASH
+EOF
+  else
+    printf '[pre-commit] Skipping bash syntax check: bash not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_PY" -eq 1 ]; then
+  if [ -n "$PYTHON_BIN" ]; then
+    run_check "$PYTHON_BIN" -B -m py_compile scripts/*.py benchmarks/vela-bench/*.py
+  else
+    printf '[pre-commit] Skipping Python syntax check: python3 not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_VERSION_SYNC" -eq 1 ]; then
+  if [ -n "$PYTHON_BIN" ]; then
+    run_check "$PYTHON_BIN" -B scripts/check-version-sync.py --strict
+  else
+    printf '[pre-commit] Skipping version sync check: python3 not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_DESIGN_TOKENS" -eq 1 ]; then
+  if [ -n "$PYTHON_BIN" ]; then
+    run_check "$PYTHON_BIN" -B scripts/check-design-tokens.py
+  else
+    printf '[pre-commit] Skipping design token check: python3 not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_PRIVACY_SCAN" -eq 1 ]; then
+  if command -v bash >/dev/null 2>&1; then
+    run_check bash scripts/privacy-scan.sh
+  else
+    printf '[pre-commit] Skipping privacy scan: bash not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_CORE_RUST" -eq 1 ]; then
+  if command -v cargo >/dev/null 2>&1; then
+    run_check cargo fmt --manifest-path core/Cargo.toml --all --check
+    run_check cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
+  else
+    printf '[pre-commit] Skipping Rust core checks: cargo not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_WIN_RUST" -eq 1 ]; then
+  if command -v cargo >/dev/null 2>&1; then
+    run_check cargo fmt --manifest-path windows/Cargo.toml --check
+    if [ "$IS_WINDOWS" -eq 1 ]; then
+      run_check cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
+    else
+      printf '[pre-commit] Skipping Windows clippy on non-Windows host (%s); run on Windows or in CI.\n' "$OS_NAME"
+    fi
+  else
+    printf '[pre-commit] Skipping Windows Rust checks: cargo not found in PATH\n' >&2
+  fi
+fi
