@@ -117,6 +117,23 @@ pub enum BbrPhase {
 
 const BBR_PROBE_INTERVAL_INITIAL: Duration = Duration::from_secs(4);
 const BBR_PROBE_INTERVAL_MAX: Duration = Duration::from_secs(10);
+/// Maximum probe interval (`60s`) when repeatedly hitting the exact same cellular/policer hard
+/// loss wall within [`BBR_LOSS_WALL_TTL`], preventing `ProbeUp` from re-crashing every ~20s.
+const BBR_LOSS_WALL_PROBE_INTERVAL_MAX: Duration = Duration::from_secs(60);
+/// Wall-clock memory TTL (`150s` = 2.5 min) for a hard congestion/loss wall before automatically
+/// expiring (also cleared immediately on path roam, step-function handover, or clean breakthrough).
+const BBR_LOSS_WALL_TTL: Duration = Duration::from_secs(150);
+/// Debounce window (`3s`) preventing multi-tick loss reports from the SAME crash event from
+/// double-incrementing `loss_wall_hits`.
+const BBR_LOSS_WALL_REHIT_DEBOUNCE: Duration = Duration::from_secs(3);
+/// Probe multiplier (`1.16x`, matching `BBR_PROBE_UP_FACTOR` so `rate_control`'s ~4.5% framing +
+/// audio reserve can still cross `BBR_BREAKTHROUGH_RATIO = 1.06x` on genuine step-ups like
+/// `E09`/`E16`), while strictly forbidding chained `+18%/+28%` leaps past a remembered loss wall.
+const BBR_LOSS_WALL_PROBE_FACTOR: f64 = BBR_PROBE_UP_FACTOR;
+/// Minimum/maximum ratio bounds applied to the remembered crashing wire target (`loss_wall_cap`)
+/// relative to confirmed `loss_wall_acked_kbps`.
+const BBR_LOSS_WALL_MIN_CAP_RATIO: f64 = 1.16;
+const BBR_LOSS_WALL_MAX_CAP_RATIO: f64 = 1.20;
 const BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL: Duration = Duration::from_secs(15);
 const BBR_UNCONTESTED_NUDGE_COOLDOWN_MAX: Duration = Duration::from_secs(120);
 const BBR_UNCONTESTED_NUDGE_FACTOR: f64 = 1.15;
@@ -243,6 +260,14 @@ pub struct GccController {
     /// disproven-bottleneck probe; prevents post-crash recovery `delivered_more` below this rate
     /// from prematurely resetting `uncontested_nudge_cooldown` back to `15s`.
     last_failed_nudge_ceiling_kbps: Option<u32>,
+    /// Recent hard loss-wall memory (expires after `BBR_LOSS_WALL_TTL` or on path roam/handover
+    /// or clean breakthrough above the wall): tracks confirmed delivery ceiling, crashing wire
+    /// target cap, timestamp, and repeated hit count so `ProbeUp` never repeatedly slams into the
+    /// same cellular wall every ~20s.
+    loss_wall_acked_kbps: Option<u32>,
+    loss_wall_attempted_kbps: Option<u32>,
+    loss_wall_at: Option<Instant>,
+    loss_wall_hits: u8,
     /// Tracks how long `rtt > 700ms` has persisted so transient `< 850ms` radio stalls in `Cruise`
     /// don't corrupt `ceiling_kbps`, while real deep-buffer collapses anchor immediately.
     high_rtt_glitch_since: Option<Instant>,
@@ -313,6 +338,10 @@ impl GccController {
             uncontested_nudge_cooldown: BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL,
             last_uncontested_nudge_at: None,
             last_failed_nudge_ceiling_kbps: None,
+            loss_wall_acked_kbps: None,
+            loss_wall_attempted_kbps: None,
+            loss_wall_at: None,
+            loss_wall_hits: 0,
             high_rtt_glitch_since: None,
             high_fps_eligible_since: None,
         }
@@ -441,6 +470,7 @@ impl GccController {
         self.uncontested_nudge_cooldown = BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL;
         self.last_uncontested_nudge_at = None;
         self.last_failed_nudge_ceiling_kbps = None;
+        self.clear_loss_wall();
         self.high_rtt_glitch_since = None;
         self.high_fps_eligible_since = None;
     }
@@ -500,6 +530,7 @@ impl GccController {
         self.uncontested_nudge_cooldown = BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL;
         self.last_uncontested_nudge_at = None;
         self.last_failed_nudge_ceiling_kbps = None;
+        self.clear_loss_wall();
         self.high_rtt_glitch_since = None;
         self.high_fps_eligible_since = None;
     }
@@ -753,6 +784,7 @@ impl GccController {
                         self.baseline_rtt_ms = new_baseline;
                         self.standing_queue_since = None;
                         self.handover_candidate_since = None;
+                        self.clear_loss_wall();
                     }
                 }
             }
@@ -817,6 +849,7 @@ impl GccController {
         self.uncontested_nudge_cooldown = BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL;
         self.last_uncontested_nudge_at = None;
         self.last_failed_nudge_ceiling_kbps = None;
+        self.clear_loss_wall();
         self.high_rtt_glitch_since = None;
         self.high_fps_eligible_since = None;
     }
@@ -1127,6 +1160,118 @@ impl GccController {
         self.btl_bw_window.front().map(|&(_, bw)| bw)
     }
 
+    fn clear_loss_wall(&mut self) {
+        self.loss_wall_acked_kbps = None;
+        self.loss_wall_attempted_kbps = None;
+        self.loss_wall_at = None;
+        self.loss_wall_hits = 0;
+    }
+
+    fn expire_stale_loss_wall(&mut self, now: Instant) {
+        if self
+            .loss_wall_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= BBR_LOSS_WALL_TTL)
+        {
+            self.clear_loss_wall();
+        }
+    }
+
+    fn active_loss_wall(&self, now: Instant) -> Option<(u32, u32, u8)> {
+        let at = self.loss_wall_at?;
+        if now.saturating_duration_since(at) >= BBR_LOSS_WALL_TTL {
+            return None;
+        }
+        let acked = self.loss_wall_acked_kbps?;
+        let cap = self
+            .loss_wall_attempted_kbps
+            .unwrap_or_else(|| ((f64::from(acked)) * BBR_LOSS_WALL_PROBE_FACTOR).round() as u32);
+        Some((acked, cap, self.loss_wall_hits))
+    }
+
+    fn record_loss_wall(
+        &mut self,
+        now: Instant,
+        wall_acked_kbps: u32,
+        attempted_kbps: u32,
+        from_probe_up: bool,
+        hard_loss: bool,
+    ) {
+        let wall_acked = wall_acked_kbps.clamp(self.min_kbps, self.max_kbps);
+        let min_cap = ((f64::from(wall_acked)) * BBR_LOSS_WALL_MIN_CAP_RATIO).round() as u32;
+        let max_cap = ((f64::from(wall_acked)) * BBR_LOSS_WALL_MAX_CAP_RATIO).round() as u32;
+        let candidate_cap = attempted_kbps
+            .clamp(min_cap, max_cap)
+            .clamp(self.min_kbps, self.max_kbps);
+
+        let same_wall = self.loss_wall_acked_kbps.is_some_and(|prev_acked| {
+            let lo = ((f64::from(prev_acked)) * 0.80).round() as u32;
+            let hi = ((f64::from(prev_acked)) * 1.20).round() as u32;
+            (lo..=hi).contains(&wall_acked)
+        }) && self
+            .loss_wall_at
+            .is_some_and(|t| now.saturating_duration_since(t) < BBR_LOSS_WALL_TTL);
+
+        if same_wall {
+            let distinct_hit = self
+                .loss_wall_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= BBR_LOSS_WALL_REHIT_DEBOUNCE);
+            if distinct_hit {
+                self.loss_wall_hits = self.loss_wall_hits.saturating_add(1).min(6);
+            }
+            if let Some(prev_acked) = self.loss_wall_acked_kbps {
+                self.loss_wall_acked_kbps = Some(
+                    ((f64::from(prev_acked) * 0.60) + (f64::from(wall_acked) * 0.40))
+                        .round()
+                        .clamp(f64::from(self.min_kbps), f64::from(self.max_kbps))
+                        as u32,
+                );
+            }
+            let updated_wall = self.loss_wall_acked_kbps.unwrap_or(wall_acked);
+            let floor_cap =
+                ((f64::from(updated_wall)) * BBR_LOSS_WALL_MIN_CAP_RATIO).round() as u32;
+            self.loss_wall_attempted_kbps = Some(
+                self.loss_wall_attempted_kbps
+                    .map_or(candidate_cap, |prev| prev.min(candidate_cap))
+                    .max(floor_cap)
+                    .clamp(self.min_kbps, self.max_kbps),
+            );
+            self.loss_wall_at = Some(now);
+        } else {
+            self.loss_wall_acked_kbps = Some(wall_acked);
+            self.loss_wall_attempted_kbps = Some(candidate_cap);
+            self.loss_wall_at = Some(now);
+            self.loss_wall_hits = 1;
+            // New capacity regime (e.g. 20M -> 3.5M step-down): never inherit a 32-60s backoff
+            // from an unrelated prior wall!
+            self.probe_interval = BBR_PROBE_INTERVAL_INITIAL;
+        }
+
+        if from_probe_up {
+            self.last_probe_wall_hit_at = Some(now);
+            if self.loss_wall_hits >= 2 {
+                let min_backoff = if hard_loss {
+                    Duration::from_secs(16)
+                } else {
+                    Duration::from_secs(12)
+                };
+                self.probe_interval = self
+                    .probe_interval
+                    .saturating_mul(2)
+                    .max(min_backoff)
+                    .min(BBR_LOSS_WALL_PROBE_INTERVAL_MAX);
+            } else if hard_loss {
+                self.probe_interval = self
+                    .probe_interval
+                    .saturating_mul(2)
+                    .max(Duration::from_secs(12))
+                    .min(BBR_LOSS_WALL_PROBE_INTERVAL_MAX);
+            } else {
+                self.probe_interval =
+                    (self.probe_interval.saturating_mul(2)).min(BBR_PROBE_INTERVAL_MAX);
+            }
+        }
+    }
+
     /// Clean 4-state BBR-Media wire-budget estimator (`Startup / Cruise / ProbeUp / Drain`):
     /// - Separates physical congestion (delay overuse OR policer delivery-rate saturation
     ///   `acked < 0.85 * send`) from unconstrained wireless random/burst loss (`acked >= 0.85 * send`).
@@ -1148,6 +1293,7 @@ impl GccController {
         standing_queue_hold_ms: f64,
         sustained_standing_queue: bool,
     ) {
+        self.expire_stale_loss_wall(now);
         if let Some(acked) = acked_receive_kbps {
             self.record_btl_bw(now, acked);
         }
@@ -1401,6 +1547,9 @@ impl GccController {
                     // Use ONLY true receiver-confirmed delivery rate (`acked >= 600`) to anchor
                     // a bottleneck ceiling; when `acked` is absent, step cleanly `0.85x` without
                     // double-cutting!
+                    let pre_cut_phase = self.phase;
+                    let pre_cut_target_kbps = self.current_kbps;
+                    let pre_cut_probe_peak = self.probe_peak_acked_kbps;
                     if let Some(bw) = acked_receive_kbps.filter(|&a| a >= 600) {
                         let new_ceiling = if let Some(old) = self.ceiling_kbps {
                             let ratio = f64::from(bw) / f64::from(old.max(1));
@@ -1419,9 +1568,38 @@ impl GccController {
                         }
                         .clamp(self.min_kbps, self.max_kbps);
 
-                        if self.phase == BbrPhase::ProbeUp {
+                        // Only record a capacity loss wall on genuine saturation (`delivery_deficit`,
+                        // queue buildup, or severe >= 8% loss directly triggered during `ProbeUp`),
+                        // never on random uncorrelated ~3% wireless burst loss (e.g. E07).
+                        let capacity_saturated = delivery_deficit
+                            || standing_queue_ms >= standing_queue_hold_ms
+                            || (pre_cut_phase == BbrPhase::ProbeUp
+                                && loss_rate >= GCC_SEVERE_LOSS_THRESHOLD);
+                        let is_hard_loss = policer_loss && loss_rate >= 0.05 && capacity_saturated;
+                        if is_hard_loss
+                            || (pre_cut_phase == BbrPhase::ProbeUp
+                                && policer_loss
+                                && capacity_saturated)
+                        {
+                            let wall_acked = bw
+                                .max(if pre_cut_phase == BbrPhase::ProbeUp {
+                                    pre_cut_probe_peak
+                                } else {
+                                    0
+                                })
+                                .min(pre_cut_target_kbps)
+                                .max(self.min_kbps);
+                            self.record_loss_wall(
+                                now,
+                                wall_acked,
+                                pre_cut_target_kbps,
+                                pre_cut_phase == BbrPhase::ProbeUp,
+                                is_hard_loss,
+                            );
+                        } else if pre_cut_phase == BbrPhase::ProbeUp {
+                            let max_iv = BBR_PROBE_INTERVAL_MAX.max(self.probe_interval);
                             self.probe_interval =
-                                (self.probe_interval.saturating_mul(2)).min(BBR_PROBE_INTERVAL_MAX);
+                                (self.probe_interval.saturating_mul(2)).min(max_iv);
                         }
                         self.consecutive_probe_breakthroughs = 0;
                         self.ceiling_kbps = Some(new_ceiling);
@@ -1474,9 +1652,9 @@ impl GccController {
             if self.phase == BbrPhase::ProbeUp {
                 self.consecutive_probe_breakthroughs = 0;
                 self.phase_until = None;
+                let max_idle_interval = BBR_PROBE_INTERVAL_MAX.max(self.probe_interval);
                 self.probe_interval = Duration::from_secs_f64(
-                    (self.probe_interval.as_secs_f64() * 1.5)
-                        .min(BBR_PROBE_INTERVAL_MAX.as_secs_f64()),
+                    (self.probe_interval.as_secs_f64() * 1.5).min(max_idle_interval.as_secs_f64()),
                 );
                 self.next_probe_at = Some(now + self.probe_interval);
             }
@@ -1567,6 +1745,7 @@ impl GccController {
                     if self.bottleneck_disproven_ticks >= BBR_BOTTLENECK_DISPROVEN_TICKS {
                         self.ceiling_kbps = None;
                         self.proven_bottleneck_kbps = None;
+                        self.clear_loss_wall();
                         self.bottleneck_disproven_ticks = 0;
                         self.bottleneck_disproven_entry_acked_kbps = acked_receive_kbps;
                         self.consecutive_probe_breakthroughs = 0;
@@ -1603,9 +1782,25 @@ impl GccController {
                         // Reset peak acked to 0 so we measure ONLY delivery achieved during this
                         // 600ms ProbeUp window (spanning the full 500ms acked_receive_kbps window!).
                         self.probe_peak_acked_kbps = 0;
-                        let probe_target = ((f64::from(ceil)) * BBR_PROBE_UP_FACTOR).round() as u32;
+                        let (probe_target, probe_gain) = if let Some((
+                            _wall_acked,
+                            wall_cap,
+                            _hits,
+                        )) = self.active_loss_wall(now)
+                        {
+                            let bounded =
+                                ((f64::from(ceil)) * BBR_LOSS_WALL_PROBE_FACTOR).round() as u32;
+                            // Never overshoot a remembered hard loss wall; allow at least
+                            // `ceil` if an uncontested nudge lifted `ceil` above the old cap.
+                            (bounded.min(wall_cap.max(ceil)), 1.12)
+                        } else {
+                            (
+                                ((f64::from(ceil)) * BBR_PROBE_UP_FACTOR).round() as u32,
+                                1.12,
+                            )
+                        };
                         self.current_kbps = probe_target.clamp(self.min_kbps, self.max_kbps);
-                        self.pacing_gain = 1.12;
+                        self.pacing_gain = probe_gain;
                         let probe_dur = rtt
                             .saturating_mul(3)
                             .clamp(Duration::from_millis(600), Duration::from_millis(1_000));
@@ -1628,6 +1823,7 @@ impl GccController {
                     || loss_rate > 0.025
                     || standing_queue_ms >= standing_queue_hold_ms;
                 if probe_hit_wall {
+                    let pre_cut_target_kbps = self.current_kbps;
                     self.phase = BbrPhase::Drain;
                     self.pacing_gain = 0.85;
                     self.consecutive_probe_breakthroughs = 0;
@@ -1648,15 +1844,30 @@ impl GccController {
                     let drain_target =
                         ((f64::from(refined_ceiling)) * BBR_DRAIN_FACTOR).round() as u32;
                     self.current_kbps = drain_target.clamp(self.min_kbps, self.max_kbps);
-                    self.probe_interval =
-                        (self.probe_interval.saturating_mul(2)).min(BBR_PROBE_INTERVAL_MAX);
+                    let probe_capacity_saturated = delivery_deficit
+                        || standing_queue_ms >= standing_queue_hold_ms
+                        || loss_rate >= GCC_SEVERE_LOSS_THRESHOLD;
+                    if probe_capacity_saturated
+                        && (loss_rate >= 0.02 || self.active_loss_wall(now).is_some())
+                    {
+                        self.record_loss_wall(
+                            now,
+                            refined_ceiling,
+                            pre_cut_target_kbps,
+                            true,
+                            loss_rate >= 0.05,
+                        );
+                    } else {
+                        let max_iv = BBR_PROBE_INTERVAL_MAX.max(self.probe_interval);
+                        self.probe_interval = (self.probe_interval.saturating_mul(2)).min(max_iv);
+                        self.last_probe_wall_hit_at = Some(now);
+                    }
                     let drain_dur = rtt
                         .saturating_mul(3)
                         .div_f64(2.0)
                         .clamp(Duration::from_millis(160), Duration::from_millis(400));
                     self.phase_until = Some(now + drain_dur);
                     self.last_backoff_at = Some(now);
-                    self.last_probe_wall_hit_at = Some(now);
                     if self.last_uncontested_nudge_at.is_some_and(|t| {
                         now.saturating_duration_since(t) <= BBR_UNCONTESTED_NUDGE_PENALTY_WINDOW
                     }) {
@@ -1689,9 +1900,35 @@ impl GccController {
                             .probe_peak_acked_kbps
                             .max(((f64::from(baseline_ref)) * 1.12).round() as u32)
                             .clamp(self.min_kbps, self.max_kbps);
-                        self.consecutive_probe_breakthroughs =
-                            self.consecutive_probe_breakthroughs.saturating_add(1);
-                        self.probe_interval = BBR_PROBE_INTERVAL_INITIAL;
+
+                        // Check whether an active hard loss wall was genuinely broken through
+                        // (`acked >= 1.06 * wall_acked` with low loss & flat queue). If we merely
+                        // recovered from a post-crash dip BELOW the same loss wall, NEVER reset
+                        // `probe_interval` to 4s or chain a +18%/+28% leap straight back into the
+                        // remembered cellular wall!
+                        let mut wall_blocks_chaining = false;
+                        if let Some((wall_acked, _wall_cap, _hits)) = self.active_loss_wall(now) {
+                            let cleared_acked_thresh =
+                                ((f64::from(wall_acked)) * BBR_BREAKTHROUGH_RATIO).round() as u32;
+                            if self.probe_peak_acked_kbps >= cleared_acked_thresh
+                                && loss_rate <= 0.015
+                            {
+                                self.clear_loss_wall();
+                            } else {
+                                let next_step_factor = if self.consecutive_probe_breakthroughs >= 1
+                                {
+                                    1.28
+                                } else {
+                                    1.18
+                                };
+                                let candidate_chained =
+                                    ((f64::from(next_ceiling)) * next_step_factor).round() as u32;
+                                if candidate_chained > wall_acked {
+                                    wall_blocks_chaining = true;
+                                }
+                            }
+                        }
+
                         // Only reset uncontested-nudge penalty backoff when receiver-confirmed
                         // delivery genuinely breaks ABOVE the last wall-hitting ceiling — never
                         // while merely recovering from a post-nudge crash dip!
@@ -1703,38 +1940,63 @@ impl GccController {
                                 BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL;
                             self.last_failed_nudge_ceiling_kbps = None;
                         }
-                        if next_ceiling >= 25_000 || self.consecutive_probe_breakthroughs >= 4 {
-                            self.ceiling_kbps = None;
-                            self.proven_bottleneck_kbps = None;
-                            self.bottleneck_disproven_ticks = 0;
-                            self.bottleneck_disproven_entry_acked_kbps = None;
+
+                        if wall_blocks_chaining {
+                            // Recovered cleanly up to the remembered wall without breaking it:
+                            // settle into Cruise safely below the wall and wait `probe_interval`
+                            // instead of chaining a +18%/+28% crash into the same cellular ceiling!
                             self.consecutive_probe_breakthroughs = 0;
-                            self.phase = BbrPhase::Startup;
-                            self.in_startup = true;
-                            self.pacing_gain = 1.14;
-                            self.phase_until = None;
-                            self.next_probe_at = None;
-                            self.last_increase_at = Some(now);
-                        } else {
                             self.ceiling_kbps = Some(next_ceiling);
                             self.proven_bottleneck_kbps = Some(next_ceiling);
-                            self.probe_baseline_ceiling_kbps = next_ceiling;
-                            self.probe_baseline_acked_kbps = next_ceiling;
-                            self.probe_peak_acked_kbps = 0;
-                            let step_factor = if self.consecutive_probe_breakthroughs >= 2 {
-                                1.28
-                            } else {
-                                1.18
-                            };
-                            let next_probe =
-                                ((f64::from(next_ceiling)) * step_factor).round() as u32;
-                            self.current_kbps = next_probe.clamp(self.min_kbps, self.max_kbps);
-                            self.pacing_gain = 1.10;
-                            let probe_dur = rtt
-                                .saturating_mul(3)
-                                .clamp(Duration::from_millis(600), Duration::from_millis(1_000));
-                            self.phase_until = Some(now + probe_dur);
+                            let cruise =
+                                ((f64::from(next_ceiling)) * BBR_CRUISE_HEADROOM).round() as u32;
+                            self.current_kbps = cruise.clamp(self.min_kbps, self.max_kbps);
+                            self.phase = BbrPhase::Cruise;
+                            self.pacing_gain = 1.00;
+                            self.phase_until = None;
+                            self.next_probe_at = Some(now + self.probe_interval);
                             self.last_increase_at = Some(now);
+                        } else {
+                            self.consecutive_probe_breakthroughs =
+                                self.consecutive_probe_breakthroughs.saturating_add(1);
+                            if self.active_loss_wall(now).is_none() {
+                                self.probe_interval = BBR_PROBE_INTERVAL_INITIAL;
+                            }
+                            if next_ceiling >= 25_000 || self.consecutive_probe_breakthroughs >= 4 {
+                                self.ceiling_kbps = None;
+                                self.proven_bottleneck_kbps = None;
+                                self.clear_loss_wall();
+                                self.bottleneck_disproven_ticks = 0;
+                                self.bottleneck_disproven_entry_acked_kbps = None;
+                                self.consecutive_probe_breakthroughs = 0;
+                                self.phase = BbrPhase::Startup;
+                                self.in_startup = true;
+                                self.pacing_gain = 1.14;
+                                self.phase_until = None;
+                                self.next_probe_at = None;
+                                self.last_increase_at = Some(now);
+                            } else {
+                                self.ceiling_kbps = Some(next_ceiling);
+                                self.proven_bottleneck_kbps = Some(next_ceiling);
+                                self.probe_baseline_ceiling_kbps = next_ceiling;
+                                self.probe_baseline_acked_kbps = next_ceiling;
+                                self.probe_peak_acked_kbps = 0;
+                                let step_factor = if self.consecutive_probe_breakthroughs >= 2 {
+                                    1.28
+                                } else {
+                                    1.18
+                                };
+                                let next_probe =
+                                    ((f64::from(next_ceiling)) * step_factor).round() as u32;
+                                self.current_kbps = next_probe.clamp(self.min_kbps, self.max_kbps);
+                                self.pacing_gain = 1.10;
+                                let probe_dur = rtt.saturating_mul(3).clamp(
+                                    Duration::from_millis(600),
+                                    Duration::from_millis(1_000),
+                                );
+                                self.phase_until = Some(now + probe_dur);
+                                self.last_increase_at = Some(now);
+                            }
                         }
                     } else {
                         // Escape ceiling-DRS self-lock: when DRS downscaled (e.g. 1600x738) so
@@ -1805,9 +2067,10 @@ impl GccController {
                                 * BBR_CRUISE_HEADROOM)
                                 .round() as u32;
                             self.current_kbps = cruise.clamp(self.min_kbps, self.max_kbps);
+                            let max_idle_interval = BBR_PROBE_INTERVAL_MAX.max(self.probe_interval);
                             self.probe_interval = Duration::from_secs_f64(
                                 (self.probe_interval.as_secs_f64() * 1.5)
-                                    .min(BBR_PROBE_INTERVAL_MAX.as_secs_f64()),
+                                    .min(max_idle_interval.as_secs_f64()),
                             );
                             self.next_probe_at = Some(now + self.probe_interval);
                         }
@@ -4126,6 +4389,222 @@ mod tests {
             g2.uncontested_nudge_cooldown,
             Duration::from_secs(30),
             "post-crash recovery below failed nudge ceiling must preserve 30s cooldown backoff"
+        );
+    }
+
+    #[test]
+    fn loss_wall_memory_bounds_probe_overshoot_backs_off_interval_and_clears_on_breakthrough_or_ttl()
+     {
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(32);
+        let mut gcc = GccController::new(6_500, 50_000, 60);
+
+        // 1. Live 03:56 replay: Startup/ramp crashes into 5.5 Mbps cellular wall at wire=6500k
+        //    with 12.9% loss (acked=4800k diluted during crash).
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(1, 0.129, Vec::new()),
+            t0,
+            rtt,
+            Some(6_500),
+            Some(4_800),
+        );
+        assert_eq!(gcc.phase(), BbrPhase::Drain);
+        assert_eq!(gcc.loss_wall_hits, 1);
+
+        // Exit Drain -> Cruise.
+        let now_cruise = t0 + Duration::from_millis(500);
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(2, 0.0, Vec::new()),
+            now_cruise,
+            rtt,
+            Some(4_200),
+            Some(4_200),
+        );
+        assert_eq!(gcc.phase(), BbrPhase::Cruise);
+
+        // 2. First ProbeUp recovers cleanly from 4400 -> 4900 (still below 5200k wall):
+        //    MUST settle into Cruise cleanly instead of chaining +18%/+28% into 6636k/7240k!
+        let mut gcc2 = GccController::new(6_500, 50_000, 60);
+        let _ = gcc2.on_feedback_with_rates(
+            &make_feedback(1, 0.129, Vec::new()),
+            t0,
+            rtt,
+            Some(6_500),
+            Some(5_200),
+        );
+        assert_eq!(gcc2.phase(), BbrPhase::Drain);
+        assert_eq!(gcc2.loss_wall_hits, 1);
+
+        // Simulate a brief post-crash ceiling dip to 4400k (e.g. a momentary dip on the same wall).
+        gcc2.ceiling_kbps = Some(4_400);
+        let mut now = t0 + Duration::from_millis(500);
+        let _ = gcc2.on_feedback_with_rates(
+            &make_feedback(2, 0.0, Vec::new()),
+            now,
+            rtt,
+            Some(4_100),
+            Some(4_100),
+        );
+        assert_eq!(gcc2.phase(), BbrPhase::Cruise);
+
+        now += Duration::from_secs(5);
+        let act_p1 = gcc2.on_feedback_with_rates(
+            &make_feedback(3, 0.0, Vec::new()),
+            now,
+            rtt,
+            Some(4_200),
+            Some(4_200),
+        );
+        assert_eq!(gcc2.phase(), BbrPhase::ProbeUp);
+        assert!(
+            act_p1.target_bitrate_kbps <= 5_900,
+            "ProbeUp against remembered 5.5M loss wall must stay bounded <= 5900k (not 6636k/7240k), got {}k",
+            act_p1.target_bitrate_kbps
+        );
+        now += Duration::from_millis(700);
+        let _ = gcc2.on_feedback_with_rates(
+            &make_feedback(4, 0.0, Vec::new()),
+            now,
+            rtt,
+            Some(4_900),
+            Some(4_900),
+        );
+        assert_eq!(
+            gcc2.phase(),
+            BbrPhase::Cruise,
+            "recovering below remembered 5200k loss wall must settle into Cruise instead of chaining into crash"
+        );
+        let mut gcc = gcc2;
+
+        // 3. Next ProbeUp gently tests across the 5.5M wall and re-hits loss (13.3%):
+        //    loss_wall_hits increments to 2 and probe_interval backs off >= 16s!
+        now += Duration::from_secs(5);
+        let act_p2 = gcc.on_feedback_with_rates(
+            &make_feedback(5, 0.0, Vec::new()),
+            now,
+            rtt,
+            Some(4_800),
+            Some(4_800),
+        );
+        assert_eq!(gcc.phase(), BbrPhase::ProbeUp);
+        assert!(
+            act_p2.target_bitrate_kbps <= 6_300,
+            "2nd ProbeUp into remembered 5.5M wall must stay bounded <= 6300k (not 7240k), got {}k",
+            act_p2.target_bitrate_kbps
+        );
+        now += Duration::from_millis(200);
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(6, 0.133, Vec::new()),
+            now,
+            rtt,
+            Some(5_850),
+            Some(4_900),
+        );
+        assert_eq!(gcc.phase(), BbrPhase::Drain);
+        assert!(gcc.loss_wall_hits >= 2);
+        assert!(
+            gcc.probe_interval >= Duration::from_secs(16),
+            "re-hitting the same hard loss wall must back off probe_interval >= 16s, got {:?}",
+            gcc.probe_interval
+        );
+
+        // 4. Third hit on the same wall doubles probe_interval further (>= 32s, <= 60s).
+        now += Duration::from_millis(500);
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(7, 0.0, Vec::new()),
+            now,
+            rtt,
+            Some(4_700),
+            Some(4_700),
+        );
+        assert_eq!(gcc.phase(), BbrPhase::Cruise);
+        // 10s later: MUST still be in Cruise (no 10s/23s re-crash!).
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(8, 0.0, Vec::new()),
+            now + Duration::from_secs(10),
+            rtt,
+            Some(4_700),
+            Some(4_700),
+        );
+        assert_eq!(gcc.phase(), BbrPhase::Cruise);
+
+        now += gcc.probe_interval + Duration::from_secs(1);
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(9, 0.0, Vec::new()),
+            now,
+            rtt,
+            Some(4_700),
+            Some(4_700),
+        );
+        assert_eq!(gcc.phase(), BbrPhase::ProbeUp);
+        now += Duration::from_millis(200);
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(10, 0.10, Vec::new()),
+            now,
+            rtt,
+            Some(5_700),
+            Some(5_050),
+        );
+        assert!(
+            gcc.probe_interval >= Duration::from_secs(32)
+                && gcc.probe_interval <= BBR_LOSS_WALL_PROBE_INTERVAL_MAX,
+            "3rd hit on same cellular wall must back off probe_interval to 32..=60s, got {:?}",
+            gcc.probe_interval
+        );
+
+        // 5. Genuine capacity expansion (clean delivery well above wall cap) immediately clears
+        //    loss wall memory and restores initial 4s probe cadence!
+        now += Duration::from_millis(500);
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(11, 0.0, Vec::new()),
+            now,
+            rtt,
+            Some(4_800),
+            Some(4_800),
+        );
+        now += gcc.probe_interval + Duration::from_secs(1);
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(12, 0.0, Vec::new()),
+            now,
+            rtt,
+            Some(5_600),
+            Some(5_600),
+        );
+        assert_eq!(gcc.phase(), BbrPhase::ProbeUp);
+        now += Duration::from_millis(700);
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(13, 0.0, Vec::new()),
+            now,
+            rtt,
+            Some(6_200),
+            Some(6_200),
+        );
+        assert_eq!(
+            gcc.loss_wall_acked_kbps, None,
+            "clean breakthrough above wall cap must clear loss_wall memory"
+        );
+        assert_eq!(gcc.probe_interval, BBR_PROBE_INTERVAL_INITIAL);
+
+        // 6. Wall memory also expires automatically after BBR_LOSS_WALL_TTL (150s).
+        let mut ttl_gcc = GccController::new(6_500, 50_000, 60);
+        let _ = ttl_gcc.on_feedback_with_rates(
+            &make_feedback(1, 0.12, Vec::new()),
+            t0,
+            rtt,
+            Some(6_500),
+            Some(5_000),
+        );
+        assert!(ttl_gcc.loss_wall_acked_kbps.is_some());
+        let _ = ttl_gcc.on_feedback_with_rates(
+            &make_feedback(2, 0.0, Vec::new()),
+            t0 + BBR_LOSS_WALL_TTL + Duration::from_secs(1),
+            rtt,
+            Some(4_500),
+            Some(4_500),
+        );
+        assert_eq!(
+            ttl_gcc.loss_wall_acked_kbps, None,
+            "loss_wall memory must expire cleanly after BBR_LOSS_WALL_TTL"
         );
     }
 }

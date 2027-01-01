@@ -233,6 +233,8 @@ fn hot_path_gcc_controller_steady_state_zero_alloc() {
             now += Duration::from_millis(20);
             fb.feedback_seq = seq;
             fb.highest_decoded_frame_id = seq;
+            // Exercise hard loss-wall recording & ProbeUp wall memory in the zero-alloc gate.
+            fb.loss_rate_q16 = if tick == 50 || tick == 140 { 8_500 } else { 0 };
             let delay_bump = if tick % 40 == 20 { 8_000 } else { 0 };
             for s in &mut fb.twcc_samples {
                 s.transport_seq = seq;
@@ -242,7 +244,13 @@ fn hot_path_gcc_controller_steady_state_zero_alloc() {
                 time_us = time_us.wrapping_add(2_000);
             }
             fb.echo_send_ts_us = time_us;
-            let action = gcc.on_feedback(&fb, now, Duration::from_millis(25));
+            let action = gcc.on_feedback_with_rates(
+                &fb,
+                now,
+                Duration::from_millis(25),
+                Some(5_800),
+                Some(5_100),
+            );
             std::hint::black_box(action);
         }
     });
