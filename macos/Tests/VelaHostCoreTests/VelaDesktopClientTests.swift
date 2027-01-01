@@ -4042,4 +4042,263 @@ final class VelaDesktopClientTests: XCTestCase {
             "Canvas top-edge hover must edge-deduplicate callbacks so repeated mouseMoved cannot starve hide timers"
         )
     }
+
+    // MARK: - Exam rc.10: Virtual Display Presets, Custom Resolution & Fullscreen HUD Readability
+
+    func testExamRc10DisplayPresetsCustomResolutionNormalizationAndResizeLock() throws {
+        // 1. All fixed presets + custom MUST lock resolution across window resize / fullscreen transitions.
+        let fixedAndCustomModes: [VelaViewerDisplayMode] = [
+            .hd1080p, .wuxga1200p, .qhd1440p, .wqxga1600p, .uwqhd1440p, .uhd4k1x, .uhd4k, .custom,
+        ]
+        for mode in fixedAndCustomModes {
+            XCTAssertFalse(
+                mode.adaptsToWindowResize,
+                "\(mode) must have adaptsToWindowResize == false so fullscreen/resize/UAC never overrides it"
+            )
+        }
+        for adaptiveMode in [VelaViewerDisplayMode.auto, .native1x, .retina2x] {
+            XCTAssertTrue(adaptiveMode.adaptsToWindowResize, "\(adaptiveMode) must remain adaptive")
+        }
+
+        // 2. Verify all new fixed presets return exact pixel targets regardless of window size/OS/fullscreen.
+        let expectedPresets: [(VelaViewerDisplayMode, VelaViewerDisplayTarget)] = [
+            (.hd1080p, VelaViewerDisplayTarget(width: 1920, height: 1080, scale: 1, orientation: .landscape)),
+            (.wuxga1200p, VelaViewerDisplayTarget(width: 1920, height: 1200, scale: 1, orientation: .landscape)),
+            (.qhd1440p, VelaViewerDisplayTarget(width: 2560, height: 1440, scale: 1, orientation: .landscape)),
+            (.wqxga1600p, VelaViewerDisplayTarget(width: 2560, height: 1600, scale: 1, orientation: .landscape)),
+            (.uwqhd1440p, VelaViewerDisplayTarget(width: 3440, height: 1440, scale: 1, orientation: .landscape)),
+            (.uhd4k1x, VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 1, orientation: .landscape)),
+            (.uhd4k, VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 2, orientation: .landscape)),
+        ]
+        for (mode, expected) in expectedPresets {
+            for isFullScreen in [false, true] {
+                for hostOs in ["windows", "macos", "unknown"] {
+                    let actual = VelaViewerDisplayPlanner.plan(
+                        mode: mode,
+                        logicalSize: CGSize(width: 1317, height: 823),
+                        backingScale: 2.0,
+                        isFullScreen: isFullScreen,
+                        hostOs: hostOs,
+                        screenLogicalSize: CGSize(width: 1512, height: 982),
+                        preferLowBandwidth: true
+                    )
+                    XCTAssertEqual(actual, expected, "Preset \(mode) mismatch for os=\(hostOs) fs=\(isFullScreen)")
+                }
+            }
+        }
+
+        // 3. Custom resolution normalization: odd pixels, lower/upper bounds, scale clamping, orientation.
+        XCTAssertEqual(
+            VelaCustomDisplayResolution(width: 2561, height: 1441, scale: 1).normalized(),
+            VelaCustomDisplayResolution(width: 2560, height: 1440, scale: 1)
+        )
+        XCTAssertEqual(
+            VelaCustomDisplayResolution(width: 640, height: 400, scale: 0).normalized(),
+            VelaCustomDisplayResolution(width: 1280, height: 720, scale: 1)
+        )
+        XCTAssertEqual(
+            VelaCustomDisplayResolution(width: 7680, height: 4320, scale: 4).normalized(),
+            VelaCustomDisplayResolution(width: 3840, height: 2400, scale: 2)
+        )
+        XCTAssertEqual(
+            VelaCustomDisplayResolution(width: 1281, height: 721, scale: 1).normalized(),
+            VelaCustomDisplayResolution(width: 1280, height: 720, scale: 1)
+        )
+
+        // Default custom resolution when omitted (`nil`) falls back to 2560×1440 @ 1x landscape.
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.plan(
+                mode: .custom,
+                logicalSize: CGSize(width: 1440, height: 900),
+                backingScale: 2.0,
+                isFullScreen: true,
+                hostOs: "windows"
+            ),
+            VelaViewerDisplayTarget(width: 2560, height: 1440, scale: 1, orientation: .landscape)
+        )
+        // Custom ultrawide @2x and custom portrait orientation.
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.plan(
+                mode: .custom,
+                logicalSize: CGSize(width: 1200, height: 760),
+                backingScale: 2.0,
+                isFullScreen: false,
+                hostOs: "windows",
+                customResolution: VelaCustomDisplayResolution(width: 3441, height: 1441, scale: 2)
+            ),
+            VelaViewerDisplayTarget(width: 3440, height: 1440, scale: 2, orientation: .landscape)
+        )
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.plan(
+                mode: .custom,
+                logicalSize: CGSize(width: 1200, height: 760),
+                backingScale: 2.0,
+                isFullScreen: false,
+                hostOs: "macos",
+                customResolution: VelaCustomDisplayResolution(width: 1280, height: 1920, scale: 1)
+            ),
+            VelaViewerDisplayTarget(width: 1280, height: 1920, scale: 1, orientation: .portrait)
+        )
+
+        // 4. shortBadge(customResolution:) formatting.
+        XCTAssertEqual(VelaViewerDisplayMode.custom.shortBadge(customResolution: nil), "2560×1440")
+        XCTAssertEqual(
+            VelaViewerDisplayMode.custom.shortBadge(
+                customResolution: VelaCustomDisplayResolution(width: 3440, height: 1440, scale: 2)
+            ),
+            "3440×1440 @2x"
+        )
+        XCTAssertEqual(VelaViewerDisplayMode.uwqhd1440p.shortBadge(customResolution: nil), "3440×1440")
+        XCTAssertEqual(VelaViewerDisplayMode.wqxga1600p.shortBadge(customResolution: nil), "2560×1600")
+
+        // 5. Legacy rawValues remain Codable-compatible.
+        let legacyRawValues = ["auto", "hd1080p", "uhd4k", "qhd1440p", "native1x", "retina2x"]
+        for raw in legacyRawValues {
+            let decoded = try JSONDecoder().decode(VelaViewerDisplayMode.self, from: Data("\"\(raw)\"".utf8))
+            XCTAssertEqual(decoded.rawValue, raw)
+        }
+    }
+
+    func testExamRc10SavedHostsCustomDisplayResolutionRoundTripAndLegacyCompatibility() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-saved-host-custom-res-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let storeURL = dir.appendingPathComponent("saved-hosts.json")
+
+        // 1. Legacy saved-hosts.json without `customDisplayResolution` decodes cleanly.
+        let legacyJSON = """
+        {
+          "version": 1,
+          "hosts": [
+            {
+              "id": "legacy-win",
+              "name": "Gaming PC",
+              "hostOs": "windows",
+              "lanIp": "192.168.1.88",
+              "tailscaleIp": "",
+              "port": 47890,
+              "fingerprint": "\(String(repeating: "cd", count: 32))",
+              "p2pEndpointId": "",
+              "pairingToken": "",
+              "displayMode": "qhd1440p",
+              "preferredRefreshHz": 120,
+              "audioEnabled": true,
+              "lastConnectedAt": 1700000000
+            }
+          ]
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: storeURL)
+        let store = VelaSavedHostsStore(fileURL: storeURL)
+        let loadedLegacy = store.list()
+        XCTAssertEqual(loadedLegacy.count, 1)
+        XCTAssertEqual(loadedLegacy[0].displayMode, .qhd1440p)
+        XCTAssertNil(loadedLegacy[0].customDisplayResolution)
+
+        // 2. updatePreferences persists normalized customDisplayResolution across reload.
+        let updated = store.updatePreferences(
+            id: "legacy-win",
+            displayMode: .custom,
+            customDisplayResolution: VelaCustomDisplayResolution(width: 3441, height: 1441, scale: 2)
+        )
+        XCTAssertTrue(updated)
+
+        let reloaded = VelaSavedHostsStore(fileURL: storeURL).list()
+        XCTAssertEqual(reloaded.count, 1)
+        XCTAssertEqual(reloaded[0].displayMode, .custom)
+        XCTAssertEqual(
+            reloaded[0].customDisplayResolution,
+            VelaCustomDisplayResolution(width: 3440, height: 1440, scale: 2)
+        )
+
+        // 3. Upsert with nil customDisplayResolution preserves previously saved custom resolution.
+        let refreshedHost = VelaSavedHost(
+            id: "legacy-win",
+            name: "Gaming PC",
+            hostOs: "windows",
+            lanIp: "192.168.1.99",
+            port: 47890,
+            fingerprint: String(repeating: "cd", count: 32),
+            displayMode: .custom,
+            customDisplayResolution: nil
+        )
+        let merged = store.upsert(refreshedHost)
+        XCTAssertEqual(merged.lanIp, "192.168.1.99")
+        XCTAssertEqual(
+            merged.customDisplayResolution,
+            VelaCustomDisplayResolution(width: 3440, height: 1440, scale: 2)
+        )
+    }
+
+    func testExamRc10FullScreenHudDarkColorSchemeAndReadableMenus() throws {
+        let macosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // VelaHostCoreTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+        let viewerWindowSource = try String(
+            contentsOf: macosRoot.appendingPathComponent("Sources/VelaHostApp/VelaDesktopViewerWindow.swift"),
+            encoding: .utf8
+        )
+
+        // 1. Extract `fullScreenFloatingHud` body and verify `.environment(\.colorScheme, .dark)`.
+        guard let hudStart = viewerWindowSource.range(of: "private var fullScreenFloatingHud: some View {"),
+              let hudEnd = viewerWindowSource.range(
+                  of: "private func gamepadToolbarPill(compact: Bool) -> some View {",
+                  range: hudStart.upperBound ..< viewerWindowSource.endIndex
+              ) else {
+            XCTFail("Could not locate fullScreenFloatingHud block in VelaDesktopViewerWindow.swift")
+            return
+        }
+        let hudBody = String(viewerWindowSource[hudStart.lowerBound ..< hudEnd.lowerBound])
+        XCTAssertTrue(
+            hudBody.contains(".environment(\\.colorScheme, .dark)"),
+            "fullScreenFloatingHud must pin `.environment(\\.colorScheme, .dark)` so macOS Light Mode never renders dark text on the dark capsule"
+        )
+
+        // 2. Verify displayTargetMenu, displayModeMenu, and refreshRateMenu never use `.menuStyle(.borderlessButton)`
+        // and explicitly style their compact HUD labels with bright white foreground + chevron + plain button menu style.
+        let menuBounds: [(name: String, startToken: String, endToken: String)] = [
+            (
+                "displayTargetMenu",
+                "private func displayTargetMenu(compact: Bool) -> some View {",
+                "private func displayTargetMenuLabel("
+            ),
+            (
+                "displayModeMenu",
+                "private func displayModeMenu(compact: Bool) -> some View {",
+                "private func refreshRateMenu(compact: Bool) -> some View {"
+            ),
+            (
+                "refreshRateMenu",
+                "private func refreshRateMenu(compact: Bool) -> some View {",
+                "private func toolbarIconButton("
+            ),
+        ]
+        for entry in menuBounds {
+            guard let start = viewerWindowSource.range(of: entry.startToken),
+                  let end = viewerWindowSource.range(
+                      of: entry.endToken,
+                      range: start.upperBound ..< viewerWindowSource.endIndex
+                  ) else {
+                XCTFail("Could not locate \(entry.name) in VelaDesktopViewerWindow.swift")
+                return
+            }
+            let block = String(viewerWindowSource[start.lowerBound ..< end.lowerBound])
+            XCTAssertFalse(
+                block.contains(".menuStyle(.borderlessButton)"),
+                "\(entry.name) must not rely on `.menuStyle(.borderlessButton)` (AppKit overrides white text to black in Light Mode)"
+            )
+            XCTAssertTrue(
+                block.contains(".menuStyle(.button)")
+                    && block.contains(".buttonStyle(.plain)")
+                    && block.contains(".menuIndicator(.hidden)"),
+                "\(entry.name) must style its menu with `.menuStyle(.button)` + `.buttonStyle(.plain)` + `.menuIndicator(.hidden)`"
+            )
+            XCTAssertTrue(
+                block.contains("Color.white") && block.contains("chevron.down"),
+                "\(entry.name) must render bright white text and a chevron.down indicator on compact HUD pills"
+            )
+        }
+    }
 }

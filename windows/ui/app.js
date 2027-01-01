@@ -1303,6 +1303,7 @@
       syncChecked("opt-clipboard", !!s.config.clipboard_sync);
       syncChecked("opt-vdd", !!s.config.prefer_virtual_display);
       syncChecked("opt-auto-detach-vdd", s.config.auto_detach_virtual_display !== false);
+      syncChecked("opt-virtual-display-as-primary", !!s.config.virtual_display_as_primary);
       syncChecked("opt-auto-update", s.config.auto_update !== false);
       syncChecked("opt-audio", !!s.config.audio_enabled);
       syncChecked("opt-p2p", !!s.config.p2p_enabled);
@@ -1839,6 +1840,10 @@
         document.getElementById("opt-auto-detach-vdd")
         && document.getElementById("opt-auto-detach-vdd").checked
       ),
+      virtual_display_as_primary: !!(
+        document.getElementById("opt-virtual-display-as-primary")
+        && document.getElementById("opt-virtual-display-as-primary").checked
+      ),
       auto_update: document.getElementById("opt-auto-update")
         ? document.getElementById("opt-auto-update").checked
         : true,
@@ -2144,6 +2149,7 @@
     "opt-clipboard",
     "opt-vdd",
     "opt-auto-detach-vdd",
+    "opt-virtual-display-as-primary",
     "opt-auto-update",
     "opt-audio",
     "opt-p2p",

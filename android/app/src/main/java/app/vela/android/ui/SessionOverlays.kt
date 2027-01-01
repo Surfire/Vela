@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -53,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,13 +71,16 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.vela.android.MacWindowItem
 import app.vela.android.input.GesturePreset
+import app.vela.android.prefs.CustomVirtualDisplayResolution
 import app.vela.android.prefs.VelaAppPrefs
+import app.vela.android.prefs.VirtualDisplayResolutionMode
 import app.vela.android.session.AxInspectSnapshot
 import app.vela.android.session.HostSlotStatus
 import app.vela.android.session.LockScreenDecision
@@ -939,9 +944,18 @@ internal fun formatMoreSheetAdvancedSummary(
         "8bit_420" -> "8-bit"
         else -> "自动画质"
     }
+    val resolutionBadge = when (uiState.virtualDisplayResolutionMode) {
+        VirtualDisplayResolutionMode.AUTO -> null
+        VirtualDisplayResolutionMode.CUSTOM -> {
+            val norm = uiState.customVirtualDisplayResolution.normalized()
+            "${norm.width}×${norm.height}"
+        }
+        else -> uiState.virtualDisplayResolutionMode.shortBadge
+    }
     return buildList {
         add(hzLabel)
         add(colorLabel)
+        if (resolutionBadge != null) add(resolutionBadge)
         if (uiState.relativeMouseForced) add("相对鼠标 (FPS)")
         if (uiState.telemetryHudEnabled) add("遥测开")
         if (!uiState.clientCursorEnabled) add("主机光标")
@@ -978,6 +992,8 @@ fun SessionMoreSheetContent(
     onSelectRefreshHz: (Int) -> Unit,
     onSelectDisplayPlacement: (String) -> Unit,
     onSelectVideoColorMode: (String) -> Unit,
+    onSelectVirtualDisplayResolutionMode: (VirtualDisplayResolutionMode) -> Unit = {},
+    onApplyCustomVirtualDisplayResolution: (CustomVirtualDisplayResolution) -> Unit = {},
     onToggleClientCursor: (Boolean) -> Unit,
     onToggleRelativeMouseForced: (Boolean) -> Unit = {},
     onToggleSwapCtrlCmd: (Boolean) -> Unit,
@@ -1049,6 +1065,8 @@ fun SessionMoreSheetContent(
     val advancedSummary = remember(
         uiState.preferredRefreshHz,
         uiState.videoColorMode,
+        uiState.virtualDisplayResolutionMode,
+        uiState.customVirtualDisplayResolution,
         uiState.relativeMouseForced,
         uiState.telemetryHudEnabled,
         uiState.clientCursorEnabled,
@@ -1739,6 +1757,142 @@ fun SessionMoreSheetContent(
                             selectedKey = uiState.videoColorMode,
                             onSelect = onSelectVideoColorMode
                         )
+
+                        SessionMoreOptionPillRow(
+                            label = "虚拟屏分辨率",
+                            options = listOf(
+                                VirtualDisplayResolutionMode.AUTO to "自动",
+                                VirtualDisplayResolutionMode.HD_1080P to "1080p",
+                                VirtualDisplayResolutionMode.WUXGA_1200P to "1200p",
+                                VirtualDisplayResolutionMode.QHD_1440P to "2K",
+                                VirtualDisplayResolutionMode.WQXGA_1600P to "2.5K",
+                                VirtualDisplayResolutionMode.CUSTOM to "自定义"
+                            ),
+                            selectedKey = uiState.virtualDisplayResolutionMode,
+                            onSelect = onSelectVirtualDisplayResolutionMode
+                        )
+
+                        if (uiState.virtualDisplayResolutionMode == VirtualDisplayResolutionMode.CUSTOM) {
+                            val savedCustom = uiState.customVirtualDisplayResolution.normalized()
+                            var customWidthText by remember(savedCustom) { mutableStateOf(savedCustom.width.toString()) }
+                            var customHeightText by remember(savedCustom) { mutableStateOf(savedCustom.height.toString()) }
+                            var customScale by remember(savedCustom) { mutableIntStateOf(savedCustom.scale) }
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = customWidthText,
+                                        onValueChange = { raw ->
+                                            customWidthText = raw.filter { it.isDigit() }.take(4)
+                                        },
+                                        singleLine = true,
+                                        placeholder = { Text("宽", fontSize = 11.5.sp, color = VelaColors.TextTertiary) },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = VelaColors.AccentCyan,
+                                            unfocusedBorderColor = VelaColors.Hairline,
+                                            focusedContainerColor = VelaColors.OledBlack.copy(alpha = 0.45f),
+                                            unfocusedContainerColor = VelaColors.OledBlack.copy(alpha = 0.45f),
+                                            focusedTextColor = VelaColors.TextPrimary,
+                                            unfocusedTextColor = VelaColors.TextPrimary
+                                        ),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "×",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = VelaColors.TextSecondary
+                                    )
+                                    OutlinedTextField(
+                                        value = customHeightText,
+                                        onValueChange = { raw ->
+                                            customHeightText = raw.filter { it.isDigit() }.take(4)
+                                        },
+                                        singleLine = true,
+                                        placeholder = { Text("高", fontSize = 11.5.sp, color = VelaColors.TextTertiary) },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = VelaColors.AccentCyan,
+                                            unfocusedBorderColor = VelaColors.Hairline,
+                                            focusedContainerColor = VelaColors.OledBlack.copy(alpha = 0.45f),
+                                            unfocusedContainerColor = VelaColors.OledBlack.copy(alpha = 0.45f),
+                                            focusedTextColor = VelaColors.TextPrimary,
+                                            unfocusedTextColor = VelaColors.TextPrimary
+                                        ),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    listOf(1 to "100%", 2 to "200%").forEach { (scaleVal, scaleLabel) ->
+                                        val selected = customScale == scaleVal
+                                        Surface(
+                                            color = if (selected) {
+                                                VelaColors.AccentCyan.copy(alpha = 0.22f)
+                                            } else {
+                                                VelaColors.OledBlack.copy(alpha = 0.45f)
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (selected) VelaColors.AccentCyan.copy(alpha = 0.65f) else VelaColors.Hairline
+                                            ),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable { customScale = scaleVal }
+                                        ) {
+                                            Text(
+                                                text = scaleLabel,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (selected) VelaColors.TextPrimary else VelaColors.TextSecondary,
+                                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.weight(1f))
+                                    Surface(
+                                        color = VelaColors.AccentCyan,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                val parsedW = customWidthText.toIntOrNull() ?: savedCustom.width
+                                                val parsedH = customHeightText.toIntOrNull() ?: savedCustom.height
+                                                val normalized = CustomVirtualDisplayResolution(
+                                                    width = parsedW,
+                                                    height = parsedH,
+                                                    scale = customScale
+                                                ).normalized()
+                                                customWidthText = normalized.width.toString()
+                                                customHeightText = normalized.height.toString()
+                                                customScale = normalized.scale
+                                                onApplyCustomVirtualDisplayResolution(normalized)
+                                            }
+                                    ) {
+                                        Text(
+                                            text = "应用",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = VelaColors.OnAccent,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
 
                         if (showDisplayPlacement) {
                             SessionMoreOptionPillRow(

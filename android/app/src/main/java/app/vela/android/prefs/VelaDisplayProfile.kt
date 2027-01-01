@@ -15,6 +15,61 @@ enum class DisplayZoomPreset(val key: String, val label: String) {
     }
 }
 
+enum class VirtualDisplayResolutionMode(
+    val key: String,
+    val label: String,
+    val shortBadge: String,
+    val fixedWidth: Int = 0,
+    val fixedHeight: Int = 0,
+    val fixedScale: Int = 1
+) {
+    AUTO("auto", "自动适配屏幕", "自动"),
+    HD_1080P("1080p", "1080p (1920×1080 · 100%)", "1080p", 1920, 1080, 1),
+    WUXGA_1200P("1200p", "1200p (1920×1200 · 100%)", "1200p", 1920, 1200, 1),
+    QHD_1440P("1440p", "2K (2560×1440 · 100%)", "1440p", 2560, 1440, 1),
+    WQXGA_1600P("1600p", "2.5K (2560×1600 · 100%)", "1600p", 2560, 1600, 1),
+    CUSTOM("custom", "自定义分辨率", "自定义");
+
+    val isFixedOrCustom: Boolean
+        get() = this != AUTO
+
+    companion object {
+        fun fromKey(key: String?): VirtualDisplayResolutionMode =
+            entries.firstOrNull { it.key == key?.trim()?.lowercase() } ?: AUTO
+    }
+}
+
+data class CustomVirtualDisplayResolution(
+    val width: Int = DEFAULT_WIDTH,
+    val height: Int = DEFAULT_HEIGHT,
+    val scale: Int = DEFAULT_SCALE
+) {
+    fun normalized(): CustomVirtualDisplayResolution {
+        val clampedW = width.coerceIn(MIN_WIDTH, MAX_WIDTH)
+        val clampedH = height.coerceIn(MIN_HEIGHT, MAX_HEIGHT)
+        val evenW = ((clampedW / 2) * 2).coerceAtLeast(MIN_WIDTH)
+        val evenH = ((clampedH / 2) * 2).coerceAtLeast(MIN_HEIGHT)
+        val cleanScale = scale.coerceIn(MIN_SCALE, MAX_SCALE)
+        return CustomVirtualDisplayResolution(
+            width = evenW,
+            height = evenH,
+            scale = cleanScale
+        )
+    }
+
+    companion object {
+        const val DEFAULT_WIDTH = 1920
+        const val DEFAULT_HEIGHT = 1080
+        const val DEFAULT_SCALE = 1
+        const val MIN_WIDTH = 640
+        const val MAX_WIDTH = 3840
+        const val MIN_HEIGHT = 360
+        const val MAX_HEIGHT = 2400
+        const val MIN_SCALE = 1
+        const val MAX_SCALE = 2
+    }
+}
+
 enum class DeviceFormFactor {
     PHONE,
     FOLDABLE,
@@ -170,6 +225,35 @@ object VelaDisplayProfile {
             pixelHeight = pixelHeight,
             scale = DEFAULT_SCALE,
             isPortrait = isPortrait,
+            formFactor = formFactor
+        )
+    }
+
+    fun computeTargetVirtualDisplayWithOverride(
+        containerW: Int,
+        containerH: Int,
+        density: Float,
+        preset: DisplayZoomPreset,
+        resolutionMode: VirtualDisplayResolutionMode,
+        customResolution: CustomVirtualDisplayResolution = CustomVirtualDisplayResolution()
+    ): TargetDisplaySpec {
+        if (resolutionMode == VirtualDisplayResolutionMode.AUTO) {
+            return computeTargetVirtualDisplay(containerW, containerH, density, preset)
+        }
+        val safeW = if (containerW > 0) containerW else 1080
+        val safeH = if (containerH > 0) containerH else 2400
+        val formFactor = classifyFormFactor(safeW, safeH, density)
+        val (w, h, scale) = if (resolutionMode == VirtualDisplayResolutionMode.CUSTOM) {
+            val normalized = customResolution.normalized()
+            Triple(normalized.width, normalized.height, normalized.scale)
+        } else {
+            Triple(resolutionMode.fixedWidth, resolutionMode.fixedHeight, resolutionMode.fixedScale)
+        }
+        return TargetDisplaySpec(
+            pixelWidth = w,
+            pixelHeight = h,
+            scale = scale,
+            isPortrait = h >= w,
             formFactor = formFactor
         )
     }

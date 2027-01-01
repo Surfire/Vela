@@ -107,6 +107,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @Published var activeHostVirtualSupported: Bool = false
     @Published var activeSlotSupportsDisplayTarget: Bool = false
     @Published var displayMode: VelaViewerDisplayMode = .auto
+    @Published var customDisplayResolution: VelaCustomDisplayResolution = .defaultValue
+    @Published var showCustomResolutionSheet: Bool = false
+    @Published var customWidthDraft: String = "2560"
+    @Published var customHeightDraft: String = "1440"
+    @Published var customScaleDraft: UInt8 = 1
+    @Published var customResolutionError: String?
     @Published var preferredRefreshHz: UInt16 = 0 // 0 = auto (matches Mac display)
     @Published var audioEnabled: Bool = true
     @Published var hostAudioSupported: Bool = false
@@ -426,6 +432,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         p2pEndpointId = dialHost.p2pEndpointId
         pairingToken = dialHost.pairingToken
         displayMode = dialHost.displayMode
+        customDisplayResolution = dialHost.customDisplayResolution ?? .defaultValue
         preferredRefreshHz = dialHost.preferredRefreshHz
         audioEnabled = dialHost.audioEnabled
         startSlotConnection(for: dialHost)
@@ -464,6 +471,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         p2pEndpointId = host.p2pEndpointId
         pairingToken = host.pairingToken
         displayMode = host.displayMode
+        customDisplayResolution = host.customDisplayResolution ?? .defaultValue
         preferredRefreshHz = host.preferredRefreshHz
         audioEnabled = host.audioEnabled
         showManualForm = true
@@ -537,6 +545,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             p2pEndpointId: info.p2pEndpointId ?? "",
             pairingToken: info.pairingToken ?? "",
             displayMode: existing?.displayMode ?? displayMode,
+            customDisplayResolution: existing?.customDisplayResolution,
             preferredRefreshHz: existing?.preferredRefreshHz ?? preferredRefreshHz,
             audioEnabled: existing?.audioEnabled ?? audioEnabled,
             preferredDisplayTarget: existing?.preferredDisplayTarget
@@ -548,6 +557,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         p2pEndpointId = draft.p2pEndpointId
         pairingToken = draft.pairingToken
         displayMode = draft.displayMode
+        customDisplayResolution = draft.customDisplayResolution ?? .defaultValue
         preferredRefreshHz = draft.preferredRefreshHz
         audioEnabled = draft.audioEnabled
         statusText = "已导入「\(draft.name)」，正在验证连接…"
@@ -1169,6 +1179,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             activeFailureMessage = active.failureMessage
             statusText = active.statusText
             displayMode = active.displayMode
+            customDisplayResolution = active.savedHost.customDisplayResolution ?? .defaultValue
             preferredRefreshHz = active.preferredRefreshHz
             audioEnabled = active.audioEnabled
             hostAudioSupported = active.hostAudioSupported
@@ -1271,6 +1282,58 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 slot.didAutoCorrectDpiForSession = false
             }
             _ = hostsStore.updatePreferences(id: id, displayMode: mode)
+            reloadSavedHosts()
+        }
+        applyCurrentDisplayTargetToRemote(force: true)
+    }
+
+    func presentCustomResolutionEditor() {
+        let current = customDisplayResolution.normalized()
+        customWidthDraft = "\(current.width)"
+        customHeightDraft = "\(current.height)"
+        customScaleDraft = current.scale
+        customResolutionError = nil
+        showCustomResolutionSheet = true
+    }
+
+    func applyCustomResolutionDraft() {
+        let trimmedW = customWidthDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedH = customHeightDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsedW = Int(trimmedW),
+              let parsedH = Int(trimmedH),
+              parsedW >= Int(VelaViewerDisplayPlanner.minWidth),
+              parsedW <= Int(VelaViewerDisplayPlanner.maxWidth),
+              parsedH >= Int(VelaViewerDisplayPlanner.minHeight),
+              parsedH <= Int(VelaViewerDisplayPlanner.maxHeight) else {
+            customResolutionError = "请输入有效分辨率：宽度 \(VelaViewerDisplayPlanner.minWidth)–\(VelaViewerDisplayPlanner.maxWidth)，高度 \(VelaViewerDisplayPlanner.minHeight)–\(VelaViewerDisplayPlanner.maxHeight)"
+            return
+        }
+        customResolutionError = nil
+        let resolved = VelaCustomDisplayResolution(
+            width: UInt16(parsedW),
+            height: UInt16(parsedH),
+            scale: customScaleDraft
+        ).normalized()
+        setCustomDisplayResolution(resolved)
+        showCustomResolutionSheet = false
+    }
+
+    func setCustomDisplayResolution(_ resolution: VelaCustomDisplayResolution) {
+        let normalized = resolution.normalized()
+        customDisplayResolution = normalized
+        displayMode = .custom
+        if let id = activeHostId {
+            sessionPool.updateSlot(id) { slot in
+                slot.displayMode = .custom
+                slot.savedHost.displayMode = .custom
+                slot.savedHost.customDisplayResolution = normalized
+                slot.didAutoCorrectDpiForSession = false
+            }
+            _ = hostsStore.updatePreferences(
+                id: id,
+                displayMode: .custom,
+                customDisplayResolution: normalized
+            )
             reloadSavedHosts()
         }
         applyCurrentDisplayTargetToRemote(force: true)
@@ -1475,6 +1538,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
         let resolvedOs = hostOsOverride ?? host?.hostOs ?? activeHostOs
         let resolvedMode = modeOverride ?? host?.displayMode ?? displayMode
+        let resolvedCustom = host?.customDisplayResolution
+            ?? (activeHostId.flatMap { sessionPool.slot(for: $0)?.savedHost.customDisplayResolution })
+            ?? customDisplayResolution
         let preferLowBandwidth: Bool = {
             if let slotId = host?.id ?? activeHostId, let slot = sessionPool.slot(for: slotId) {
                 return slot.isLikelyWanRoute
@@ -1497,7 +1563,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             isFullScreen: isFullScreen,
             hostOs: resolvedOs,
             screenLogicalSize: screen?.frame.size,
-            preferLowBandwidth: preferLowBandwidth
+            preferLowBandwidth: preferLowBandwidth,
+            customResolution: resolvedCustom
         )
     }
 
@@ -2402,6 +2469,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             p2pEndpointId: p2pEndpointId,
             pairingToken: pairingToken,
             displayMode: displayMode,
+            customDisplayResolution: displayMode == .custom
+                ? customDisplayResolution.normalized()
+                : existing?.customDisplayResolution,
             preferredRefreshHz: preferredRefreshHz,
             audioEnabled: audioEnabled,
             preferredDisplayTarget: existing?.preferredDisplayTarget,
@@ -2933,6 +3003,11 @@ struct VelaDesktopViewerView: View {
         }
         .sheet(isPresented: $model.showAddHostSheet) {
             addHostSheet
+        }
+        .sheet(isPresented: $model.showCustomResolutionSheet, onDismiss: {
+            model.restoreCanvasFocusIfNeeded()
+        }) {
+            customResolutionSheet
         }
     }
 
@@ -3610,6 +3685,7 @@ struct VelaDesktopViewerView: View {
         .background(Color(hex: 0x161618, opacity: 0.88), in: Capsule(style: .continuous))
         .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
         .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+        .environment(\.colorScheme, .dark)
     }
 
     private func gamepadToolbarPill(compact: Bool) -> some View {
@@ -3643,7 +3719,7 @@ struct VelaDesktopViewerView: View {
             return lines.joined(separator: "\n")
         }()
 
-        let tint: Color = hasWarning ? palette.amber : (isMacTarget ? palette.inkSecondary : palette.green)
+        let tint: Color = hasWarning ? palette.amber : (isMacTarget ? (compact ? Color.white.opacity(0.82) : palette.inkSecondary) : palette.green)
         let bg: Color = hasWarning ? palette.amberSoft : (isMacTarget ? Color.white.opacity(0.10) : palette.greenSoft)
 
         return Button {
@@ -3780,9 +3856,12 @@ struct VelaDesktopViewerView: View {
         let activeDisplay = model.activeHostDisplays.first { $0.id == model.activeDisplayTargetId }
         let badgeText: String = {
             guard let activeDisplay else {
-                return model.activeDisplayTargetId == "virtual" ? "虚拟副屏" : "实体主屏"
+                if model.activeDisplayTargetId == "virtual" {
+                    return compact ? "虚拟屏" : "虚拟副屏"
+                }
+                return "实体主屏"
             }
-            if activeDisplay.isVirtual { return "虚拟副屏" }
+            if activeDisplay.isVirtual { return compact ? "虚拟屏" : "虚拟副屏" }
             if activeDisplay.isPrimary { return "实体主屏" }
             return activeDisplay.name
         }()
@@ -3813,16 +3892,28 @@ struct VelaDesktopViewerView: View {
                 Text(badgeText)
                     .font(.system(size: 11, weight: .semibold))
                     .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .opacity(0.8)
             }
-            .foregroundStyle(compact ? .white : palette.inkPrimary)
+            .foregroundStyle(compact ? Color.white : palette.inkPrimary)
             .padding(.horizontal, 8)
             .padding(.vertical, 4.5)
             .background(
-                compact ? Color.white.opacity(0.14) : palette.accentSoft,
+                compact ? Color.white.opacity(0.18) : palette.accentSoft,
                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        compact ? Color.white.opacity(0.24) : palette.accent.opacity(0.22),
+                        lineWidth: 1
+                    )
+            )
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .help("切换目标显示器（虚拟副屏 / 实体屏幕）")
     }
@@ -3857,16 +3948,45 @@ struct VelaDesktopViewerView: View {
     }
 
     private func displayModeMenu(compact: Bool) -> some View {
-        Menu {
-            ForEach(VelaViewerDisplayMode.allCases, id: \.self) { mode in
-                Button {
-                    model.setDisplayMode(mode)
-                } label: {
-                    if mode == model.displayMode {
-                        Label(mode.label, systemImage: "checkmark")
-                    } else {
-                        Text(mode.label)
+        let badge = model.displayMode.shortBadge(customResolution: model.customDisplayResolution)
+        let customTitle = model.displayMode == .custom
+            ? "自定义分辨率…（\(model.customDisplayResolution.badgeText)）"
+            : "自定义分辨率…"
+        return Menu {
+            Section("自适应") {
+                ForEach(VelaViewerDisplayMode.adaptiveModes, id: \.self) { mode in
+                    Button {
+                        model.setDisplayMode(mode)
+                    } label: {
+                        if mode == model.displayMode {
+                            Label(mode.label, systemImage: "checkmark")
+                        } else {
+                            Text(mode.label)
+                        }
                     }
+                }
+            }
+            Section("常用游戏与桌面固定分辨率") {
+                ForEach(VelaViewerDisplayMode.fixedPresetModes, id: \.self) { mode in
+                    Button {
+                        model.setDisplayMode(mode)
+                    } label: {
+                        if mode == model.displayMode {
+                            Label(mode.label, systemImage: "checkmark")
+                        } else {
+                            Text(mode.label)
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button {
+                model.presentCustomResolutionEditor()
+            } label: {
+                if model.displayMode == .custom {
+                    Label(customTitle, systemImage: "checkmark")
+                } else {
+                    Text(customTitle)
                 }
             }
             Divider()
@@ -3877,27 +3997,43 @@ struct VelaDesktopViewerView: View {
             HStack(spacing: 4) {
                 Image(systemName: "display")
                     .font(.system(size: 10.5, weight: .semibold))
-                Text(model.displayMode.shortBadge)
+                Text(badge)
                     .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .opacity(0.8)
             }
-            .foregroundStyle(compact ? .white : palette.inkSecondary)
+            .foregroundStyle(compact ? Color.white : palette.inkSecondary)
             .padding(.horizontal, 8)
             .padding(.vertical, 4.5)
             .background(
-                compact ? Color.white.opacity(0.12) : palette.wellBg,
+                compact ? Color.white.opacity(0.18) : palette.wellBg,
                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        compact ? Color.white.opacity(0.24) : palette.wellBorder,
+                        lineWidth: 1
+                    )
+            )
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .help("分辨率与缩放模式")
     }
 
     private func refreshRateMenu(compact: Bool) -> some View {
         let autoHz = model.effectiveTargetRefreshHz()
-        let label = model.preferredRefreshHz == 0
-            ? "自动 \(autoHz)Hz"
-            : "\(model.preferredRefreshHz)Hz"
+        let label: String = {
+            if model.preferredRefreshHz == 0 {
+                return compact ? "\(autoHz)Hz" : "自动 \(autoHz)Hz"
+            }
+            return "\(model.preferredRefreshHz)Hz"
+        }()
         return Menu {
             Button {
                 model.setPreferredRefreshHz(0)
@@ -3932,16 +4068,29 @@ struct VelaDesktopViewerView: View {
                     .font(.system(size: 9.5, weight: .semibold))
                 Text(label)
                     .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .opacity(0.8)
             }
-            .foregroundStyle(compact ? .white : palette.inkSecondary)
+            .foregroundStyle(compact ? Color.white : palette.inkSecondary)
             .padding(.horizontal, 8)
             .padding(.vertical, 4.5)
             .background(
-                compact ? Color.white.opacity(0.12) : palette.wellBg,
+                compact ? Color.white.opacity(0.18) : palette.wellBg,
                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        compact ? Color.white.opacity(0.24) : palette.wellBorder,
+                        lineWidth: 1
+                    )
+            )
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .help("目标帧率上限")
     }
@@ -4168,7 +4317,11 @@ struct VelaDesktopViewerView: View {
             }
 
             HStack(spacing: 6) {
-                VelaStatusPill(text: host.displayMode.shortBadge, tone: .neutral, icon: "display")
+                VelaStatusPill(
+                    text: host.displayMode.shortBadge(customResolution: host.customDisplayResolution),
+                    tone: .neutral,
+                    icon: "display"
+                )
                 VelaStatusPill(
                     text: host.audioEnabled ? "声音开" : "静音",
                     tone: .neutral,
@@ -4290,6 +4443,18 @@ struct VelaDesktopViewerView: View {
                         }
                     }
                     .frame(maxWidth: 250)
+
+                    if model.displayMode == .custom {
+                        Button(model.customDisplayResolution.badgeText) {
+                            model.presentCustomResolutionEditor()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
 
                     Spacer()
 
@@ -4483,6 +4648,122 @@ struct VelaDesktopViewerView: View {
         }
         .padding(10)
         .background(palette.wellBg.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    private var customResolutionSheet: some View {
+        let quickPresets: [(label: String, width: UInt16, height: UInt16)] = [
+            ("1920×1080", 1920, 1080),
+            ("2560×1440", 2560, 1440),
+            ("2560×1600", 2560, 1600),
+            ("3440×1440", 3440, 1440),
+            ("3840×2160", 3840, 2160),
+        ]
+        let parsedWidth = Int(model.customWidthDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+        let parsedHeight = Int(model.customHeightDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+        let hasOddDimension = (parsedWidth.map { $0 % 2 != 0 } ?? false) || (parsedHeight.map { $0 % 2 != 0 } ?? false)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("自定义虚拟屏分辨率")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(palette.inkPrimary)
+                Text("锁定为固定分辨率，进入全屏或调整窗口大小时不会自动重置")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.inkSecondary)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("快速填入")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.inkTertiary)
+                HStack(spacing: 6) {
+                    ForEach(quickPresets, id: \.label) { preset in
+                        let isSelected = model.customWidthDraft == "\(preset.width)"
+                            && model.customHeightDraft == "\(preset.height)"
+                        Button {
+                            model.customWidthDraft = "\(preset.width)"
+                            model.customHeightDraft = "\(preset.height)"
+                            model.customResolutionError = nil
+                        } label: {
+                            Text(preset.label)
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(isSelected ? palette.primaryCtaInk : palette.inkPrimary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    isSelected ? palette.primaryCtaFill : palette.wellBg,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            HStack(alignment: .bottom, spacing: 10) {
+                labeledField("宽度 (1280–3840)", placeholder: "2560", text: $model.customWidthDraft, monospaced: true)
+                    .onSubmit { model.applyCustomResolutionDraft() }
+                Text("×")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.inkTertiary)
+                    .padding(.bottom, 7)
+                labeledField("高度 (720–2400)", placeholder: "1440", text: $model.customHeightDraft, monospaced: true)
+                    .onSubmit { model.applyCustomResolutionDraft() }
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("DPI 缩放")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.inkTertiary)
+                Picker("DPI 缩放", selection: $model.customScaleDraft) {
+                    Text("100% (1x 桌面/游戏)").tag(UInt8(1))
+                    Text("200% (2x 视网膜 HiDPI)").tag(UInt8(2))
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            }
+
+            if let errorMsg = model.customResolutionError {
+                Text(errorMsg)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.red)
+            } else if hasOddDimension {
+                Text("提示：硬件视频编码要求偶数像素，应用时将自动向下对齐为偶数分辨率。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.inkSecondary)
+            } else {
+                Text("有效范围：宽 1280–3840 px，高 720–2400 px（偶数对齐）。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.inkTertiary)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") {
+                    model.showCustomResolutionSheet = false
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(palette.inkSecondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                Button("应用分辨率") {
+                    model.applyCustomResolutionDraft()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(palette.primaryCtaInk)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+        .background(palette.canvasBg)
     }
 
     private func renameHostSheet(target: VelaSavedHost) -> some View {

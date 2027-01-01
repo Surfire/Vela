@@ -346,6 +346,7 @@ function makeSnapshot(overrides = {}) {
     custom_relay_url: "",
     prefer_virtual_display: true,
     auto_detach_virtual_display: true,
+    virtual_display_as_primary: false,
     auto_update: true,
     update_channel: "stable",
     audio_enabled: true,
@@ -422,6 +423,7 @@ check("boot requests initial state and binds required DOM IDs", () => {
     "update-phase-badge",
     "update-pill",
     "opt-auto-update",
+    "opt-virtual-display-as-primary",
     "opt-channel",
     "opt-launch",
     "opt-clipboard",
@@ -1720,6 +1722,46 @@ check("tabs sync aria-selected and keyboard navigation, viewer manual form valid
   assert.equal(ui.postedMessages.length, 1);
   assert.equal(ui.postedMessages[0].type, "viewer_save_manual");
   assert.equal(ui.byId.get("viewer-manual-card").hidden, true, "valid submit closes manual viewer card");
+});
+
+check("virtual_display_as_primary defaults false, syncs from host snapshot, and posts save_config on toggle", () => {
+  const ui = createUiHarness();
+  const toggle = ui.byId.get("opt-virtual-display-as-primary");
+  assert.ok(toggle, "missing #opt-virtual-display-as-primary toggle");
+
+  // 1. Snapshot omitting virtual_display_as_primary keeps toggle unchecked (opt-in default false).
+  const omittedSnap = makeSnapshot();
+  delete omittedSnap.config.virtual_display_as_primary;
+  ui.emitFromHost(omittedSnap);
+  assert.equal(toggle.checked, false, "virtual_display_as_primary must default to false");
+
+  // 2. Enabling toggle posts save_config with virtual_display_as_primary: true.
+  ui.clearPosted();
+  toggle.checked = true;
+  toggle.dispatchEvent("change");
+  assert.equal(ui.postedMessages.length, 1);
+  assert.equal(ui.postedMessages[0].type, "save_config");
+  assert.equal(ui.postedMessages[0].config.virtual_display_as_primary, true);
+  saveResult(ui, ui.postedMessages[0]);
+
+  // 3. Host snapshot with virtual_display_as_primary: false syncs cleanly back to unchecked.
+  ui.emitFromHost(makeSnapshot({ config: { virtual_display_as_primary: false } }));
+  assert.equal(toggle.checked, false);
+
+  // 4. Host snapshot with virtual_display_as_primary: true syncs checked, and disabling saves false.
+  ui.emitFromHost(makeSnapshot({ config: { virtual_display_as_primary: true, language: "en" } }));
+  assert.equal(toggle.checked, true);
+  const enLabels = ui.document.querySelectorAll("[data-en]").map((el) => el.textContent);
+  assert.ok(
+    enLabels.some((t) => /Temporarily Set Virtual Display as Primary/.test(t)),
+    "English label for virtual_display_as_primary must render"
+  );
+  ui.clearPosted();
+  toggle.checked = false;
+  toggle.dispatchEvent("change");
+  assert.equal(ui.postedMessages.length, 1);
+  assert.equal(ui.postedMessages[0].type, "save_config");
+  assert.equal(ui.postedMessages[0].config.virtual_display_as_primary, false);
 });
 
 console.log(`[vela] Windows UI IPC contract passed (${assertionsRun} contract suites verified).`);

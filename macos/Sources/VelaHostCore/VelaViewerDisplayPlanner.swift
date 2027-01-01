@@ -1,5 +1,38 @@
 import Foundation
 
+/// User-entered custom remote virtual display resolution (`width × height` + DPI scale `1x`/`2x`).
+public struct VelaCustomDisplayResolution: Codable, Sendable, Equatable, Hashable {
+    public var width: UInt16
+    public var height: UInt16
+    public var scale: UInt8
+
+    public static let defaultValue = VelaCustomDisplayResolution(width: 2560, height: 1440, scale: 1)
+
+    public init(width: UInt16, height: UInt16, scale: UInt8 = 1) {
+        self.width = width
+        self.height = height
+        self.scale = scale
+    }
+
+    /// Clamps width to even `1280...3840`, height to even `720...2400`, and scale to `1...2`.
+    public func normalized() -> VelaCustomDisplayResolution {
+        let clampedW = max(VelaViewerDisplayPlanner.minWidth, min(VelaViewerDisplayPlanner.maxWidth, width))
+        let clampedH = max(VelaViewerDisplayPlanner.minHeight, min(VelaViewerDisplayPlanner.maxHeight, height))
+        let evenW = max(VelaViewerDisplayPlanner.minWidth, clampedW & ~1)
+        let evenH = max(VelaViewerDisplayPlanner.minHeight, clampedH & ~1)
+        let clampedScale: UInt8 = scale >= 2 ? 2 : 1
+        return VelaCustomDisplayResolution(width: evenW, height: evenH, scale: clampedScale)
+    }
+
+    /// Compact display badge (e.g. `"2560×1440"` or `"3440×1440 @2x"`).
+    public var badgeText: String {
+        let normalized = self.normalized()
+        return normalized.scale >= 2
+            ? "\(normalized.width)×\(normalized.height) @2x"
+            : "\(normalized.width)×\(normalized.height)"
+    }
+}
+
 /// Display density & resolution policy for macOS Desktop Viewer sessions.
 public enum VelaViewerDisplayMode: String, Codable, CaseIterable, Sendable, Equatable {
     /// Matches the local Mac's logical UI scale (`1:1` icon & font proportion):
@@ -8,36 +41,77 @@ public enum VelaViewerDisplayMode: String, Codable, CaseIterable, Sendable, Equa
     ///   `1512..1800pt` logical scale!) on Retina Macs, or `1920×1080 @ 100%` on 1x screens,
     ///   or `2560×1440 @ 100%` on >2100pt 5K/QHD monitors.
     case auto
-    /// 1920×1080 @ 100% DPI (matches MacBook icon scale cleanly with lowest WAN bandwidth).
+    /// 1920×1080 @ 100% DPI (16:9, matches MacBook icon scale cleanly with lowest WAN bandwidth).
     case hd1080p
+    /// 1920×1200 @ 100% DPI (16:10 WUXGA).
+    case wuxga1200p
+    /// 2560×1440 @ 100% DPI (16:9 QHD / 2K).
+    case qhd1440p
+    /// 2560×1600 @ 100% DPI (16:10 WQXGA).
+    case wqxga1600p
+    /// 3440×1440 @ 100% DPI (21:9 UWQHD ultrawide).
+    case uwqhd1440p
+    /// 3840×2160 @ 100% DPI (16:9 4K native 1x).
+    case uhd4k1x
     /// 3840×2160 @ 200% DPI (4K Retina, 1920×1080 logical MacBook-matched icon scale).
     case uhd4k
-    /// 2560×1440 @ 100% DPI (more workspace density).
-    case qhd1440p
     /// Adapts to canvas aspect ratio at 100% DPI (`scale = 1`, e.g. 2560×1600 more content).
     case native1x
     /// Forces full native Retina pixel dimensions at 200% DPI (`scale = 2`).
     case retina2x
+    /// User-entered custom fixed resolution (`width × height` + `scale` 1x/2x).
+    case custom
+
+    public static let adaptiveModes: [VelaViewerDisplayMode] = [
+        .auto,
+        .native1x,
+        .retina2x,
+    ]
+
+    public static let fixedPresetModes: [VelaViewerDisplayMode] = [
+        .hd1080p,
+        .wuxga1200p,
+        .qhd1440p,
+        .wqxga1600p,
+        .uwqhd1440p,
+        .uhd4k1x,
+        .uhd4k,
+    ]
 
     public var label: String {
         switch self {
         case .auto: return "匹配本机比例（推荐）"
-        case .hd1080p: return "1080p · 100%（匹配图标 · 省流）"
-        case .uhd4k: return "4K 视网膜 · 200%（匹配图标 · 极清）"
-        case .qhd1440p: return "2K (1440p) · 100%（更多内容）"
+        case .hd1080p: return "1920×1080 (1080p · 16:9 · 100%)"
+        case .wuxga1200p: return "1920×1200 (1200p · 16:10 · 100%)"
+        case .qhd1440p: return "2560×1440 (2K · 16:9 · 100%)"
+        case .wqxga1600p: return "2560×1600 (1600p · 16:10 · 100%)"
+        case .uwqhd1440p: return "3440×1440 (21:9 宽屏 · 100%)"
+        case .uhd4k1x: return "3840×2160 (4K · 16:9 · 100%)"
+        case .uhd4k: return "3840×2160 (4K 视网膜 · 200%)"
         case .native1x: return "自适应 · 100% 缩放"
         case .retina2x: return "自适应视网膜 · 200% 缩放"
+        case .custom: return "自定义分辨率"
         }
     }
 
     public var shortBadge: String {
+        shortBadge(customResolution: nil)
+    }
+
+    public func shortBadge(customResolution: VelaCustomDisplayResolution?) -> String {
         switch self {
         case .auto: return "匹配本机"
         case .hd1080p: return "1080p"
-        case .uhd4k: return "4K 视网膜"
+        case .wuxga1200p: return "1920×1200"
         case .qhd1440p: return "1440p"
+        case .wqxga1600p: return "2560×1600"
+        case .uwqhd1440p: return "3440×1440"
+        case .uhd4k1x: return "4K 100%"
+        case .uhd4k: return "4K 视网膜"
         case .native1x: return "100%"
         case .retina2x: return "200%"
+        case .custom:
+            return (customResolution ?? .defaultValue).badgeText
         }
     }
 
@@ -46,7 +120,7 @@ public enum VelaViewerDisplayMode: String, Codable, CaseIterable, Sendable, Equa
         switch self {
         case .auto, .native1x, .retina2x:
             return true
-        case .hd1080p, .qhd1440p, .uhd4k:
+        case .hd1080p, .wuxga1200p, .qhd1440p, .wqxga1600p, .uwqhd1440p, .uhd4k1x, .uhd4k, .custom:
             return false
         }
     }
@@ -158,6 +232,7 @@ public enum VelaViewerDisplayPlanner {
     ///     anchor icon density to the user's Mac UI scale even while windowed).
     ///   - preferLowBandwidth: True on WAN/Tailscale links where 1080p@1x avoids unnecessary
     ///     4K bandwidth bloat when windowed.
+    ///   - customResolution: Optional user-configured custom resolution used when `mode == .custom`.
     public static func plan(
         mode: VelaViewerDisplayMode,
         logicalSize: CGSize,
@@ -165,15 +240,32 @@ public enum VelaViewerDisplayPlanner {
         isFullScreen: Bool,
         hostOs: String = "unknown",
         screenLogicalSize: CGSize? = nil,
-        preferLowBandwidth: Bool = false
+        preferLowBandwidth: Bool = false,
+        customResolution: VelaCustomDisplayResolution? = nil
     ) -> VelaViewerDisplayTarget {
         switch mode {
         case .hd1080p:
             return VelaViewerDisplayTarget(width: 1920, height: 1080, scale: 1, orientation: .landscape)
+        case .wuxga1200p:
+            return VelaViewerDisplayTarget(width: 1920, height: 1200, scale: 1, orientation: .landscape)
         case .qhd1440p:
             return VelaViewerDisplayTarget(width: 2560, height: 1440, scale: 1, orientation: .landscape)
+        case .wqxga1600p:
+            return VelaViewerDisplayTarget(width: 2560, height: 1600, scale: 1, orientation: .landscape)
+        case .uwqhd1440p:
+            return VelaViewerDisplayTarget(width: 3440, height: 1440, scale: 1, orientation: .landscape)
+        case .uhd4k1x:
+            return VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 1, orientation: .landscape)
         case .uhd4k:
             return VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 2, orientation: .landscape)
+        case .custom:
+            let custom = (customResolution ?? .defaultValue).normalized()
+            return VelaViewerDisplayTarget(
+                width: custom.width,
+                height: custom.height,
+                scale: custom.scale,
+                orientation: custom.height > custom.width ? .portrait : .landscape
+            )
         case .auto, .native1x, .retina2x:
             break
         }
@@ -260,7 +352,7 @@ public enum VelaViewerDisplayPlanner {
             }
             return quantizedWindowsVddTarget(aspect: aspect, targetPhysicalWidth: 1920, scale: 1)
 
-        case .hd1080p, .qhd1440p, .uhd4k:
+        case .hd1080p, .wuxga1200p, .qhd1440p, .wqxga1600p, .uwqhd1440p, .uhd4k1x, .uhd4k, .custom:
             return VelaViewerDisplayTarget(width: 1920, height: 1080, scale: 1, orientation: .landscape)
         }
     }
