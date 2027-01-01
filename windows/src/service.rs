@@ -1148,12 +1148,15 @@ impl<T> ServiceUpdateHandoffBridge<T> {
 /// [`ServiceUpdateHandoffBridge`].
 ///
 /// Guarantees that a failed `apply_prepared_service_update_and_handoff` never kills the updater
-/// thread: the loop stays alive and immediately resumes waiting for subsequent trigger events and
-/// periodic background polls.
+/// thread: the loop stays alive, applies progressive retry backoff (`5m -> 15m -> 30m -> 60m`) on
+/// transient check/download/handoff errors instead of sleeping 6 hours, dynamically re-reads the
+/// active update channel (`Stable` 6h vs `Prerelease` 60m), and still responds immediately to
+/// `UserRequested` trigger wakes.
 #[allow(clippy::too_many_arguments)]
 pub fn drive_service_auto_updater_loop<
     T,
     WaitFn,
+    ChannelFn,
     AutoUpdateFn,
     PrepareFn,
     ActivityFn,
@@ -1165,7 +1168,7 @@ pub fn drive_service_auto_updater_loop<
     stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     initial_delay: std::time::Duration,
     pending_idle_retry: std::time::Duration,
-    poll_interval: std::time::Duration,
+    mut current_update_channel: ChannelFn,
     mut wait_next_wake: WaitFn,
     mut is_auto_update_enabled: AutoUpdateFn,
     mut prepare_update: PrepareFn,
@@ -1174,9 +1177,10 @@ pub fn drive_service_auto_updater_loop<
     mut wake_supervisor: WakeSupFn,
     mut cleanup_staged: CleanupFn,
 ) where
+    ChannelFn: FnMut() -> crate::config::UpdateChannel,
     WaitFn: FnMut(std::time::Duration, &std::sync::atomic::AtomicBool) -> Option<ServiceUpdateWake>,
     AutoUpdateFn: FnMut() -> bool,
-    PrepareFn: FnMut(ServiceUpdateWake) -> Option<T>,
+    PrepareFn: FnMut(ServiceUpdateWake) -> crate::auto_update::ServiceUpdatePrepareOutcome<T>,
     ActivityFn: FnMut() -> (usize, u64),
     PendingIdleFn: FnMut(&T),
     WakeSupFn: FnMut(),
@@ -1184,6 +1188,7 @@ pub fn drive_service_auto_updater_loop<
 {
     let mut first_wait = true;
     let mut cached_staged: Option<T> = None;
+    let mut consecutive_failures: u32 = 0;
 
     loop {
         let wait_dur = if first_wait {
@@ -1192,7 +1197,8 @@ pub fn drive_service_auto_updater_loop<
         } else if cached_staged.is_some() {
             pending_idle_retry
         } else {
-            poll_interval
+            let channel = current_update_channel();
+            crate::auto_update::next_service_update_wait(channel, consecutive_failures)
         };
 
         let Some(wake) = wait_next_wake(wait_dur, &stop_flag) else {
@@ -1203,6 +1209,7 @@ pub fn drive_service_auto_updater_loop<
         if wake.trigger == crate::auto_update::AutoUpdateTrigger::BackgroundPoll
             && !auto_update_enabled
         {
+            consecutive_failures = 0;
             if let Some(prev) = cached_staged.take() {
                 cleanup_staged(prev, true);
             }
@@ -1217,8 +1224,26 @@ pub fn drive_service_auto_updater_loop<
 
         if cached_staged.is_none() {
             match prepare_update(wake) {
-                Some(prepared) => cached_staged = Some(prepared),
-                None => continue,
+                crate::auto_update::ServiceUpdatePrepareOutcome::Prepared(prepared) => {
+                    consecutive_failures = 0;
+                    cached_staged = Some(prepared);
+                }
+                crate::auto_update::ServiceUpdatePrepareOutcome::UpToDate => {
+                    consecutive_failures = 0;
+                    continue;
+                }
+                crate::auto_update::ServiceUpdatePrepareOutcome::TransientError => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let next_wait = crate::auto_update::next_service_update_wait(
+                        current_update_channel(),
+                        consecutive_failures,
+                    );
+                    tracing::warn!(
+                        "Service auto-update prepare failed (consecutive_failures={consecutive_failures}); next retry in {}s",
+                        next_wait.as_secs()
+                    );
+                    continue;
+                }
             }
         }
 
@@ -1243,7 +1268,16 @@ pub fn drive_service_auto_updater_loop<
                             | ServiceUpdateHandoffOutcome::Stopped => break,
                             ServiceUpdateHandoffOutcome::Failed => {
                                 // Supervisor reset `apply_ready_flag` and `prepared`; remain alive
-                                // so subsequent trigger events and periodic polls work cleanly.
+                                // and schedule progressive retry backoff instead of sleeping 6h.
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                let next_wait = crate::auto_update::next_service_update_wait(
+                                    current_update_channel(),
+                                    consecutive_failures,
+                                );
+                                tracing::warn!(
+                                    "Service update handoff failed (consecutive_failures={consecutive_failures}); next retry in {}s",
+                                    next_wait.as_secs()
+                                );
                             }
                         }
                     }
@@ -1272,9 +1306,10 @@ mod windows_impl {
         build_service_command_line, build_service_program_firewall_netsh_args,
         build_session_agent_command_line, decide_service_session_action,
         drive_service_auto_updater_loop, is_safe_service_binary_path,
-        resolve_service_update_channel_for_trigger, select_target_interactive_session,
-        session_agent_stop_event_name, should_throttle_session_respawn, staged_service_dir,
-        staged_service_exe_path, system32_executable_path,
+        resolve_service_update_channel, resolve_service_update_channel_for_trigger,
+        select_target_interactive_session, session_agent_stop_event_name,
+        should_throttle_session_respawn, staged_service_dir, staged_service_exe_path,
+        system32_executable_path,
     };
     use crate::{auto_update, config, updater};
     use anyhow::{Context, Result, ensure};
@@ -2569,12 +2604,20 @@ mod windows_impl {
         handoff: Arc<ServiceUpdateHandoffBridge<PreparedServiceUpdate>>,
     ) {
         let last_channel = std::cell::Cell::new(config::UpdateChannel::Stable);
+        let channel_service_version = service_version.clone();
         drive_service_auto_updater_loop(
             handoff,
             stop_flag,
             auto_update::SERVICE_UPDATE_INITIAL_DELAY,
             auto_update::SERVICE_UPDATE_PENDING_IDLE_RETRY,
-            auto_update::SERVICE_UPDATE_POLL_INTERVAL,
+            move || {
+                let cfg = config::HostConfig::load_for_service_agent();
+                resolve_service_update_channel(
+                    cfg.update_channel,
+                    config::system_service_config_path().is_file(),
+                    &channel_service_version,
+                )
+            },
             |wait_dur, stop| {
                 wait_on_update_trigger_or_stop(trigger_raw, prerelease_trigger_raw, wait_dur, stop)
             },
@@ -2625,7 +2668,7 @@ mod windows_impl {
                                 },
                             );
                         }
-                        None
+                        auto_update::ServiceUpdatePrepareOutcome::UpToDate
                     }
                     updater::UpdateCheckOutcome::Error { message } => {
                         warn!("Service background update check failed: {message}");
@@ -2642,7 +2685,7 @@ mod windows_impl {
                                 },
                             );
                         }
-                        None
+                        auto_update::ServiceUpdatePrepareOutcome::TransientError
                     }
                     updater::UpdateCheckOutcome::Available { manifest } => {
                         let cand_build =
@@ -2653,24 +2696,28 @@ mod windows_impl {
                             &service_version,
                             Some(&service_build),
                         ) {
-                            return None;
+                            return auto_update::ServiceUpdatePrepareOutcome::UpToDate;
                         }
                         if !manifest.has_verified_portable_payload() {
                             info!(
                                 "Update v{} lacks portable silent payload; deferring to interactive installer",
                                 manifest.version
                             );
-                            return None;
+                            return auto_update::ServiceUpdatePrepareOutcome::UpToDate;
                         }
                         match stage_and_extract_portable_service_update(
                             &manifest,
                             &service_version,
                             &service_build,
                         ) {
-                            Ok(staged_exe_path) => Some(PreparedServiceUpdate {
-                                manifest,
-                                staged_exe_path,
-                            }),
+                            Ok(staged_exe_path) => {
+                                auto_update::ServiceUpdatePrepareOutcome::Prepared(
+                                    PreparedServiceUpdate {
+                                        manifest,
+                                        staged_exe_path,
+                                    },
+                                )
+                            }
                             Err(err) => {
                                 warn!("Service portable update download/extract failed: {err:#}");
                                 let _ = auto_update::write_system_update_status(
@@ -2685,7 +2732,7 @@ mod windows_impl {
                                         updated_unix_ms: config::current_unix_ms(),
                                     },
                                 );
-                                None
+                                auto_update::ServiceUpdatePrepareOutcome::TransientError
                             }
                         }
                     }
@@ -3952,7 +3999,7 @@ mod tests {
                 stop_bg,
                 Duration::from_secs(60),
                 Duration::from_secs(60),
-                Duration::from_secs(60),
+                || crate::config::UpdateChannel::Stable,
                 |_wait_dur, stop| {
                     while !stop.load(Ordering::SeqCst) {
                         match trigger_rx.recv_timeout(Duration::from_millis(20)) {
@@ -3966,7 +4013,7 @@ mod tests {
                 || true,
                 |wake| {
                     let n = prepare_bg.fetch_add(1, Ordering::SeqCst) + 1;
-                    Some(format!(
+                    crate::auto_update::ServiceUpdatePrepareOutcome::Prepared(format!(
                         "prepared-attempt-{n}-pre={}",
                         wake.prerelease_requested
                     ))
@@ -4087,5 +4134,193 @@ mod tests {
         assert_eq!(outcome, ServiceUpdateHandoffOutcome::Stopped);
         assert!(!handoff.is_apply_ready());
         assert!(!handoff.has_prepared());
+    }
+
+    #[test]
+    fn service_updater_loop_backs_off_on_transient_errors_resets_and_tracks_live_channel_switch() {
+        use crate::auto_update::{
+            AutoUpdateTrigger, SERVICE_UPDATE_POLL_INTERVAL,
+            SERVICE_UPDATE_PRERELEASE_POLL_INTERVAL, ServiceUpdatePrepareOutcome,
+        };
+        use crate::config::UpdateChannel;
+        use std::collections::VecDeque;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let handoff = Arc::new(ServiceUpdateHandoffBridge::<String>::new());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let channel = Arc::new(Mutex::new(UpdateChannel::Stable));
+        let observed_waits = Arc::new(Mutex::new(Vec::<Duration>::new()));
+
+        let mut outcomes = VecDeque::from([
+            ServiceUpdatePrepareOutcome::TransientError, // wake 1 -> fail 1 -> 5m
+            ServiceUpdatePrepareOutcome::TransientError, // wake 2 -> fail 2 -> 15m
+            ServiceUpdatePrepareOutcome::TransientError, // wake 3 -> fail 3 -> 30m
+            ServiceUpdatePrepareOutcome::TransientError, // wake 4 -> fail 4 -> 60m
+            ServiceUpdatePrepareOutcome::TransientError, // wake 5 -> fail 5 -> 60m (cap)
+            ServiceUpdatePrepareOutcome::UpToDate,       // wake 6 -> reset -> Stable 6h
+            ServiceUpdatePrepareOutcome::UpToDate,       // wake 7 -> switches to Prerelease -> 60m
+            ServiceUpdatePrepareOutcome::Prepared("v0.9.0-rc.10".to_string()), // wake 8 -> WaitForIdle -> 15s
+        ]);
+
+        let waits_ref = Arc::clone(&observed_waits);
+        let chan_read = Arc::clone(&channel);
+        let chan_write = Arc::clone(&channel);
+        let mut wake_step = 0usize;
+
+        drive_service_auto_updater_loop(
+            handoff,
+            stop_flag,
+            Duration::from_secs(120),
+            Duration::from_secs(15),
+            move || *chan_read.lock().unwrap(),
+            move |wait_dur, _stop| {
+                waits_ref.lock().unwrap().push(wait_dur);
+                wake_step += 1;
+                if wake_step == 7 {
+                    // Live channel switch to Prerelease takes effect immediately without restart!
+                    *chan_write.lock().unwrap() = UpdateChannel::Prerelease;
+                }
+                if wake_step > 8 {
+                    return None;
+                }
+                Some(ServiceUpdateWake {
+                    trigger: AutoUpdateTrigger::BackgroundPoll,
+                    prerelease_requested: false,
+                })
+            },
+            || true,
+            move |_wake| {
+                outcomes
+                    .pop_front()
+                    .unwrap_or(ServiceUpdatePrepareOutcome::UpToDate)
+            },
+            || (1, 0), // active client present -> WaitForIdle on Prepared
+            |_| {},
+            || {},
+            |_, _| {},
+        );
+
+        let waits = observed_waits.lock().unwrap().clone();
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_secs(120),                // 1: initial delay
+                Duration::from_secs(5 * 60),             // 2: after TransientError #1
+                Duration::from_secs(15 * 60),            // 3: after TransientError #2
+                Duration::from_secs(30 * 60),            // 4: after TransientError #3
+                Duration::from_secs(60 * 60),            // 5: after TransientError #4
+                Duration::from_secs(60 * 60),            // 6: after TransientError #5 (capped)
+                SERVICE_UPDATE_POLL_INTERVAL,            // 7: reset on UpToDate (Stable 6h)
+                SERVICE_UPDATE_PRERELEASE_POLL_INTERVAL, // 8: live switch to Prerelease (60m)
+                Duration::from_secs(15),                 // 9: Prepared waiting for idle (15s)
+            ]
+        );
+    }
+
+    #[test]
+    fn service_updater_loop_user_requested_bypasses_backoff_and_failed_handoff_uses_backoff() {
+        use crate::auto_update::{AutoUpdateTrigger, ServiceUpdatePrepareOutcome};
+        use crate::config::UpdateChannel;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        let handoff = Arc::new(ServiceUpdateHandoffBridge::<String>::new());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (trigger_tx, trigger_rx) = mpsc::channel::<ServiceUpdateWake>();
+        let (sup_wake_tx, sup_wake_rx) = mpsc::channel::<()>();
+        let observed_waits = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let prepare_step = Arc::new(AtomicUsize::new(0));
+
+        let handoff_bg = Arc::clone(&handoff);
+        let stop_bg = Arc::clone(&stop_flag);
+        let waits_bg = Arc::clone(&observed_waits);
+        let step_bg = Arc::clone(&prepare_step);
+        let t = std::thread::spawn(move || {
+            drive_service_auto_updater_loop(
+                handoff_bg,
+                stop_bg,
+                Duration::from_secs(120),
+                Duration::from_secs(15),
+                || UpdateChannel::Stable,
+                move |wait_dur, stop| {
+                    waits_bg.lock().unwrap().push(wait_dur);
+                    while !stop.load(Ordering::SeqCst) {
+                        match trigger_rx.recv_timeout(Duration::from_millis(10)) {
+                            Ok(wake) => return Some(wake),
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                        }
+                    }
+                    None
+                },
+                || true,
+                move |_wake| {
+                    let n = step_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    match n {
+                        1 => ServiceUpdatePrepareOutcome::TransientError,
+                        _ => ServiceUpdatePrepareOutcome::Prepared(format!("pkg-{n}")),
+                    }
+                },
+                || (0, 120),
+                |_| {},
+                || {
+                    let _ = sup_wake_tx.send(());
+                },
+                |_, _| {},
+            );
+        });
+
+        // 1. BackgroundPoll hits TransientError -> updater enters 5m backoff wait.
+        trigger_tx
+            .send(ServiceUpdateWake {
+                trigger: AutoUpdateTrigger::BackgroundPoll,
+                prerelease_requested: false,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while observed_waits.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            observed_waits.lock().unwrap()[1],
+            Duration::from_secs(5 * 60)
+        );
+
+        // 2. UserRequested wakes immediately despite 5m backoff and resets failure counter on Prepared.
+        let t_req = Instant::now();
+        trigger_tx
+            .send(ServiceUpdateWake {
+                trigger: AutoUpdateTrigger::UserRequested,
+                prerelease_requested: false,
+            })
+            .unwrap();
+        sup_wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("UserRequested must bypass 5m backoff immediately");
+        assert!(
+            t_req.elapsed() < Duration::from_secs(1),
+            "UserRequested wake should be immediate"
+        );
+        let pkg = handoff.take_pending().expect("prepared update ready");
+        assert_eq!(pkg, "pkg-2");
+
+        // 3. Failed handoff increments consecutive_failures -> schedules 5m retry (NOT 6h).
+        handoff.complete_handoff(false);
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while observed_waits.lock().unwrap().len() < 3 && Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            observed_waits.lock().unwrap()[2],
+            Duration::from_secs(5 * 60),
+            "failed handoff must schedule 5m retry backoff instead of 6h"
+        );
+
+        stop_flag.store(true, Ordering::SeqCst);
+        drop(trigger_tx);
+        t.join().expect("updater exits cleanly on stop");
     }
 }

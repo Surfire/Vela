@@ -14,6 +14,7 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
     public var p2pEndpointId: String
     public var pairingToken: String
     public var displayMode: VelaViewerDisplayMode
+    public var customDisplayResolution: VelaCustomDisplayResolution?
     public var preferredRefreshHz: UInt16
     public var audioEnabled: Bool
     public var preferredDisplayTarget: String?
@@ -21,7 +22,7 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, hostOs, lanIp, tailscaleIp, globalIpv6s, port, fingerprint
-        case p2pEndpointId, pairingToken, displayMode, preferredRefreshHz
+        case p2pEndpointId, pairingToken, displayMode, customDisplayResolution, preferredRefreshHz
         case audioEnabled, preferredDisplayTarget, lastConnectedAt
     }
 
@@ -38,6 +39,10 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
         let p2pEndpointId = try c.decodeIfPresent(String.self, forKey: .p2pEndpointId) ?? ""
         let pairingToken = try c.decodeIfPresent(String.self, forKey: .pairingToken) ?? ""
         let displayMode = try c.decodeIfPresent(VelaViewerDisplayMode.self, forKey: .displayMode) ?? .auto
+        let customDisplayResolution = try c.decodeIfPresent(
+            VelaCustomDisplayResolution.self,
+            forKey: .customDisplayResolution
+        )?.normalized()
         let preferredRefreshHz = try c.decodeIfPresent(UInt16.self, forKey: .preferredRefreshHz) ?? 0
         let audioEnabled = try c.decodeIfPresent(Bool.self, forKey: .audioEnabled) ?? true
         let preferredDisplayTarget = try c.decodeIfPresent(String.self, forKey: .preferredDisplayTarget)
@@ -54,6 +59,7 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
             p2pEndpointId: p2pEndpointId,
             pairingToken: pairingToken,
             displayMode: displayMode,
+            customDisplayResolution: customDisplayResolution,
             preferredRefreshHz: preferredRefreshHz,
             audioEnabled: audioEnabled,
             preferredDisplayTarget: preferredDisplayTarget,
@@ -86,6 +92,7 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
         p2pEndpointId: String = "",
         pairingToken: String = "",
         displayMode: VelaViewerDisplayMode = .auto,
+        customDisplayResolution: VelaCustomDisplayResolution? = nil,
         preferredRefreshHz: UInt16 = 0,
         audioEnabled: Bool = true,
         preferredDisplayTarget: String? = nil,
@@ -122,6 +129,7 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
         self.p2pEndpointId = sanitized.p2pEndpointId
         self.pairingToken = pairingToken.trimmingCharacters(in: .whitespacesAndNewlines)
         self.displayMode = displayMode
+        self.customDisplayResolution = customDisplayResolution?.normalized()
         self.preferredRefreshHz = preferredRefreshHz
         self.audioEnabled = audioEnabled
         let trimmedTarget = preferredDisplayTarget?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -465,6 +473,7 @@ public final class VelaSavedHostsStore: @unchecked Sendable {
                     p2pEndpointId: incoming.p2pEndpointId.isEmpty ? prev.p2pEndpointId : incoming.p2pEndpointId,
                     pairingToken: incoming.pairingToken.isEmpty ? prev.pairingToken : incoming.pairingToken,
                     displayMode: incoming.displayMode,
+                    customDisplayResolution: incoming.customDisplayResolution ?? prev.customDisplayResolution,
                     preferredRefreshHz: incoming.preferredRefreshHz,
                     audioEnabled: incoming.audioEnabled,
                     preferredDisplayTarget: incoming.preferredDisplayTarget ?? prev.preferredDisplayTarget,
@@ -499,6 +508,7 @@ public final class VelaSavedHostsStore: @unchecked Sendable {
     public func updatePreferences(
         id: String,
         displayMode: VelaViewerDisplayMode? = nil,
+        customDisplayResolution: VelaCustomDisplayResolution? = nil,
         preferredRefreshHz: UInt16? = nil,
         audioEnabled: Bool? = nil,
         preferredDisplayTarget: String? = nil
@@ -506,6 +516,9 @@ public final class VelaSavedHostsStore: @unchecked Sendable {
         lock.withLock {
             guard let idx = hosts.firstIndex(where: { $0.id == id }) else { return false }
             if let displayMode { hosts[idx].displayMode = displayMode }
+            if let customDisplayResolution {
+                hosts[idx].customDisplayResolution = customDisplayResolution.normalized()
+            }
             if let preferredRefreshHz { hosts[idx].preferredRefreshHz = preferredRefreshHz }
             if let audioEnabled { hosts[idx].audioEnabled = audioEnabled }
             if let preferredDisplayTarget {

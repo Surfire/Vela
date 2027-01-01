@@ -804,6 +804,9 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn prefers_virtual_display(&self) -> bool {
         true
     }
+    fn virtual_display_as_primary(&self) -> bool {
+        false
+    }
     fn virtual_display_supported(&self) -> bool {
         self.display_status().has_virtual_display
     }
@@ -3588,6 +3591,9 @@ async fn handle_session_with_endpoints(
                                                     .iter()
                                                     .find(|m| {
                                                         m.is_virtual
+                                                            && (!platform
+                                                                .virtual_display_as_primary()
+                                                                || m.is_primary)
                                                             && prev_dev.as_deref().is_none_or(|d| {
                                                                 m.device_name.eq_ignore_ascii_case(d)
                                                             })

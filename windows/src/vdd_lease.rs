@@ -42,6 +42,16 @@ pub enum DisplayLeaseStatus {
     PendingRetry,
 }
 
+/// Saved pre-promotion desktop origin and primary flag for a single monitor so Vela can
+/// restore the exact multi-monitor layout after temporarily promoting a virtual display to primary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMonitorPosition {
+    pub device_name: String,
+    pub pos_x: i32,
+    pub pos_y: i32,
+    pub is_primary: bool,
+}
+
 /// Persistent write-before-mutate lease describing a single display owned or mutated by Vela.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayLease {
@@ -66,6 +76,17 @@ pub struct DisplayLease {
     pub pre_existing_virtual_devices: Vec<String>,
     #[serde(default)]
     pub original_snapshot: Option<DisplaySnapshot>,
+    /// Original Windows primary monitor device name persisted BEFORE promoting the virtual display
+    /// to temporary primary (`virtual_display_as_primary`).
+    #[serde(default)]
+    pub original_primary_device: Option<String>,
+    /// Original desktop positions of all active monitors persisted BEFORE primary promotion.
+    #[serde(default)]
+    pub original_monitor_positions: Vec<SavedMonitorPosition>,
+    /// True strictly when Vela temporarily promoted this display to Windows primary and MUST
+    /// restore `original_primary_device` BEFORE detaching or restoring display mode.
+    #[serde(default)]
+    pub pending_primary_restore: bool,
     pub status: DisplayLeaseStatus,
     #[serde(default)]
     pub pending_window_evacuation: bool,
@@ -82,6 +103,7 @@ pub struct DisplayLease {
 impl DisplayLease {
     pub fn has_any_pending(&self) -> bool {
         self.pending_window_evacuation
+            || self.pending_primary_restore
             || self.pending_mode_restore
             || self.pending_dpi_restore
             || self.pending_detach
@@ -242,19 +264,32 @@ pub fn resolve_pending_attach_orphan_device(
 
 /// Executes ordered, verified reclaim for a single [`DisplayLease`]:
 /// 1. If `desktop_unavailable` (e.g. locked / unresponsive), retains all pending flags (`PendingRetry`).
-/// 2. Evacuates stranded windows from the leased virtual monitor and clears
+/// 2. Step 1: Evacuates stranded windows from the leased virtual monitor and clears
 ///    `pending_window_evacuation` ONLY when `evacuate_windows` verifies clean evacuation.
-/// 3. If `pending_detach` is set and [`can_safely_reclaim_lease_detach`] passes, detaches the VDD
-///    and clears `pending_detach` / `pending_mode_restore` / `pending_dpi_restore` ONLY after
-///    `probe_monitors()` confirms the device actually disappeared from live topology.
-/// 4. Otherwise restores mode & DPI from `original_snapshot`, verifying actual live monitor rect
-///    matches before clearing `pending_mode_restore`.
+/// 3. Step 1.5: If `pending_primary_restore` is set, restores the original Windows primary monitor
+///    and multi-monitor layout STRICTLY BEFORE `pending_detach` and `pending_mode_restore`,
+///    re-probing `probe_monitors()` to verify `original_primary_device` is actually primary (or
+///    no longer present) before clearing `pending_primary_restore`. If restore fails, marks
+///    `PendingRetry` and returns `Deferred` — never detaching while the VDD is still primary.
+/// 4. Step 2: If `pending_detach` is set and [`can_safely_reclaim_lease_detach`] passes, detaches
+///    the VDD and clears `pending_detach` / `pending_mode_restore` / `pending_dpi_restore` ONLY
+///    after `probe_monitors()` confirms the device actually disappeared from live topology.
+/// 5. Step 3: Otherwise restores mode & DPI from `original_snapshot`, verifying actual live
+///    monitor rect matches before clearing `pending_mode_restore`.
 #[allow(clippy::too_many_arguments)]
-pub fn reconcile_single_lease_with_ops<FProbe, FEvac, FDetach, FMode, FDpi>(
+pub fn reconcile_single_lease_with_primary_ops<
+    FProbe,
+    FEvac,
+    FRestorePrimary,
+    FDetach,
+    FMode,
+    FDpi,
+>(
     lease: &DisplayLease,
     desktop_unavailable: bool,
     mut probe_monitors: FProbe,
     mut evacuate_windows: FEvac,
+    mut restore_primary: FRestorePrimary,
     mut detach_vdd: FDetach,
     mut restore_mode: FMode,
     mut restore_dpi: FDpi,
@@ -262,6 +297,7 @@ pub fn reconcile_single_lease_with_ops<FProbe, FEvac, FDetach, FMode, FDpi>(
 where
     FProbe: FnMut() -> Vec<MonitorDescriptor>,
     FEvac: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
+    FRestorePrimary: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
     FDetach: FnMut(&DisplayLease) -> bool,
     FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
     FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
@@ -310,6 +346,68 @@ where
             );
             next.status = DisplayLeaseStatus::PendingRetry;
             return (LeaseReclaimOutcome::Deferred, Some(next));
+        }
+    }
+
+    // Step 1.5: Restore original primary monitor STRICTLY BEFORE pending_detach and mode restore.
+    if next.pending_primary_restore {
+        let orig_primary_opt = next
+            .original_primary_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match orig_primary_opt {
+            None => {
+                next.pending_primary_restore = false;
+                next.original_primary_device = None;
+                next.original_monitor_positions.clear();
+                any_progressed = true;
+            }
+            Some(orig_primary) => {
+                let already_satisfied = match live_monitors
+                    .iter()
+                    .find(|m| m.device_name.eq_ignore_ascii_case(&orig_primary))
+                {
+                    Some(m) => m.is_primary,
+                    None => true, // Original physical primary is no longer present in live monitors.
+                };
+                if already_satisfied {
+                    next.pending_primary_restore = false;
+                    next.original_primary_device = None;
+                    next.original_monitor_positions.clear();
+                    any_progressed = true;
+                } else if restore_primary(&next, &live_monitors) {
+                    live_monitors = probe_monitors();
+                    let confirmed_restored = match live_monitors
+                        .iter()
+                        .find(|m| m.device_name.eq_ignore_ascii_case(&orig_primary))
+                    {
+                        Some(m) => m.is_primary,
+                        None => true,
+                    };
+                    if confirmed_restored {
+                        next.pending_primary_restore = false;
+                        next.original_primary_device = None;
+                        next.original_monitor_positions.clear();
+                        any_progressed = true;
+                    } else {
+                        warn!(
+                            "DisplayLease '{}': primary restore returned ok but '{}' is still not primary in live topology; deferring detach/restore",
+                            next.device_name, orig_primary
+                        );
+                        next.status = DisplayLeaseStatus::PendingRetry;
+                        return (LeaseReclaimOutcome::Deferred, Some(next));
+                    }
+                } else {
+                    warn!(
+                        "DisplayLease '{}': failed to restore original primary '{}'; deferring detach/restore until primary is restored",
+                        next.device_name, orig_primary
+                    );
+                    next.status = DisplayLeaseStatus::PendingRetry;
+                    return (LeaseReclaimOutcome::Deferred, Some(next));
+                }
+            }
         }
     }
 
@@ -400,16 +498,57 @@ where
     }
 }
 
-/// Recovers all orphaned or `PendingRetry` leases stored at `path`, skipping any device currently
-/// owned by a live active session (`exclude_active_device`) or alive `owner_pid` in `Active` state.
+/// Backward-compatible wrapper around [`reconcile_single_lease_with_primary_ops`] for callers
+/// without a custom primary-restore hook.
 #[allow(clippy::too_many_arguments)]
-pub fn recover_orphaned_leases_at_with_ops<FAlive, FProbe, FEvac, FDetach, FMode, FDpi>(
+pub fn reconcile_single_lease_with_ops<FProbe, FEvac, FDetach, FMode, FDpi>(
+    lease: &DisplayLease,
+    desktop_unavailable: bool,
+    probe_monitors: FProbe,
+    evacuate_windows: FEvac,
+    detach_vdd: FDetach,
+    restore_mode: FMode,
+    restore_dpi: FDpi,
+) -> (LeaseReclaimOutcome, Option<DisplayLease>)
+where
+    FProbe: FnMut() -> Vec<MonitorDescriptor>,
+    FEvac: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
+    FDetach: FnMut(&DisplayLease) -> bool,
+    FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
+    FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
+{
+    reconcile_single_lease_with_primary_ops(
+        lease,
+        desktop_unavailable,
+        probe_monitors,
+        evacuate_windows,
+        |_lease, _live| true,
+        detach_vdd,
+        restore_mode,
+        restore_dpi,
+    )
+}
+
+/// Recovers all orphaned or `PendingRetry` leases stored at `path` (including Step 1.5 original
+/// primary monitor restoration), skipping any device currently owned by a live active session
+/// (`exclude_active_device`) or alive `owner_pid` in `Active` state.
+#[allow(clippy::too_many_arguments)]
+pub fn recover_orphaned_leases_at_with_primary_ops<
+    FAlive,
+    FProbe,
+    FEvac,
+    FRestorePrimary,
+    FDetach,
+    FMode,
+    FDpi,
+>(
     path: &Path,
     exclude_active_device: Option<&str>,
     desktop_unavailable: bool,
     mut is_pid_alive: FAlive,
     mut probe_monitors: FProbe,
     mut evacuate_windows: FEvac,
+    mut restore_primary: FRestorePrimary,
     mut detach_vdd: FDetach,
     mut restore_mode: FMode,
     mut restore_dpi: FDpi,
@@ -418,6 +557,7 @@ where
     FAlive: FnMut(u32) -> bool,
     FProbe: FnMut() -> Vec<MonitorDescriptor>,
     FEvac: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
+    FRestorePrimary: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
     FDetach: FnMut(&DisplayLease) -> bool,
     FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
     FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
@@ -451,11 +591,12 @@ where
         }
 
         attempted += 1;
-        let (outcome, next_opt) = reconcile_single_lease_with_ops(
+        let (outcome, next_opt) = reconcile_single_lease_with_primary_ops(
             &lease,
             desktop_unavailable,
             &mut probe_monitors,
             &mut evacuate_windows,
+            &mut restore_primary,
             &mut detach_vdd,
             &mut restore_mode,
             &mut restore_dpi,
@@ -490,6 +631,42 @@ where
     } else {
         LeaseReclaimOutcome::Deferred
     }
+}
+
+/// Backward-compatible wrapper around [`recover_orphaned_leases_at_with_primary_ops`] for callers
+/// without a custom primary-restore hook.
+#[allow(clippy::too_many_arguments)]
+pub fn recover_orphaned_leases_at_with_ops<FAlive, FProbe, FEvac, FDetach, FMode, FDpi>(
+    path: &Path,
+    exclude_active_device: Option<&str>,
+    desktop_unavailable: bool,
+    is_pid_alive: FAlive,
+    probe_monitors: FProbe,
+    evacuate_windows: FEvac,
+    detach_vdd: FDetach,
+    restore_mode: FMode,
+    restore_dpi: FDpi,
+) -> LeaseReclaimOutcome
+where
+    FAlive: FnMut(u32) -> bool,
+    FProbe: FnMut() -> Vec<MonitorDescriptor>,
+    FEvac: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
+    FDetach: FnMut(&DisplayLease) -> bool,
+    FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
+    FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
+{
+    recover_orphaned_leases_at_with_primary_ops(
+        path,
+        exclude_active_device,
+        desktop_unavailable,
+        is_pid_alive,
+        probe_monitors,
+        evacuate_windows,
+        |_lease, _live| true,
+        detach_vdd,
+        restore_mode,
+        restore_dpi,
+    )
 }
 
 #[cfg(test)]
@@ -540,6 +717,9 @@ mod tests {
                 pending_mode_restore: true,
                 pending_dpi_restore: true,
             }),
+            original_primary_device: None,
+            original_monitor_positions: Vec::new(),
+            pending_primary_restore: false,
             status: DisplayLeaseStatus::Active,
             pending_window_evacuation: true,
             pending_mode_restore: true,
@@ -658,6 +838,9 @@ mod tests {
             auto_detach_allowed: true,
             pre_existing_virtual_devices: vec![r"\\.\DISPLAY2".into()],
             original_snapshot: None,
+            original_primary_device: None,
+            original_monitor_positions: Vec::new(),
+            pending_primary_restore: false,
             status: DisplayLeaseStatus::PendingAttach,
             pending_window_evacuation: true,
             pending_mode_restore: false,
@@ -722,5 +905,212 @@ mod tests {
         assert!(entry.pending_detach);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn primary_restore_runs_strictly_before_detach_and_verifies_live_primary() {
+        let mut lease = sample_lease(r"\\.\DISPLAY6", true, true);
+        lease.original_primary_device = Some(r"\\.\DISPLAY1".into());
+        lease.original_monitor_positions = vec![
+            SavedMonitorPosition {
+                device_name: r"\\.\DISPLAY1".into(),
+                pos_x: 0,
+                pos_y: 0,
+                is_primary: true,
+            },
+            SavedMonitorPosition {
+                device_name: r"\\.\DISPLAY6".into(),
+                pos_x: 3840,
+                pos_y: 0,
+                is_primary: false,
+            },
+        ];
+        lease.pending_primary_restore = true;
+
+        let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let primary_restored = Rc::new(RefCell::new(false));
+        let detached = Rc::new(RefCell::new(false));
+
+        let pr_probe = Rc::clone(&primary_restored);
+        let det_probe = Rc::clone(&detached);
+        let ev_evac = Rc::clone(&events);
+        let ev_pr = Rc::clone(&events);
+        let pr_op = Rc::clone(&primary_restored);
+        let ev_det = Rc::clone(&events);
+        let det_op = Rc::clone(&detached);
+
+        let (outcome, rem) = reconcile_single_lease_with_primary_ops(
+            &lease,
+            false,
+            move || {
+                if *det_probe.borrow() {
+                    vec![mon(r"\\.\DISPLAY1", true, false, 0, 3840, 2160)]
+                } else if *pr_probe.borrow() {
+                    vec![
+                        mon(r"\\.\DISPLAY1", true, false, 0, 3840, 2160),
+                        mon(r"\\.\DISPLAY6", false, true, 3840, 2560, 1600),
+                    ]
+                } else {
+                    vec![
+                        mon(r"\\.\DISPLAY6", true, true, 0, 2560, 1600),
+                        mon(r"\\.\DISPLAY1", false, false, -3840, 3840, 2160),
+                    ]
+                }
+            },
+            move |_, _| {
+                ev_evac.borrow_mut().push("evacuate");
+                true
+            },
+            move |l, _| {
+                assert_eq!(l.original_primary_device.as_deref(), Some(r"\\.\DISPLAY1"));
+                ev_pr.borrow_mut().push("restore_primary");
+                *pr_op.borrow_mut() = true;
+                true
+            },
+            move |l| {
+                assert_eq!(l.device_name, r"\\.\DISPLAY6");
+                assert!(
+                    !l.pending_primary_restore,
+                    "pending_primary_restore must be cleared BEFORE detach executes"
+                );
+                ev_det.borrow_mut().push("detach");
+                *det_op.borrow_mut() = true;
+                true
+            },
+            |_| Ok(()),
+            |_, _| true,
+        );
+
+        assert_eq!(outcome, LeaseReclaimOutcome::Complete);
+        assert!(rem.is_none());
+        assert_eq!(
+            *events.borrow(),
+            vec!["evacuate", "restore_primary", "detach"]
+        );
+    }
+
+    #[test]
+    fn failed_or_unverified_primary_restore_defers_and_never_detaches_primary_vdd() {
+        let mut lease = sample_lease(r"\\.\DISPLAY6", true, true);
+        lease.original_primary_device = Some(r"\\.\DISPLAY1".into());
+        lease.pending_primary_restore = true;
+        lease.pending_window_evacuation = false;
+        assert!(lease.has_any_pending());
+
+        // Case 1: restore_primary returns false -> Deferred + PendingRetry, detach NEVER called.
+        let mut detach_called = false;
+        let mut mode_called = false;
+        let (outcome1, rem1) = reconcile_single_lease_with_primary_ops(
+            &lease,
+            false,
+            || {
+                vec![
+                    mon(r"\\.\DISPLAY6", true, true, 0, 2560, 1600),
+                    mon(r"\\.\DISPLAY1", false, false, -3840, 3840, 2160),
+                ]
+            },
+            |_, _| true,
+            |_, _| false,
+            |_| {
+                detach_called = true;
+                true
+            },
+            |_| {
+                mode_called = true;
+                Ok(())
+            },
+            |_, _| true,
+        );
+        assert_eq!(outcome1, LeaseReclaimOutcome::Deferred);
+        assert!(
+            !detach_called,
+            "MUST NEVER detach while VDD is still primary"
+        );
+        assert!(
+            !mode_called,
+            "MUST NEVER restore mode before primary restore verifies"
+        );
+        let rem1 = rem1.expect("lease must be kept for retry");
+        assert_eq!(rem1.status, DisplayLeaseStatus::PendingRetry);
+        assert!(rem1.pending_primary_restore);
+        assert!(rem1.pending_detach);
+
+        // Case 2: restore_primary returns true, but live probe shows DISPLAY1 is STILL NOT primary!
+        let mut detach_called2 = false;
+        let (outcome2, rem2) = reconcile_single_lease_with_primary_ops(
+            &lease,
+            false,
+            || {
+                vec![
+                    mon(r"\\.\DISPLAY6", true, true, 0, 2560, 1600),
+                    mon(r"\\.\DISPLAY1", false, false, -3840, 3840, 2160),
+                ]
+            },
+            |_, _| true,
+            |_, _| true,
+            |_| {
+                detach_called2 = true;
+                true
+            },
+            |_| Ok(()),
+            |_, _| true,
+        );
+        assert_eq!(outcome2, LeaseReclaimOutcome::Deferred);
+        assert!(
+            !detach_called2,
+            "unverified primary restore must NEVER proceed to detach"
+        );
+        let rem2 = rem2.expect("lease must be retained when primary restore is unverified");
+        assert_eq!(rem2.status, DisplayLeaseStatus::PendingRetry);
+        assert!(rem2.pending_primary_restore);
+    }
+
+    #[test]
+    fn primary_restore_clears_when_original_monitor_unplugged_and_legacy_lease_json_deserializes() {
+        // Legacy JSON lacking primary-restore fields must deserialize cleanly with defaults.
+        let legacy_json = r#"{
+            "lease_id": "legacy-1",
+            "generation": 1,
+            "owner_pid": 1234,
+            "device_name": "\\\\.\\DISPLAY2",
+            "created_by_vela": true,
+            "auto_detach_allowed": true,
+            "status": "active",
+            "pending_window_evacuation": false,
+            "pending_mode_restore": false,
+            "pending_dpi_restore": false,
+            "pending_detach": false
+        }"#;
+        let mut parsed: DisplayLease = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.original_primary_device, None);
+        assert!(parsed.original_monitor_positions.is_empty());
+        assert!(!parsed.pending_primary_restore);
+        assert!(!parsed.has_any_pending());
+
+        // Setting ONLY pending_primary_restore makes has_any_pending() true.
+        parsed.pending_primary_restore = true;
+        parsed.original_primary_device = Some(r"\\.\DISPLAY1".into());
+        assert!(parsed.has_any_pending());
+
+        // If original physical primary disappeared (unplugged), pending_primary_restore clears
+        // cleanly while sole-monitor safety guard prevents detaching the only remaining display.
+        parsed.pending_detach = true;
+        let mut detach_called = false;
+        let (outcome, rem) = reconcile_single_lease_with_primary_ops(
+            &parsed,
+            false,
+            || vec![mon(r"\\.\DISPLAY2", true, true, 0, 2560, 1600)],
+            |_, _| true,
+            |_, _| panic!("restore_primary must not be called when original primary is absent"),
+            |_| {
+                detach_called = true;
+                true
+            },
+            |_| Ok(()),
+            |_, _| true,
+        );
+        assert_eq!(outcome, LeaseReclaimOutcome::Complete);
+        assert!(rem.is_none());
+        assert!(!detach_called);
     }
 }

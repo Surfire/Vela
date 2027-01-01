@@ -275,6 +275,32 @@ class VelaAppPrefsTest {
         assertEquals(VirtualGamepadConfig.DEFAULT, VelaAppPrefs.loadVirtualGamepadConfig(prefs))
     }
 
+    @Test
+    fun virtualDisplayResolutionPrefsDefaultRoundtripAndNormalize() {
+        val prefs = InMemorySharedPreferences()
+
+        assertEquals(VirtualDisplayResolutionMode.AUTO, VelaAppPrefs.getVirtualDisplayResolutionMode(prefs))
+        assertEquals(
+            CustomVirtualDisplayResolution(1920, 1080, 1),
+            VelaAppPrefs.getCustomVirtualDisplayResolution(prefs)
+        )
+
+        VelaAppPrefs.setVirtualDisplayResolutionMode(prefs, VirtualDisplayResolutionMode.QHD_1440P)
+        assertEquals(VirtualDisplayResolutionMode.QHD_1440P, VelaAppPrefs.getVirtualDisplayResolutionMode(prefs))
+
+        VelaAppPrefs.setVirtualDisplayResolutionMode(prefs, VirtualDisplayResolutionMode.CUSTOM)
+        assertEquals(VirtualDisplayResolutionMode.CUSTOM, VelaAppPrefs.getVirtualDisplayResolutionMode(prefs))
+
+        VelaAppPrefs.setCustomVirtualDisplayResolution(
+            prefs,
+            CustomVirtualDisplayResolution(width = 2561, height = 1081, scale = 3)
+        )
+        assertEquals(
+            CustomVirtualDisplayResolution(width = 2560, height = 1080, scale = 2),
+            VelaAppPrefs.getCustomVirtualDisplayResolution(prefs)
+        )
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
 

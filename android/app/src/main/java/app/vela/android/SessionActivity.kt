@@ -134,6 +134,7 @@ import app.vela.android.input.VelaShortcut
 import app.vela.android.input.VelaShortcutCodec
 import app.vela.android.input.VelaShortcutPrefs
 import app.vela.android.input.VsyncInputDispatcher
+import app.vela.android.prefs.CustomVirtualDisplayResolution
 import app.vela.android.prefs.DeviceFormFactor
 import app.vela.android.prefs.HomeHostHierarchy
 import app.vela.android.prefs.SavedVelaHost
@@ -142,6 +143,7 @@ import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VelaDisplayProfile
 import app.vela.android.prefs.VelaHardwareCapabilities
 import app.vela.android.prefs.VelaHostStore
+import app.vela.android.prefs.VirtualDisplayResolutionMode
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
 import app.vela.android.session.BackgroundResumeProbeTracker
@@ -1505,7 +1507,7 @@ class SessionActivity : FragmentActivity() {
                 val snap = sessionStore.current
                 val spec = resolveConnectDisplaySpec(
                     deviceSpec = currentTargetDisplaySpec(),
-                    orientationLocked = snap.orientationLocked,
+                    orientationLocked = snap.orientationLocked && !snap.virtualDisplayResolutionMode.isFixedOrCustom,
                     lockedIsPortrait = snap.isPortrait,
                     lastSyncedVirtualSpec = slot.lastSyncedVirtualSpec
                 )
@@ -2576,9 +2578,6 @@ class SessionActivity : FragmentActivity() {
         volumeControlStream = AudioManager.STREAM_MUSIC
         applyVelaImmersiveFullscreen()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            window.colorMode = android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
-        }
 
         customShortcuts = VelaShortcutPrefs.load(this)
         collapsedHandlePortraitAnchor = DockHandleAnchor.load(this, isPortrait = true)
@@ -2586,10 +2585,13 @@ class SessionActivity : FragmentActivity() {
         val initialDirectTouch = VelaAppPrefs.loadDefaultDirectTouch(this)
         val initialRemoteAudio = VelaAppPrefs.isRemoteAudioEnabled(this)
         hardwareCapabilities = VelaHardwareCapabilities.probe(this)
+        applyWindowColorMode(VideoColorSpaceSpec(), colorPrimaries = null)
         hardwareHevcDecoderLimits = SessionOrientationGeometry.probeHardwareHevcDecoderLimits()
         val initialFormFactor = currentTargetDisplaySpec().formFactor
         val initialRefreshHz = VelaAppPrefs.getPreferredRefreshHz(this)
         val initialPlacement = VelaAppPrefs.getDisplayPlacement(this, initialFormFactor)
+        val initialVirtualDisplayResolutionMode = VelaAppPrefs.getVirtualDisplayResolutionMode(this)
+        val initialCustomVirtualDisplayResolution = VelaAppPrefs.getCustomVirtualDisplayResolution(this)
         val initialClientCursor = VelaAppPrefs.isClientCursorEnabled(this)
         val initialColorMode = VelaAppPrefs.getVideoColorMode(this)
         val initialSwapCtrlCmd = VelaAppPrefs.isSwapCtrlCmdEnabled(this)
@@ -2658,7 +2660,9 @@ class SessionActivity : FragmentActivity() {
             gamepadRumbleEnabled = initialGamepadRumbleEnabled,
             gamepadRumbleIntensity = initialGamepadRumbleIntensity,
             gamepadPhoneRumbleFallback = initialGamepadPhoneRumbleFallback,
-            usbTransportMode = initialUsbTransportMode
+            usbTransportMode = initialUsbTransportMode,
+            virtualDisplayResolutionMode = initialVirtualDisplayResolutionMode,
+            customVirtualDisplayResolution = initialCustomVirtualDisplayResolution
         )
         refreshHostSummaries()
 
@@ -4608,6 +4612,14 @@ class SessionActivity : FragmentActivity() {
                     allowKotlinKeyframeRequest = false
                 )
             }
+            applyWindowColorMode(
+                colorSpec = VideoColorSpaceSpec.fromProtocol(
+                    colorPrimaries = incoming.negotiatedColorPrimaries,
+                    colorTransfer = incoming.negotiatedColorTransfer,
+                    colorMode = sessionStore.current.videoColorMode
+                ),
+                colorPrimaries = incoming.negotiatedColorPrimaries
+            )
             launchPreviewBitmap = null
             loadLaunchPreviewSnapshotAsync(incoming.hostId)
         }
@@ -4769,15 +4781,29 @@ class SessionActivity : FragmentActivity() {
                         allowKotlinKeyframeRequest = !nextActive.supportsV06Controls
                     )
                 }
+                syncNdkVideoConfig(
+                    colorPrimaries = nextActive.negotiatedColorPrimaries,
+                    colorTransfer = nextActive.negotiatedColorTransfer
+                )
                 startTelemetryPingLoopIfNeeded()
                 syncVirtualOrientationForSlotIfNeeded(nextActive.hostId)
                 nextActive.effectiveNativeClient()?.let { syncAllActiveGamepadsToHost(it) }
                 nextActive.effectiveNativeClient()?.requestWindows()
-            } else if (nextActive.canAttachSurface && liveSurface != null) {
-                finalizeSwitchedActiveVideoSurface(
-                    surface = liveSurface,
-                    alreadyAttachedNdk = nextActive.surfaceAttached,
-                    allowKotlinKeyframeRequest = false
+            } else {
+                if (nextActive.canAttachSurface && liveSurface != null) {
+                    finalizeSwitchedActiveVideoSurface(
+                        surface = liveSurface,
+                        alreadyAttachedNdk = nextActive.surfaceAttached,
+                        allowKotlinKeyframeRequest = false
+                    )
+                }
+                applyWindowColorMode(
+                    colorSpec = VideoColorSpaceSpec.fromProtocol(
+                        colorPrimaries = nextActive.negotiatedColorPrimaries,
+                        colorTransfer = nextActive.negotiatedColorTransfer,
+                        colorMode = sessionStore.current.videoColorMode
+                    ),
+                    colorPrimaries = nextActive.negotiatedColorPrimaries
                 )
             }
             showAmbientBadge(getString(R.string.session_switched_badge_format, nextActive.spec.hostName), 1200L)
@@ -4816,7 +4842,9 @@ class SessionActivity : FragmentActivity() {
             lastSentDisplayW = desired.pixelWidth
             lastSentDisplayH = desired.pixelHeight
             lastSentPortrait = desired.isPortrait
-            sessionStore.setPortrait(desired.isPortrait)
+            if (!sessionStore.current.virtualDisplayResolutionMode.isFixedOrCustom) {
+                sessionStore.setPortrait(desired.isPortrait)
+            }
         }
         if (synced) {
             VelaDiagnosticLog.i(
@@ -6522,6 +6550,7 @@ class SessionActivity : FragmentActivity() {
         val wasPortrait = sessionStore.current.isPortrait
         sessionStore.setPortrait(portraitNow)
         if (portraitNow != wasPortrait &&
+            !sessionStore.current.virtualDisplayResolutionMode.isFixedOrCustom &&
             OrientationLayoutReconciler.canSyncHostGeometry(
                 isForeground = activityForegroundForDirectAudio,
                 hasWindowFocus = hasWindowFocus()
@@ -6578,11 +6607,81 @@ class SessionActivity : FragmentActivity() {
             density = density,
             gameModeActive = gamepadActive
         )
-        val baseSpec = VelaDisplayProfile.computeTargetVirtualDisplay(cw, ch, density, effectivePreset)
+        val baseSpec = VelaDisplayProfile.computeTargetVirtualDisplayWithOverride(
+            containerW = cw,
+            containerH = ch,
+            density = density,
+            preset = effectivePreset,
+            resolutionMode = snap.virtualDisplayResolutionMode,
+            customResolution = snap.customVirtualDisplayResolution
+        )
         return SessionOrientationGeometry.constrainVirtualDisplayForHardwareDecoder(
             spec = baseSpec,
             limits = hardwareHevcDecoderLimits
         )
+    }
+
+    private fun applyVirtualDisplayResolutionSelection(
+        mode: VirtualDisplayResolutionMode,
+        customResolution: CustomVirtualDisplayResolution? = null
+    ) {
+        if (customResolution != null) {
+            val normalized = customResolution.normalized()
+            VelaAppPrefs.setCustomVirtualDisplayResolution(this, normalized)
+            sessionStore.setCustomVirtualDisplayResolution(normalized)
+        }
+        VelaAppPrefs.setVirtualDisplayResolutionMode(this, mode)
+        sessionStore.setVirtualDisplayResolutionMode(mode)
+
+        val latest = sessionStore.current
+        val spec = currentTargetDisplaySpec()
+        if (!latest.isConnected) {
+            showToast(getString(R.string.toast_virtual_resolution_saved_on_connect), 1600L)
+            return
+        }
+        val isPhysicalDisplay = latest.hostSupportsDisplaySwitch &&
+            latest.activeDisplayId.isNotBlank() &&
+            latest.activeDisplayId != "virtual"
+        if (isPhysicalDisplay) {
+            showToast(getString(R.string.toast_virtual_resolution_saved_on_virtual), 1800L)
+            return
+        }
+        val virtSpec = VirtualDisplayOrientationSpec(
+            isPortrait = spec.isPortrait,
+            pixelWidth = spec.pixelWidth,
+            pixelHeight = spec.pixelHeight,
+            scale = spec.scale
+        )
+        val activeId = sessionHub.activeHostId
+        val sent = if (activeId != null) {
+            sessionHub.syncVirtualOrientationIfNeeded(
+                hostId = activeId,
+                desiredSpec = virtSpec,
+                orientationLocked = false
+            )
+        } else {
+            client.sendOrientation(spec.isPortrait, spec.pixelWidth, spec.pixelHeight, spec.scale)
+        }
+        val (cw, ch) = currentContainerSize()
+        if (cw > 0 && ch > 0) {
+            lastSentContainerW = cw
+            lastSentContainerH = ch
+        }
+        if (sent) {
+            lastSentDisplayW = spec.pixelWidth
+            lastSentDisplayH = spec.pixelHeight
+            lastSentPortrait = spec.isPortrait
+            VelaDiagnosticLog.i(
+                "Orientation",
+                "VirtualDisplayResolution SetOrientation mode=${mode.key} ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait}"
+            )
+        }
+        val toastText = if (mode == VirtualDisplayResolutionMode.AUTO) {
+            getString(R.string.toast_virtual_resolution_auto, spec.pixelWidth, spec.pixelHeight)
+        } else {
+            getString(R.string.toast_virtual_resolution_fixed, spec.pixelWidth, spec.pixelHeight, spec.scale * 100)
+        }
+        showToast(toastText, 1600L)
     }
 
     private fun isLikelyImeOnlyHeightChange(newW: Int, newH: Int): Boolean {
@@ -6601,7 +6700,15 @@ class SessionActivity : FragmentActivity() {
 
     private fun scheduleGeometryResizeCheck(newW: Int, newH: Int) {
         val snap = sessionStore.current
-        if (!snap.isConnected || snap.orientationLocked || intentionalDisconnect || isDestroyed || isFinishing) return
+        if (!snap.isConnected ||
+            snap.orientationLocked ||
+            snap.virtualDisplayResolutionMode.isFixedOrCustom ||
+            intentionalDisconnect ||
+            isDestroyed ||
+            isFinishing
+        ) {
+            return
+        }
         if (!OrientationLayoutReconciler.canSyncHostGeometry(
                 isForeground = activityForegroundForDirectAudio,
                 hasWindowFocus = hasWindowFocus()
@@ -6783,6 +6890,27 @@ class SessionActivity : FragmentActivity() {
         )
     }
 
+    private fun applyWindowColorMode(colorSpec: VideoColorSpaceSpec, colorPrimaries: String?) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val supportsHdr = hardwareCapabilities.supportsHdr10 || hardwareCapabilities.supportsHlg
+        val desired = VideoColorSpaceSpec.resolveDesiredWindowColorMode(
+            colorSpec = colorSpec,
+            colorPrimaries = colorPrimaries,
+            supportsWideColorGamut = hardwareCapabilities.supportsWideColorGamut,
+            supportsHdr = supportsHdr
+        )
+        try {
+            if (window.colorMode != desired) {
+                window.colorMode = desired
+                VelaDiagnosticLog.i(
+                    "Display",
+                    "window.colorMode=$desired hdr=${colorSpec.isHdr} primaries=${colorPrimaries ?: "default"}"
+                )
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun syncNdkVideoConfig(
         targetHz: Int = effectiveTargetRefreshHz(),
         colorMode: String = sessionStore.current.videoColorMode,
@@ -6804,6 +6932,7 @@ class SessionActivity : FragmentActivity() {
         } else {
             baseSpec
         }
+        applyWindowColorMode(colorSpec, colorPrimaries)
         presenter?.setNegotiatedColorSpace(colorSpec)
         client.setNdkVideoConfig(
             targetFps = targetHz.coerceIn(30, 120),
@@ -8576,6 +8705,15 @@ class SessionActivity : FragmentActivity() {
                         else -> getString(R.string.overlay_adv_auto)
                     }
                     showToast(getString(R.string.session_color_toast_format, label), 1400L)
+                },
+                onSelectVirtualDisplayResolutionMode = { mode ->
+                    applyVirtualDisplayResolutionSelection(mode)
+                },
+                onApplyCustomVirtualDisplayResolution = { customRes ->
+                    applyVirtualDisplayResolutionSelection(
+                        mode = VirtualDisplayResolutionMode.CUSTOM,
+                        customResolution = customRes
+                    )
                 },
                 onToggleClientCursor = { enabled ->
                     sessionStore.setClientCursorEnabled(enabled)
@@ -10398,7 +10536,7 @@ class SessionActivity : FragmentActivity() {
             val snap = sessionStore.current
             val spec = resolveConnectDisplaySpec(
                 deviceSpec = currentTargetDisplaySpec(),
-                orientationLocked = snap.orientationLocked,
+                orientationLocked = snap.orientationLocked && !snap.virtualDisplayResolutionMode.isFixedOrCustom,
                 lockedIsPortrait = snap.isPortrait,
                 lastSyncedVirtualSpec = slot.lastSyncedVirtualSpec
             )

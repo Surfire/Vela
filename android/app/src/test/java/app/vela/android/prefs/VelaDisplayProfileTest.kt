@@ -276,4 +276,109 @@ class VelaDisplayProfileTest {
             VelaDisplayProfile.resolveEffectivePreset(DisplayZoomPreset.STANDARD, 2560, 1600, 2.0f, gameModeActive = true)
         )
     }
+
+    @Test
+    fun virtualDisplayResolutionModeKeyRoundtripAndCustomNormalization() {
+        for (mode in VirtualDisplayResolutionMode.entries) {
+            assertEquals(mode, VirtualDisplayResolutionMode.fromKey(mode.key))
+        }
+        assertEquals(VirtualDisplayResolutionMode.QHD_1440P, VirtualDisplayResolutionMode.fromKey(" 1440P "))
+        assertEquals(VirtualDisplayResolutionMode.AUTO, VirtualDisplayResolutionMode.fromKey(null))
+        assertEquals(VirtualDisplayResolutionMode.AUTO, VirtualDisplayResolutionMode.fromKey("unknown"))
+
+        // Odd values snap to even
+        assertEquals(
+            CustomVirtualDisplayResolution(width = 1920, height = 1080, scale = 1),
+            CustomVirtualDisplayResolution(width = 1921, height = 1081, scale = 1).normalized()
+        )
+        // Below minimum clamps cleanly
+        assertEquals(
+            CustomVirtualDisplayResolution(width = 640, height = 360, scale = 1),
+            CustomVirtualDisplayResolution(width = 320, height = 100, scale = 0).normalized()
+        )
+        // Above maximum clamps cleanly
+        assertEquals(
+            CustomVirtualDisplayResolution(width = 3840, height = 2400, scale = 2),
+            CustomVirtualDisplayResolution(width = 5120, height = 2880, scale = 4).normalized()
+        )
+        // Portrait custom resolution preserves portrait orientation and valid 200% scale
+        assertEquals(
+            CustomVirtualDisplayResolution(width = 1080, height = 1920, scale = 2),
+            CustomVirtualDisplayResolution(width = 1081, height = 1921, scale = 2).normalized()
+        )
+    }
+
+    @Test
+    fun computeTargetVirtualDisplayWithOverrideSupportsAutoPresetsAndCustom() {
+        val containerW = 1260
+        val containerH = 2800
+        val density = 3.0f
+
+        // AUTO delegates identically to computeTargetVirtualDisplay
+        val expectedAuto = VelaDisplayProfile.computeTargetVirtualDisplay(
+            containerW,
+            containerH,
+            density,
+            DisplayZoomPreset.STANDARD
+        )
+        val actualAuto = VelaDisplayProfile.computeTargetVirtualDisplayWithOverride(
+            containerW = containerW,
+            containerH = containerH,
+            density = density,
+            preset = DisplayZoomPreset.STANDARD,
+            resolutionMode = VirtualDisplayResolutionMode.AUTO
+        )
+        assertEquals(expectedAuto, actualAuto)
+
+        // All fixed gaming presets return exact 100% scale dimensions even on portrait phones
+        val expectedFixed = mapOf(
+            VirtualDisplayResolutionMode.HD_1080P to Triple(1920, 1080, 1),
+            VirtualDisplayResolutionMode.WUXGA_1200P to Triple(1920, 1200, 1),
+            VirtualDisplayResolutionMode.QHD_1440P to Triple(2560, 1440, 1),
+            VirtualDisplayResolutionMode.WQXGA_1600P to Triple(2560, 1600, 1)
+        )
+        for ((mode, dims) in expectedFixed) {
+            val spec = VelaDisplayProfile.computeTargetVirtualDisplayWithOverride(
+                containerW = containerW,
+                containerH = containerH,
+                density = density,
+                preset = DisplayZoomPreset.STANDARD,
+                resolutionMode = mode
+            )
+            assertEquals(dims.first, spec.pixelWidth)
+            assertEquals(dims.second, spec.pixelHeight)
+            assertEquals(dims.third, spec.scale)
+            assertFalse("Fixed landscape gaming preset must not be portrait", spec.isPortrait)
+            assertEquals(DeviceFormFactor.PHONE, spec.formFactor)
+        }
+
+        // Custom portrait resolution sets isPortrait = true and preserves form factor
+        val portraitCustom = VelaDisplayProfile.computeTargetVirtualDisplayWithOverride(
+            containerW = 2560,
+            containerH = 1600,
+            density = 2.0f,
+            preset = DisplayZoomPreset.STANDARD,
+            resolutionMode = VirtualDisplayResolutionMode.CUSTOM,
+            customResolution = CustomVirtualDisplayResolution(width = 1080, height = 1920, scale = 2)
+        )
+        assertEquals(1080, portraitCustom.pixelWidth)
+        assertEquals(1920, portraitCustom.pixelHeight)
+        assertEquals(2, portraitCustom.scale)
+        assertTrue(portraitCustom.isPortrait)
+        assertEquals(DeviceFormFactor.TABLET, portraitCustom.formFactor)
+
+        // Custom odd/out-of-bounds values are normalized before returning TargetDisplaySpec
+        val clampedCustom = VelaDisplayProfile.computeTargetVirtualDisplayWithOverride(
+            containerW = containerW,
+            containerH = containerH,
+            density = density,
+            preset = DisplayZoomPreset.STANDARD,
+            resolutionMode = VirtualDisplayResolutionMode.CUSTOM,
+            customResolution = CustomVirtualDisplayResolution(width = 4097, height = 2501, scale = 5)
+        )
+        assertEquals(3840, clampedCustom.pixelWidth)
+        assertEquals(2400, clampedCustom.pixelHeight)
+        assertEquals(2, clampedCustom.scale)
+        assertFalse(clampedCustom.isPortrait)
+    }
 }

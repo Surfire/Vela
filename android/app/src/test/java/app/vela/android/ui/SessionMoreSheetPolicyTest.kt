@@ -63,6 +63,23 @@ class SessionMoreSheetPolicyTest {
             "60Hz · 4:4:4 · 遥测开 · 主机光标",
             formatMoreSheetAdvancedSummary(customized, maxPanelRefreshHz = 120)
         )
+
+        val fixedPreset = defaults.copy(
+            virtualDisplayResolutionMode = app.vela.android.prefs.VirtualDisplayResolutionMode.QHD_1440P
+        )
+        assertEquals(
+            "自动 120Hz · 自动画质 · 1440p",
+            formatMoreSheetAdvancedSummary(fixedPreset, maxPanelRefreshHz = 120)
+        )
+
+        val customRes = defaults.copy(
+            virtualDisplayResolutionMode = app.vela.android.prefs.VirtualDisplayResolutionMode.CUSTOM,
+            customVirtualDisplayResolution = app.vela.android.prefs.CustomVirtualDisplayResolution(2560, 1080, 1)
+        )
+        assertEquals(
+            "自动 120Hz · 自动画质 · 2560×1080",
+            formatMoreSheetAdvancedSummary(customRes, maxPanelRefreshHz = 120)
+        )
     }
 
     @Test

@@ -120,8 +120,15 @@ final class VelaViewerCanvasNSView: NSView {
     }
     var isFullScreenMode: Bool = false {
         didSet {
+            if !isFullScreenMode {
+                lastTopEdgeHovered = false
+            }
             rawMouseController.setFullScreen(isFullScreenMode)
         }
+    }
+
+    var isRawMouseCaptured: Bool {
+        rawMouseController.isCaptured
     }
 
     /// Opt-in Raw FPS mouse mode (`CGAssociateMouseAndMouseCursorPosition(false)`).
@@ -156,6 +163,7 @@ final class VelaViewerCanvasNSView: NSView {
     private var remoteCursor: NSCursor?
     private var remoteCursorVisible: Bool = true
     private var isPointerInside: Bool = false
+    private var lastTopEdgeHovered: Bool = false
     private var isCursorHiddenByRemote: Bool = false
     private var isCursorHiddenByRawMouse: Bool = false
     private var pointerInputSeq: UInt16 = 0
@@ -429,7 +437,7 @@ final class VelaViewerCanvasNSView: NSView {
         restoreSystemCursorVisibility()
         NSCursor.arrow.set()
         if isFullScreenMode {
-            onTopEdgeHoverChanged?(false)
+            setTopEdgeHovered(false)
         }
     }
 
@@ -521,15 +529,25 @@ final class VelaViewerCanvasNSView: NSView {
         lastPointerSendTime = 0
     }
 
+    private func setTopEdgeHovered(_ hovered: Bool) {
+        guard hovered != lastTopEdgeHovered else { return }
+        lastTopEdgeHovered = hovered
+        onTopEdgeHoverChanged?(hovered)
+    }
+
     private func updateFullScreenTopEdgeHover(for event: NSEvent) {
-        guard isFullScreenMode else { return }
+        guard isFullScreenMode else {
+            lastTopEdgeHovered = false
+            return
+        }
         let loc = convert(event.locationInWindow, from: nil)
         let distFromTop = bounds.maxY - loc.y
-        if distFromTop <= 8 {
-            onTopEdgeHoverChanged?(true)
-        } else if distFromTop > 64 {
-            onTopEdgeHoverChanged?(false)
-        }
+        let next = VelaFullScreenHudStateMachine.evaluateTopEdgeHover(
+            distanceFromTopPt: distFromTop,
+            currentlyHovered: lastTopEdgeHovered,
+            pointerCaptured: rawMouseController.isCaptured
+        )
+        setTopEdgeHovered(next)
     }
 
     private func emitRawDeltaIfCaptured(for event: NSEvent) -> Bool {

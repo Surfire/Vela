@@ -224,6 +224,8 @@ pub struct HostConfig {
     pub prefer_virtual_display: bool,
     #[serde(default = "default_true")]
     pub auto_detach_virtual_display: bool,
+    #[serde(default)]
+    pub virtual_display_as_primary: bool,
     #[serde(default = "default_true")]
     pub auto_update: bool,
     pub update_channel: UpdateChannel,
@@ -241,6 +243,7 @@ impl Default for HostConfig {
             custom_relay_url: String::new(),
             prefer_virtual_display: true,
             auto_detach_virtual_display: true,
+            virtual_display_as_primary: false,
             auto_update: true,
             update_channel: UpdateChannel::Stable,
             audio_enabled: true,
@@ -300,7 +303,8 @@ impl HostConfig {
     }
 
     /// Merges ONLY non-security-sensitive UX preferences (`clipboard_sync`, `prefer_virtual_display`,
-    /// `auto_detach_virtual_display`, `auto_update`, `audio_enabled`, `language`) from `user_cfg`
+    /// `auto_detach_virtual_display`, `virtual_display_as_primary`, `auto_update`, `audio_enabled`,
+    /// `language`) from `user_cfg`
     /// onto a privileged base config (`self`).
     ///
     /// Security-sensitive host settings (`port`, `p2p_enabled`, `custom_relay_url`,
@@ -315,6 +319,7 @@ impl HostConfig {
         merged.clipboard_sync = user_cfg.clipboard_sync;
         merged.prefer_virtual_display = user_cfg.prefer_virtual_display;
         merged.auto_detach_virtual_display = user_cfg.auto_detach_virtual_display;
+        merged.virtual_display_as_primary = user_cfg.virtual_display_as_primary;
         merged.auto_update = user_cfg.auto_update;
         merged.audio_enabled = user_cfg.audio_enabled;
         merged.language = user_cfg.language.clone();
@@ -2287,6 +2292,7 @@ mod tests {
             custom_relay_url: "  https://relay.vela.example/  ".to_string(),
             prefer_virtual_display: false,
             auto_detach_virtual_display: true,
+            virtual_display_as_primary: true,
             auto_update: false,
             update_channel: UpdateChannel::Prerelease,
             audio_enabled: false,
@@ -2301,6 +2307,7 @@ mod tests {
         assert!(loaded.p2p_enabled);
         assert_eq!(loaded.custom_relay_url, "https://relay.vela.example");
         assert!(!loaded.prefer_virtual_display);
+        assert!(loaded.virtual_display_as_primary);
         assert!(!loaded.auto_update);
         assert_eq!(loaded.update_channel, UpdateChannel::Prerelease);
         assert!(!loaded.audio_enabled);
@@ -2867,6 +2874,7 @@ mod tests {
             clipboard_sync: true,
             prefer_virtual_display: true,
             auto_detach_virtual_display: true,
+            virtual_display_as_primary: false,
             auto_update: true,
             audio_enabled: true,
             language: "zh-Hans".to_string(),
@@ -2883,6 +2891,7 @@ mod tests {
             clipboard_sync: false,
             prefer_virtual_display: false,
             auto_detach_virtual_display: false,
+            virtual_display_as_primary: true,
             auto_update: false,
             audio_enabled: false,
             language: "en".to_string(),
@@ -2905,6 +2914,7 @@ mod tests {
         assert!(!effective.clipboard_sync);
         assert!(!effective.prefer_virtual_display);
         assert!(!effective.auto_detach_virtual_display);
+        assert!(effective.virtual_display_as_primary);
         assert!(!effective.auto_update);
         assert!(!effective.audio_enabled);
         assert_eq!(effective.language, "en");
@@ -3016,6 +3026,33 @@ mod tests {
     }
 
     #[test]
+    fn virtual_display_as_primary_defaults_false_and_roundtrips() {
+        let dir = temp_config_path("vdd-as-primary")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = dir.join("config.json");
+
+        // Legacy config JSON lacking `virtual_display_as_primary` must default to `false` (opt-in).
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"port":47890,"prefer_virtual_display":true}"#).unwrap();
+        let legacy_loaded = HostConfig::load_from(&path).unwrap();
+        assert!(!legacy_loaded.virtual_display_as_primary);
+        assert!(!HostConfig::default().virtual_display_as_primary);
+
+        // Explicit `true` must roundtrip cleanly.
+        let cfg = HostConfig {
+            virtual_display_as_primary: true,
+            ..HostConfig::default()
+        };
+        cfg.save_to(&path).unwrap();
+        let loaded = HostConfig::load_from(&path).unwrap();
+        assert!(loaded.virtual_display_as_primary);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn retry_transient_atomic_replace_retries_access_denied_and_sharing_violation_only() {
         assert!(is_transient_win32_replace_hresult(0x8007_0005));
         assert!(is_transient_win32_replace_hresult(0x8007_0020));
@@ -3112,6 +3149,7 @@ mod tests {
             custom_relay_url: "  https://user-relay.example.com///  ".to_string(),
             prefer_virtual_display: false,
             auto_detach_virtual_display: false,
+            virtual_display_as_primary: true,
             auto_update: false,
             update_channel: UpdateChannel::Prerelease,
             audio_enabled: false,
@@ -3142,6 +3180,7 @@ mod tests {
             custom_relay_url: "https://corp-relay.internal/".to_string(),
             prefer_virtual_display: true,
             auto_detach_virtual_display: true,
+            virtual_display_as_primary: false,
             auto_update: true,
             update_channel: UpdateChannel::Stable,
             audio_enabled: true,
@@ -3168,6 +3207,7 @@ mod tests {
         assert!(!svc_loaded.clipboard_sync);
         assert!(!svc_loaded.prefer_virtual_display);
         assert!(!svc_loaded.auto_detach_virtual_display);
+        assert!(svc_loaded.virtual_display_as_primary);
         assert!(!svc_loaded.audio_enabled);
         assert_eq!(svc_loaded.language, "en");
 

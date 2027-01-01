@@ -5,6 +5,86 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0-rc.10] - 2027-01-01
+
+> **Vela v0.9.0-rc.10 候选版（build 68）：彻底修复 macOS 全屏浮动条浅色模式下拉菜单不可读问题、双端（macOS + Android）新增虚拟屏固定游戏分辨率预设与自定义 `W×H` 分辨率锁定、Windows 宿主新增可选且崩溃自愈的「串流时临时将虚拟屏设为主屏」以根除低刷物理主屏劫持游戏 V-Sync（同时覆盖 Mac 与手机）、修复 Windows `VelaHostService` 自动静默更新遇临时网络异常死等 6 小时的退避与 Prerelease 轮询机制，并彻底修复安卓 OLED 端因硬编码宽色域窗口导致的 SDR 画面发暗发灰问题**
+
+### 核心更新（简体中文）
+
+- **macOS Viewer 全屏浮动条浅色/深色可读性根治（#153）**
+  - 为 `fullScreenFloatingHud` 固定 `.environment(\.colorScheme, .dark)`，并将全屏紧凑态下拉菜单（目标显示器 / 分辨率模式 / 刷新率）从受 AppKit 浅色主题覆写的 `.menuStyle(.borderlessButton)` 替换为高对比亮白描边胶囊按钮 + `chevron.down` 标识，浅色与深色系统主题下清晰可读；新增 `testExamRc10FullScreenHudDarkColorSchemeAndReadableMenus` 静态契约门禁。
+- **macOS & Android 双端虚拟屏固定分辨率预设与自定义 `W×H` 锁定（#153）**
+  - **macOS**：扩展 `VelaViewerDisplayMode` 新增 `1920×1200`、`2560×1600`、`3440×1440`、`3840×2160 @ 100%` 预设及可按主机持久化的 `custom` 自定义分辨率（支持 `1280–3840 × 720–2400` 偶数像素与 `100% / 200%` 缩放）；所有固定预设与自定义模式均强制 `adaptsToWindowResize == false`，进入全屏、拖拽窗口或 UAC 返回均不再漂移升格。
+  - **Android**：在高级显示设置中新增「虚拟屏分辨率」（`自动` / `1080p` / `1200p` / `2K 1440p` / `2.5K 1600p` / `自定义 W×H`）并持久化，手机串流 PC 游戏可直接锁定 1:1 标准 16:9 / 16:10 分辨率与 100% DPI，消除双重非整数缩放与高刷码率稀释。
+- **Windows 宿主可选「串流时临时将虚拟屏设为主屏」与崩溃自愈（#153）**
+  - 新增默认关闭的 `virtual_display_as_primary` 宿主选项与设置开关；串流切入虚拟屏时先通过 `DisplayLease` 原子落盘原主屏与全屏坐标（Write-Before-Mutate），再经 Win32 `CDS_SET_PRIMARY` 原子切换坐标原点，解决实体低刷显示器（如 4K@30Hz 电视）劫持 DX12/游戏 V-Sync 帧节奏的问题（同时覆盖 Mac 与手机串流）；断开连接、切回实体屏或异常崩溃重启时严格在卸载虚拟屏前恢复原主屏并做实机拓扑验收。
+- **Windows 自动静默更新失败快速重试与 Prerelease 轮询提速（#153）**
+  - 将 `drive_service_auto_updater_loop` 的准备结果拆分为强类型 `ServiceUpdatePrepareOutcome`（`Prepared` / `UpToDate` / `TransientError`），遇到临时网络或下载失败不再与“已是最新”混为一谈而死等 6 小时，改为 `5m → 15m → 30m → 60m` 有界指数重试并在恢复后清零；同时按通道动态读取轮询周期（`Prerelease` 每 60 分钟、`Stable` 每 6 小时，切换通道即时生效无需重启服务）。
+- **Android SDR 画面发暗/发灰根治与色彩空间对齐（#153）**
+  - 移除 `SessionActivity.onCreate()` 无条件硬编码的 `COLOR_MODE_WIDE_COLOR_GAMUT`，改为按协商色域动态决策（默认 SDR BT.709 使用 `COLOR_MODE_DEFAULT`，Display P3 使用 `WIDE_COLOR_GAMUT`，HDR10 PQ/HLG 使用 `COLOR_MODE_HDR`），消除 OLED 手机上 SurfaceFlinger 对 BT.709 SDR 流的色域钳位与亮度压低；同时为 Java `MediaCodec` 回退路径的 `VideoCodecConfigKey` 补齐 `colorRange` 键对齐。
+
+### Highlights (English)
+
+- **macOS Fullscreen Floating HUD Contrast Fix (#153)**: Pins `.environment(\.colorScheme, .dark)` on `fullScreenFloatingHud` and replaces `.menuStyle(.borderlessButton)` on compact HUD dropdowns with high-contrast bordered white pills + `chevron.down`, backed by `testExamRc10FullScreenHudDarkColorSchemeAndReadableMenus`.
+- **Virtual Display Fixed Gaming Presets & Custom `W×H` on macOS & Android (#153)**: Adds `1920×1200`, `2560×1600`, `3440×1440`, `3840×2160 @ 100%`, and per-host persistent `custom` resolution (`1280–3840 × 720–2400`, `100%/200%` scale) on macOS (all locked against fullscreen/window/UAC drift), plus `auto` / `1080p` / `1200p` / `1440p` / `1600p` / `custom` presets in Android's Advanced Display settings to eliminate double fractional resampling in mobile PC gaming.
+- **Windows Opt-In Crash-Safe Temporary Primary Virtual Display (#153)**: Adds opt-in `virtual_display_as_primary` (default `false`) with write-before-mutate `DisplayLease` persistence, atomic Win32 `CDS_SET_PRIMARY` origin shifting, and verified primary restoration before VDD detach on disconnect, switch-to-physical, or crash recovery (benefiting both macOS and Android clients).
+- **Windows Silent Auto-Updater Retry Backoff & Channel Cadence (#153)**: Introduces typed `ServiceUpdatePrepareOutcome` (`Prepared` / `UpToDate` / `TransientError`), dynamic channel polling (`Prerelease = 60m`, `Stable = 6h`), and bounded exponential failure retry (`5m -> 15m -> 30m -> 60m`) so transient network errors no longer stall background updates for 6 hours.
+- **Android SDR Color/Brightness Fidelity (#153)**: Replaces unconditional `COLOR_MODE_WIDE_COLOR_GAMUT` in `SessionActivity.onCreate()` with dynamic `VideoColorSpaceSpec.resolveDesiredWindowColorMode` (`COLOR_MODE_DEFAULT` for SDR BT.709, `COLOR_MODE_WIDE_COLOR_GAMUT` for Display P3, `COLOR_MODE_HDR` for HDR10 PQ/HLG) and adds `colorRange` to Java `VideoCodecConfigKey`.
+
+---
+
+## [0.9.0-rc.9] - 2027-01-01
+
+> **Vela v0.9.0-rc.9 候选版（build 67）：彻底根治 macOS Viewer 全屏模式下顶部悬浮状态栏常驻无法自动收起与系统顶部菜单栏自动隐藏问题（抽离纯核心无饥饿状态机 `VelaFullScreenHudStateMachine`、消除连续 `mouseMoved` 重置定时器的饥饿环路、移除覆盖全屏的 `VStack + Spacer()` 错位 `.onHover` 陷阱、补齐原生 `willUseFullScreenPresentationOptions([.fullScreen, .autoHideMenuBar, .autoHideDock])`），并新增高频仿真单测与 SwiftUI 布局静态契约门禁防止同类回归**
+
+### 核心更新（简体中文）
+
+- **macOS Viewer 全屏顶部状态栏与系统菜单栏自动隐藏根治（#152）**
+  - 在 `VelaHostCore` 抽离纯值类型状态机 `VelaFullScreenHudStateMachine`，将画布顶边触碰（`isTopEdgeHovered`）与胶囊悬停（`isHudHovered`）解耦为独立状态；对 `VelaViewerCanvasNSView.updateFullScreenTopEdgeHover` 增加边沿去重并在 FPS Raw Mouse 捕获期间抑制顶边唤醒；非悬停态已排期的自动隐藏定时器绝不再被高频 `mouseMoved` 取消重置（彻底根除定时器饥饿）。
+  - 将 `VelaDesktopViewerWindow` 的 `fullScreenFloatingHud` 由全屏高度 `VStack { ...; Spacer() }.onHover` 重构为 `.overlay(alignment: .top)`，使 `.onHover` 严格限定在顶部胶囊区域，不再被胶囊下方画布区域反复拉回悬停态。
+  - `VelaDesktopViewerWindowController` 补齐 `window(_:willUseFullScreenPresentationOptions:)` 显式返回 `[.fullScreen, .autoHideMenuBar, .autoHideDock]`，确保 `LSUIElement` 动态切换 `.regular` 后原生全屏稳定自动隐藏系统顶部菜单栏与程序坞。
+  - 新增永久错题回归测试 `testExamRc9FullScreenHudStateMachineNeverStarvesAutoHideOnContinuousMouseMoves`（连续 1,000 次非顶边 `mouseMoved` 零饥饿压测）与 `testExamRc9FullScreenHudLayoutAndPresentationOptionsStaticContract`（静态校验禁止 `VStack + Spacer()` `.onHover` 反模式与强制保留全屏菜单栏委托）。
+
+### Highlights (English)
+
+- **macOS Viewer Full-Screen Floating HUD & Menu Bar Auto-Hide Fix (#152)**:
+  - Extracts a pure deterministic `VelaFullScreenHudStateMachine` in `VelaHostCore` decoupling top-edge hover (`isTopEdgeHovered`) from capsule hover (`isHudHovered`), edge-deduplicates `VelaViewerCanvasNSView.updateFullScreenTopEdgeHover`, suppresses top-edge reveal during Raw FPS Mouse capture, and makes hide timer arming idempotent so continuous remote `mouseMoved` events (60–1000 Hz) can never cancel or starve auto-hide.
+  - Replaces the full-screen `VStack { fullScreenFloatingHud; Spacer() }.onHover` trap in `VelaDesktopViewerWindow` with `.overlay(alignment: .top)` so `.onHover` binds strictly to the capsule.
+  - Implements `window(_:willUseFullScreenPresentationOptions:)` returning `[.fullScreen, .autoHideMenuBar, .autoHideDock]` on `VelaDesktopViewerWindowController` for reliable native menu bar and dock auto-hiding.
+  - Adds permanent `testExamRc9*` unit (1,000 continuous `mouseMoved` simulation) and static layout/presentation-options contract exams in `VelaDesktopClientTests`.
+
+---
+
+## [0.9.0-rc.8] - 2027-01-01
+
+> **Vela v0.9.0-rc.8 候选版（build 66）：全面根治 `rc.7` 24 小时实机日志暴露的 5 项流媒体与宿主性能问题（LAN 超大 IDR 码流微突发封顶 + Windows NVENC VBV 768 KiB → 256 KiB、纯局域网 AAudio 环形缓冲延迟漂移收紧、WAN `ProbeUp` 硬丢包墙零分配记忆退避、Windows 硬件 MFT CLSID 缓存消除 400ms DRS 切分辨率停顿、以及宿主日志降噪与 LAN/WAN 分桶实机冒烟审计），同步合并 Android 9（API 28）兼容与 TV Manifest 清理、本地 Pre-commit 门禁及开源发布 SLSA 构建溯源**
+
+### 核心更新（简体中文）
+
+- **LAN 超大 IDR 微突发平滑与 Windows VBV 封顶（根治高码率关键帧突发抖动）**
+  - `core/vela-transport/src/video_order.rs` 对 LAN/USB `StreamPerFrame` 超过 120 KiB 的超大 IDR 帧封顶发送速率 `<= 120 Mbps`（动态铺平至最多 `45ms`，按 `16 KiB` 分片交错让路高优音频与输入包），普通小 P 帧保持 `0.0ms` 零税直通，并补齐 `stream_burst_pacer.rs` 回归测试。
+  - Windows `windows/src/capture/mf_encoder.rs` 将高码率局域网 `MF_MAX_VBV_BUFFER_BYTES` 由 `768 KiB` 收紧至 `256 KiB`（不触碰 WAN 低码率 VBV），直接削峰 NVENC 超大关键帧尖刺。
+- **纯局域网 AAudio 播放延迟漂移收紧（零牺牲 5G 抗抖动）**
+  - `core/vela-transport/src/playout_pacer.rs` 与 `core/vela-ffi/src/android_aaudio.rs` 区分孤立单次抖动与持续抖动事件，并将干净局域网软追赶裕度收紧至原生包周期（`12ms`/`20ms`），使 Mac 20ms LAN 稳态压至 `<= 28.9ms`、Win 10ms LAN 压至 `<= 21.0ms`，同时 5G `E21b` 210 秒压测保持 **0 欠载**。
+- **WAN `ProbeUp` 硬丢包墙零分配记忆与指数退避**
+  - `core/vela-transport/src/rtc/gcc.rs` 新增 4 标量零堆分配丢包墙记忆（150 秒 TTL 到期自动重置探速间隔 `<= 10s`；首次撞墙封顶 `8s`，连续撞墙退避 `16s..60s`），彻底终结广域网反复顶墙探速抖动；全部 `29/29` 拥塞考题、`6/6` `hot_path_zero_alloc` 与连续 `5/5` `mobile_5g_60ms_spikes_perf_gate` 全绿。
+- **Windows 硬件 MFT CLSID 缓存（消除 DRS/横竖屏切换 400ms 枚举停顿）**
+  - `windows/src/capture/mf_encoder.rs` 新增按 `(adapter_luid, codec, is_ten_bit)` 索引的 `HwMftClsidCache`，通过 `CoCreateInstance` 直接激活硬件编码器绕过重复 `MFTEnum2` 400ms 阻塞；遇到不兼容 CLSID 自动拉黑失效并完整回退既有分层枚举。
+- **日志降噪、实机冒烟分桶审计与 Android 9（API 28）兼容**
+  - Windows `windows/src/main.rs` 接入 `DEFAULT_TRACING_ENV_FILTER` 静音 `iroh` `pkarr` / `net_report` 背景刷屏日志（仍完全尊重 `RUST_LOG` 覆写）；macOS `CapturePipeline.swift` 在 `AllowFrameReordering == false` 时将 Apple Silicon HEVC 不支持 `AllowOpenGOP`（`-12900`）降级为 `INFO` 日志。
+  - `scripts/e2e-live-smoke-audit.py` 升级为按 `StreamPerFrame`（LAN）与 `VelaRtc`（WAN）分桶审计，避免跨模式误报。
+  - 合并 Android `minSdk 29 → 28`（支持 Android 9+ 旧设备与电视盒子 Manifest 清理，#149）、`.githooks/pre-commit` 本地钩子安装脚本（#75）及开源版发布制品 SLSA 构建溯源鉴证（#76）。
+
+### Highlights (English)
+
+- **LAN Oversized IDR Burst Cap & Windows 256 KiB VBV Ceiling**: Caps oversized `>120 KiB` LAN/USB `StreamPerFrame` IDR bursts to `<= 120 Mbps` (dynamic spread up to `45ms` in `16 KiB` audio-interleaving chunks while keeping normal P-frames at `0.0ms` zero-tax; covered by `stream_burst_pacer.rs`) and tightens Windows `MF_MAX_VBV_BUFFER_BYTES` from `768 KiB` to `256 KiB` (preserving WAN VBV).
+- **Clean-LAN AAudio Ring Latency Tightening (Zero 5G Regression)**: Differentiates isolated jitter episodes from recurring spikes and tightens clean-LAN soft-catchup headroom to native packet cadence (`12ms`/`20ms`), settling Mac LAN `<= 28.9ms` and Windows LAN `<= 21.0ms` while keeping 210s 5G `E21b` at **0 underruns**.
+- **Zero-Alloc WAN `ProbeUp` Loss-Wall Memory & Backoff**: Adds 4-scalar zero-allocation loss-wall memory in `GccController` (150s TTL resetting `probe_interval <= 10s`, first hit capped at `8s`, repeated hits backing off `16s..60s`), passing 29/29 congestion exams, 6/6 `hot_path_zero_alloc`, and 5/5 consecutive `mobile_5g_60ms_spikes_perf_gate`.
+- **Windows Hardware MFT CLSID Cache**: Caches verified hardware MFT CLSIDs per `(adapter_luid, codec, is_ten_bit)` and activates via `CoCreateInstance`, eliminating ~400ms `MFTEnum2` stalls on DRS/orientation switches with automatic invalidation/blocklisting fallback.
+- **Log/Audit Hygiene, Android 9 (API 28) Support & Supply-Chain Hardening**: Quiets `iroh` `pkarr`/`net_report` spam in Windows default tracing filter (honoring `RUST_LOG`), downgrades expected Apple Silicon HEVC `AllowOpenGOP` `-12900` notices to `INFO`, upgrades `e2e-live-smoke-audit.py` to mode-aware LAN vs WAN bucketing, lowers Android `minSdk` to 28 with TV manifest hygiene (#149), adds tracked `.githooks/pre-commit` tooling (#75), and enables SLSA build provenance for public releases (#76).
+
+---
+
 ## [0.9.0-rc.7] - 2026-12-31
 
 > **Vela v0.9.0-rc.7 候选版（build 65）：合并落地本轮 4 项架构与性能彻底升级——单流内容感知码率与两阶段非关键帧渐进精修引擎 `VisionEngine`（彻底移除解锁态空闲 `StillOverlay` PNG 旁路，Windows 侧净删 1,200+ 行，100% 保留锁屏与 Agent 按需快照）、根治 macOS 低频动态画面 3 秒强制 IDR 与帧间抖动、LAN `StreamPerFrame` 微突发平滑与音频保护、三端统一 `AdaptivePlayoutPacer` C-ABI POD 与热路径零分配架构守护（同步修复 GCC 窗口 `O(N)` 扫描/重分配）、以及发布前实机黑盒冒烟审计门禁**

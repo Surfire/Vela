@@ -32,11 +32,60 @@ pub const AUTO_UPDATE_MIN_IDLE_SECS: u64 = 60;
 /// Initial delay after `VelaHostService` startup before the first background update check.
 pub const SERVICE_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(2 * 60);
 
-/// Periodic background update polling interval inside `VelaHostService`.
+/// Periodic background update polling interval inside `VelaHostService` on the Stable channel.
 pub const SERVICE_UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
+/// Periodic background update polling interval inside `VelaHostService` on the Prerelease (RC) channel.
+pub const SERVICE_UPDATE_PRERELEASE_POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Progressive retry backoff ladder after transient update check, download, or handoff errors.
+pub const SERVICE_UPDATE_RETRY_BACKOFFS: &[Duration] = &[
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(60 * 60),
+];
 
 /// Re-evaluation interval when a verified portable update is staged and waiting for host idle.
 pub const SERVICE_UPDATE_PENDING_IDLE_RETRY: Duration = Duration::from_secs(15);
+
+/// Outcome of checking and staging an update inside `VelaHostService`'s background updater loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceUpdatePrepareOutcome<T> {
+    /// A verified newer release was downloaded/staged and is ready to hand off.
+    Prepared(T),
+    /// Host is already up to date (or release lacks a silent portable payload); resume steady poll cadence.
+    UpToDate,
+    /// Transient network, manifest, download, or verification error; schedule progressive retry backoff.
+    TransientError,
+}
+
+/// Returns the steady-state background update polling interval for `channel`:
+/// `60 min` on [`config::UpdateChannel::Prerelease`], `6 hours` on [`config::UpdateChannel::Stable`].
+pub fn service_update_poll_interval_for_channel(channel: config::UpdateChannel) -> Duration {
+    match channel {
+        config::UpdateChannel::Stable => SERVICE_UPDATE_POLL_INTERVAL,
+        config::UpdateChannel::Prerelease => SERVICE_UPDATE_PRERELEASE_POLL_INTERVAL,
+    }
+}
+
+/// Computes the next wait duration for `VelaHostService`'s background updater loop.
+///
+/// - When `consecutive_failures == 0`, returns the channel's normal poll interval.
+/// - When `consecutive_failures > 0`, selects `SERVICE_UPDATE_RETRY_BACKOFFS[(consecutive_failures - 1).min(len - 1)]`,
+///   capped at the channel's normal poll interval.
+pub fn next_service_update_wait(
+    channel: config::UpdateChannel,
+    consecutive_failures: u32,
+) -> Duration {
+    let poll_interval = service_update_poll_interval_for_channel(channel);
+    if consecutive_failures == 0 || SERVICE_UPDATE_RETRY_BACKOFFS.is_empty() {
+        return poll_interval;
+    }
+    let idx = (consecutive_failures.saturating_sub(1) as usize)
+        .min(SERVICE_UPDATE_RETRY_BACKOFFS.len() - 1);
+    SERVICE_UPDATE_RETRY_BACKOFFS[idx].min(poll_interval)
+}
 
 /// Maximum number of Central Directory entries accepted in a Vela Windows portable ZIP archive.
 pub const MAX_PORTABLE_ZIP_ENTRIES: usize = 256;
@@ -2864,5 +2913,58 @@ mod tests {
             "standalone per-user target reads user update-status.json"
         );
         let _ = fs::remove_dir_all(&scope_dir);
+    }
+
+    #[test]
+    fn service_update_poll_intervals_and_transient_error_backoff_ladder() {
+        assert_eq!(
+            service_update_poll_interval_for_channel(config::UpdateChannel::Stable),
+            Duration::from_secs(6 * 3600)
+        );
+        assert_eq!(
+            service_update_poll_interval_for_channel(config::UpdateChannel::Prerelease),
+            Duration::from_secs(60 * 60)
+        );
+
+        // Zero consecutive failures -> steady channel poll interval.
+        assert_eq!(
+            next_service_update_wait(config::UpdateChannel::Stable, 0),
+            Duration::from_secs(6 * 3600)
+        );
+        assert_eq!(
+            next_service_update_wait(config::UpdateChannel::Prerelease, 0),
+            Duration::from_secs(60 * 60)
+        );
+
+        // Transient failures step through 5m -> 15m -> 30m -> 60m -> 60m (capped at channel poll).
+        for channel in [
+            config::UpdateChannel::Stable,
+            config::UpdateChannel::Prerelease,
+        ] {
+            assert_eq!(
+                next_service_update_wait(channel, 1),
+                Duration::from_secs(5 * 60)
+            );
+            assert_eq!(
+                next_service_update_wait(channel, 2),
+                Duration::from_secs(15 * 60)
+            );
+            assert_eq!(
+                next_service_update_wait(channel, 3),
+                Duration::from_secs(30 * 60)
+            );
+            assert_eq!(
+                next_service_update_wait(channel, 4),
+                Duration::from_secs(60 * 60)
+            );
+            assert_eq!(
+                next_service_update_wait(channel, 99),
+                Duration::from_secs(60 * 60)
+            );
+            assert_eq!(
+                next_service_update_wait(channel, u32::MAX),
+                Duration::from_secs(60 * 60)
+            );
+        }
     }
 }

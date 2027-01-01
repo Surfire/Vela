@@ -965,6 +965,13 @@ impl HostPlatform for LiveWindowsPlatform {
         self.prefer_virtual()
     }
 
+    fn virtual_display_as_primary(&self) -> bool {
+        self.config
+            .read()
+            .map(|c| c.virtual_display_as_primary)
+            .unwrap_or(false)
+    }
+
     fn virtual_display_supported(&self) -> bool {
         self.vdd.detected_driver().is_available()
             || display::enumerate_monitors().iter().any(|m| m.is_virtual)
@@ -1009,6 +1016,12 @@ impl HostPlatform for LiveWindowsPlatform {
             let _ = self.vdd.restore_and_release();
             self.refresh_current_geometry(None);
             return None;
+        }
+        if let Ok(cfg) = self.config.read() {
+            self.vdd
+                .set_auto_detach_virtual_display(cfg.auto_detach_virtual_display);
+            self.vdd
+                .set_virtual_display_as_primary(cfg.virtual_display_as_primary);
         }
         let res = self.vdd.ensure_display(spec);
         self.refresh_current_geometry(None);
@@ -1349,15 +1362,33 @@ impl HostPlatform for LiveWindowsPlatform {
         else {
             return 0;
         };
-        if vdd_mon.is_primary {
-            return 0;
-        }
-        let primary_work_area = display::primary_monitor_work_area().or_else(|| {
-            display::find_primary_monitor(&monitors)
-                .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
-        });
-        let Some(primary_work_area) = primary_work_area else {
-            return 0;
+        let dest_work_area = if vdd_mon.is_primary {
+            // If Vela temporarily promoted this VDD to primary, evacuate windows onto the saved
+            // original physical primary monitor before restoring primary status. Never evacuate
+            // windows off a user's genuinely permanent primary virtual display.
+            let Some(orig_primary) = self.vdd.original_primary_device_name() else {
+                return 0;
+            };
+            let Some(orig_mon) = monitors
+                .iter()
+                .find(|m| !m.is_virtual && m.device_name.eq_ignore_ascii_case(&orig_primary))
+            else {
+                return 0;
+            };
+            (
+                orig_mon.left,
+                orig_mon.top,
+                i32::from(orig_mon.width),
+                i32::from(orig_mon.height),
+            )
+        } else {
+            let Some(primary_work_area) = display::primary_monitor_work_area().or_else(|| {
+                display::find_primary_monitor(&monitors)
+                    .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
+            }) else {
+                return 0;
+            };
+            primary_work_area
         };
         let vdd_bounds = (
             vdd_mon.left,
@@ -1365,8 +1396,7 @@ impl HostPlatform for LiveWindowsPlatform {
             i32::from(vdd_mon.width),
             i32::from(vdd_mon.height),
         );
-        vela_win::windows_mgr::evacuate_windows_from_monitor_verified(vdd_bounds, primary_work_area)
-            .0
+        vela_win::windows_mgr::evacuate_windows_from_monitor_verified(vdd_bounds, dest_work_area).0
     }
 
     fn focus_window(&self, window_id: u32) {
@@ -2443,6 +2473,33 @@ fn install_headless_console_ctrl_handler(
     }
 }
 
+/// Default `tracing_subscriber::EnvFilter` directives for the Windows host process.
+///
+/// Silences noisy background `iroh` discovery/relay chatter (`WARN iroh::address_lookup::pkarr`,
+/// `WARN iroh::net_report`, `INFO iroh::socket::transports::relay::actor` home-relay flaps, and
+/// `INFO iroh::socket`) that otherwise floods `vela-host.log` over multi-hour sessions, while
+/// keeping `info` for Vela and `error`/`warn` for genuine `iroh` failures. Overridden cleanly
+/// whenever `RUST_LOG` is explicitly set.
+const DEFAULT_TRACING_ENV_FILTER: &str = concat!(
+    "info,",
+    "iroh::address_lookup::pkarr=error,",
+    "iroh::net_report=error,",
+    "iroh::socket::transports::relay=warn,",
+    "iroh::socket=warn",
+);
+
+fn build_tracing_env_filter(rust_log_override: Option<&str>) -> tracing_subscriber::EnvFilter {
+    if let Some(raw) = rust_log_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && let Ok(filter) = tracing_subscriber::EnvFilter::try_new(trimmed)
+        {
+            return filter;
+        }
+    }
+    tracing_subscriber::EnvFilter::new(DEFAULT_TRACING_ENV_FILTER)
+}
+
 fn main() -> Result<()> {
     install_panic_hook();
     enable_per_monitor_v2_dpi_awareness();
@@ -2452,11 +2509,9 @@ fn main() -> Result<()> {
     let is_service_log_mode = opts.service || running_as_system;
     let rolling_log_writer = diag_log::RollingLogWriter::new(is_service_log_mode);
     let combined_writer = diag_log::BestEffortStderr.and(rolling_log_writer);
+    let env_filter = build_tracing_env_filter(std::env::var("RUST_LOG").ok().as_deref());
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(env_filter)
         .with_ansi(false)
         .with_writer(combined_writer)
         .init();
@@ -2741,6 +2796,7 @@ fn main() -> Result<()> {
 
     let vdd = Arc::new(VirtualDisplayManager::new());
     vdd.set_auto_detach_virtual_display(cfg.auto_detach_virtual_display);
+    vdd.set_virtual_display_as_primary(cfg.virtual_display_as_primary);
     let host_name = pairing::detect_host_name();
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
 
@@ -3023,6 +3079,9 @@ fn main() -> Result<()> {
                         .to_string();
                         vdd_ref.set_auto_detach_virtual_display(
                             reloaded.auto_detach_virtual_display,
+                        );
+                        vdd_ref.set_virtual_display_as_primary(
+                            reloaded.virtual_display_as_primary,
                         );
                         if let Ok(mut guard) = cfg_ref.write() {
                             *guard = reloaded;
@@ -4333,6 +4392,7 @@ mod windows_shell {
                         .store(saved.prefer_virtual_display, Ordering::Relaxed);
                     if let Some(ref vdd) = self.vdd {
                         vdd.set_auto_detach_virtual_display(saved.auto_detach_virtual_display);
+                        vdd.set_virtual_display_as_primary(saved.virtual_display_as_primary);
                     }
                     self.viewer_is_zh
                         .store(saved.language != "en", Ordering::Relaxed);
@@ -6131,6 +6191,96 @@ mod tests {
                 true,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn exam_rc8_default_tracing_env_filter_quiets_iroh_spam_and_honors_rust_log() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+        struct CaptureGuard(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for CaptureGuard {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+            type Writer = CaptureGuard;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                CaptureGuard(Arc::clone(&self.0))
+            }
+        }
+
+        let run_with_override = |rust_log: Option<&str>| -> String {
+            let writer = CaptureWriter::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(build_tracing_env_filter(rust_log))
+                .with_ansi(false)
+                .with_writer(writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(target: "vela_win", "host_ready_marker");
+                tracing::warn!(target: "iroh::address_lookup::pkarr", "pkarr_warn_noise");
+                tracing::error!(target: "iroh::address_lookup::pkarr", "pkarr_error_keep");
+                tracing::warn!(target: "iroh::net_report", "net_report_warn_noise");
+                tracing::error!(target: "iroh::net_report", "net_report_error_keep");
+                tracing::info!(
+                    target: "iroh::socket::transports::relay::actor",
+                    "relay_home_flap_noise"
+                );
+                tracing::warn!(
+                    target: "iroh::socket::transports::relay::actor",
+                    "relay_warn_keep"
+                );
+                tracing::info!(target: "iroh::socket", "socket_info_noise");
+                tracing::warn!(target: "iroh::socket", "socket_warn_keep");
+            });
+            let bytes = writer.0.lock().unwrap().clone();
+            String::from_utf8(bytes).expect("utf8 log output")
+        };
+
+        // 1. Default (no RUST_LOG) and blank RUST_LOG quiet noisy iroh targets while keeping
+        //    Vela info and genuine iroh error/warn events.
+        for empty_override in [None, Some(""), Some("   ")] {
+            let logs = run_with_override(empty_override);
+            assert!(logs.contains("host_ready_marker"), "logs={logs}");
+            assert!(!logs.contains("pkarr_warn_noise"), "logs={logs}");
+            assert!(logs.contains("pkarr_error_keep"), "logs={logs}");
+            assert!(!logs.contains("net_report_warn_noise"), "logs={logs}");
+            assert!(logs.contains("net_report_error_keep"), "logs={logs}");
+            assert!(!logs.contains("relay_home_flap_noise"), "logs={logs}");
+            assert!(logs.contains("relay_warn_keep"), "logs={logs}");
+            assert!(!logs.contains("socket_info_noise"), "logs={logs}");
+            assert!(logs.contains("socket_warn_keep"), "logs={logs}");
+        }
+
+        // 2. Explicit RUST_LOG override is honored cleanly for deep iroh diagnostics.
+        let override_logs = run_with_override(Some(
+            "info,iroh::address_lookup::pkarr=warn,iroh::socket::transports::relay=info",
+        ));
+        assert!(
+            override_logs.contains("host_ready_marker"),
+            "override_logs={override_logs}"
+        );
+        assert!(
+            override_logs.contains("pkarr_warn_noise"),
+            "override_logs={override_logs}"
+        );
+        assert!(
+            override_logs.contains("relay_home_flap_noise"),
+            "override_logs={override_logs}"
         );
     }
 }

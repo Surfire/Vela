@@ -19,6 +19,7 @@
 "common.remote_computer" = "远程电脑";
 "common.remote_desktop" = "远程桌面";
 "common.virtual_display" = "虚拟副屏";
+"common.virtual_display_short" = "虚拟屏";
 "common.physical_primary_display" = "实体主屏";
 
 /* Design System */
@@ -295,6 +296,22 @@
 "viewer.display.primary_named_format" = "实体主屏 · %1$@";
 "viewer.display.fit_window_now" = "立即适配当前窗口尺寸";
 "viewer.display.resolution_help" = "分辨率与缩放模式";
+"viewer.display.custom_resolution_error_format" = "请输入有效分辨率：宽度 %1$d–%2$d，高度 %3$d–%4$d";
+"viewer.display.custom_resolution_menu_selected_format" = "自定义分辨率…（%1$@）";
+"viewer.display.custom_resolution_menu" = "自定义分辨率…";
+"viewer.display.section_adaptive" = "自适应";
+"viewer.display.section_fixed_presets" = "常用游戏与桌面固定分辨率";
+"viewer.display.custom_sheet_title" = "自定义虚拟屏分辨率";
+"viewer.display.custom_sheet_subtitle" = "锁定为固定分辨率，进入全屏或调整窗口大小时不会自动重置";
+"viewer.display.custom_sheet_quick_fill" = "快速填入";
+"viewer.display.custom_sheet_width_label" = "宽度 (1280–3840)";
+"viewer.display.custom_sheet_height_label" = "高度 (720–2400)";
+"viewer.display.custom_sheet_dpi_scale" = "DPI 缩放";
+"viewer.display.custom_sheet_scale_1x" = "100% (1x 桌面/游戏)";
+"viewer.display.custom_sheet_scale_2x" = "200% (2x 视网膜 HiDPI)";
+"viewer.display.custom_sheet_odd_hint" = "提示：硬件视频编码要求偶数像素，应用时将自动向下对齐为偶数分辨率。";
+"viewer.display.custom_sheet_range_hint" = "有效范围：宽 1280–3840 px，高 720–2400 px（偶数对齐）。";
+"viewer.display.custom_sheet_apply" = "应用分辨率";
 "viewer.fps.auto_format" = "自动 %1$dHz";
 "viewer.fps.auto_option" = "自动（局域网高刷 / 远程 60Hz）";
 "viewer.fps.60_option" = "60 Hz（省电稳定）";

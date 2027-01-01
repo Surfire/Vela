@@ -19,6 +19,7 @@
 "common.remote_computer" = "Remote Computer";
 "common.remote_desktop" = "Remote Desktop";
 "common.virtual_display" = "Virtual Display";
+"common.virtual_display_short" = "Virtual";
 "common.physical_primary_display" = "Primary Display";
 
 /* Design System */
@@ -295,6 +296,22 @@
 "viewer.display.primary_named_format" = "Primary Display · %1$@";
 "viewer.display.fit_window_now" = "Fit Current Window Now";
 "viewer.display.resolution_help" = "Resolution and scaling mode";
+"viewer.display.custom_resolution_error_format" = "Please enter a valid resolution: width %1$d–%2$d, height %3$d–%4$d";
+"viewer.display.custom_resolution_menu_selected_format" = "Custom Resolution… (%1$@)";
+"viewer.display.custom_resolution_menu" = "Custom Resolution…";
+"viewer.display.section_adaptive" = "Adaptive";
+"viewer.display.section_fixed_presets" = "Common Gaming & Desktop Resolutions";
+"viewer.display.custom_sheet_title" = "Custom Virtual Display Resolution";
+"viewer.display.custom_sheet_subtitle" = "Lock to a fixed resolution; won't auto-reset when entering fullscreen or resizing the window";
+"viewer.display.custom_sheet_quick_fill" = "Quick Presets";
+"viewer.display.custom_sheet_width_label" = "Width (1280–3840)";
+"viewer.display.custom_sheet_height_label" = "Height (720–2400)";
+"viewer.display.custom_sheet_dpi_scale" = "DPI Scale";
+"viewer.display.custom_sheet_scale_1x" = "100% (1x Desktop/Gaming)";
+"viewer.display.custom_sheet_scale_2x" = "200% (2x Retina HiDPI)";
+"viewer.display.custom_sheet_odd_hint" = "Note: Hardware video encoding requires even pixel dimensions and will round down to an even resolution when applied.";
+"viewer.display.custom_sheet_range_hint" = "Valid range: width 1280–3840 px, height 720–2400 px (even-aligned).";
+"viewer.display.custom_sheet_apply" = "Apply Resolution";
 "viewer.fps.auto_format" = "Auto %1$dHz";
 "viewer.fps.auto_option" = "Auto (High refresh on LAN / 60Hz remote)";
 "viewer.fps.60_option" = "60 Hz (Balanced & power saving)";

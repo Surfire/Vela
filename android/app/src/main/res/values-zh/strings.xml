@@ -743,4 +743,13 @@
     <string name="session_file_receive_unavailable">无法接收文件，请检查连接或下载目录</string>
     <string name="session_unlock_waiting_windows_logon">等待 Windows 登录界面</string>
     <string name="session_unlock_wake_logon_cad">唤醒登录界面 · Ctrl+Alt+Del</string>
+    <string name="overlay_adv_virtual_resolution">虚拟屏分辨率</string>
+    <string name="overlay_adv_custom">自定义</string>
+    <string name="overlay_adv_width_short">宽</string>
+    <string name="overlay_adv_height_short">高</string>
+    <string name="overlay_adv_apply">应用</string>
+    <string name="toast_virtual_resolution_saved_on_connect">已保存虚拟屏分辨率（连接后生效）</string>
+    <string name="toast_virtual_resolution_saved_on_virtual">已保存虚拟屏分辨率（切换至虚拟副屏后生效）</string>
+    <string name="toast_virtual_resolution_auto">虚拟屏分辨率：自动 (%1$d×%2$d)</string>
+    <string name="toast_virtual_resolution_fixed">虚拟屏分辨率：%1$d×%2$d (%3$d%%)</string>
 </resources>

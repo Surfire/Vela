@@ -48,6 +48,27 @@ internal data class VideoColorSpaceSpec(
         const val COLOR_TRANSFER_ST2084: Int = 6
         const val COLOR_TRANSFER_HLG: Int = 7
 
+        // Exact integer values matching android.content.pm.ActivityInfo.COLOR_MODE_* (pure JVM-safe)
+        const val WINDOW_COLOR_MODE_DEFAULT: Int = 0
+        const val WINDOW_COLOR_MODE_WIDE_COLOR_GAMUT: Int = 1
+        const val WINDOW_COLOR_MODE_HDR: Int = 2
+
+        fun resolveDesiredWindowColorMode(
+            colorSpec: VideoColorSpaceSpec,
+            colorPrimaries: String?,
+            supportsWideColorGamut: Boolean,
+            supportsHdr: Boolean
+        ): Int {
+            if (colorSpec.isHdr) {
+                return if (supportsHdr) WINDOW_COLOR_MODE_HDR else WINDOW_COLOR_MODE_DEFAULT
+            }
+            val normPrimaries = colorPrimaries?.trim()?.lowercase()
+            if (normPrimaries == "display_p3" && supportsWideColorGamut) {
+                return WINDOW_COLOR_MODE_WIDE_COLOR_GAMUT
+            }
+            return WINDOW_COLOR_MODE_DEFAULT
+        }
+
         fun fromProtocol(
             colorPrimaries: String?,
             colorTransfer: String?,
@@ -96,6 +117,7 @@ internal data class VideoCodecConfigKey(
     val codecId: Int,
     val isTenBit: Boolean,
     val isChroma444: Boolean,
+    val colorRange: Int = VideoColorSpaceSpec.COLOR_RANGE_AUTO,
     val colorStandard: Int = VideoColorSpaceSpec.COLOR_STANDARD_BT709,
     val colorTransfer: Int = VideoColorSpaceSpec.COLOR_TRANSFER_SDR_VIDEO
 ) {
@@ -112,6 +134,7 @@ internal data class VideoCodecConfigKey(
         if (codecId != other.codecId ||
             isTenBit != other.isTenBit ||
             isChroma444 != other.isChroma444 ||
+            colorRange != other.colorRange ||
             colorStandard != other.colorStandard ||
             colorTransfer != other.colorTransfer
         ) {
@@ -142,6 +165,7 @@ internal data class VideoCodecConfigKey(
                 codecId = codecId,
                 isTenBit = (flags and VIDEO_FLAG_TEN_BIT) != 0,
                 isChroma444 = (flags and VIDEO_FLAG_CHROMA_444) != 0,
+                colorRange = colorSpace.colorRange,
                 colorStandard = colorSpace.colorStandard,
                 colorTransfer = colorSpace.colorTransfer
             )
@@ -1886,11 +1910,12 @@ internal class FrameSurfacePresenter(
                     }
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    val colorSpec = negotiatedColorSpace
-                    val explicitRange = when (colorSpec.colorRange) {
+                    val isHdr = key.colorTransfer == VideoColorSpaceSpec.COLOR_TRANSFER_ST2084 ||
+                        key.colorTransfer == VideoColorSpaceSpec.COLOR_TRANSFER_HLG
+                    val explicitRange = when (key.colorRange) {
                         VideoColorSpaceSpec.COLOR_RANGE_FULL -> MediaFormat.COLOR_RANGE_FULL
                         VideoColorSpaceSpec.COLOR_RANGE_LIMITED -> MediaFormat.COLOR_RANGE_LIMITED
-                        else -> if (colorSpec.isHdr) MediaFormat.COLOR_RANGE_LIMITED else null
+                        else -> if (isHdr) MediaFormat.COLOR_RANGE_LIMITED else null
                     }
                     if (explicitRange != null) {
                         setInteger(MediaFormat.KEY_COLOR_RANGE, explicitRange)
