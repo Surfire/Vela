@@ -25,7 +25,7 @@ JOB_GRANTS = {
     "build-macos" => CI_MACOS_VERIFY_READ,
     "build-android" => CI_VERIFY_READ,
     "build-windows" => CI_VERIFY_READ,
-    "publish" => { "contents" => "write" }
+    "publish" => { "contents" => "write", "id-token" => "write", "attestations" => "write" }
   }
 }.freeze
 PAGES_REPOSITORY = "github.repository == 'Surfire/Vela'"
