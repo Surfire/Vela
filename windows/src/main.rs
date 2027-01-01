@@ -2443,6 +2443,33 @@ fn install_headless_console_ctrl_handler(
     }
 }
 
+/// Default `tracing_subscriber::EnvFilter` directives for the Windows host process.
+///
+/// Silences noisy background `iroh` discovery/relay chatter (`WARN iroh::address_lookup::pkarr`,
+/// `WARN iroh::net_report`, `INFO iroh::socket::transports::relay::actor` home-relay flaps, and
+/// `INFO iroh::socket`) that otherwise floods `vela-host.log` over multi-hour sessions, while
+/// keeping `info` for Vela and `error`/`warn` for genuine `iroh` failures. Overridden cleanly
+/// whenever `RUST_LOG` is explicitly set.
+const DEFAULT_TRACING_ENV_FILTER: &str = concat!(
+    "info,",
+    "iroh::address_lookup::pkarr=error,",
+    "iroh::net_report=error,",
+    "iroh::socket::transports::relay=warn,",
+    "iroh::socket=warn",
+);
+
+fn build_tracing_env_filter(rust_log_override: Option<&str>) -> tracing_subscriber::EnvFilter {
+    if let Some(raw) = rust_log_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && let Ok(filter) = tracing_subscriber::EnvFilter::try_new(trimmed)
+        {
+            return filter;
+        }
+    }
+    tracing_subscriber::EnvFilter::new(DEFAULT_TRACING_ENV_FILTER)
+}
+
 fn main() -> Result<()> {
     install_panic_hook();
     enable_per_monitor_v2_dpi_awareness();
@@ -2452,11 +2479,9 @@ fn main() -> Result<()> {
     let is_service_log_mode = opts.service || running_as_system;
     let rolling_log_writer = diag_log::RollingLogWriter::new(is_service_log_mode);
     let combined_writer = diag_log::BestEffortStderr.and(rolling_log_writer);
+    let env_filter = build_tracing_env_filter(std::env::var("RUST_LOG").ok().as_deref());
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(env_filter)
         .with_ansi(false)
         .with_writer(combined_writer)
         .init();
@@ -6131,6 +6156,96 @@ mod tests {
                 true,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn exam_rc8_default_tracing_env_filter_quiets_iroh_spam_and_honors_rust_log() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+        struct CaptureGuard(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for CaptureGuard {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+            type Writer = CaptureGuard;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                CaptureGuard(Arc::clone(&self.0))
+            }
+        }
+
+        let run_with_override = |rust_log: Option<&str>| -> String {
+            let writer = CaptureWriter::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(build_tracing_env_filter(rust_log))
+                .with_ansi(false)
+                .with_writer(writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(target: "vela_win", "host_ready_marker");
+                tracing::warn!(target: "iroh::address_lookup::pkarr", "pkarr_warn_noise");
+                tracing::error!(target: "iroh::address_lookup::pkarr", "pkarr_error_keep");
+                tracing::warn!(target: "iroh::net_report", "net_report_warn_noise");
+                tracing::error!(target: "iroh::net_report", "net_report_error_keep");
+                tracing::info!(
+                    target: "iroh::socket::transports::relay::actor",
+                    "relay_home_flap_noise"
+                );
+                tracing::warn!(
+                    target: "iroh::socket::transports::relay::actor",
+                    "relay_warn_keep"
+                );
+                tracing::info!(target: "iroh::socket", "socket_info_noise");
+                tracing::warn!(target: "iroh::socket", "socket_warn_keep");
+            });
+            let bytes = writer.0.lock().unwrap().clone();
+            String::from_utf8(bytes).expect("utf8 log output")
+        };
+
+        // 1. Default (no RUST_LOG) and blank RUST_LOG quiet noisy iroh targets while keeping
+        //    Vela info and genuine iroh error/warn events.
+        for empty_override in [None, Some(""), Some("   ")] {
+            let logs = run_with_override(empty_override);
+            assert!(logs.contains("host_ready_marker"), "logs={logs}");
+            assert!(!logs.contains("pkarr_warn_noise"), "logs={logs}");
+            assert!(logs.contains("pkarr_error_keep"), "logs={logs}");
+            assert!(!logs.contains("net_report_warn_noise"), "logs={logs}");
+            assert!(logs.contains("net_report_error_keep"), "logs={logs}");
+            assert!(!logs.contains("relay_home_flap_noise"), "logs={logs}");
+            assert!(logs.contains("relay_warn_keep"), "logs={logs}");
+            assert!(!logs.contains("socket_info_noise"), "logs={logs}");
+            assert!(logs.contains("socket_warn_keep"), "logs={logs}");
+        }
+
+        // 2. Explicit RUST_LOG override is honored cleanly for deep iroh diagnostics.
+        let override_logs = run_with_override(Some(
+            "info,iroh::address_lookup::pkarr=warn,iroh::socket::transports::relay=info",
+        ));
+        assert!(
+            override_logs.contains("host_ready_marker"),
+            "override_logs={override_logs}"
+        );
+        assert!(
+            override_logs.contains("pkarr_warn_noise"),
+            "override_logs={override_logs}"
+        );
+        assert!(
+            override_logs.contains("relay_home_flap_noise"),
+            "override_logs={override_logs}"
         );
     }
 }
