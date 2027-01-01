@@ -3904,4 +3904,142 @@ final class VelaDesktopClientTests: XCTestCase {
         )
         XCTAssertEqual(bonjourV6.primaryAddress, "[fd7a:115c:a1e0::5]:47890")
     }
+
+    // MARK: - Exam rc.9: macOS Full-Screen Floating HUD & Menu Bar Auto-Hide
+
+    func testExamRc9FullScreenHudStateMachineNeverStarvesAutoHideOnContinuousMouseMoves() {
+        var sm = VelaFullScreenHudStateMachine()
+
+        // 1. Entering full screen shows HUD temporarily with a single 2.4s auto-hide deadline.
+        let enter = sm.setFullScreen(true)
+        XCTAssertTrue(enter.isHudVisible)
+        XCTAssertEqual(enter.timerAction, .schedule(delay: VelaFullScreenHudStateMachine.initialRevealDelaySec))
+        XCTAssertTrue(sm.isHideTimerArmed)
+
+        // 2. Regression for rc.7/rc.8 bug: 1,000 continuous `mouseMoved` samples anywhere below the
+        // top edge (`dist > 64pt`) MUST NEVER cancel or re-arm the pending auto-hide timer.
+        var lastEdge = false
+        for i in 0 ..< 1_000 {
+            let dist = CGFloat(80 + (i % 700))
+            let nextEdge = VelaFullScreenHudStateMachine.evaluateTopEdgeHover(
+                distanceFromTopPt: dist,
+                currentlyHovered: lastEdge,
+                pointerCaptured: false
+            )
+            XCTAssertFalse(nextEdge)
+            lastEdge = nextEdge
+            let t = sm.setTopEdgeHovered(nextEdge, pointerCaptured: false)
+            XCTAssertTrue(t.isHudVisible)
+            XCTAssertEqual(t.timerAction, .none, "Repeated non-top mouseMoved must never starve auto-hide timer")
+            XCTAssertTrue(sm.isHideTimerArmed)
+        }
+
+        // 3. Initial 2.4s timer fires cleanly -> HUD disappears.
+        let initialHide = sm.hideTimerFired()
+        XCTAssertFalse(initialHide.isHudVisible)
+        XCTAssertEqual(initialHide.timerAction, .none)
+        XCTAssertFalse(sm.isHideTimerArmed)
+
+        // 4. Touching top edge (<= 8pt) reveals HUD, gliding down onto capsule holds it open even
+        // after leaving top edge (> 64pt or hysteresis exit), and leaving capsule arms hide ONCE.
+        let edgeEnter = sm.setTopEdgeHovered(true)
+        XCTAssertTrue(edgeEnter.isHudVisible)
+        XCTAssertEqual(edgeEnter.timerAction, .none)
+
+        let capsuleEnter = sm.setHudHovered(true)
+        XCTAssertTrue(capsuleEnter.isHudVisible)
+        XCTAssertEqual(capsuleEnter.timerAction, .none)
+
+        let edgeLeaveWhileOnCapsule = sm.setTopEdgeHovered(false)
+        XCTAssertTrue(edgeLeaveWhileOnCapsule.isHudVisible)
+        XCTAssertEqual(edgeLeaveWhileOnCapsule.timerAction, .none)
+        XCTAssertFalse(sm.isHideTimerArmed)
+
+        let capsuleLeave = sm.setHudHovered(false)
+        XCTAssertTrue(capsuleLeave.isHudVisible)
+        XCTAssertEqual(capsuleLeave.timerAction, .schedule(delay: VelaFullScreenHudStateMachine.leaveAutoHideDelaySec))
+        XCTAssertTrue(sm.isHideTimerArmed)
+
+        // Another 500 mouse moves across the remote Windows desktop must NOT starve the 0.9s timer.
+        for _ in 0 ..< 500 {
+            let t = sm.setTopEdgeHovered(false)
+            XCTAssertEqual(t.timerAction, .none)
+            let h = sm.setHudHovered(false)
+            XCTAssertEqual(h.timerAction, .none)
+        }
+
+        let postLeaveHide = sm.hideTimerFired()
+        XCTAssertFalse(postLeaveHide.isHudVisible)
+        XCTAssertFalse(sm.isHideTimerArmed)
+
+        // 5. Raw FPS mouse capture suppresses top-edge HUD reveal completely.
+        XCTAssertFalse(
+            VelaFullScreenHudStateMachine.evaluateTopEdgeHover(
+                distanceFromTopPt: 0,
+                currentlyHovered: true,
+                pointerCaptured: true
+            )
+        )
+        let capturedAttempt = sm.setTopEdgeHovered(true, pointerCaptured: true)
+        XCTAssertFalse(capturedAttempt.isHudVisible)
+        XCTAssertEqual(capturedAttempt.timerAction, .none)
+
+        // 6. Exiting full screen always cancels any armed timer and hides HUD.
+        _ = sm.revealTemporarily()
+        let exit = sm.setFullScreen(false)
+        XCTAssertFalse(exit.isHudVisible)
+        XCTAssertEqual(exit.timerAction, .cancel)
+        XCTAssertFalse(sm.isHideTimerArmed)
+    }
+
+    func testExamRc9FullScreenHudLayoutAndPresentationOptionsStaticContract() throws {
+        // Locate macos/Sources relative to this test file so regressions in the SwiftUI executable
+        // target (`VelaHostApp`) are caught automatically by `swift test`.
+        let macosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // VelaHostCoreTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+        let viewerWindowSource = try String(
+            contentsOf: macosRoot.appendingPathComponent("Sources/VelaHostApp/VelaDesktopViewerWindow.swift"),
+            encoding: .utf8
+        )
+        let mediaPipelineSource = try String(
+            contentsOf: macosRoot.appendingPathComponent("Sources/VelaHostApp/VelaViewerMediaPipeline.swift"),
+            encoding: .utf8
+        )
+
+        // 1. `.onHover` must bind strictly to `fullScreenFloatingHud` (never to an outer VStack+Spacer).
+        XCTAssertTrue(
+            viewerWindowSource.contains(".overlay(alignment: .top)"),
+            "Full-screen HUD must use `.overlay(alignment: .top)` rather than a full-height VStack+Spacer wrapper"
+        )
+        XCTAssertTrue(
+            viewerWindowSource.contains("model.handleFullScreenHudHover(hovering)"),
+            "Capsule `.onHover` must route to dedicated `handleFullScreenHudHover`, not top-edge hover"
+        )
+        XCTAssertFalse(
+            viewerWindowSource.contains("Spacer()\n                    }\n                    .transition(.move(edge: .top).combined(with: .opacity))\n                    .onHover"),
+            "Forbidden anti-pattern: `.onHover` attached to a full-height VStack containing `Spacer()`"
+        )
+
+        // 2. Native macOS full-screen presentation options must explicitly auto-hide menu bar & dock.
+        XCTAssertTrue(
+            viewerWindowSource.contains("willUseFullScreenPresentationOptions"),
+            "VelaDesktopViewerWindowController must implement `window(_:willUseFullScreenPresentationOptions:)`"
+        )
+        XCTAssertTrue(
+            viewerWindowSource.contains("[.fullScreen, .autoHideMenuBar, .autoHideDock]"),
+            "Full-screen presentation options must explicitly enable `.autoHideMenuBar` and `.autoHideDock`"
+        )
+
+        // 3. Canvas view top-edge hover must use the shared state-machine hysteresis + edge dedup.
+        XCTAssertTrue(
+            mediaPipelineSource.contains("VelaFullScreenHudStateMachine.evaluateTopEdgeHover"),
+            "Canvas top-edge hover must delegate to `VelaFullScreenHudStateMachine.evaluateTopEdgeHover`"
+        )
+        XCTAssertTrue(
+            mediaPipelineSource.contains("guard hovered != lastTopEdgeHovered else { return }"),
+            "Canvas top-edge hover must edge-deduplicate callbacks so repeated mouseMoved cannot starve hide timers"
+        )
+    }
 }
