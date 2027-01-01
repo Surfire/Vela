@@ -182,6 +182,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private var pingTimer: Timer?
     private var resizeDebounceWorkItem: DispatchWorkItem?
     private var focusNoticeWorkItem: DispatchWorkItem?
+    private var hudStateMachine = VelaFullScreenHudStateMachine()
     private var hudHideWorkItem: DispatchWorkItem?
     private var bonjourCancellable: AnyObject?
     private var isViewerWindowVisible: Bool = false
@@ -1358,49 +1359,57 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
     }
 
+    private func applyHudTransition(_ transition: VelaFullScreenHudStateMachine.Transition) {
+        if showFullScreenHud != transition.isHudVisible {
+            let anim = transition.isHudVisible ? VelaTheme.springSnappy : VelaTheme.springSmooth
+            withAnimation(anim) {
+                showFullScreenHud = transition.isHudVisible
+            }
+        }
+        switch transition.timerAction {
+        case .none:
+            break
+        case .cancel:
+            hudHideWorkItem?.cancel()
+            hudHideWorkItem = nil
+        case let .schedule(delay):
+            scheduleFullScreenHudAutoHide(delay: delay)
+        }
+    }
+
     func updateFullScreenState(_ fullScreen: Bool) {
         isFullScreen = fullScreen
         canvasView.isFullScreenMode = fullScreen
         if !fullScreen {
             canvasView.releaseRawMouseModeIfActive()
-            hudHideWorkItem?.cancel()
-            showFullScreenHud = false
-        } else {
-            revealFullScreenHudTemporarily()
         }
+        applyHudTransition(hudStateMachine.setFullScreen(fullScreen))
         requestAdaptiveResizeDebounced()
     }
 
     func handleFullScreenEdgeHover(_ hovered: Bool) {
-        guard isFullScreen else { return }
-        if hovered {
-            hudHideWorkItem?.cancel()
-            if !showFullScreenHud {
-                withAnimation(VelaTheme.springSnappy) {
-                    showFullScreenHud = true
-                }
-            }
-        } else {
-            scheduleFullScreenHudAutoHide(delay: 0.9)
-        }
+        applyHudTransition(
+            hudStateMachine.setTopEdgeHovered(
+                hovered,
+                pointerCaptured: canvasView.isRawMouseCaptured
+            )
+        )
+    }
+
+    func handleFullScreenHudHover(_ hovered: Bool) {
+        applyHudTransition(hudStateMachine.setHudHovered(hovered))
     }
 
     func revealFullScreenHudTemporarily() {
-        guard isFullScreen else { return }
-        hudHideWorkItem?.cancel()
-        withAnimation(VelaTheme.springSnappy) {
-            showFullScreenHud = true
-        }
-        scheduleFullScreenHudAutoHide(delay: 2.4)
+        applyHudTransition(hudStateMachine.revealTemporarily())
     }
 
     private func scheduleFullScreenHudAutoHide(delay: TimeInterval) {
         hudHideWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self, self.isFullScreen else { return }
-            withAnimation(VelaTheme.springSmooth) {
-                self.showFullScreenHud = false
-            }
+            guard let self else { return }
+            self.hudHideWorkItem = nil
+            self.applyHudTransition(self.hudStateMachine.hideTimerFired())
         }
         hudHideWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
@@ -2154,6 +2163,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         focusNoticeWorkItem = nil
         hudHideWorkItem?.cancel()
         hudHideWorkItem = nil
+        hudStateMachine.clearHoverAndTimer()
         clipboardSync?.stopMonitoring()
         clipboardSync = nil
         activeGamepadBridgeBox.bridge = nil
@@ -3019,18 +3029,6 @@ struct VelaDesktopViewerView: View {
                     )
                 }
 
-                if model.isFullScreen && model.showFullScreenHud {
-                    VStack {
-                        fullScreenFloatingHud
-                            .padding(.top, 12)
-                        Spacer()
-                    }
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .onHover { hovering in
-                        model.handleFullScreenEdgeHover(hovering)
-                    }
-                }
-
                 if model.isDragHoveringFiles && model.isConnected {
                     ZStack {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -3290,6 +3288,16 @@ struct VelaDesktopViewerView: View {
                             .padding(.bottom, 14)
                         }
                     }
+                }
+            }
+            .overlay(alignment: .top) {
+                if model.isFullScreen && model.showFullScreenHud {
+                    fullScreenFloatingHud
+                        .padding(.top, 12)
+                        .onHover { hovering in
+                            model.handleFullScreenHudHover(hovering)
+                        }
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -4650,6 +4658,13 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
 
     func windowDidResignKey(_ notification: Notification) {
         viewModel?.flushHeldInputsForFocusLoss()
+    }
+
+    func window(
+        _ window: NSWindow,
+        willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions {
+        [.fullScreen, .autoHideMenuBar, .autoHideDock]
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {

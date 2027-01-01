@@ -3382,3 +3382,151 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         }
     }
 }
+
+/// Pure, deterministic state machine governing the macOS Full-Screen floating HUD visibility and
+/// non-starving auto-hide timer lifecycle.
+///
+/// Decouples the two independent hover sources (`isTopEdgeHovered` from `NSView` top-edge pointer
+/// hit-testing vs `isHudHovered` from the SwiftUI floating capsule) so repeated `mouseMoved` events
+/// outside the top edge NEVER cancel or starve an already-armed auto-hide timer.
+public struct VelaFullScreenHudStateMachine: Equatable, Sendable {
+    public enum TimerAction: Equatable, Sendable {
+        case none
+        case cancel
+        case schedule(delay: TimeInterval)
+    }
+
+    public struct Transition: Equatable, Sendable {
+        public let isHudVisible: Bool
+        public let timerAction: TimerAction
+
+        public init(isHudVisible: Bool, timerAction: TimerAction) {
+            self.isHudVisible = isHudVisible
+            self.timerAction = timerAction
+        }
+    }
+
+    public static let topEdgeTriggerDistancePt: CGFloat = 8
+    public static let topEdgeReleaseDistancePt: CGFloat = 64
+    public static let initialRevealDelaySec: TimeInterval = 2.4
+    public static let leaveAutoHideDelaySec: TimeInterval = 0.9
+
+    public private(set) var isFullScreen: Bool = false
+    public private(set) var isHudVisible: Bool = false
+    public private(set) var isTopEdgeHovered: Bool = false
+    public private(set) var isHudHovered: Bool = false
+    public private(set) var isHideTimerArmed: Bool = false
+
+    public init() {}
+
+    public var isPinnedByHover: Bool {
+        isTopEdgeHovered || isHudHovered
+    }
+
+    /// Evaluates whether a top-edge pointer distance crosses the enter/release hysteresis thresholds.
+    /// Returns `nil` inside the hysteresis deadband (`8pt < dist <= 64pt`) so the previous edge state holds.
+    public static func evaluateTopEdgeHover(
+        distanceFromTopPt: CGFloat,
+        currentlyHovered: Bool,
+        pointerCaptured: Bool
+    ) -> Bool {
+        if pointerCaptured { return false }
+        if distanceFromTopPt <= topEdgeTriggerDistancePt { return true }
+        if distanceFromTopPt > topEdgeReleaseDistancePt { return false }
+        return currentlyHovered
+    }
+
+    public mutating func setFullScreen(_ fullScreen: Bool) -> Transition {
+        isFullScreen = fullScreen
+        isTopEdgeHovered = false
+        isHudHovered = false
+        if !fullScreen {
+            isHudVisible = false
+            isHideTimerArmed = false
+            return Transition(isHudVisible: false, timerAction: .cancel)
+        }
+        isHudVisible = true
+        isHideTimerArmed = true
+        return Transition(isHudVisible: true, timerAction: .schedule(delay: Self.initialRevealDelaySec))
+    }
+
+    public mutating func setTopEdgeHovered(_ hovered: Bool, pointerCaptured: Bool = false) -> Transition {
+        guard isFullScreen else {
+            return Transition(isHudVisible: false, timerAction: .none)
+        }
+        let effectiveHovered = pointerCaptured ? false : hovered
+        if effectiveHovered == isTopEdgeHovered {
+            // Idempotent: never re-arm or starve an already pending auto-hide timer on repeated
+            // `mouseMoved` events outside the top edge.
+            return Transition(isHudVisible: isHudVisible, timerAction: .none)
+        }
+        isTopEdgeHovered = effectiveHovered
+        return reconcileAfterHoverChange()
+    }
+
+    public mutating func setHudHovered(_ hovered: Bool) -> Transition {
+        guard isFullScreen else {
+            return Transition(isHudVisible: false, timerAction: .none)
+        }
+        if hovered == isHudHovered {
+            return Transition(isHudVisible: isHudVisible, timerAction: .none)
+        }
+        isHudHovered = hovered
+        return reconcileAfterHoverChange()
+    }
+
+    public mutating func revealTemporarily() -> Transition {
+        guard isFullScreen else {
+            return Transition(isHudVisible: false, timerAction: .none)
+        }
+        isHudVisible = true
+        if isPinnedByHover {
+            isHideTimerArmed = false
+            return Transition(isHudVisible: true, timerAction: .cancel)
+        }
+        isHideTimerArmed = true
+        return Transition(isHudVisible: true, timerAction: .schedule(delay: Self.initialRevealDelaySec))
+    }
+
+    public mutating func hideTimerFired() -> Transition {
+        isHideTimerArmed = false
+        guard isFullScreen else {
+            isHudVisible = false
+            return Transition(isHudVisible: false, timerAction: .none)
+        }
+        if isPinnedByHover {
+            return Transition(isHudVisible: isHudVisible, timerAction: .none)
+        }
+        isHudVisible = false
+        isHudHovered = false
+        return Transition(isHudVisible: false, timerAction: .none)
+    }
+
+    public mutating func clearHoverAndTimer() {
+        isTopEdgeHovered = false
+        isHudHovered = false
+        isHideTimerArmed = false
+        if !isFullScreen {
+            isHudVisible = false
+        }
+    }
+
+    private mutating func reconcileAfterHoverChange() -> Transition {
+        if isPinnedByHover {
+            isHudVisible = true
+            let action: TimerAction = isHideTimerArmed ? .cancel : .none
+            isHideTimerArmed = false
+            return Transition(isHudVisible: true, timerAction: action)
+        }
+        guard isHudVisible else {
+            isHideTimerArmed = false
+            return Transition(isHudVisible: false, timerAction: .none)
+        }
+        // Only arm the hide timer if one is NOT already pending (zero timer starvation).
+        if isHideTimerArmed {
+            return Transition(isHudVisible: true, timerAction: .none)
+        }
+        isHideTimerArmed = true
+        return Transition(isHudVisible: true, timerAction: .schedule(delay: Self.leaveAutoHideDelaySec))
+    }
+}
