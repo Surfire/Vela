@@ -1173,6 +1173,7 @@ impl GccController {
             .is_some_and(|t| now.saturating_duration_since(t) >= BBR_LOSS_WALL_TTL)
         {
             self.clear_loss_wall();
+            self.probe_interval = self.probe_interval.min(BBR_PROBE_INTERVAL_MAX);
         }
     }
 
@@ -1263,8 +1264,8 @@ impl GccController {
                 self.probe_interval = self
                     .probe_interval
                     .saturating_mul(2)
-                    .max(Duration::from_secs(12))
-                    .min(BBR_LOSS_WALL_PROBE_INTERVAL_MAX);
+                    .max(Duration::from_secs(8))
+                    .min(BBR_PROBE_INTERVAL_MAX);
             } else {
                 self.probe_interval =
                     (self.probe_interval.saturating_mul(2)).min(BBR_PROBE_INTERVAL_MAX);
