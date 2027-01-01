@@ -6175,11 +6175,124 @@ final class VelaHostCoreTests: XCTestCase {
         let line = try XCTUnwrap(log.recentLinesSnapshot().last { $0.contains(prefix) })
         XCTAssertNotEqual(line, previous)
         XCTAssertTrue(line.contains("set=") && line.contains("read="), line)
-        if line.contains("set=0 read=0 open=false") {
+        if line.contains("set=0 read=0 open=false")
+            || line.contains("set=\(kVTPropertyNotSupportedErr) read=\(kVTPropertyNotSupportedErr) open=unknown closed_by_no_reordering=true")
+        {
             XCTAssertTrue(line.contains("INFO"), line)
         } else {
             XCTAssertTrue(line.contains("WARN"), line)
         }
+    }
+
+    func testVideoToolboxGopLogLevelClassification() {
+        // 1. Explicitly closed GOP reported by VideoToolbox -> INFO
+        XCTAssertEqual(
+            CapturePipeline.videoToolboxGopLogLevel(
+                setStatus: noErr,
+                readStatus: noErr,
+                isOpen: false,
+                allowFrameReorderingDisabled: true
+            ),
+            "INFO"
+        )
+        let closedEntry = CapturePipeline.videoToolboxGopLogEntry(
+            codec: .hevc,
+            width: 2664,
+            height: 1260,
+            setStatus: noErr,
+            readStatus: noErr,
+            isOpen: false,
+            allowFrameReorderingDisabled: false
+        )
+        XCTAssertEqual(closedEntry.level, "INFO")
+        XCTAssertEqual(closedEntry.message, "VideoToolbox GOP codec=Hevc size=2664x1260 set=0 read=0 open=false")
+
+        // 2. Apple Silicon HEVC (-12900 / kVTPropertyNotSupportedErr) with AllowFrameReordering == false -> INFO + note
+        XCTAssertEqual(
+            CapturePipeline.videoToolboxGopLogLevel(
+                setStatus: kVTPropertyNotSupportedErr,
+                readStatus: kVTPropertyNotSupportedErr,
+                isOpen: nil,
+                allowFrameReorderingDisabled: true
+            ),
+            "INFO"
+        )
+        let appleSiliconEntry = CapturePipeline.videoToolboxGopLogEntry(
+            codec: .hevc,
+            width: 2664,
+            height: 1260,
+            setStatus: kVTPropertyNotSupportedErr,
+            readStatus: kVTPropertyNotSupportedErr,
+            isOpen: nil,
+            allowFrameReorderingDisabled: true
+        )
+        XCTAssertEqual(appleSiliconEntry.level, "INFO")
+        XCTAssertEqual(
+            appleSiliconEntry.message,
+            "VideoToolbox GOP codec=Hevc size=2664x1260 set=-12900 read=-12900 open=unknown closed_by_no_reordering=true"
+        )
+
+        // 3. -12900 with frame reordering still enabled -> WARN (cannot assume closed GOP)
+        let reorderingEnabledEntry = CapturePipeline.videoToolboxGopLogEntry(
+            codec: .hevc,
+            width: 2664,
+            height: 1260,
+            setStatus: kVTPropertyNotSupportedErr,
+            readStatus: kVTPropertyNotSupportedErr,
+            isOpen: nil,
+            allowFrameReorderingDisabled: false
+        )
+        XCTAssertEqual(reorderingEnabledEntry.level, "WARN")
+        XCTAssertFalse(reorderingEnabledEntry.message.contains("closed_by_no_reordering=true"))
+
+        // 4. Open GOP explicitly reported as true -> WARN
+        XCTAssertEqual(
+            CapturePipeline.videoToolboxGopLogLevel(
+                setStatus: noErr,
+                readStatus: noErr,
+                isOpen: true,
+                allowFrameReorderingDisabled: true
+            ),
+            "WARN"
+        )
+        XCTAssertEqual(
+            CapturePipeline.videoToolboxGopLogLevel(
+                setStatus: kVTPropertyNotSupportedErr,
+                readStatus: noErr,
+                isOpen: true,
+                allowFrameReorderingDisabled: true
+            ),
+            "WARN"
+        )
+
+        // 5. Real unexpected error codes or asymmetric statuses -> WARN
+        XCTAssertEqual(
+            CapturePipeline.videoToolboxGopLogLevel(
+                setStatus: kVTParameterErr,
+                readStatus: kVTParameterErr,
+                isOpen: nil,
+                allowFrameReorderingDisabled: true
+            ),
+            "WARN"
+        )
+        XCTAssertEqual(
+            CapturePipeline.videoToolboxGopLogLevel(
+                setStatus: noErr,
+                readStatus: kVTPropertyNotSupportedErr,
+                isOpen: nil,
+                allowFrameReorderingDisabled: true
+            ),
+            "WARN"
+        )
+        XCTAssertEqual(
+            CapturePipeline.videoToolboxGopLogLevel(
+                setStatus: noErr,
+                readStatus: noErr,
+                isOpen: nil,
+                allowFrameReorderingDisabled: true
+            ),
+            "WARN"
+        )
     }
 
     func testMAC04CapturePipelineEncoderGenerationFenceAndDeinitInvalidation() async throws {

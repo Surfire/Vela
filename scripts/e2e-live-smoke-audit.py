@@ -37,11 +37,14 @@ from typing import Any, Callable, Sequence
 DEFAULT_LAN_MAX_LOSS_PCT = 0.10
 DEFAULT_MAX_ENC_4MS_PCT = 5.0
 DEFAULT_ENC_4MS_US = 3900
+DEFAULT_WAN_MAX_ENC_PCT = 15.0
+DEFAULT_WAN_ENC_CEILING_US = 16000
 DEFAULT_MAX_UNREQUESTED_IDR_PER_SEC = 0.05  # <= 1 unrequested IDR per 20s (30s GOP compliance)
 DEFAULT_MAX_FPS_PARITY_GAP = 2.5
 DEFAULT_MAX_MAC_STATS_GAP_SEC = 13.0
 DEFAULT_SESSION_BREAK_GAP_SEC = 120.0
 DEFAULT_CAPTURE_BUCKET_SEC = 10.0
+MID_SESSION_ROUTE_BACKFILL_MAX_GAP_SEC = 30.0
 
 # Windows tracing timestamp prefix: e.g. 2026-04-06T21:00:00.123456Z
 WIN_TS_RE = re.compile(
@@ -77,6 +80,16 @@ WIN_ABR_RE = re.compile(
     r"send=(?P<send>\d+)kbps\s+"
     r"lost=(?P<lost>\d+)/(?P<sent>\d+)\s+"
     r"cong=(?P<cong>\d+)"
+)
+
+# [vela-win-capture] MFT ICodecAPI configured (codec=Hevc wan=true ...)
+WIN_MFT_CONFIG_RE = re.compile(
+    r"\[vela-win-capture\]\s+MFT ICodecAPI configured\b.*?\bwan=(?P<wan>true|false)\b"
+)
+
+# Restarting capture pipeline: 2600x1200 @ 60fps ... wan=true ...
+WIN_PIPELINE_START_RE = re.compile(
+    r"(?:Starting|Restarting) capture pipeline:.*?\bwan=(?P<wan>true|false)\b"
 )
 
 # [vela-win-input] ... focus_drops=0 ...
@@ -121,6 +134,7 @@ class WinCaptureSample:
     drops_ref: int
     total_frames: int
     stills: int
+    route: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -134,6 +148,7 @@ class WinAbrSample:
     lost: int
     sent: int
     cong: int
+    route: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -149,6 +164,7 @@ class MacViewerStatSample:
     fps: float
     bitrate_kbps: int
     target_hz: int
+    route: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -200,6 +216,8 @@ class AuditThresholds:
     lan_max_loss_pct: float = DEFAULT_LAN_MAX_LOSS_PCT
     max_enc_4ms_pct: float = DEFAULT_MAX_ENC_4MS_PCT
     enc_4ms_us: int = DEFAULT_ENC_4MS_US
+    wan_max_enc_pct: float = DEFAULT_WAN_MAX_ENC_PCT
+    wan_enc_ceiling_us: int = DEFAULT_WAN_ENC_CEILING_US
     max_unrequested_idr_per_sec: float = DEFAULT_MAX_UNREQUESTED_IDR_PER_SEC
     max_fps_parity_gap: float = DEFAULT_MAX_FPS_PARITY_GAP
     max_mac_stats_gap_sec: float = DEFAULT_MAX_MAC_STATS_GAP_SEC
@@ -235,13 +253,50 @@ def _filter_window(items: list[Any], latest_ts: float | None, window_minutes: fl
     return [item for item in items if item.ts is None or item.ts >= cutoff]
 
 
+def _classify_transport_mode(mode: str) -> str | None:
+    normalized = mode.strip().lower()
+    if normalized in ("streamperframe", "stream_per_frame"):
+        return "lan"
+    if normalized in ("velartc", "vela_rtc"):
+        return "wan"
+    return None
+
+
+def _partition_by_profile(samples: Sequence[Any], profile: str) -> tuple[list[Any], int]:
+    other_profile = "wan" if profile == "lan" else "lan"
+    matched = [s for s in samples if (s.route or profile) == profile]
+    excluded = sum(1 for s in samples if s.route == other_profile)
+    return matched, excluded
+
+
+def _format_sample_detail(matched_count: int, excluded_count: int, other_profile: str) -> str:
+    if excluded_count > 0:
+        return f"samples={matched_count}, excluded_{other_profile}={excluded_count}"
+    return f"samples={matched_count}"
+
+
 def parse_windows_log(text: str, window_minutes: float | None = None) -> ParsedWindowsLog:
     parsed = ParsedWindowsLog()
     reopen_timestamps: list[float | None] = []
+    current_route: str | None = None
+    seen_session_start = False
+
     for line in text.splitlines():
         ts = parse_timestamp(line, WIN_TS_RE)
         if ts is not None and (parsed.latest_ts is None or ts > parsed.latest_ts):
             parsed.latest_ts = ts
+
+        mft_m = WIN_MFT_CONFIG_RE.search(line)
+        if mft_m:
+            current_route = "wan" if mft_m.group("wan") == "true" else "lan"
+            seen_session_start = True
+            continue
+
+        start_m = WIN_PIPELINE_START_RE.search(line)
+        if start_m:
+            current_route = "wan" if start_m.group("wan") == "true" else "lan"
+            seen_session_start = True
+            continue
 
         cap_m = WIN_CAPTURE_RE.search(line)
         if cap_m:
@@ -260,16 +315,37 @@ def parse_windows_log(text: str, window_minutes: float | None = None) -> ParsedW
                     drops_ref=int(cap_m.group("drops_ref")),
                     total_frames=int(cap_m.group("total")),
                     stills=int(cap_m.group("stills")),
+                    route=current_route,
                 )
             )
             continue
 
         abr_m = WIN_ABR_RE.search(line)
         if abr_m:
+            mode_str = abr_m.group("mode")
+            abr_route = _classify_transport_mode(mode_str)
+            if abr_route is not None:
+                # If a log tail started mid-session before its first [abr] line, backfill
+                # immediately preceding untagged capture samples within the same active window.
+                if current_route is None and not seen_session_start and parsed.capture_samples:
+                    for idx in range(len(parsed.capture_samples) - 1, -1, -1):
+                        prev_cap = parsed.capture_samples[idx]
+                        if prev_cap.route is not None:
+                            break
+                        if (
+                            ts is not None
+                            and prev_cap.ts is not None
+                            and not (0.0 <= ts - prev_cap.ts <= MID_SESSION_ROUTE_BACKFILL_MAX_GAP_SEC)
+                        ):
+                            break
+                        parsed.capture_samples[idx] = dataclasses.replace(
+                            prev_cap, route=abr_route
+                        )
+                current_route = abr_route
             parsed.abr_samples.append(
                 WinAbrSample(
                     ts=ts,
-                    mode=abr_m.group("mode"),
+                    mode=mode_str,
                     target_kbps=int(abr_m.group("target")),
                     rtt_ms=int(abr_m.group("rtt")),
                     cwnd_kib=int(abr_m.group("cwnd")),
@@ -277,6 +353,7 @@ def parse_windows_log(text: str, window_minutes: float | None = None) -> ParsedW
                     lost=int(abr_m.group("lost")),
                     sent=int(abr_m.group("sent")),
                     cong=int(abr_m.group("cong")),
+                    route=abr_route or current_route,
                 )
             )
             continue
@@ -312,6 +389,7 @@ def parse_windows_log(text: str, window_minutes: float | None = None) -> ParsedW
 def parse_macos_log(text: str, window_minutes: float | None = None) -> ParsedMacLog:
     parsed = ParsedMacLog()
     recovery_timestamps: list[float | None] = []
+    current_route: str | None = None
     for line in text.splitlines():
         ts = parse_timestamp(line, MAC_TS_RE)
         if ts is not None and (parsed.latest_ts is None or ts > parsed.latest_ts):
@@ -326,16 +404,19 @@ def parse_macos_log(text: str, window_minutes: float | None = None) -> ParsedMac
                     fps=float(stat_m.group("fps")),
                     bitrate_kbps=int(stat_m.group("bitrate")),
                     target_hz=int(stat_m.group("target_hz") or 0),
+                    route=current_route,
                 )
             )
             continue
 
         route_m = MAC_ROUTE_CLASS_RE.search(line)
         if route_m:
+            is_wan = route_m.group("wan") == "true"
+            current_route = "wan" if is_wan else "lan"
             parsed.route_updates.append(
                 MacRouteSample(
                     ts=ts,
-                    is_wan=(route_m.group("wan") == "true"),
+                    is_wan=is_wan,
                     rtt_ms=int(route_m.group("rtt")),
                 )
             )
@@ -382,8 +463,12 @@ def _compute_observed_capture_seconds(samples: Sequence[WinCaptureSample]) -> fl
     return len(samples) * DEFAULT_CAPTURE_BUCKET_SEC
 
 
-def _compute_max_mac_stats_gap(mac: ParsedMacLog, session_break_gap_sec: float) -> float | None:
-    ts_list = [s.ts for s in mac.viewer_stats if s.ts is not None]
+def _compute_max_mac_stats_gap(
+    viewer_stats: Sequence[MacViewerStatSample],
+    disconnect_timestamps: Sequence[float],
+    session_break_gap_sec: float,
+) -> float | None:
+    ts_list = [s.ts for s in viewer_stats if s.ts is not None]
     if len(ts_list) < 2:
         return None
     max_gap = 0.0
@@ -391,7 +476,7 @@ def _compute_max_mac_stats_gap(mac: ParsedMacLog, session_break_gap_sec: float) 
         gap = curr - prev
         if gap <= 0.0 or gap >= session_break_gap_sec:
             continue
-        if any(prev < disc < curr for disc in mac.disconnect_timestamps):
+        if any(prev < disc < curr for disc in disconnect_timestamps):
             continue
         if gap > max_gap:
             max_gap = gap
@@ -406,6 +491,7 @@ def evaluate_audit_gates(
 ) -> tuple[bool, list[GateResult]]:
     gates: list[GateResult] = []
     profile = thresholds.profile.lower()
+    other_profile = "wan" if profile == "lan" else "lan"
 
     # 0. Live host health probes (when in --live mode)
     for probe in live_probes:
@@ -423,82 +509,110 @@ def evaluate_audit_gates(
             )
         )
 
-    has_win_cap = bool(win and win.capture_samples)
-    has_win_abr = bool(win and win.abr_samples)
-    has_mac_stats = bool(mac and mac.viewer_stats)
+    win_cap_matched, win_cap_excluded = (
+        _partition_by_profile(win.capture_samples, profile) if win is not None else ([], 0)
+    )
+    win_abr_matched, win_abr_excluded = (
+        _partition_by_profile(win.abr_samples, profile) if win is not None else ([], 0)
+    )
+    mac_stats_matched, mac_stats_excluded = (
+        _partition_by_profile(mac.viewer_stats, profile) if mac is not None else ([], 0)
+    )
+
+    has_win_cap = bool(win_cap_matched)
+    has_win_abr = bool(win_abr_matched)
+    has_mac_stats = bool(mac_stats_matched)
 
     if thresholds.require_active_session and not (has_win_cap or has_mac_stats):
+        excluded_total = win_cap_excluded + mac_stats_excluded
+        detail = (
+            f"No active {profile} streaming telemetry found in requested audit window"
+            + (f" (excluded_{other_profile}={excluded_total})" if excluded_total > 0 else "")
+        )
         gates.append(
             GateResult(
                 name="active_session_telemetry",
                 status="FAIL",
-                observed="0 capture/viewer samples",
+                observed=f"0 {profile} capture/viewer samples",
                 threshold=">= 1 active telemetry sample",
-                detail="No active streaming telemetry found in requested audit window",
+                detail=detail,
             )
         )
 
-    # 1. LAN packet loss percentage (StreamPerFrame ABR samples)
-    if has_win_abr and win is not None:
-        stream_samples = [
-            s for s in win.abr_samples if s.mode.lower() in ("streamperframe", "stream_per_frame")
-        ]
-        target_samples = stream_samples if profile == "lan" and stream_samples else win.abr_samples
-        total_lost = sum(s.lost for s in target_samples)
-        total_sent = sum(s.sent for s in target_samples)
+    # 1. Mode-aware packet loss percentage (LAN: StreamPerFrame; WAN: VelaRtc)
+    loss_gate_name = "lan_loss_pct" if profile == "lan" else "wan_loss_observed"
+    loss_threshold = (
+        f"<= {thresholds.lan_max_loss_pct:.2f}%"
+        if profile == "lan"
+        else "informational (wan profile)"
+    )
+    if has_win_abr:
+        total_lost = sum(s.lost for s in win_abr_matched)
+        total_sent = sum(s.sent for s in win_abr_matched)
         loss_pct = (100.0 * total_lost / total_sent) if total_sent > 0 else 0.0
+        detail = _format_sample_detail(len(win_abr_matched), win_abr_excluded, other_profile)
         if profile == "lan":
             passed = loss_pct <= thresholds.lan_max_loss_pct
             gates.append(
                 GateResult(
-                    name="lan_loss_pct",
+                    name=loss_gate_name,
                     status="PASS" if passed else "FAIL",
                     observed=f"{loss_pct:.3f}% ({total_lost}/{total_sent})",
-                    threshold=f"<= {thresholds.lan_max_loss_pct:.2f}%",
-                    detail=f"samples={len(target_samples)}",
+                    threshold=loss_threshold,
+                    detail=detail,
                 )
             )
         else:
             gates.append(
                 GateResult(
-                    name="wan_loss_observed",
+                    name=loss_gate_name,
                     status="PASS",
                     observed=f"{loss_pct:.3f}% ({total_lost}/{total_sent})",
-                    threshold="informational (wan profile)",
-                    detail=f"samples={len(target_samples)}",
+                    threshold=loss_threshold,
+                    detail=detail,
                 )
             )
     else:
+        obs = (
+            f"0 {profile} [abr] samples (excluded_{other_profile}={win_abr_excluded})"
+            if win_abr_excluded > 0
+            else "no [abr] samples"
+        )
+        detail = f"excluded_{other_profile}={win_abr_excluded}" if win_abr_excluded > 0 else ""
         gates.append(
             GateResult(
-                name="lan_loss_pct" if profile == "lan" else "wan_loss_observed",
+                name=loss_gate_name,
                 status="SKIP",
-                observed="no [abr] samples",
-                threshold=f"<= {thresholds.lan_max_loss_pct:.2f}%",
+                observed=obs,
+                threshold=loss_threshold,
+                detail=detail,
             )
         )
 
-    # 2. Async MFT 4ms ceiling bucket rate (enc_max >= 3900us)
-    if has_win_cap and win is not None:
-        total_buckets = len(win.capture_samples)
-        hit_buckets = sum(
-            1 for s in win.capture_samples if s.enc_max_us >= thresholds.enc_4ms_us
-        )
+    # 2. Mode-aware encoder latency ceiling bucket rate
+    enc_gate_name = "enc_max_4ms_pct" if profile == "lan" else "wan_enc_max_16ms_pct"
+    enc_ceiling_us = thresholds.enc_4ms_us if profile == "lan" else thresholds.wan_enc_ceiling_us
+    enc_max_pct = thresholds.max_enc_4ms_pct if profile == "lan" else thresholds.wan_max_enc_pct
+    if has_win_cap:
+        cap_detail = _format_sample_detail(len(win_cap_matched), win_cap_excluded, other_profile)
+        total_buckets = len(win_cap_matched)
+        hit_buckets = sum(1 for s in win_cap_matched if s.enc_max_us >= enc_ceiling_us)
         hit_pct = 100.0 * hit_buckets / total_buckets
-        max_enc = max(s.enc_max_us for s in win.capture_samples)
-        passed = hit_pct <= thresholds.max_enc_4ms_pct
+        max_enc = max(s.enc_max_us for s in win_cap_matched)
+        passed = hit_pct <= enc_max_pct
         gates.append(
             GateResult(
-                name="enc_max_4ms_pct",
+                name=enc_gate_name,
                 status="PASS" if passed else "FAIL",
                 observed=f"{hit_pct:.1f}% ({hit_buckets}/{total_buckets}, max={max_enc}us)",
-                threshold=f"<= {thresholds.max_enc_4ms_pct:.1f}% (>={thresholds.enc_4ms_us}us)",
+                threshold=f"<= {enc_max_pct:.1f}% (>={enc_ceiling_us}us)",
+                detail=cap_detail,
             )
         )
 
         # 3. Capture / transport frame drops
-        disp_drops = sum(s.drops_disp for s in win.capture_samples)
-        ref_drops = sum(s.drops_ref for s in win.capture_samples)
+        disp_drops = sum(s.drops_disp for s in win_cap_matched)
+        ref_drops = sum(s.drops_ref for s in win_cap_matched)
         drops_ok = (ref_drops == 0 and disp_drops == 0) if profile == "lan" else (ref_drops == 0)
         gates.append(
             GateResult(
@@ -506,14 +620,15 @@ def evaluate_audit_gates(
                 status="PASS" if drops_ok else "FAIL",
                 observed=f"disp={disp_drops} ref={ref_drops}",
                 threshold="disp=0 ref=0" if profile == "lan" else "ref=0",
+                detail=cap_detail,
             )
         )
 
         # 4. Unrequested IDR rate (verifies 30s GOP vs legacy 3s periodic IDR storm)
-        total_kf = sum(s.kf for s in win.capture_samples)
-        total_req = sum(s.kf_req for s in win.capture_samples)
+        total_kf = sum(s.kf for s in win_cap_matched)
+        total_req = sum(s.kf_req for s in win_cap_matched)
         unrequested_kf = max(0, total_kf - total_req)
-        obs_secs = _compute_observed_capture_seconds(win.capture_samples)
+        obs_secs = _compute_observed_capture_seconds(win_cap_matched)
         idr_rate = unrequested_kf / max(obs_secs, 1.0)
         idr_ok = idr_rate <= thresholds.max_unrequested_idr_per_sec
         gates.append(
@@ -522,20 +637,28 @@ def evaluate_audit_gates(
                 status="PASS" if idr_ok else "FAIL",
                 observed=f"{idr_rate:.3f}/s (unreq={unrequested_kf}, total_kf={total_kf}, req={total_req}, span={obs_secs:.0f}s)",
                 threshold=f"<= {thresholds.max_unrequested_idr_per_sec:.3f}/s",
+                detail=cap_detail,
             )
         )
     else:
+        skip_obs = (
+            f"0 {profile} [vela-win-capture] samples (excluded_{other_profile}={win_cap_excluded})"
+            if win_cap_excluded > 0
+            else "no [vela-win-capture] samples"
+        )
+        skip_detail = f"excluded_{other_profile}={win_cap_excluded}" if win_cap_excluded > 0 else ""
         for name, thresh in (
-            ("enc_max_4ms_pct", f"<= {thresholds.max_enc_4ms_pct:.1f}%"),
-            ("frame_drops", "disp=0 ref=0"),
+            (enc_gate_name, f"<= {enc_max_pct:.1f}% (>={enc_ceiling_us}us)"),
+            ("frame_drops", "disp=0 ref=0" if profile == "lan" else "ref=0"),
             ("unrequested_idr_rate", f"<= {thresholds.max_unrequested_idr_per_sec:.3f}/s"),
         ):
             gates.append(
                 GateResult(
                     name=name,
                     status="SKIP",
-                    observed="no [vela-win-capture] samples",
+                    observed=skip_obs,
                     threshold=thresh,
+                    detail=skip_detail,
                 )
             )
 
@@ -572,18 +695,23 @@ def evaluate_audit_gates(
         )
 
     # 6. Mac vs Win FPS parity gap <= 2.5 fps
-    if has_win_cap and has_mac_stats and win is not None and mac is not None:
-        win_mean_fps = sum(s.fps for s in win.capture_samples) / len(win.capture_samples)
-        mac_active = [s.fps for s in mac.viewer_stats if s.fps > 0.0]
+    if has_win_cap and has_mac_stats:
+        win_mean_fps = sum(s.fps for s in win_cap_matched) / len(win_cap_matched)
+        mac_active = [s.fps for s in mac_stats_matched if s.fps > 0.0]
         if mac_active:
             mac_mean_fps = sum(mac_active) / len(mac_active)
             gap = abs(win_mean_fps - mac_mean_fps)
+            parity_excluded = win_cap_excluded + mac_stats_excluded
+            parity_detail = (
+                f"excluded_{other_profile}={parity_excluded}" if parity_excluded > 0 else ""
+            )
             gates.append(
                 GateResult(
                     name="fps_parity_gap",
                     status="PASS" if gap <= thresholds.max_fps_parity_gap else "FAIL",
                     observed=f"{gap:.2f} fps (win={win_mean_fps:.1f}, mac={mac_mean_fps:.1f})",
                     threshold=f"<= {thresholds.max_fps_parity_gap:.1f} fps",
+                    detail=parity_detail,
                 )
             )
         else:
@@ -600,14 +728,17 @@ def evaluate_audit_gates(
             GateResult(
                 name="fps_parity_gap",
                 status="SKIP",
-                observed="requires both Win capture and Mac viewer stats",
+                observed=f"requires both {profile} Win capture and Mac viewer stats",
                 threshold=f"<= {thresholds.max_fps_parity_gap:.1f} fps",
             )
         )
 
     # 7. Mac viewer stats continuity gap <= 13s
     if has_mac_stats and mac is not None:
-        max_gap = _compute_max_mac_stats_gap(mac, thresholds.session_break_gap_sec)
+        max_gap = _compute_max_mac_stats_gap(
+            mac_stats_matched, mac.disconnect_timestamps, thresholds.session_break_gap_sec
+        )
+        mac_detail = _format_sample_detail(len(mac_stats_matched), mac_stats_excluded, other_profile)
         if max_gap is not None:
             gates.append(
                 GateResult(
@@ -615,7 +746,7 @@ def evaluate_audit_gates(
                     status="PASS" if max_gap <= thresholds.max_mac_stats_gap_sec else "FAIL",
                     observed=f"{max_gap:.2f}s",
                     threshold=f"<= {thresholds.max_mac_stats_gap_sec:.1f}s",
-                    detail=f"samples={len(mac.viewer_stats)}",
+                    detail=mac_detail,
                 )
             )
         else:
@@ -623,17 +754,24 @@ def evaluate_audit_gates(
                 GateResult(
                     name="mac_stats_gap_sec",
                     status="SKIP",
-                    observed=f"only {len(mac.viewer_stats)} timestamped sample(s)",
+                    observed=f"only {len(mac_stats_matched)} timestamped sample(s)",
                     threshold=f"<= {thresholds.max_mac_stats_gap_sec:.1f}s",
+                    detail=mac_detail,
                 )
             )
     else:
+        mac_skip_obs = (
+            f"0 {profile} Mac [viewer] Stats samples (excluded_{other_profile}={mac_stats_excluded})"
+            if mac_stats_excluded > 0
+            else "no Mac [viewer] Stats samples"
+        )
         gates.append(
             GateResult(
                 name="mac_stats_gap_sec",
                 status="SKIP",
-                observed="no Mac [viewer] Stats samples",
+                observed=mac_skip_obs,
                 threshold=f"<= {thresholds.max_mac_stats_gap_sec:.1f}s",
+                detail=f"excluded_{other_profile}={mac_stats_excluded}" if mac_stats_excluded > 0 else "",
             )
         )
 
@@ -669,12 +807,12 @@ def evaluate_audit_gates(
             )
             if profile == "wan":
                 fake_wan_rtt_hits += sum(
-                    1 for s in mac.viewer_stats if s.fps > 0 and s.rtt_ms <= 1
+                    1 for s in mac_stats_matched if s.fps > 0 and s.rtt_ms <= 1
                 )
         if win is not None and profile == "wan":
             fake_wan_rtt_hits += sum(
                 1
-                for s in win.abr_samples
+                for s in win_abr_matched
                 if s.mode.lower() in ("velartc", "vela_rtc") and s.rtt_ms <= 1
             )
         gates.append(
@@ -860,7 +998,27 @@ def run_self_test() -> int:
         print("[vela-smoke-audit] SELF-TEST FAILED: clean rc.7 fixture failed", file=sys.stderr)
         return 1
 
-    print("[vela-smoke-audit] Self-test passed (rc.6 failure caught, rc.7 clean profile passed).")
+    # 3. Mixed 24h LAN + WAN log: WAN cellular blackout must NOT poison --profile lan
+    mixed_win = "\n".join(
+        [
+            "2026-04-06T08:00:00Z INFO [vela-win-capture] MFT ICodecAPI configured (codec=Hevc wan=false gop=1800)",
+            "2026-04-06T08:00:05Z INFO [abr] mode=StreamPerFrame target=45000kbps wire=45000kbps gain=1.00x 60fps rtt=1ms cwnd=240KiB send=36000kbps lost=0/10000 cong=0 rtc(loss=0.0% acked=0k fec=0% rtx=0 pli=0 locked=false) reason=healthy",
+            "2026-04-06T08:00:10Z INFO [vela-win-capture] 59.9 fps (target=60 bitrate=45000kbps enc_avg=410us enc_max=1450us kf=0(req=0) max_kb=180 drops=disp:0/ref:0 total=600 refines=1)",
+            "2026-04-06T14:00:00Z INFO Restarting capture pipeline: 2600x1200 @ 60fps 18000kbps codec=Hevc color=Sdr8Bit420 hide_cursor=false wan=true target=Virtual",
+            "2026-04-06T14:00:05Z INFO [abr] mode=VelaRtc target=18000kbps wire=18000kbps gain=1.00x 60fps rtt=62ms cwnd=90KiB send=4000kbps lost=940/1000 cong=14 rtc(loss=94.0% acked=1k fec=20% rtx=80 pli=4 locked=true) reason=cellular_blackout",
+            "2026-04-06T14:00:10Z INFO [vela-win-capture] 48.0 fps (target=60 bitrate=18000kbps enc_avg=2900us enc_max=33000us kf=2(req=2) max_kb=420 drops=disp:476/ref:0 total=600 refines=0)",
+        ]
+    )
+    mixed_passed, _ = evaluate_audit_gates(
+        parse_windows_log(mixed_win),
+        None,
+        AuditThresholds(profile="lan"),
+    )
+    if not mixed_passed:
+        print("[vela-smoke-audit] SELF-TEST FAILED: mixed LAN+WAN fixture poisoned --profile lan", file=sys.stderr)
+        return 1
+
+    print("[vela-smoke-audit] Self-test passed (rc.6 failure caught, rc.7 clean and mixed LAN/WAN profiles passed).")
     return 0
 
 

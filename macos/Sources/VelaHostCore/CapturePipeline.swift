@@ -2862,7 +2862,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             return (rateGovernor.effectiveFps(forTargetFps: effectiveCaptureTargetFpsLocked(), targetBitrateKbps: bitrateKbps), eff)
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        let reorderStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        let allowFrameReorderingDisabled = (reorderStatus == noErr)
         // Request closed-GOP IDR keyframes (prevent Apple Silicon HEVC from emitting Open-GOP
         // CRA frames whose pictures can reference across GOP resets and cause brief visual artifacts
         // on Tailscale/WAN recovery — Issue #16).
@@ -2903,18 +2904,84 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             throw NSError(domain: "VelaCapture", code: Int(prepStatus), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionPrepareToEncodeFrames failed for \(codec.rawValue)/\(colorMode.rawValue): \(prepStatus)"])
         }
 
-        // Check the prepared encoder once, after profile selection. Some encoders
-        // reject the option or cannot report it. Do not claim a closed GOP in either case.
+        // Check the prepared encoder once, after profile selection. Apple Silicon low-latency
+        // HEVC with AllowFrameReordering == false does not expose kVTCompressionPropertyKey_AllowOpenGOP
+        // (returning kVTPropertyNotSupportedErr / -12900 on both set and read) because B-frames
+        // and Open-GOP CRA reordering are already disabled.
         var actual: Unmanaged<CFTypeRef>?
         let readStatus = VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_AllowOpenGOP,
                                                allocator: nil, valueOut: &actual)
         let reported = actual?.takeRetainedValue() as? Bool
         let isOpen = readStatus == noErr ? reported : nil
-        let level = gopStatus == noErr && isOpen == false ? "INFO" : "WARN"
-        let openGop = isOpen.map { String($0) } ?? "unknown"
-        VelaDiagnosticLog.log("capture", level: level,
-                              "VideoToolbox GOP codec=\(codec.rawValue) size=\(width)x\(height) set=\(gopStatus) read=\(readStatus) open=\(openGop)")
+        let gopLog = Self.videoToolboxGopLogEntry(
+            codec: codec,
+            width: width,
+            height: height,
+            setStatus: gopStatus,
+            readStatus: readStatus,
+            isOpen: isOpen,
+            allowFrameReorderingDisabled: allowFrameReorderingDisabled
+        )
+        VelaDiagnosticLog.log("capture", level: gopLog.level, gopLog.message)
         return (session, boxPtr)
+    }
+
+    internal static func isVideoToolboxGopClosedByNoReordering(
+        setStatus: OSStatus,
+        readStatus: OSStatus,
+        isOpen: Bool?,
+        allowFrameReorderingDisabled: Bool
+    ) -> Bool {
+        allowFrameReorderingDisabled
+            && setStatus == kVTPropertyNotSupportedErr
+            && readStatus == kVTPropertyNotSupportedErr
+            && isOpen == nil
+    }
+
+    internal static func videoToolboxGopLogLevel(
+        setStatus: OSStatus,
+        readStatus: OSStatus,
+        isOpen: Bool?,
+        allowFrameReorderingDisabled: Bool
+    ) -> String {
+        if setStatus == noErr && isOpen == false {
+            return "INFO"
+        }
+        if isVideoToolboxGopClosedByNoReordering(
+            setStatus: setStatus,
+            readStatus: readStatus,
+            isOpen: isOpen,
+            allowFrameReorderingDisabled: allowFrameReorderingDisabled
+        ) {
+            return "INFO"
+        }
+        return "WARN"
+    }
+
+    internal static func videoToolboxGopLogEntry(
+        codec: VelaVideoCodec,
+        width: Int32,
+        height: Int32,
+        setStatus: OSStatus,
+        readStatus: OSStatus,
+        isOpen: Bool?,
+        allowFrameReorderingDisabled: Bool
+    ) -> (level: String, message: String) {
+        let level = videoToolboxGopLogLevel(
+            setStatus: setStatus,
+            readStatus: readStatus,
+            isOpen: isOpen,
+            allowFrameReorderingDisabled: allowFrameReorderingDisabled
+        )
+        let openGop = isOpen.map { String($0) } ?? "unknown"
+        let closedNote = isVideoToolboxGopClosedByNoReordering(
+            setStatus: setStatus,
+            readStatus: readStatus,
+            isOpen: isOpen,
+            allowFrameReorderingDisabled: allowFrameReorderingDisabled
+        ) ? " closed_by_no_reordering=true" : ""
+        let message = "VideoToolbox GOP codec=\(codec.rawValue) size=\(width)x\(height) set=\(setStatus) read=\(readStatus) open=\(openGop)\(closedNote)"
+        return (level, message)
     }
 
     @discardableResult
