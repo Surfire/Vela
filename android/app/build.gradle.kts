@@ -79,7 +79,7 @@ android {
 
     defaultConfig {
         applicationId = "app.vela.android"
-        minSdk = 29
+        minSdk = 28
         targetSdk = 36
         versionCode = 65
         versionName = "0.9.0"

@@ -251,9 +251,9 @@ jobs:
       - name: Lint Rust vela-ffi for Android arm64-v8a
         run: |
           TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android29-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android28-clang"
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android29-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android28-clang"
           cargo clippy --manifest-path core/Cargo.toml -p vela-ffi --locked --target aarch64-linux-android -- -D warnings
 
       - name: Build Rust vela-ffi for Android arm64-v8a

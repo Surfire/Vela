@@ -807,7 +807,7 @@ def _write_test_assets(
                     "url": f"https://github.com/Surfire/Vela/releases/download/v{version}/Vela-android-arm64.apk",
                     "sha256": sha,
                     "notes": f"Android {version}",
-                    "min_sdk": 29,
+                    "min_sdk": 28,
                 },
                 indent=2,
             )

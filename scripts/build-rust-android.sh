@@ -36,9 +36,9 @@ if [ ! -d "$TOOLCHAIN" ]; then
   exit 1
 fi
 
-export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android29-clang"
+export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android28-clang"
 export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android29-clang"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android28-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 
 PROFILE="${VELA_RUST_PROFILE:-release}"

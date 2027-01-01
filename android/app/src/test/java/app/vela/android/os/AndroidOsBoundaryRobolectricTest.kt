@@ -1344,6 +1344,46 @@ class AndroidOsBoundaryRobolectricTest {
     }
 
     @Test
+    fun manifestDeclaresApi28MinSdkNonBreakingTvFeaturesAndDefersLeanbackLauncher() {
+        assertEquals(Build.VERSION_CODES.P, app.applicationInfo.minSdkVersion)
+
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        val optionalFeatures = mutableMapOf<String, Boolean>()
+        var hasLeanbackLauncher = false
+        app.assets.openXmlResourceParser("AndroidManifest.xml").use { parser ->
+            var event = parser.eventType
+            while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                if (event == org.xmlpull.v1.XmlPullParser.START_TAG) {
+                    when (parser.name) {
+                        "uses-feature" -> {
+                            val name = parser.getAttributeValue(androidNs, "name")
+                            if (name != null) {
+                                optionalFeatures[name] = parser.getAttributeBooleanValue(androidNs, "required", true)
+                            }
+                        }
+                        "category" -> {
+                            if (parser.getAttributeValue(androidNs, "name") == "android.intent.category.LEANBACK_LAUNCHER") {
+                                hasLeanbackLauncher = true
+                            }
+                        }
+                    }
+                }
+                event = parser.next()
+            }
+        }
+
+        assertEquals(false, optionalFeatures["android.hardware.camera"])
+        assertEquals(false, optionalFeatures["android.hardware.touchscreen"])
+        assertEquals(false, optionalFeatures["android.hardware.microphone"])
+        assertEquals(false, optionalFeatures["android.hardware.wifi"])
+        assertEquals(false, optionalFeatures["android.software.leanback"])
+        assertFalse(
+            "LEANBACK_LAUNCHER must stay deferred to #148 until Compose D-pad focus UX lands",
+            hasLeanbackLauncher
+        )
+    }
+
+    @Test
     fun realBatchedCapturedMouseMotionEventAndRemoteCursorOverlayHiddenSuppression() {
         // 1. Real Android MotionEvent with 4 historical relative samples + 1 current sample (500Hz mouse batch)
         val ev = MotionEvent.obtain(1000L, 1000L, MotionEvent.ACTION_MOVE, 2.5f, -1.0f, 0)

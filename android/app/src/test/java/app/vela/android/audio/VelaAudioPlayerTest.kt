@@ -1296,6 +1296,8 @@ class VelaAudioPlayerTest {
         assertFalse(shouldAllowExclusiveAaudio(manufacturer = "HUAWEI", brand = "HUAWEI", sdkInt = 31))
         assertFalse(shouldAllowExclusiveAaudio(manufacturer = "HUAWEI", brand = "HUAWEI", sdkInt = 33))
         assertFalse(shouldAllowExclusiveAaudio(manufacturer = "HONOR", brand = "HONOR", sdkInt = 34))
+        assertFalse(shouldAllowExclusiveAaudio(manufacturer = "Google", brand = "google", sdkInt = 28))
+        assertFalse(shouldAllowExclusiveAaudio(manufacturer = "Xiaomi", brand = "xiaomi", sdkInt = 28))
         assertFalse(shouldAllowExclusiveAaudio(manufacturer = "vivo", brand = "vivo", sdkInt = 30))
         assertTrue(shouldAllowExclusiveAaudio(manufacturer = "vivo", brand = "vivo", sdkInt = 35))
         assertTrue(shouldAllowExclusiveAaudio(manufacturer = "Google", brand = "google", sdkInt = 31))

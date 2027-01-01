@@ -1737,4 +1737,24 @@ class VelaUpdateCheckerTest {
                 acceptThread.interrupt()
             }
         }
+
+    @Test
+    fun parseReleaseManifestDefaultsMinSdkToApi28AndGatesAvailabilityOnDeviceSdk() {
+        val sha = "a".repeat(64)
+        val json = """
+            {
+              "version": "0.9.1",
+              "version_code": 66,
+              "url": "https://github.com/Surfire/Vela/releases/download/v0.9.1/Vela-android-arm64.apk",
+              "sha256": "$sha",
+              "notes": "Android 9+ API 28 support"
+            }
+        """.trimIndent()
+
+        val release = VelaUpdateChecker.parseReleaseManifest(json)
+        assertNotNull(release)
+        assertEquals(28, release!!.minSdk)
+        assertTrue(VelaUpdateChecker.isUpdateAvailable("0.9.0", 65, release, deviceSdk = 28))
+        assertFalse(VelaUpdateChecker.isUpdateAvailable("0.9.0", 65, release, deviceSdk = 27))
+    }
 }

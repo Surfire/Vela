@@ -205,7 +205,7 @@ def render_github_release_body(
 
     # Android section
     parts.append("")
-    parts.append("##### Android Client（Android 10+ / API 29+，`arm64-v8a`）")
+    parts.append("##### Android Client（Android 9+ / API 28+，`arm64-v8a`）")
     parts.append("- **安装包 / Artifacts**：`Vela-android-arm64.apk`、`vela-update-android.json(.sig)`")
     if not android_signed:
         parts.append(
