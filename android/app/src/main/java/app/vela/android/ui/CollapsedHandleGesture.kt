@@ -80,14 +80,82 @@ data class DockHandleAnchor(
 }
 
 /**
+ * Container-space safe insets (in px) derived from real `WindowInsets.systemGestures` so the
+ * collapsed handle stays clear of OS gesture strips (especially Android 10+ horizontal edge-Back
+ * on Left/Right edges) without ever applying `systemGestureExclusion()` on the video canvas.
+ */
+data class HandleEdgeSafeInsetsPx(
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 0f,
+    val bottom: Float = 0f
+)
+
+/**
+ * Computes the laid-out center `(centerX, centerY)` of the docked collapsed handle while respecting
+ * real [safeInsetsPx] on Left/Right/Top/Bottom edges without touching `systemGestureExclusion()`.
+ */
+fun computeDockedHandleCenter(
+    anchor: DockHandleAnchor,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    hitWidthPx: Float,
+    hitHeightPx: Float,
+    minEdgeMarginPx: Float,
+    safeInsetsPx: HandleEdgeSafeInsetsPx = HandleEdgeSafeInsetsPx()
+): Pair<Float, Float> {
+    if (!containerWidthPx.isFinite() || !containerHeightPx.isFinite() || containerWidthPx <= 0f || containerHeightPx <= 0f) {
+        return (hitWidthPx * 0.5f) to (hitHeightPx * 0.5f)
+    }
+    val maxSideInset = containerWidthPx * 0.25f
+    val maxVertInset = containerHeightPx * 0.25f
+    val leftSafe = maxOf(minEdgeMarginPx, safeInsetsPx.left.coerceIn(0f, maxSideInset))
+    val rightSafe = maxOf(minEdgeMarginPx, safeInsetsPx.right.coerceIn(0f, maxSideInset))
+    val topSafe = maxOf(minEdgeMarginPx, safeInsetsPx.top.coerceIn(0f, maxVertInset))
+    val bottomSafe = maxOf(minEdgeMarginPx, safeInsetsPx.bottom.coerceIn(0f, maxVertInset))
+
+    val halfW = hitWidthPx * 0.5f
+    val halfH = hitHeightPx * 0.5f
+    val clamped = anchor.clamped()
+
+    val centerX = when (clamped.edge) {
+        DockHandleEdge.BOTTOM, DockHandleEdge.TOP -> {
+            val minX = (leftSafe + halfW).coerceAtMost(containerWidthPx * 0.5f)
+            val maxX = (containerWidthPx - rightSafe - halfW).coerceAtLeast(minX)
+            (containerWidthPx * clamped.ratio).coerceIn(minX, maxX)
+        }
+        DockHandleEdge.LEFT -> {
+            (leftSafe + halfW).coerceAtMost((containerWidthPx - halfW).coerceAtLeast(halfW))
+        }
+        DockHandleEdge.RIGHT -> {
+            (containerWidthPx - rightSafe - halfW).coerceAtLeast(halfW)
+        }
+    }
+
+    val centerY = when (clamped.edge) {
+        DockHandleEdge.BOTTOM -> (containerHeightPx - minEdgeMarginPx - halfH).coerceAtLeast(halfH)
+        DockHandleEdge.TOP -> (topSafe + halfH).coerceAtMost((containerHeightPx - halfH).coerceAtLeast(halfH))
+        DockHandleEdge.LEFT, DockHandleEdge.RIGHT -> {
+            val minY = maxOf(topSafe + halfH, containerHeightPx * DockHandleAnchor.VERTICAL_MIN_RATIO)
+                .coerceAtMost(containerHeightPx * 0.5f)
+            val maxY = minOf(containerHeightPx - bottomSafe - halfH, containerHeightPx * DockHandleAnchor.VERTICAL_MAX_RATIO)
+                .coerceAtLeast(minY)
+            (containerHeightPx * clamped.ratio).coerceIn(minY, maxY)
+        }
+    }
+    return centerX to centerY
+}
+
+/**
  * Snaps an arbitrary drag release point `(centerX, centerY)` inside a container of size
- * `(containerWidth, containerHeight)` to the nearest edge safe zone.
+ * `(containerWidth, containerHeight)` to the nearest edge safe zone, honoring real [safeInsetsPx].
  */
 fun snapAnchorToEdge(
     centerX: Float,
     centerY: Float,
     containerWidth: Float,
-    containerHeight: Float
+    containerHeight: Float,
+    safeInsetsPx: HandleEdgeSafeInsetsPx = HandleEdgeSafeInsetsPx()
 ): DockHandleAnchor {
     if (!containerWidth.isFinite() || !containerHeight.isFinite() || containerWidth <= 0f || containerHeight <= 0f) {
         return DockHandleAnchor()
@@ -114,11 +182,74 @@ fun snapAnchorToEdge(
     }
 
     val rawRatio = if (bestEdge.isHorizontalEdge) {
-        x / containerWidth
+        val minRatio = maxOf(
+            DockHandleAnchor.HORIZONTAL_MIN_RATIO,
+            (safeInsetsPx.left.coerceAtLeast(0f) / containerWidth).coerceAtMost(0.45f)
+        )
+        val maxRatio = minOf(
+            DockHandleAnchor.HORIZONTAL_MAX_RATIO,
+            (1f - (safeInsetsPx.right.coerceAtLeast(0f) / containerWidth).coerceAtMost(0.45f))
+        ).coerceAtLeast(minRatio)
+        (x / containerWidth).coerceIn(minRatio, maxRatio)
     } else {
-        y / containerHeight
+        val minRatio = maxOf(
+            DockHandleAnchor.VERTICAL_MIN_RATIO,
+            (safeInsetsPx.top.coerceAtLeast(0f) / containerHeight).coerceAtMost(0.45f)
+        )
+        val maxRatio = minOf(
+            DockHandleAnchor.VERTICAL_MAX_RATIO,
+            (1f - (safeInsetsPx.bottom.coerceAtLeast(0f) / containerHeight).coerceAtMost(0.45f))
+        ).coerceAtLeast(minRatio)
+        (y / containerHeight).coerceIn(minRatio, maxRatio)
     }
     return DockHandleAnchor(edge = bestEdge, ratio = rawRatio).clamped()
+}
+
+/**
+ * Stable identity of a selectable Quick Switcher target (`hostId` + optional `displayId`) so
+ * gesture commits verify exact target existence rather than blindly indexing a mutated live list.
+ */
+data class QuickSwitcherTargetIdentity(
+    val hostId: String,
+    val displayId: String?
+) {
+    companion object {
+        fun from(item: QuickSwitcherItem): QuickSwitcherTargetIdentity = when (item) {
+            is QuickSwitcherItem.HostItem -> QuickSwitcherTargetIdentity(hostId = item.hostId, displayId = null)
+            is QuickSwitcherItem.DisplayItem -> QuickSwitcherTargetIdentity(hostId = item.hostId, displayId = item.displayId)
+        }
+    }
+}
+
+/**
+ * Frozen snapshot of [QuickSwitcherItem]s captured at gesture start (`hostId + displayId + generation`).
+ *
+ * Eliminates TOCTOU mis-switches when a host disconnects or display list reorders mid-scrub:
+ * - Scrubbing renders and indexes against the frozen [items] snapshot so cards stay stable under the thumb.
+ * - Release resolves the frozen target identity against [liveItems] and returns `null` (clean cancel)
+ *   if that exact `(hostId, displayId)` target no longer exists.
+ */
+data class QuickSwitcherGestureSnapshot(
+    val generation: Long,
+    val items: List<QuickSwitcherItem>
+) {
+    val identities: List<QuickSwitcherTargetIdentity> =
+        items.map { QuickSwitcherTargetIdentity.from(it) }
+
+    val initialActiveIndex: Int = activeQuickSwitcherIndex(items)
+
+    fun resolveCommittedTarget(
+        selectedIndex: Int?,
+        liveItems: List<QuickSwitcherItem>
+    ): QuickSwitcherItem? {
+        val idx = selectedIndex ?: return null
+        val frozenIdentity = identities.getOrNull(idx) ?: return null
+        return liveItems.firstOrNull { QuickSwitcherTargetIdentity.from(it) == frozenIdentity }
+    }
+
+    companion object {
+        val EMPTY = QuickSwitcherGestureSnapshot(generation = 0L, items = emptyList())
+    }
 }
 
 /**
@@ -506,22 +637,19 @@ sealed class CollapsedHandleGestureEvent {
 
 /**
  * Pure JVM-testable gesture state machine for the collapsed dock handle covering:
- * 1. Tap (`< 12dp`, `< 400ms`) -> expand dock
- * 2. Long-press (`450ms`, `< 12dp`) -> drag reposition & nearest edge snap
+ * 1. Tap (`< 12dp` before entering long-press reposition drag) -> expand dock (zero 400..450ms dead zone)
+ * 2. Long-press (`450ms`, `< 12dp`) -> drag reposition & nearest edge snap (respecting safe insets)
  * 3. Along-edge swipe (`> 36dp` & dominant axis) -> switch macOS/Windows Space
- * 4. Inward swipe (`> 28dp` & dominant inward axis) -> open full-screen Mission Control carousel
- *    anchored at `initialIndex` (active screen), scrub 1:1 horizontally with thumb delta, and
- *    release to switch (or drag back to edge cancel zone `< 16dp` to cancel cleanly).
- *    When [inwardActionMode] is [CollapsedHandleInwardActionMode.MISSION_CONTROL_QUICK_SWIPE],
- *    or when [allowMissionControlFallback] is enabled and `itemCount <= 1`, inward swipe emits
- *    [CollapsedHandleGestureEvent.TriggerMissionControl]. When [quickFlickMissionControlEnabled]
- *    is enabled with `itemCount > 1`, a fast straight deep inward flick without scrubbing to
- *    another card also emits [CollapsedHandleGestureEvent.TriggerMissionControl] on release.
+ * 4. Inward swipe on horizontal edges (`BOTTOM` / `TOP`, `> 28dp` & dominant inward axis) ->
+ *    uniquely opens the full-screen Quick Switcher carousel anchored at `initialIndex` (active screen),
+ *    scrubs 1:1 horizontally with thumb delta, and releases to switch (or drags back to edge cancel
+ *    zone `< 16dp` to cancel cleanly). Never speed-forks into Mission Control on `< 220ms` flicks.
  */
 class CollapsedHandleGestureStateMachine(
     private val thresholds: CollapsedHandleGestureThresholds,
     private val inwardActionMode: CollapsedHandleInwardActionMode = CollapsedHandleInwardActionMode.QUICK_SWITCHER,
     private val allowMissionControlFallback: Boolean = false,
+    @Suppress("UNUSED_PARAMETER")
     private val quickFlickMissionControlEnabled: Boolean = false
 ) {
     var mode: CollapsedHandleGestureMode = CollapsedHandleGestureMode.IDLE
@@ -683,15 +811,17 @@ class CollapsedHandleGestureStateMachine(
         y: Float,
         timeMs: Long,
         containerWidth: Float,
-        containerHeight: Float
+        containerHeight: Float,
+        safeInsetsPx: HandleEdgeSafeInsetsPx = HandleEdgeSafeInsetsPx()
     ): CollapsedHandleGestureEvent {
         lastX = x
         lastY = y
         val event = when (mode) {
             CollapsedHandleGestureMode.PRESSING -> {
+                // Any release prior to entering DRAGGING_REPOSITION with displacement < slop
+                // reliably expands the Dock (eliminating the historical 400..450ms dead zone).
                 val dist = hypot(x - downX, y - downY)
-                val duration = timeMs - downTimeMs
-                if (dist < thresholds.tapSlopPx && duration in 0L until thresholds.tapMaxDurationMs) {
+                if (dist < thresholds.tapSlopPx) {
                     CollapsedHandleGestureEvent.TapExpandDock
                 } else {
                     CollapsedHandleGestureEvent.Cancelled
@@ -703,29 +833,20 @@ class CollapsedHandleGestureStateMachine(
                     centerX = x,
                     centerY = y,
                     containerWidth = containerWidth,
-                    containerHeight = containerHeight
+                    containerHeight = containerHeight,
+                    safeInsetsPx = safeInsetsPx
                 )
                 CollapsedHandleGestureEvent.RepositionCommitted(snapped)
             }
 
             CollapsedHandleGestureMode.SCRUBBING_SWITCHER -> {
-                val (inwardUpPx, _) = decomposeAxisDeltas(activeEdge, x - downX, y - downY)
-                val upAxis = if (activeEdge.isHorizontalEdge) x else y
-                val peakAlong = maxOf(maxAlongFromScrubOriginPx, abs(upAxis - scrubOriginAxis))
-                val peakInward = maxOf(lastInwardPx, inwardUpPx)
-                val duration = timeMs - downTimeMs
+                // Inward swipe on Top/Bottom edges uniquely commits Quick Switcher (never speed-forked
+                // to Mission Control on < 220ms flicks).
                 val idx = selectedScrubIndex
-                val isQuickFlickMissionControl = quickFlickMissionControlEnabled &&
-                    idx != null &&
-                    idx == scrubInitialIndex &&
-                    inwardUpPx >= thresholds.inwardCancelPx &&
-                    peakInward >= thresholds.missionControlQuickFlickPx &&
-                    peakAlong < thresholds.tapSlopPx * 2f &&
-                    duration in 1L..thresholds.quickFlickMaxDurationMs
-                when {
-                    isQuickFlickMissionControl -> CollapsedHandleGestureEvent.TriggerMissionControl
-                    idx != null -> CollapsedHandleGestureEvent.SwitcherCommitted(idx)
-                    else -> CollapsedHandleGestureEvent.SwitcherCancelled
+                if (idx != null) {
+                    CollapsedHandleGestureEvent.SwitcherCommitted(idx)
+                } else {
+                    CollapsedHandleGestureEvent.SwitcherCancelled
                 }
             }
 
@@ -791,6 +912,7 @@ class ExpandedDockGestureStateMachine(
     private val horizontalSpaceSwipePx: Float = thresholds.alongEdgeSwipePx * (48f / CollapsedHandleGestureThresholds.ALONG_EDGE_SWIPE_DP),
     private val inwardActionMode: CollapsedHandleInwardActionMode = CollapsedHandleInwardActionMode.QUICK_SWITCHER,
     private val allowMissionControlFallback: Boolean = false,
+    @Suppress("UNUSED_PARAMETER")
     private val quickFlickMissionControlEnabled: Boolean = false
 ) {
     var mode: CollapsedHandleGestureMode = CollapsedHandleGestureMode.IDLE
@@ -921,21 +1043,14 @@ class ExpandedDockGestureStateMachine(
         }
     }
 
-    fun onPointerUp(timeMs: Long = 0L): CollapsedHandleGestureEvent {
+    fun onPointerUp(@Suppress("UNUSED_PARAMETER") timeMs: Long = 0L): CollapsedHandleGestureEvent {
         val event = when (mode) {
             CollapsedHandleGestureMode.SCRUBBING_SWITCHER -> {
                 val idx = selectedScrubIndex
-                val duration = timeMs - downTimeMs
-                val isQuickFlickMissionControl = quickFlickMissionControlEnabled &&
-                    idx != null &&
-                    idx == scrubInitialIndex &&
-                    lastInwardUpPx >= thresholds.missionControlQuickFlickPx &&
-                    maxAlongFromScrubOriginPx < thresholds.tapSlopPx * 2f &&
-                    duration in 1L..thresholds.quickFlickMaxDurationMs
-                when {
-                    isQuickFlickMissionControl -> CollapsedHandleGestureEvent.TriggerMissionControl
-                    idx != null -> CollapsedHandleGestureEvent.SwitcherCommitted(idx)
-                    else -> CollapsedHandleGestureEvent.SwitcherCancelled
+                if (idx != null) {
+                    CollapsedHandleGestureEvent.SwitcherCommitted(idx)
+                } else {
+                    CollapsedHandleGestureEvent.SwitcherCancelled
                 }
             }
             else -> CollapsedHandleGestureEvent.None

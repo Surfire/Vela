@@ -22,11 +22,14 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
@@ -40,6 +43,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -55,6 +60,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -66,8 +72,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.vela.android.MacWindowItem
 import app.vela.android.input.AppAwareShortcutPresets
+import app.vela.android.input.MacModifiers
 import app.vela.android.input.VelaShortcut
 import app.vela.android.session.SessionUiState
+import app.vela.android.session.WindowsLockUnlockPolicy
+import kotlinx.coroutines.delay
 
 /**
  * Whisper-quiet auto-fading ambient link/sharpness pill (e.g. `120Hz · 直连` / `4:4:4 锐化`).
@@ -113,8 +122,325 @@ fun BoxScope.SessionAmbientBadgePill(
 }
 
 /**
- * Responsive Floating Liquid Glass Bottom Dock + Expandable ⌘ Shortcut Strip +
- * Edge-Back-Safe Bottom-Center Collapsed Grabber (`>=48dp` touch target).
+ * Domain-neutral configuration for an optional extension button mounted in
+ * [DockActionSlot.EXTRA_PRIMARY] (leaving base [DockActionSlot.VOICE] strictly dedicated to
+ * local voice dictation across all editions).
+ */
+data class DockExtraActionConfig(
+    val id: String,
+    val icon: ImageVector,
+    val label: String,
+    val contentDescription: String,
+    val active: Boolean = false,
+    val accentColor: Color? = null,
+    val badgeIcon: ImageVector? = null,
+    val badgeColor: Color = VelaColors.WarningAmber,
+    val onLongClickLabel: String? = null,
+    val onLongClick: (() -> Unit)? = null,
+    val onClick: () -> Unit
+)
+
+/**
+ * Pure JVM-testable descriptor for a key in [SessionImeShortcutAccessoryBar].
+ */
+sealed class ImeAccessoryKey {
+    abstract val id: String
+    abstract val label: String
+    abstract val contentDescription: String
+
+    data class KeyTap(
+        override val id: String,
+        override val label: String,
+        override val contentDescription: String,
+        val macKeycode: Int
+    ) : ImeAccessoryKey()
+
+    data class ModifierToggle(
+        override val id: String,
+        override val label: String,
+        override val contentDescription: String,
+        val modifierBit: Int
+    ) : ImeAccessoryKey()
+
+    data object ExpandMore : ImeAccessoryKey() {
+        override val id: String = "expand_more"
+        override val label: String = "⋯"
+        override val contentDescription: String = "展开更多快捷键"
+    }
+}
+
+/**
+ * Builds the canonical single-row IME shortcut accessory keys adapted to [hostOs]:
+ * `Esc`, `Tab`, `Ctrl`, `⌘` (macOS) / `Win` (Windows), `←`, `↑`, `↓`, `→`, and `⋯`.
+ */
+fun buildImeAccessoryKeys(hostOs: String = "macos"): List<ImeAccessoryKey> {
+    val isWindows = WindowsLockUnlockPolicy.isWindowsHost(hostOs)
+    return listOf(
+        ImeAccessoryKey.KeyTap("esc", "Esc", "发送 Esc", macKeycode = 53),
+        ImeAccessoryKey.KeyTap("tab", "Tab", "发送 Tab", macKeycode = 48),
+        ImeAccessoryKey.ModifierToggle("ctrl", "Ctrl", "切换 Ctrl 修饰键", modifierBit = MacModifiers.CONTROL),
+        ImeAccessoryKey.ModifierToggle(
+            id = "meta",
+            label = if (isWindows) "Win" else "⌘",
+            contentDescription = if (isWindows) "切换 Win 修饰键" else "切换 Command 修饰键",
+            modifierBit = MacModifiers.COMMAND
+        ),
+        ImeAccessoryKey.KeyTap("left", "←", "发送左方向键", macKeycode = 123),
+        ImeAccessoryKey.KeyTap("up", "↑", "发送上方向键", macKeycode = 126),
+        ImeAccessoryKey.KeyTap("down", "↓", "发送下方向键", macKeycode = 125),
+        ImeAccessoryKey.KeyTap("right", "→", "发送右方向键", macKeycode = 124),
+        ImeAccessoryKey.ExpandMore
+    )
+}
+
+/**
+ * Compact 40dp single-row OLED shortcut accessory bar docked directly above the Android soft
+ * keyboard when IME is open, giving instant 1-tap access to `Esc`, `Tab`, sticky `Ctrl` / `⌘`/`Win`,
+ * arrow keys (`← ↑ ↓ →`), and `⋯` to expand full custom + app-aware shortcuts.
+ */
+@Composable
+fun SessionImeShortcutAccessoryBar(
+    hostOs: String = "macos",
+    customShortcuts: List<VelaShortcut> = emptyList(),
+    activeAppBundleId: String = "",
+    activeAppIsTerminal: Boolean = false,
+    stickyModifiers: Int = 0,
+    onStickyModifiersChanged: (Int) -> Unit = {},
+    onSendKeyTap: (macKeycode: Int, modifiers: Int) -> Unit,
+    onOpenShortcutEditor: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val composeView = LocalView.current
+    val keys = remember(hostOs) { buildImeAccessoryKeys(hostOs) }
+    val smartShortcuts = remember(activeAppBundleId, activeAppIsTerminal, customShortcuts) {
+        AppAwareShortcutPresets.forApp(
+            bundleId = activeAppBundleId,
+            isTerminal = activeAppIsTerminal,
+            existing = customShortcuts
+        )
+    }
+    var localStickyModifiers by remember { mutableIntStateOf(stickyModifiers) }
+    LaunchedEffect(stickyModifiers) {
+        localStickyModifiers = stickyModifiers
+    }
+    var expandedDrawer by remember { mutableStateOf(false) }
+
+    fun updateSticky(next: Int) {
+        localStickyModifiers = next
+        onStickyModifiersChanged(next)
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        AnimatedVisibility(
+            visible = expandedDrawer,
+            enter = fadeIn(tween(140)) + slideInVertically { it / 2 },
+            exit = fadeOut(tween(120)) + slideOutVertically { it / 2 }
+        ) {
+            Surface(
+                color = VelaColors.GlassPillHigh,
+                border = BorderStroke(0.75.dp, VelaColors.Hairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        customShortcuts.forEach { shortcut ->
+                            val chipLabel = formatShortcutDisplayLabel(shortcut, hostOs)
+                            ImeAccessoryKeyChip(
+                                label = chipLabel,
+                                contentDescription = "发送快捷键 $chipLabel",
+                                active = false,
+                                smartIndicator = false,
+                                onClick = {
+                                    VelaHaptics.tick(composeView)
+                                    onSendKeyTap(shortcut.macKeycode, shortcut.modifiers or localStickyModifiers)
+                                    if (localStickyModifiers != 0) updateSticky(0)
+                                }
+                            )
+                        }
+                        if (customShortcuts.isNotEmpty() && smartShortcuts.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .height(16.dp)
+                                    .background(VelaColors.Divider)
+                            )
+                        }
+                        smartShortcuts.forEach { shortcut ->
+                            val chipLabel = formatShortcutDisplayLabel(shortcut, hostOs)
+                            ImeAccessoryKeyChip(
+                                label = chipLabel,
+                                contentDescription = "发送智能快捷键 $chipLabel",
+                                active = false,
+                                smartIndicator = true,
+                                onClick = {
+                                    VelaHaptics.tick(composeView)
+                                    onSendKeyTap(shortcut.macKeycode, shortcut.modifiers or localStickyModifiers)
+                                    if (localStickyModifiers != 0) updateSticky(0)
+                                }
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(16.dp)
+                            .background(VelaColors.Divider)
+                    )
+                    Surface(
+                        color = VelaColors.AccentCyan.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .semantics {
+                                contentDescription = "编辑自定义快捷键"
+                                role = Role.Button
+                            }
+                            .clickable {
+                                VelaHaptics.tick(composeView)
+                                expandedDrawer = false
+                                onOpenShortcutEditor()
+                            }
+                    ) {
+                        Text(
+                            text = "+ 自定义",
+                            color = VelaColors.AccentCyan,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Surface(
+            color = VelaColors.GlassPillHigh,
+            border = BorderStroke(0.75.dp, VelaColors.Hairline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                keys.forEach { key ->
+                    when (key) {
+                        is ImeAccessoryKey.KeyTap -> ImeAccessoryKeyChip(
+                            label = key.label,
+                            contentDescription = key.contentDescription,
+                            active = false,
+                            smartIndicator = false,
+                            onClick = {
+                                VelaHaptics.tick(composeView)
+                                onSendKeyTap(key.macKeycode, localStickyModifiers)
+                                if (localStickyModifiers != 0) updateSticky(0)
+                            }
+                        )
+                        is ImeAccessoryKey.ModifierToggle -> {
+                            val isActive = (localStickyModifiers and key.modifierBit) != 0
+                            ImeAccessoryKeyChip(
+                                label = key.label,
+                                contentDescription = key.contentDescription,
+                                active = isActive,
+                                smartIndicator = false,
+                                onClick = {
+                                    VelaHaptics.tick(composeView)
+                                    updateSticky(localStickyModifiers xor key.modifierBit)
+                                }
+                            )
+                        }
+                        ImeAccessoryKey.ExpandMore -> ImeAccessoryKeyChip(
+                            label = key.label,
+                            contentDescription = if (expandedDrawer) "收起更多快捷键" else key.contentDescription,
+                            active = expandedDrawer,
+                            smartIndicator = smartShortcuts.isNotEmpty() && !expandedDrawer,
+                            onClick = {
+                                VelaHaptics.tick(composeView)
+                                expandedDrawer = !expandedDrawer
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImeAccessoryKeyChip(
+    label: String,
+    contentDescription: String,
+    active: Boolean,
+    smartIndicator: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (active) VelaColors.AccentCyan.copy(alpha = 0.24f) else VelaColors.ElevatedSurface,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(
+            width = 0.75.dp,
+            color = when {
+                active -> VelaColors.AccentCyan
+                smartIndicator -> VelaColors.AccentCyan.copy(alpha = 0.45f)
+                else -> VelaColors.Hairline
+            }
+        ),
+        modifier = Modifier
+            .sizeIn(minWidth = 36.dp, minHeight = 32.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .semantics {
+                this.contentDescription = contentDescription
+                role = Role.Button
+            }
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (smartIndicator) {
+                Box(
+                    modifier = Modifier
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(VelaColors.AccentCyan)
+                )
+            }
+            Text(
+                text = label,
+                color = if (active) VelaColors.AccentCyan else VelaColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+            )
+        }
+    }
+}
+
+/**
+ * Responsive Floating Liquid Glass Bottom Dock + Expandable Shortcut Strip +
+ * IME Shortcut Accessory Bar + Edge-Back-Safe Collapsed Grabber (`>=48dp` touch target).
  *
  * Strictly isolated from `VelaVideoSurfaceSlot`: reads only dock-relevant slices of [uiState].
  */
@@ -147,11 +473,20 @@ fun BoxScope.SessionBottomDockBar(
     autoImeLocked: Boolean = false,
     onToggleAutoImeLock: () -> Unit = {},
     oneHandedCapsulePreset: Boolean = false,
-    onMissionControlTrigger: () -> Unit = {}
+    onMissionControlTrigger: () -> Unit = {},
+    extraPrimaryAction: DockExtraActionConfig? = null,
+    sessionAutoImePaused: Boolean = autoImeLocked,
+    onToggleSessionAutoImePaused: () -> Unit = onToggleAutoImeLock,
+    onLayoutSpecResolved: (DockBarLayoutSpec) -> Unit = {},
+    showImeAccessoryBar: Boolean = true,
+    imeStickyModifiers: Int = 0,
+    onImeStickyModifiersChanged: (Int) -> Unit = {}
 ) {
     val composeView = LocalView.current
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val imeVisible = uiState.imeVisible
+    val autoImePaused = sessionAutoImePaused
     val quickSwitcherItems = remember(
         uiState.activeHostId,
         uiState.hostName,
@@ -177,7 +512,11 @@ fun BoxScope.SessionBottomDockBar(
     }
 
     var showExpandedSwitcher by remember { mutableStateOf(false) }
+    var expandedSwitcherSnapshot by remember { mutableStateOf(QuickSwitcherGestureSnapshot.EMPTY) }
+    var expandedSwitcherGeneration by remember { mutableLongStateOf(0L) }
     var expandedScrubState by remember { mutableStateOf(QuickSwitcherScrubUiState(0f, null, false)) }
+    var autoImeTooltipText by remember { mutableStateOf<String?>(null) }
+    var autoImeTooltipToken by remember { mutableIntStateOf(0) }
     var rootOriginX by remember { mutableFloatStateOf(0f) }
     var rootOriginY by remember { mutableFloatStateOf(0f) }
     var expandedRowOriginX by remember { mutableFloatStateOf(0f) }
@@ -186,7 +525,23 @@ fun BoxScope.SessionBottomDockBar(
     LaunchedEffect(uiState.dockExpanded, imeVisible) {
         if (!uiState.dockExpanded || imeVisible) {
             showExpandedSwitcher = false
+            expandedSwitcherSnapshot = QuickSwitcherGestureSnapshot.EMPTY
         }
+    }
+
+    LaunchedEffect(autoImeTooltipToken) {
+        if (autoImeTooltipText != null) {
+            delay(2_200L)
+            autoImeTooltipText = null
+        }
+    }
+
+    val safeDrawingInsets = WindowInsets.safeDrawing
+    val safeHorizontalInsetDp = with(density) {
+        maxOf(
+            safeDrawingInsets.getLeft(density, layoutDirection),
+            safeDrawingInsets.getRight(density, layoutDirection)
+        ).toDp().value
     }
 
     BoxWithConstraints(
@@ -200,20 +555,28 @@ fun BoxScope.SessionBottomDockBar(
     ) {
         val containerW = with(density) { maxWidth.toPx() }
         val isLandscape = maxWidth > maxHeight
-        val layoutSpec = remember(maxWidth, quickSwitcherItems.size) {
+        val hasExtraPrimary = extraPrimaryAction != null
+        val layoutSpec = remember(maxWidth, quickSwitcherItems.size, hasExtraPrimary, safeHorizontalInsetDp) {
             DockBarLayoutPolicy.resolve(
                 availableWidthDp = maxWidth.value,
-                hasMultipleSwitcherTargets = quickSwitcherItems.size > 1
+                hasMultipleSwitcherTargets = quickSwitcherItems.size > 1,
+                hasExtraPrimaryAction = hasExtraPrimary,
+                safeHorizontalInsetDp = safeHorizontalInsetDp
             )
+        }
+        LaunchedEffect(layoutSpec) {
+            onLayoutSpecResolved(layoutSpec)
         }
         val expandedThresholds = remember(density.density) {
             CollapsedHandleGestureThresholds.forDensity(density.density)
         }
-        val expandedGestureSm = remember(expandedThresholds, oneHandedCapsulePreset) {
+        val expandedGestureSm = remember(expandedThresholds) {
+            // Upward swipe on expanded dock uniquely opens Quick Switcher (no <220ms speed fork).
             ExpandedDockGestureStateMachine(
                 thresholds = expandedThresholds,
-                allowMissionControlFallback = oneHandedCapsulePreset,
-                quickFlickMissionControlEnabled = oneHandedCapsulePreset
+                inwardActionMode = CollapsedHandleInwardActionMode.QUICK_SWITCHER,
+                allowMissionControlFallback = false,
+                quickFlickMissionControlEnabled = false
             )
         }
         val expandedScrubStepPx = expandedThresholds.scrubStepPx(isLandscape)
@@ -234,6 +597,30 @@ fun BoxScope.SessionBottomDockBar(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // Transient session-scoped auto-IME pause tooltip pill
+            AnimatedVisibility(
+                visible = autoImeTooltipText != null && uiState.dockExpanded && !imeVisible && !uiState.virtualGamepadVisible,
+                enter = fadeIn(tween(150)) + slideInVertically { it / 2 },
+                exit = fadeOut(tween(180)) + slideOutVertically { it / 2 }
+            ) {
+                Surface(
+                    color = VelaColors.GlassPillHigh,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(
+                        0.75.dp,
+                        if (autoImePaused) VelaColors.WarningAmber.copy(alpha = 0.55f) else VelaColors.AccentCyan.copy(alpha = 0.45f)
+                    )
+                ) {
+                    Text(
+                        text = autoImeTooltipText.orEmpty(),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextPrimary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
             // Empty Virtual Desktop Smart Prompt (only on virtual display; auto-hides once any window is pulled or IME/virtual pad is open)
             val isVirtualDisplay = WindowSwitcherDisplayPolicy.isVirtualDisplayActive(
                 activeDisplayId = uiState.activeDisplayId,
@@ -262,7 +649,7 @@ fun BoxScope.SessionBottomDockBar(
                 )
             }
 
-            // Expandable ⌘ Shortcut Strip
+            // Expandable Shortcut Strip (host-OS-aware keycaps)
             val smartShortcuts = remember(uiState.activeAppBundleId, uiState.activeAppIsTerminal, customShortcuts) {
                 AppAwareShortcutPresets.forApp(
                     bundleId = uiState.activeAppBundleId,
@@ -293,7 +680,7 @@ fun BoxScope.SessionBottomDockBar(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             customShortcuts.forEach { s ->
-                                SessionKeycapChip(label = s.label) {
+                                SessionKeycapChip(label = formatShortcutDisplayLabel(s, uiState.hostOs)) {
                                     VelaHaptics.tick(composeView)
                                     onSendKeyTap(s.macKeycode, s.modifiers)
                                 }
@@ -308,7 +695,10 @@ fun BoxScope.SessionBottomDockBar(
                                 )
                             }
                             smartShortcuts.forEach { s ->
-                                SessionKeycapChip(label = s.label, smartIndicator = true) {
+                                SessionKeycapChip(
+                                    label = formatShortcutDisplayLabel(s, uiState.hostOs),
+                                    smartIndicator = true
+                                ) {
                                     VelaHaptics.tick(composeView)
                                     onSendKeyTap(s.macKeycode, s.modifiers)
                                 }
@@ -349,7 +739,7 @@ fun BoxScope.SessionBottomDockBar(
             }
 
             // Main Liquid Glass Pill + Detached Collapse Circle
-            // Supports tap (buttons), horizontal swipe (Spaces), AND upward swipe (Mission Control CoverFlow Switcher)
+            // Supports tap (buttons), horizontal swipe (Spaces), AND upward swipe (Quick Switcher)
             AnimatedVisibility(
                 visible = uiState.dockExpanded && !imeVisible && !uiState.virtualGamepadVisible,
                 enter = fadeIn() + slideInVertically { it / 2 },
@@ -357,7 +747,7 @@ fun BoxScope.SessionBottomDockBar(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(if (layoutSpec.isNarrow) 4.dp else 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(layoutSpec.pillToCollapseGapDp.dp),
                     modifier = Modifier
                         .onGloballyPositioned { coords ->
                             val pos = coords.positionInRoot()
@@ -375,6 +765,15 @@ fun BoxScope.SessionBottomDockBar(
                                 )
                                 val downContainerX = expandedRowOriginX + down.position.x
                                 val downContainerY = expandedRowOriginY + down.position.y
+
+                                // Freeze Quick Switcher target snapshot at gesture start (TOCTOU safe)
+                                expandedSwitcherGeneration += 1L
+                                val frozenSnapshot = QuickSwitcherGestureSnapshot(
+                                    generation = expandedSwitcherGeneration,
+                                    items = latestItems.toList()
+                                )
+                                expandedSwitcherSnapshot = frozenSnapshot
+
                                 expandedGestureSm.onPointerDown(
                                     x = downContainerX,
                                     y = downContainerY,
@@ -404,7 +803,10 @@ fun BoxScope.SessionBottomDockBar(
                                         )
                                         when (upEvent) {
                                             is CollapsedHandleGestureEvent.SwitcherCommitted -> {
-                                                val picked = latestItems.getOrNull(upEvent.selectedIndex)
+                                                val picked = frozenSnapshot.resolveCommittedTarget(
+                                                    selectedIndex = upEvent.selectedIndex,
+                                                    liveItems = latestItems
+                                                )
                                                 if (picked != null) {
                                                     VelaHaptics.confirm(composeView)
                                                     latestOnSelectSwitcherItem(picked)
@@ -420,13 +822,12 @@ fun BoxScope.SessionBottomDockBar(
                                         break
                                     }
 
-                                    val currentItems = latestItems
                                     val moveEvent = expandedGestureSm.onPointerMove(
                                         x = containerX,
                                         y = containerY,
-                                        initialIndex = activeQuickSwitcherIndex(currentItems),
+                                        initialIndex = frozenSnapshot.initialActiveIndex,
                                         stepPx = expandedScrubStepPx,
-                                        itemCount = currentItems.size,
+                                        itemCount = frozenSnapshot.items.size,
                                         containerWidth = containerW
                                     )
                                     if (expandedGestureSm.isGestureLatched) {
@@ -468,6 +869,7 @@ fun BoxScope.SessionBottomDockBar(
                                     expandedGestureSm.onPointerCancel()
                                 }
                                 showExpandedSwitcher = false
+                                expandedSwitcherSnapshot = QuickSwitcherGestureSnapshot.EMPTY
                             }
                         }
                 ) {
@@ -479,7 +881,7 @@ fun BoxScope.SessionBottomDockBar(
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier.padding(
-                                horizontal = if (layoutSpec.isNarrow) 2.dp else 4.dp,
+                                horizontal = layoutSpec.pillHorizontalPaddingDp.dp,
                                 vertical = 2.dp
                             )
                         ) {
@@ -515,24 +917,31 @@ fun BoxScope.SessionBottomDockBar(
                                         )
                                         DockActionSlot.KEYBOARD -> SessionCapsuleIconButton(
                                             icon = VelaIcons.Keyboard,
-                                            contentDescription = if (autoImeLocked) {
-                                                "键盘（已锁定禁止自动弹出，长按解锁）"
+                                            contentDescription = if (autoImePaused) {
+                                                "键盘（本次会话已暂停自动弹键盘，长按恢复）"
                                             } else {
-                                                "键盘（长按可锁定禁止自动弹出）"
+                                                "键盘（长按可暂停本次会话自动弹键盘）"
                                             },
                                             buttonSize = dockButtonSize,
                                             iconSize = dockIconSize,
-                                            accentRingColor = if (autoImeLocked) VelaColors.WarningAmber else null,
-                                            badgeIcon = if (autoImeLocked) VelaIcons.Lock else null,
+                                            accentRingColor = if (autoImePaused) VelaColors.WarningAmber else null,
+                                            badgeIcon = if (autoImePaused) VelaIcons.Lock else null,
                                             badgeColor = VelaColors.WarningAmber,
-                                            onLongClickLabel = if (autoImeLocked) {
-                                                "解锁键盘自动弹出"
+                                            onLongClickLabel = if (autoImePaused) {
+                                                "恢复自动弹键盘"
                                             } else {
-                                                "锁定禁止键盘自动弹出"
+                                                "暂停自动弹键盘"
                                             },
                                             onLongClick = {
                                                 VelaHaptics.longPress(composeView)
-                                                onToggleAutoImeLock()
+                                                val willPause = !autoImePaused
+                                                autoImeTooltipText = if (willPause) {
+                                                    "本次会话已暂停自动弹键盘（短按仍可打开）"
+                                                } else {
+                                                    "已恢复自动弹键盘"
+                                                }
+                                                autoImeTooltipToken += 1
+                                                onToggleSessionAutoImePaused()
                                             },
                                             onClick = {
                                                 VelaHaptics.tick(composeView)
@@ -588,6 +997,32 @@ fun BoxScope.SessionBottomDockBar(
                                                 onToggleShortcutStrip()
                                             }
                                         )
+                                        DockActionSlot.EXTRA_PRIMARY -> {
+                                            val extra = extraPrimaryAction
+                                            if (extra != null) {
+                                                SessionCapsuleIconButton(
+                                                    icon = extra.icon,
+                                                    contentDescription = extra.contentDescription,
+                                                    active = extra.active,
+                                                    buttonSize = dockButtonSize,
+                                                    iconSize = dockIconSize,
+                                                    accentRingColor = extra.accentColor,
+                                                    badgeIcon = extra.badgeIcon,
+                                                    badgeColor = extra.badgeColor,
+                                                    onLongClickLabel = extra.onLongClickLabel,
+                                                    onLongClick = extra.onLongClick?.let { longClick ->
+                                                        {
+                                                            VelaHaptics.longPress(composeView)
+                                                            longClick()
+                                                        }
+                                                    },
+                                                    onClick = {
+                                                        VelaHaptics.tick(composeView)
+                                                        extra.onClick()
+                                                    }
+                                                )
+                                            }
+                                        }
                                         DockActionSlot.MORE -> SessionCapsuleIconButton(
                                             icon = VelaIcons.MoreHorizontal,
                                             contentDescription = "更多设置与连接状态",
@@ -671,18 +1106,41 @@ fun BoxScope.SessionBottomDockBar(
                 }
             }
         }
-        // Full-Screen Mission Control CoverFlow Preview Carousel triggered via swipe-up gesture
-        // OR 1-tap Screen/Host Switcher button.
-        val activeTapMode = showTapSwitcher && !showExpandedSwitcher
+
+        // Single-row IME Shortcut Accessory Bar directly above Android soft keyboard
         AnimatedVisibility(
-            visible = (showExpandedSwitcher || showTapSwitcher) && quickSwitcherItems.isNotEmpty(),
+            visible = showImeAccessoryBar && imeVisible && !uiState.virtualGamepadVisible,
+            enter = fadeIn(tween(140)) + slideInVertically { it / 2 },
+            exit = fadeOut(tween(120)) + slideOutVertically { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .imePadding()
+        ) {
+            SessionImeShortcutAccessoryBar(
+                hostOs = uiState.hostOs,
+                customShortcuts = customShortcuts,
+                activeAppBundleId = uiState.activeAppBundleId,
+                activeAppIsTerminal = uiState.activeAppIsTerminal,
+                stickyModifiers = imeStickyModifiers,
+                onStickyModifiersChanged = onImeStickyModifiersChanged,
+                onSendKeyTap = onSendKeyTap,
+                onOpenShortcutEditor = onOpenShortcutEditor
+            )
+        }
+
+        // Full-Screen Quick Switcher CoverFlow Preview Carousel triggered via swipe-up gesture
+        // (rendered from frozen snapshot) OR 1-tap Screen/Host Switcher button (live items).
+        val activeTapMode = showTapSwitcher && !showExpandedSwitcher
+        val displayedSwitcherItems = if (activeTapMode) quickSwitcherItems else expandedSwitcherSnapshot.items
+        AnimatedVisibility(
+            visible = (showExpandedSwitcher || showTapSwitcher) && displayedSwitcherItems.isNotEmpty(),
             enter = fadeIn(tween(130)),
             exit = fadeOut(tween(150)),
             modifier = Modifier.fillMaxSize()
         ) {
-            val tapInitialIdx = activeQuickSwitcherIndex(quickSwitcherItems)
+            val tapInitialIdx = activeQuickSwitcherIndex(displayedSwitcherItems)
             QuickSwitcherOverlay(
-                items = quickSwitcherItems,
+                items = displayedSwitcherItems,
                 continuousIndex = if (activeTapMode) tapInitialIdx.toFloat() else expandedScrubState.continuousIndex,
                 selectedIndex = if (activeTapMode) tapInitialIdx else expandedScrubState.selectedIndex,
                 inCancelZone = if (activeTapMode) false else expandedScrubState.inCancelZone,
