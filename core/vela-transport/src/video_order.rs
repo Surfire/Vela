@@ -249,14 +249,21 @@ pub const STREAM_BURST_OVERSIZED_IDR_THRESHOLD_BYTES: usize = 120 * 1024;
 /// (`> 120 KiB`), bounding peak Wi-Fi burst rate to `<= 120 Mbps` for up to `600+ KiB` IDRs while
 /// keeping interactive resize/cold-start latency bounded.
 pub const STREAM_BURST_MAX_OVERSIZED_IDR_SPREAD: Duration = Duration::from_millis(45);
-/// Minimum wire pacing rate (`120 Mbps`) for `StreamPerFrame` P-frame micro-burst smoothing so
+/// Payload threshold (`200 KiB`) above which a massive scene-change `StreamPerFrame` P-frame
+/// switches from the `45%` frame-interval cap to a Wi-Fi-safe dynamic spread cap (up to `30ms`),
+/// preventing `250–600 KiB` 120Hz P-frames from blasting at `600–1200 Mbps` in `3.75ms`.
+pub const STREAM_BURST_OVERSIZED_PFRAME_THRESHOLD_BYTES: usize = 200 * 1024;
+/// Upper ceiling (`30ms`) on micro-burst spread for oversized `StreamPerFrame` P-frames (`> 200 KiB`).
+pub const STREAM_BURST_MAX_OVERSIZED_PFRAME_SPREAD: Duration = Duration::from_millis(30);
+/// Minimum wire pacing rate (`96 Mbps`) for `StreamPerFrame` P-frame micro-burst smoothing so
 /// clean LAN links never experience artificial bitrate throttling while eliminating 10 Gbps walls.
-pub const STREAM_BURST_MIN_PACING_KBPS: u32 = 120_000;
+pub const STREAM_BURST_MIN_PACING_KBPS: u32 = 96_000;
 /// Minimum wire pacing rate (`96 Mbps`) for `StreamPerFrame` IDR micro-burst smoothing: keeps
 /// normal `<= 120 KiB` IDRs `<= 10.3ms` (`<= 12ms`) while scaling gently with lower LAN targets.
 pub const STREAM_BURST_MIN_IDR_PACING_KBPS: u32 = 96_000;
-/// Maximum wire pacing rate (`300 Mbps`) for large `StreamPerFrame` P-frames.
-pub const STREAM_BURST_MAX_PFRAME_PACING_KBPS: u32 = 300_000;
+/// Maximum wire pacing rate (`160 Mbps`) for large `StreamPerFrame` P-frames (down from `300 Mbps`
+/// so high-motion 150–500 KB frames do not tail-drop Android UDP `SO_RCVBUF` / Wi-Fi micro-queues).
+pub const STREAM_BURST_MAX_PFRAME_PACING_KBPS: u32 = 160_000;
 /// Wi-Fi-safe maximum wire pacing rate (`120 Mbps`) for `StreamPerFrame` IDRs (prevents
 /// `450–600 KB` cold-start/resize IDRs from blasting consumer Wi-Fi routers at `335+ Mbps` and
 /// starving 10ms audio).
@@ -331,6 +338,8 @@ pub fn compute_stream_burst_pacer_plan(
         } else {
             STREAM_BURST_MAX_IDR_SPREAD.as_micros() as u64
         }
+    } else if payload_bytes > STREAM_BURST_OVERSIZED_PFRAME_THRESHOLD_BYTES {
+        STREAM_BURST_MAX_OVERSIZED_PFRAME_SPREAD.as_micros() as u64
     } else {
         ((frame_interval_us as f64) * STREAM_BURST_MAX_PFRAME_SPREAD_RATIO).round() as u64
     };
@@ -341,7 +350,7 @@ pub fn compute_stream_burst_pacer_plan(
             STREAM_BURST_MAX_IDR_PACING_KBPS,
         )
     } else {
-        target_bitrate_kbps.saturating_mul(4).clamp(
+        target_bitrate_kbps.saturating_mul(3).clamp(
             STREAM_BURST_MIN_PACING_KBPS,
             STREAM_BURST_MAX_PFRAME_PACING_KBPS,
         )
@@ -416,6 +425,11 @@ impl ResetOnDropStream {
                 && !remaining.is_zero()
             {
                 tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+            } else {
+                // Even when a previous write ran past a sub-ms chunk deadline (e.g. 1ms OS timer
+                // granularity), yield once so concurrent high-priority 0x19 audio datagrams and
+                // input packets interleave between every 16-24 KiB video chunk.
+                tokio::task::yield_now().await;
             }
             let end = offset.saturating_add(plan.chunk_bytes).min(payload.len());
             self.write_all(&payload[offset..end]).await?;

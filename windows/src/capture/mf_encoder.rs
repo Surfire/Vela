@@ -929,13 +929,203 @@ impl<Id: Copy + Eq> HwMftClsidCache<Id> {
     }
 }
 
+/// Cached MTA-safe hardware `IMFActivate` entry used when a GPU driver's hardware MFT does not
+/// support bare `CoCreateInstance(&clsid)` (e.g. NVIDIA NVENC proxy/MF-registered hardware MFTs
+/// returning `REGDB_E_CLASSNOTREG`), preventing repeated 400ms+ `MFTEnum2` stalls on every
+/// rotation/DRS encoder recreation.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedHwActivateEntry<Act> {
+    pub(crate) activate: Act,
+    pub(crate) tier: MftEnumTier,
+    pub(crate) expect_dxgi_zero_copy: bool,
+}
+
+/// Process-local cache of MTA-pinned hardware `IMFActivate` factories keyed by
+/// `(adapter_luid, codec, is_ten_bit)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct HwMftActivateCache<Act: Clone> {
+    entries: Vec<(HwMftCacheKey, CachedHwActivateEntry<Act>)>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<Act: Clone> HwMftActivateCache<Act> {
+    const MAX_ENTRIES: usize = 32;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn get(&self, key: HwMftCacheKey) -> Option<CachedHwActivateEntry<Act>> {
+        self.entries
+            .iter()
+            .find_map(|(k, v)| (*k == key).then(|| v.clone()))
+    }
+
+    pub(crate) fn insert(&mut self, key: HwMftCacheKey, entry: CachedHwActivateEntry<Act>) {
+        if !entry.tier.is_hardware() {
+            return;
+        }
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            *existing = entry;
+            return;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, entry));
+    }
+
+    pub(crate) fn invalidate(&mut self, key: HwMftCacheKey) -> Option<CachedHwActivateEntry<Act>> {
+        self.entries
+            .iter()
+            .position(|(k, _)| *k == key)
+            .map(|idx| self.entries.remove(idx).1)
+    }
+}
+
+/// Attempts cached hardware MFT open via CLSID (`CoCreateInstance`) first, then cached MTA
+/// `IMFActivate` factory (eliminating repeated `MFTEnum2` stalls on drivers where bare
+/// `CoCreateInstance` returns `REGDB_E_CLASSNOTREG`), falling back seamlessly to lazy tiered
+/// enumeration when both caches miss or invalidate.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_open_mft_with_clsid_or_activate_cache<
+    Id,
+    Act,
+    Out,
+    E,
+    OpenCachedClsidFn,
+    OpenCachedActFn,
+    EnumFn,
+    OpenCandFn,
+    CancelFn,
+>(
+    clsid_cache: &Mutex<HwMftClsidCache<Id>>,
+    activate_cache: &Mutex<HwMftActivateCache<Act>>,
+    key: HwMftCacheKey,
+    tiers: &[MftEnumTier],
+    mut open_cached_clsid: OpenCachedClsidFn,
+    mut open_cached_activate: OpenCachedActFn,
+    mut enumerate_tier: EnumFn,
+    mut open_candidate: OpenCandFn,
+    mut is_cancelled: CancelFn,
+) -> std::result::Result<(Out, MftEnumTier, MftCacheOutcome), MftLazyOpenError<E>>
+where
+    Id: Copy + Eq,
+    Act: Clone,
+    OpenCachedClsidFn: FnMut(CachedHwMftEntry<Id>) -> std::result::Result<Out, CachedOpenFailure>,
+    OpenCachedActFn: FnMut(&CachedHwActivateEntry<Act>) -> std::result::Result<Out, E>,
+    EnumFn: FnMut(MftEnumTier) -> Vec<(Option<Id>, Act)>,
+    OpenCandFn: FnMut(MftEnumTier, &Act) -> std::result::Result<(Out, bool), E>,
+    CancelFn: FnMut() -> bool,
+{
+    if is_cancelled() {
+        return Err(MftLazyOpenError::Cancelled);
+    }
+
+    let mut cache_outcome = MftCacheOutcome::Miss;
+    let cached_clsid = clsid_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key);
+    let mut skip_activate_cache = false;
+    if let Some(entry) = cached_clsid {
+        match open_cached_clsid(entry) {
+            Ok(out) => return Ok((out, entry.tier, MftCacheOutcome::Hit)),
+            Err(CachedOpenFailure::DirectCreateUnsupported) => {
+                clsid_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_direct_activate_unsupported(entry.clsid);
+                cache_outcome = MftCacheOutcome::InvalidatedFallback;
+            }
+            Err(CachedOpenFailure::ConfigureOrTransient) => {
+                clsid_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invalidate(key);
+                activate_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invalidate(key);
+                cache_outcome = MftCacheOutcome::InvalidatedFallback;
+                skip_activate_cache = true;
+            }
+        }
+    }
+
+    if !skip_activate_cache {
+        let cached_act = activate_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key);
+        if let Some(entry) = cached_act {
+            match open_cached_activate(&entry) {
+                Ok(out) => return Ok((out, entry.tier, MftCacheOutcome::Hit)),
+                Err(_) => {
+                    activate_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .invalidate(key);
+                    cache_outcome = MftCacheOutcome::InvalidatedFallback;
+                }
+            }
+        }
+    }
+
+    let ((out, winning_clsid, winning_act, expect_dxgi_zero_copy), tier) = try_open_mft_tiers_lazy(
+        tiers,
+        |tier| {
+            enumerate_tier(tier)
+                .into_iter()
+                .map(|(id_opt, act)| (id_opt, (id_opt, act)))
+                .collect()
+        },
+        |tier, (id_opt, act)| open_candidate(tier, &act).map(|(out, zc)| (out, id_opt, act, zc)),
+        is_cancelled,
+    )?;
+
+    if tier.is_hardware() {
+        if let Some(clsid) = winning_clsid {
+            clsid_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    key,
+                    CachedHwMftEntry {
+                        clsid,
+                        tier,
+                        expect_dxgi_zero_copy,
+                    },
+                );
+        }
+        activate_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                key,
+                CachedHwActivateEntry {
+                    activate: winning_act,
+                    tier,
+                    expect_dxgi_zero_copy,
+                },
+            );
+    }
+
+    Ok((out, tier, cache_outcome))
+}
+
 /// Attempts to open a hardware MFT directly from `cache` before paying the ~400ms tiered
 /// `MFTEnum2`/`MFTEnumEx` enumeration cost.
 ///
 /// On cached open failure, invalidates the stale entry (and blocks direct-create re-caching when
 /// the driver does not support bare `CoCreateInstance`) and falls back seamlessly to the full
 /// `SameAdapterHardware -> AnyAdapterHardware -> Software` lazy tiered enumeration.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_open_mft_with_cache<
     Id,
@@ -1019,11 +1209,11 @@ where
 #[cfg(windows)]
 pub(crate) mod win32 {
     use super::{
-        AsyncMftEventKind, AsyncMftOutput, AsyncMftPipelineState, CachedOpenFailure, HwMftCacheKey,
-        HwMftClsidCache, MftCacheOutcome, MftEnumTier, MftLazyOpenError, MftPipelineBackend,
-        PersistentDxgiSampleCache, PersistentInputRing, PersistentOutputSampleCache,
-        make_video_header, mft_enum_tiers, try_open_mft_tiers_lazy, try_open_mft_with_cache,
-        vui_descriptor_for_profile,
+        AsyncMftEventKind, AsyncMftOutput, AsyncMftPipelineState, CachedOpenFailure,
+        HwMftActivateCache, HwMftCacheKey, HwMftClsidCache, MftCacheOutcome, MftEnumTier,
+        MftLazyOpenError, MftPipelineBackend, PersistentDxgiSampleCache, PersistentInputRing,
+        PersistentOutputSampleCache, make_video_header, mft_enum_tiers, try_open_mft_tiers_lazy,
+        try_open_mft_with_clsid_or_activate_cache, vui_descriptor_for_profile,
     };
     use crate::capture::gpu_yuv::win32::{GpuYuvConverter, create_d3d11_device};
     use crate::capture::gpu_yuv::{CaptureColorProfile, resolve_capture_color_profile};
@@ -1401,10 +1591,14 @@ pub(crate) mod win32 {
             guidMajorType: MFMediaType_Video,
             guidSubtype: subtype,
         };
-        let hw_async = MFT_ENUM_FLAG(
-            MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
+        // Single combined hardware MFT query (async + sync) avoids running `MFTEnum2` twice
+        // per tier (halving cold-start enumeration time from ~445ms to ~220ms on NVENC/AMF/QSV).
+        let hw_all = MFT_ENUM_FLAG(
+            MFT_ENUM_FLAG_HARDWARE.0
+                | MFT_ENUM_FLAG_ASYNCMFT.0
+                | MFT_ENUM_FLAG_SYNCMFT.0
+                | MFT_ENUM_FLAG_SORTANDFILTER.0,
         );
-        let hw_sync = MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
         let sw_all = MFT_ENUM_FLAG(
             MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
         );
@@ -1420,20 +1614,14 @@ pub(crate) mod win32 {
                     {
                         raw_activates.extend(collect_mft_activates(
                             &out_info,
-                            hw_async,
-                            Some(&attrs),
-                        ));
-                        raw_activates.extend(collect_mft_activates(
-                            &out_info,
-                            hw_sync,
+                            hw_all,
                             Some(&attrs),
                         ));
                     }
                 }
             }
             MftEnumTier::AnyAdapterHardware => {
-                raw_activates.extend(collect_mft_activates(&out_info, hw_async, None));
-                raw_activates.extend(collect_mft_activates(&out_info, hw_sync, None));
+                raw_activates.extend(collect_mft_activates(&out_info, hw_all, None));
             }
             MftEnumTier::Software => {
                 raw_activates.extend(collect_mft_activates(&out_info, sw_all, None));
@@ -1462,9 +1650,25 @@ pub(crate) mod win32 {
         dxgi_zero_copy: bool,
     }
 
+    /// Process-lifetime MTA-safe `IMFActivate` handle.
+    ///
+    /// SAFETY: `ensure_mf_platform_started()` pins the process-wide COM Multi-Threaded Apartment
+    /// via `CoIncrementMTAUsage()` for the entire lifetime of the process, and all capture threads
+    /// initialize `COINIT_MULTITHREADED`. Every `ActivateObject` call is immediately followed by
+    /// `DetachObject()` so each open creates an independent `IMFTransform` instance.
+    #[derive(Clone)]
+    struct SendMftActivate(IMFActivate);
+    unsafe impl Send for SendMftActivate {}
+    unsafe impl Sync for SendMftActivate {}
+
     fn hw_mft_clsid_cache() -> &'static Mutex<HwMftClsidCache<GUID>> {
         static CACHE: OnceLock<Mutex<HwMftClsidCache<GUID>>> = OnceLock::new();
         CACHE.get_or_init(|| Mutex::new(HwMftClsidCache::new()))
+    }
+
+    fn hw_mft_activate_cache() -> &'static Mutex<HwMftActivateCache<SendMftActivate>> {
+        static CACHE: OnceLock<Mutex<HwMftActivateCache<SendMftActivate>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HwMftActivateCache::new()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1492,8 +1696,9 @@ pub(crate) mod win32 {
             codec,
             is_ten_bit: color_profile.is_ten_bit(),
         };
-        try_open_mft_with_cache(
+        try_open_mft_with_clsid_or_activate_cache(
             hw_mft_clsid_cache(),
+            hw_mft_activate_cache(),
             cache_key,
             tiers,
             |entry| {
@@ -1510,7 +1715,7 @@ pub(crate) mod win32 {
                     Err(err) => {
                         let code = err.code();
                         tracing::debug!(
-                            "[vela-win-capture] cached HW MFT CoCreateInstance failed (codec={codec:?} profile={} hr=0x{:08x}); falling back to tiered enum",
+                            "[vela-win-capture] cached HW MFT CoCreateInstance failed (codec={codec:?} profile={} hr=0x{:08x}); trying cached IMFActivate / tiered enum",
                             color_profile.label(),
                             code.0 as u32,
                         );
@@ -1545,7 +1750,7 @@ pub(crate) mod win32 {
                         if entry.expect_dxgi_zero_copy && dxgi_manager.is_some() && !zc {
                             shutdown_mft_cleanly(&mft_try);
                             tracing::debug!(
-                                "[vela-win-capture] cached HW MFT lost DXGI zero-copy without IMFActivate (codec={codec:?} profile={}); falling back to tiered enum",
+                                "[vela-win-capture] cached HW MFT lost DXGI zero-copy without IMFActivate (codec={codec:?} profile={}); trying cached IMFActivate",
                                 color_profile.label(),
                             );
                             return Err(CachedOpenFailure::DirectCreateUnsupported);
@@ -1567,9 +1772,58 @@ pub(crate) mod win32 {
                     }
                 }
             },
+            |entry| {
+                let act_t0 = Instant::now();
+                let act_res = unsafe { entry.activate.0.ActivateObject::<IMFTransform>() };
+                let _ = unsafe { entry.activate.0.DetachObject() };
+                activate_ms.set(
+                    activate_ms
+                        .get()
+                        .saturating_add(act_t0.elapsed().as_millis() as u64),
+                );
+                let mft_try = act_res.map_err(anyhow::Error::from)?;
+                let cfg_t0 = Instant::now();
+                let cfg_res = configure_mft(
+                    &mft_try,
+                    dxgi_manager,
+                    width,
+                    height,
+                    fps,
+                    bitrate_bps,
+                    codec,
+                    color_profile,
+                    is_wan,
+                );
+                cfg_ms.set(
+                    cfg_ms
+                        .get()
+                        .saturating_add(cfg_t0.elapsed().as_millis() as u64),
+                );
+                match cfg_res {
+                    Ok((is_async, zc)) => {
+                        if entry.expect_dxgi_zero_copy && dxgi_manager.is_some() && !zc {
+                            shutdown_mft_cleanly(&mft_try);
+                            anyhow::bail!("cached IMFActivate lost DXGI zero-copy");
+                        }
+                        Ok(OpenedMftCandidate {
+                            mft: mft_try,
+                            is_hw: entry.tier.is_hardware(),
+                            is_async,
+                            dxgi_zero_copy: zc,
+                        })
+                    }
+                    Err(err) => {
+                        shutdown_mft_cleanly(&mft_try);
+                        Err(err)
+                    }
+                }
+            },
             |tier| {
                 let t0 = Instant::now();
-                let cands = enumerate_video_encoder_tier(codec, adapter_luid, tier);
+                let cands = enumerate_video_encoder_tier(codec, adapter_luid, tier)
+                    .into_iter()
+                    .map(|(id, act)| (id, SendMftActivate(act)))
+                    .collect();
                 enum_ms.set(
                     enum_ms
                         .get()
@@ -1579,7 +1833,8 @@ pub(crate) mod win32 {
             },
             |tier, act| {
                 let act_t0 = Instant::now();
-                let act_res = unsafe { act.ActivateObject::<IMFTransform>() };
+                let act_res = unsafe { act.0.ActivateObject::<IMFTransform>() };
+                let _ = unsafe { act.0.DetachObject() };
                 activate_ms.set(
                     activate_ms
                         .get()
@@ -4467,5 +4722,126 @@ mod tests {
             starved.prepare_keyframe_calls, 0,
             "force_keyframe MUST NOT be applied when no NeedInput slot was acquired"
         );
+    }
+
+    #[test]
+    fn hw_mft_activate_cache_eliminates_repeated_mft_enum_when_cocreateinstance_is_unsupported() {
+        // Reproduces NVIDIA NVENC / MF-registered HW MFTs on Windows 11 where bare
+        // `CoCreateInstance(&clsid)` returns `REGDB_E_CLASSNOTREG`, previously leaving every
+        // rotation/DRS encoder open as `cache=Miss (enum=445ms)`.
+        let clsid_cache: Mutex<HwMftClsidCache<u32>> = Mutex::new(HwMftClsidCache::new());
+        let activate_cache: Mutex<HwMftActivateCache<&'static str>> =
+            Mutex::new(HwMftActivateCache::new());
+        let key = HwMftCacheKey {
+            adapter_luid: Some(0xDEAD_BEEF),
+            codec: VideoCodec::Hevc,
+            is_ten_bit: false,
+        };
+
+        // 1. Cold open: enumerates once and populates BOTH clsid_cache and activate_cache.
+        let mut enum_calls = 0usize;
+        let (out1, tier1, outcome1) = try_open_mft_with_clsid_or_activate_cache(
+            &clsid_cache,
+            &activate_cache,
+            key,
+            mft_enum_tiers(true),
+            |_| unreachable!("cold open has empty clsid cache"),
+            |_| unreachable!("cold open has empty activate cache"),
+            |tier| {
+                enum_calls += 1;
+                if tier == MftEnumTier::SameAdapterHardware {
+                    vec![(Some(0x1111u32), "nvenc-hevc-activate")]
+                } else {
+                    vec![]
+                }
+            },
+            |_tier, act| Ok::<_, &'static str>((format!("enum:{act}"), true)),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(out1, "enum:nvenc-hevc-activate");
+        assert_eq!(tier1, MftEnumTier::SameAdapterHardware);
+        assert_eq!(outcome1, MftCacheOutcome::Miss);
+        assert_eq!(enum_calls, 1);
+
+        // 2. Open #2: bare CoCreateInstance fails with DirectCreateUnsupported -> blocks CLSID
+        //    AND immediately hits the cached IMFActivate with ZERO re-enumeration!
+        let mut clsid_attempts = 0usize;
+        let mut activate_hits = 0usize;
+        let (out2, tier2, outcome2) = try_open_mft_with_clsid_or_activate_cache(
+            &clsid_cache,
+            &activate_cache,
+            key,
+            mft_enum_tiers(true),
+            |_entry| {
+                clsid_attempts += 1;
+                Err(CachedOpenFailure::DirectCreateUnsupported)
+            },
+            |entry| {
+                activate_hits += 1;
+                Ok::<_, &'static str>(format!("cached-act:{}", entry.activate))
+            },
+            |_tier| {
+                panic!("cached IMFActivate must skip MFTEnum2 when CoCreateInstance is unsupported")
+            },
+            |_tier, _act| unreachable!(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(out2, "cached-act:nvenc-hevc-activate");
+        assert_eq!(tier2, MftEnumTier::SameAdapterHardware);
+        assert_eq!(outcome2, MftCacheOutcome::Hit);
+        assert_eq!(clsid_attempts, 1);
+        assert_eq!(activate_hits, 1);
+
+        // 3. Opens #3..#5 (rotations/DRS switches): jump straight to cached IMFActivate (zero
+        //    CoCreateInstance retries, zero MFTEnum2 calls!).
+        for _ in 0..3 {
+            let (out, tier, outcome) = try_open_mft_with_clsid_or_activate_cache(
+                &clsid_cache,
+                &activate_cache,
+                key,
+                mft_enum_tiers(true),
+                |_entry| panic!("blocked CLSID must not retry CoCreateInstance"),
+                |entry| {
+                    activate_hits += 1;
+                    Ok::<_, &'static str>(format!("cached-act:{}", entry.activate))
+                },
+                |_tier| panic!("subsequent rotations must never re-enumerate MFTEnum2"),
+                |_tier, _act| unreachable!(),
+                || false,
+            )
+            .unwrap();
+            assert_eq!(out, "cached-act:nvenc-hevc-activate");
+            assert_eq!(tier, MftEnumTier::SameAdapterHardware);
+            assert_eq!(outcome, MftCacheOutcome::Hit);
+        }
+        assert_eq!(activate_hits, 4);
+
+        // 4. If cached IMFActivate ever fails (e.g. GPU TDR/reset), invalidates cleanly and falls
+        //    back to tiered enumeration, refreshing the activate cache.
+        let mut fallback_enums = 0usize;
+        let (out_tdr, _, outcome_tdr) = try_open_mft_with_clsid_or_activate_cache(
+            &clsid_cache,
+            &activate_cache,
+            key,
+            mft_enum_tiers(true),
+            |_entry| panic!("blocked CLSID stays blocked"),
+            |_entry| Err("gpu_tdr"),
+            |tier| {
+                fallback_enums += 1;
+                if tier == MftEnumTier::SameAdapterHardware {
+                    vec![(Some(0x1111u32), "nvenc-hevc-activate-v2")]
+                } else {
+                    vec![]
+                }
+            },
+            |_tier, act| Ok::<_, &'static str>((format!("enum:{act}"), true)),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(out_tdr, "enum:nvenc-hevc-activate-v2");
+        assert_eq!(outcome_tdr, MftCacheOutcome::InvalidatedFallback);
+        assert_eq!(fallback_enums, 1);
     }
 }

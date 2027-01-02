@@ -50,6 +50,18 @@ pub const AUDIO_CLEAN_LAN_RECOVERY_DWELL_MS: u64 = 5_500;
 /// Sustained zero-underrun dwell (15s) required before decaying underrun-induced ring cushion on
 /// recurring WAN/jittery paths (or before clearing recurring-episode memory on clean LAN roam).
 pub const AUDIO_UNDERRUN_HOLD_MS: u64 = 15_000;
+/// Sustained clean low-jitter dwell (8.0s > 5G 2.5–4.5s spike intervals) required before decaying
+/// a multi-episode burst cushion back toward clean-LAN latency (e.g. after Wi-Fi video burst drops
+/// settle) at [`AUDIO_MULTI_EPISODE_CLEAN_RECOVERY_HALF_LIFE_MS`].
+pub const AUDIO_MULTI_EPISODE_CLEAN_RECOVERY_DWELL_MS: u64 = 8_000;
+/// Smooth recovery half-life (3.5s) applied after sustained clean LAN arrivals (`>= 8.0s` zero
+/// spikes, zero underruns, `ewma_jitter < 2.5ms`) following multiple burst episodes so ring depth
+/// recovers in ~15s instead of remaining bloated near 80–100ms for 60–90s.
+pub const AUDIO_MULTI_EPISODE_CLEAN_RECOVERY_HALF_LIFE_MS: f32 = 3_500.0;
+/// Upper bound (`95ms`) on `target_ms + soft_catchup_extra_ms` so a high adaptive target
+/// (`65–85ms`) never stacks another `+55ms` headroom on top (`140ms`) and leaves a `100ms` post-
+/// burst ring spike stuck without engaging smooth soft catch-up.
+pub const AUDIO_MAX_SOFT_CATCHUP_MS: usize = 95;
 /// Minimum separation (1.5s) between late-spike/underrun events to count as distinct recurring
 /// episodes rather than one single startup IDR burst cluster.
 const AUDIO_SPIKE_CLUSTER_MS: u64 = 1_500;
@@ -222,8 +234,13 @@ impl AdaptiveAudioJitterTracker {
             .max(underrun_equiv_jitter)
             + (self.underrun_cushion_ms * 0.25);
         let target_ms = compute_adaptive_audio_target_ms(effective_jitter, self.burst_cadence_ms);
-        let soft_extra_ms =
+        let raw_soft_extra_ms =
             compute_adaptive_audio_soft_catchup_extra_ms(effective_jitter, self.burst_cadence_ms);
+        let min_cadence_extra = self.burst_cadence_ms.round().clamp(12.0, 20.0) as usize;
+        let max_extra_for_cap = AUDIO_MAX_SOFT_CATCHUP_MS
+            .saturating_sub(target_ms)
+            .max(min_cadence_extra);
+        let soft_extra_ms = raw_soft_extra_ms.min(max_extra_for_cap);
         (target_ms, soft_extra_ms)
     }
 
@@ -346,13 +363,22 @@ impl AdaptiveAudioJitterTracker {
             && self.clean_lan_dwell_ms >= AUDIO_CLEAN_LAN_RECOVERY_DWELL_MS
     }
 
+    fn is_multi_episode_clean_lan_recovery(&self) -> bool {
+        self.ewma_jitter_ms < AUDIO_CLEAN_LAN_MAX_EWMA_JITTER_MS
+            && self.recent_episodes > 1
+            && self.clean_lan_dwell_ms >= AUDIO_MULTI_EPISODE_CLEAN_RECOVERY_DWELL_MS
+    }
+
     fn decay_envelopes(&mut self, now_ms: u64, dt_wall_ms: f32) {
         if dt_wall_ms <= 0.0 {
             return;
         }
         let fast_clean_lan = self.is_isolated_clean_lan_recovery();
+        let multi_clean_lan = self.is_multi_episode_clean_lan_recovery();
         let half_life_ms = if fast_clean_lan {
             AUDIO_CLEAN_LAN_RECOVERY_HALF_LIFE_MS
+        } else if multi_clean_lan {
+            AUDIO_MULTI_EPISODE_CLEAN_RECOVERY_HALF_LIFE_MS
         } else {
             AUDIO_PEAK_JITTER_HALF_LIFE_MS
         };
@@ -364,6 +390,7 @@ impl AdaptiveAudioJitterTracker {
             }
         }
         let underrun_can_decay = fast_clean_lan
+            || multi_clean_lan
             || self
                 .last_underrun_at_ms
                 .is_none_or(|t| now_ms.saturating_sub(t) >= AUDIO_UNDERRUN_HOLD_MS);

@@ -826,11 +826,24 @@ impl AaudioSharedState {
         } else if soft_catchup > 0 && avail_before > soft_catchup {
             let avail_frames_now = avail_before / ch;
             let trim_target_frames = trim_target / ch;
+            let soft_catchup_frames = soft_catchup / ch;
             let excess_frames = avail_frames_now.saturating_sub(trim_target_frames);
             let spare_frames = avail_frames_now.saturating_sub(total_frames);
             if total_frames >= 2 && excess_frames > 0 && spare_frames > 0 {
                 let max_extra_per_cb = (SOFT_CATCHUP_CHUNK_EXTRA_SAMPLES / ch).max(1);
-                soft_decimate_extra_frames = (total_frames / 32)
+                // Normal drift trims smoothly at ~3.1% (`total_frames / 32`); when a post-burst
+                // ring backlog sits >= 20ms above `soft_catchup`, step smoothly up to ~5.0%
+                // (`total_frames / 20`, still pitch-imperceptible linear interpolation) so
+                // 80–100ms spikes drain cleanly back to target without parking or hard-trimming.
+                let burst_backlog_frames = (self.sample_rate * 20) / 1000;
+                let divisor = if avail_frames_now.saturating_sub(soft_catchup_frames)
+                    >= burst_backlog_frames
+                {
+                    20
+                } else {
+                    32
+                };
+                soft_decimate_extra_frames = (total_frames / divisor)
                     .max(1)
                     .min(excess_frames)
                     .min(spare_frames)
@@ -2577,6 +2590,135 @@ mod tests {
         assert!(
             win_tail_peak_ms <= 24.0,
             "clean 10ms Windows LAN ring must recover to <= 24ms (not 62-71ms!), got {win_tail_peak_ms:.1}ms"
+        );
+    }
+
+    #[test]
+    fn aaudio_ring_recovers_from_multi_episode_wifi_burst_and_102ms_backlog_without_sticking() {
+        // Reproduces GTA VI Wi-Fi telemetry: repeated video-burst stalls drove `aaudio_ring` up to
+        // 102ms and `recent_episodes >= 2` previously locked soft-catchup at 140ms (85+55ms) with
+        // a 20s slow-decay half-life, leaving audio parked near 100ms for >60s.
+        let state = Arc::new(AaudioSharedState::with_preroll(2, 48_000));
+        let mut pipe = NativeAudioPipeline::new(Arc::clone(&state), 48_000, 2);
+        let pcm_10ms = vec![0x12u8; 480 * 2 * 2];
+        let mut cb_4ms = vec![0i16; 192 * 2];
+        let mut cb_2ms = vec![0i16; 96 * 2];
+        let mut seq = 1u32;
+        let mut now_ms = 1_000u64;
+
+        // Warm 1s clean 10ms LAN.
+        for _ in 0..100 {
+            let hdr = AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 10_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Pcm16,
+            };
+            assert_eq!(
+                pipe.ingest_frame(hdr, &pcm_10ms, now_ms),
+                DirectAudioOutcome::Consumed
+            );
+            for _ in 0..2 {
+                assert!(state.render_callback_buffer(&mut cb_4ms));
+            }
+            assert!(state.render_callback_buffer(&mut cb_2ms));
+            seq += 1;
+            now_ms += 10;
+        }
+
+        // Inject TWO distinct Wi-Fi burst episodes 3s apart (`recent_episodes == 2`), each causing
+        // underruns + a bunched 100ms arrival backlog.
+        for episode in 0..2 {
+            state.underrun_callbacks.fetch_add(2, Ordering::Relaxed);
+            now_ms += 55;
+            for _ in 0..10 {
+                let hdr = AudioFrameHeader {
+                    seq,
+                    pts_us: u64::from(seq) * 10_000,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    codec: AudioCodec::Pcm16,
+                };
+                assert_eq!(
+                    pipe.ingest_frame(hdr, &pcm_10ms, now_ms),
+                    DirectAudioOutcome::Consumed
+                );
+                seq += 1;
+                now_ms += 1;
+            }
+            if episode == 0 {
+                for _ in 0..300 {
+                    now_ms += 10;
+                    let hdr = AudioFrameHeader {
+                        seq,
+                        pts_us: u64::from(seq) * 10_000,
+                        sample_rate: 48_000,
+                        channels: 2,
+                        codec: AudioCodec::Pcm16,
+                    };
+                    assert_eq!(
+                        pipe.ingest_frame(hdr, &pcm_10ms, now_ms),
+                        DirectAudioOutcome::Consumed
+                    );
+                    for _ in 0..2 {
+                        assert!(state.render_callback_buffer(&mut cb_4ms));
+                    }
+                    assert!(state.render_callback_buffer(&mut cb_2ms));
+                    seq += 1;
+                }
+            }
+        }
+
+        // Even at high watermark, soft-catchup ceiling must remain <= 97ms so a 102ms backlog
+        // IMMEDIATELY engages smooth soft catch-up (never parked at 102ms!).
+        let soft_ms = (state.soft_catchup_samples.load(Ordering::Relaxed) * 1000) / (48_000 * 2);
+        assert!(
+            soft_ms <= 97,
+            "soft_catchup_ms must stay <= 97ms so 102ms spikes drain immediately, got {soft_ms}ms"
+        );
+        let initial_trimmed = state.soft_catchup_frames_trimmed.load(Ordering::Relaxed);
+        assert!(state.render_callback_buffer(&mut cb_4ms));
+        assert!(
+            state.soft_catchup_frames_trimmed.load(Ordering::Relaxed) > initial_trimmed,
+            "102ms ring spike must immediately engage smooth soft catch-up"
+        );
+
+        // Stream 22 seconds of clean 10ms LAN after burst settles: multi-episode clean-LAN recovery
+        // must bring ring depth back down <= 30ms with ZERO additional underruns!
+        let underruns_after_burst = state.underrun_callbacks.load(Ordering::Relaxed);
+        let mut tail_peak_ms = 0.0f32;
+        for step in 0..2_200u32 {
+            now_ms += 10;
+            let hdr = AudioFrameHeader {
+                seq,
+                pts_us: u64::from(seq) * 10_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Pcm16,
+            };
+            assert_eq!(
+                pipe.ingest_frame(hdr, &pcm_10ms, now_ms),
+                DirectAudioOutcome::Consumed
+            );
+            if step >= 2_100 {
+                let ring_ms = f32::from(state.telemetry_snapshot().ring_ms_x10) / 10.0;
+                tail_peak_ms = tail_peak_ms.max(ring_ms);
+            }
+            for _ in 0..2 {
+                assert!(state.render_callback_buffer(&mut cb_4ms));
+            }
+            assert!(state.render_callback_buffer(&mut cb_2ms));
+            seq += 1;
+        }
+        assert_eq!(
+            state.underrun_callbacks.load(Ordering::Relaxed),
+            underruns_after_burst,
+            "smooth post-burst ring recovery must incur 0 additional underruns"
+        );
+        assert!(
+            tail_peak_ms <= 30.0,
+            "multi-episode Wi-Fi burst must recover <= 30ms within 22s of clean LAN, got {tail_peak_ms:.1}ms"
         );
     }
 }

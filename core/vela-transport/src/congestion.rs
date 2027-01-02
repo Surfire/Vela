@@ -14,11 +14,27 @@ use vela_protocol::QUIC_RFC9000_MIN_UDP_PAYLOAD;
 
 use crate::rtc;
 
-const QUIC_UDP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+/// Requested OS UDP socket buffer size (`4 MiB`), stepped down gracefully if the OS
+/// `rmem_max` / `wmem_max` / `kern.ipc.maxsockbuf` rejects larger requests.
+pub(crate) const QUIC_UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const QUIC_UDP_SOCKET_BUFFER_FALLBACKS: [usize; 4] = [
+    QUIC_UDP_SOCKET_BUFFER_BYTES,
+    2 * 1024 * 1024,
+    1024 * 1024,
+    512 * 1024,
+];
+
+fn set_socket_buffer_best_effort(mut set_fn: impl FnMut(usize) -> std::io::Result<()>) {
+    for size in QUIC_UDP_SOCKET_BUFFER_FALLBACKS {
+        if set_fn(size).is_ok() {
+            break;
+        }
+    }
+}
 
 fn tune_udp_socket_buffers(sock: &Socket) {
-    let _ = sock.set_send_buffer_size(QUIC_UDP_SOCKET_BUFFER_BYTES);
-    let _ = sock.set_recv_buffer_size(QUIC_UDP_SOCKET_BUFFER_BYTES);
+    set_socket_buffer_best_effort(|sz| sock.set_send_buffer_size(sz));
+    set_socket_buffer_best_effort(|sz| sock.set_recv_buffer_size(sz));
 }
 
 pub(crate) fn create_server_udp_socket(
@@ -157,11 +173,37 @@ pub(crate) fn compute_video_datagram_queue_cap_bytes(cwnd_bytes: u64) -> usize {
 pub(crate) const DIRECT_QUIC_INITIAL_WINDOW_BYTES: u64 = 32 * 1024;
 /// Minimum congestion window allowed after delay-gradient bufferbloat backoff (`16 KiB`).
 pub(crate) const DIRECT_QUIC_MIN_WINDOW_BYTES: u64 = 16 * 1024;
-/// Maximum congestion window on LAN/USB (`min_rtt < 15ms`): `4 MiB` (supports >1 Gbps bursts).
-pub(crate) const DIRECT_QUIC_LAN_MAX_CWND_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper congestion window cap on LAN/USB (`min_rtt < 15ms`): `512 KiB` (down from 4 MiB which
+/// reached ~150x BDP on 1-5ms LAN/Wi-Fi and caused sub-ms tail drops in Android UDP `SO_RCVBUF`).
+pub(crate) const DIRECT_QUIC_LAN_MAX_CWND_BYTES: u64 = 512 * 1024;
+/// Minimum BDP-scaled LAN congestion window cap (`128 KiB` for 1-4ms RTT -> 262..1048 Mbps
+/// throughput headroom while bounding Quinn's 2ms pacer burst capacity to `<= 64 KiB` at 4ms RTT).
+pub(crate) const DIRECT_QUIC_LAN_MIN_CAP_BYTES: u64 = 128 * 1024;
+/// Safe LAN `loss_cap_bytes` floor (`64 KiB`) after severe tail-drop bursts (`>= 104 Mbps` at 5ms
+/// RTT and `>= 524 Mbps` at 1ms RTT) so LAN burst trims tame micro-queues without starving 50 Mbps.
+pub(crate) const DIRECT_QUIC_LAN_LOSS_CAP_FLOOR_BYTES: u64 = 64 * 1024;
+/// Severe LAN/Wi-Fi tail-drop burst threshold (`>= 20 * MTU` ~ 24 KiB lost at `>= 10%` loss within
+/// a 50ms window) that trims LAN `loss_cap_bytes` by `0.75x`, while ignoring isolated air drops.
+const DIRECT_QUIC_LAN_BURST_LOSS_MTU_MULT: u64 = 20;
+const DIRECT_QUIC_LAN_BURST_LOSS_RATIO_PCT: u64 = 10;
 /// Maximum congestion window on WAN/5G/Tailscale/P2P (`min_rtt >= 15ms`): `1 MiB` (supports
 /// ~35 Mbps at 240ms RTT / ~55 Mbps at 150ms RTT while still 16x below BBRv1's 16 MiB TUN explosions).
 pub(crate) const DIRECT_QUIC_WAN_MAX_CWND_BYTES: u64 = 1024 * 1024;
+
+/// Computes a BDP-aligned congestion window cap for low-RTT LAN/Wi-Fi paths (`min_rtt < 15ms`).
+///
+/// Scales at `256 Mbps` pacing headroom (`32 KiB/ms`), clamped to `[128 KiB, 512 KiB]`, so:
+/// - `1–4ms` LAN/Wi-Fi caps at `128 KiB` (262..1048 Mbps capacity, preventing 3.5–4.0 MiB ~150x BDP
+///   tail-drop explosions into Android UDP `SO_RCVBUF` / Wi-Fi micro-queues);
+/// - `5–14ms` Wi-Fi scales smoothly from `160 KiB` to `448 KiB` (`>= 256 Mbps` capacity).
+pub(crate) fn lan_bdp_max_cwnd(min_rtt: Duration) -> u64 {
+    let rtt_secs = min_rtt.max(Duration::from_millis(1)).as_secs_f64();
+    let bdp_bytes = (rtt_secs * (256_000_000.0 / 8.0)).round() as u64;
+    bdp_bytes.clamp(
+        DIRECT_QUIC_LAN_MIN_CAP_BYTES,
+        DIRECT_QUIC_LAN_MAX_CWND_BYTES,
+    )
+}
 /// Sliding window duration (`20s`) for `DelayBoundState`'s min-RTT baseline so Wi-Fi <-> 5G
 /// roaming cleanly re-anchors without mistaking a new higher physical RTT for queue bloat.
 const DIRECT_QUIC_MIN_RTT_WINDOW: Duration = Duration::from_secs(20);
@@ -415,13 +457,15 @@ impl DelayBoundState {
     pub(crate) fn path_max_cwnd(&self) -> u64 {
         match self.min_rtt {
             Some(r) if r >= Duration::from_millis(15) => DIRECT_QUIC_WAN_MAX_CWND_BYTES,
-            _ => DIRECT_QUIC_LAN_MAX_CWND_BYTES,
+            Some(r) => lan_bdp_max_cwnd(r),
+            None => DIRECT_QUIC_LAN_MAX_CWND_BYTES,
         }
     }
 
     pub(crate) fn effective_window(&self, inner_window: u64) -> u64 {
         let floor = (2 * self.current_mtu).max(DIRECT_QUIC_MIN_WINDOW_BYTES);
-        let raw = inner_window.min(self.path_max_cwnd());
+        let max_cwnd = self.path_max_cwnd();
+        let raw = inner_window.min(max_cwnd);
         if self.in_persistent_congestion {
             return (2 * self.current_mtu)
                 .min(raw)
@@ -429,10 +473,13 @@ impl DelayBoundState {
                 .min(self.loss_cap_bytes);
         }
         let rtc_floor = self.rtc_cwnd_floor.load(Ordering::Relaxed);
-        let effective_floor = floor.max(rtc_floor).min(self.path_max_cwnd());
+        let effective_floor = floor.max(rtc_floor).min(max_cwnd);
         let mut backed = raw.max(effective_floor);
         if self.loss_cap_bytes < u64::MAX {
-            let loss_floor = if self.loss_cap_overrides_rtc_floor {
+            let is_lan = self.min_rtt.is_some_and(|r| r < Duration::from_millis(15));
+            let loss_floor = if is_lan {
+                effective_floor.max(DIRECT_QUIC_LAN_LOSS_CAP_FLOOR_BYTES.min(max_cwnd))
+            } else if self.loss_cap_overrides_rtc_floor {
                 floor
             } else {
                 effective_floor
@@ -592,9 +639,6 @@ impl DelayBoundState {
         let Some(min_rtt) = self.min_rtt else {
             return;
         };
-        if min_rtt < Duration::from_millis(15) {
-            return;
-        }
 
         let rtt_window = self
             .latest_srtt
@@ -613,6 +657,34 @@ impl DelayBoundState {
             .max(self.last_in_flight_bytes)
             .max(1);
         let loss_pct = self.loss_window_lost_bytes.saturating_mul(100) / window_total;
+
+        if min_rtt < Duration::from_millis(15) {
+            // On low-RTT LAN/Wi-Fi, ignore minor isolated air drops (< 20*MTU or < 10% loss),
+            // but smoothly trim `loss_cap_bytes` (0.75x, floor 64 KiB) on genuine tail-drop
+            // micro-queue blowouts (e.g. 40-78 lost packets at 1-5ms RTT) so burst size drops
+            // immediately without starving 50-100+ Mbps throughput.
+            let lan_tail_drop_burst = self.loss_window_lost_bytes
+                >= DIRECT_QUIC_LAN_BURST_LOSS_MTU_MULT.saturating_mul(self.current_mtu)
+                && loss_pct >= DIRECT_QUIC_LAN_BURST_LOSS_RATIO_PCT;
+            let cooldown = rtt_window.max(DIRECT_QUIC_DELAY_TRIM_MIN_COOLDOWN);
+            let cooldown_elapsed = self
+                .last_loss_trim_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= cooldown);
+            if lan_tail_drop_burst && cooldown_elapsed {
+                let current = self.effective_window(inner_window);
+                let lan_floor = DIRECT_QUIC_LAN_LOSS_CAP_FLOOR_BYTES.min(self.path_max_cwnd());
+                let next_cap = ((current.saturating_mul(3)) / 4).max(lan_floor);
+                if next_cap < current {
+                    self.loss_cap_bytes = self.loss_cap_bytes.min(next_cap);
+                    self.last_loss_trim_at = Some(now);
+                    self.loss_window_start = Some(now);
+                    self.loss_window_lost_bytes = 0;
+                    self.loss_window_acked_bytes = 0;
+                    self.prev_loss_window_acked_bytes = reference_acked;
+                }
+            }
+            return;
+        }
 
         let catastrophic_burst = self.loss_window_lost_bytes
             >= DIRECT_QUIC_CATASTROPHIC_LOSS_MTU_MULT.saturating_mul(self.current_mtu)
@@ -1068,7 +1140,7 @@ mod tests {
         ctrl.handle_ack_rtt(t4, t3, 24_000, false, Duration::from_millis(100));
         assert!(ctrl.state.delay_cap_bytes() > after_bloat);
 
-        // 20s sliding window re-anchors cleanly when roaming to a 2ms LAN (4 MiB ceiling).
+        // 20s sliding window re-anchors cleanly when roaming to a 2ms LAN (BDP-bounded 128 KiB ceiling).
         let t_lan = t4 + Duration::from_secs(25);
         ctrl.handle_ack_rtt(
             t_lan,
@@ -1077,7 +1149,11 @@ mod tests {
             false,
             Duration::from_millis(2),
         );
-        assert_eq!(ctrl.path_max_cwnd(), DIRECT_QUIC_LAN_MAX_CWND_BYTES);
+        assert_eq!(
+            ctrl.path_max_cwnd(),
+            lan_bdp_max_cwnd(Duration::from_millis(2))
+        );
+        assert!(ctrl.path_max_cwnd() <= DIRECT_QUIC_LAN_MAX_CWND_BYTES);
     }
 
     #[test]
@@ -1713,5 +1789,91 @@ mod tests {
         let t_recover = now + Duration::from_millis(200);
         ctrl.handle_ack_rtt(t_recover, now, 300_000, false, Duration::from_millis(82));
         assert!(ctrl.state.loss_cap_bytes() < DIRECT_QUIC_WAN_MAX_CWND_BYTES);
+    }
+
+    #[test]
+    fn low_rtt_lan_cwnd_bounded_by_bdp_and_trims_severe_tail_drop_bursts_without_starving() {
+        use quinn::congestion::{Controller, ControllerFactory};
+
+        // 1. Verify BDP-scaled LAN cwnd bounds across 1-14ms RTT vs 1 MiB WAN (>= 15ms):
+        //    never inflates to 4 MiB (~150x BDP) on 1-5ms LAN/Wi-Fi, while preserving >250 Mbps
+        //    LAN capacity and full 1 MiB WAN capacity.
+        assert_eq!(lan_bdp_max_cwnd(Duration::from_millis(1)), 128 * 1024);
+        assert_eq!(lan_bdp_max_cwnd(Duration::from_millis(4)), 128 * 1024);
+        assert_eq!(lan_bdp_max_cwnd(Duration::from_millis(5)), 160_000);
+        assert_eq!(lan_bdp_max_cwnd(Duration::from_millis(10)), 320_000);
+        assert!(lan_bdp_max_cwnd(Duration::from_millis(14)) <= DIRECT_QUIC_LAN_MAX_CWND_BYTES);
+
+        let t0 = Instant::now();
+        let factory = Arc::new(DelayBoundedBbrConfig::default());
+        let mut ctrl = *factory
+            .build(t0, 1200)
+            .into_any()
+            .downcast::<DelayBoundedBbr>()
+            .expect("DelayBoundedBbr");
+
+        // Establish 4ms Wi-Fi LAN baseline and simulate BBR trying to inflate cwnd to 4 MiB.
+        let t1 = t0 + Duration::from_millis(10);
+        ctrl.handle_ack_rtt(t1, t0, 64_000, false, Duration::from_millis(4));
+        assert_eq!(ctrl.path_max_cwnd(), 128 * 1024);
+        assert_eq!(
+            ctrl.state.effective_window(4 * 1024 * 1024),
+            128 * 1024,
+            "4ms Wi-Fi LAN cwnd must cap at 128 KiB BDP envelope instead of ballooning to 4 MiB"
+        );
+
+        // Minor isolated 3-packet Wi-Fi air drop (3.6 KiB << 20*MTU) must NOT trigger loss_cap trim.
+        let t2 = t1 + Duration::from_millis(10);
+        ctrl.on_congestion_event(t2, t1, false, 3_600);
+        assert_eq!(ctrl.state.loss_cap_bytes(), u64::MAX);
+
+        // Genuine 67-packet (~80 KiB, ~55% loss) tail-drop burst on 4ms Wi-Fi smoothly trims
+        // `loss_cap_bytes` by 0.75x (128 KiB -> 96 KiB) while staying >= 64 KiB floor (>128 Mbps).
+        let t3 = t2 + Duration::from_millis(10);
+        ctrl.state
+            .on_congestion_event(t3, 128 * 1024, false, 67 * 1_200);
+        let after_burst = ctrl.state.effective_window(128 * 1024);
+        assert_eq!(after_burst, 96 * 1024);
+        assert!(after_burst >= DIRECT_QUIC_LAN_LOSS_CAP_FLOOR_BYTES);
+
+        // Repeated tail-drop bursts never starve LAN below 64 KiB floor (>100 Mbps at 5ms RTT).
+        let t4 = t3 + Duration::from_millis(200);
+        ctrl.state
+            .on_congestion_event(t4, 128 * 1024, false, 67 * 1_200);
+        let t5 = t4 + Duration::from_millis(200);
+        ctrl.state
+            .on_congestion_event(t5, 128 * 1024, false, 67 * 1_200);
+        assert_eq!(
+            ctrl.state.effective_window(128 * 1024),
+            DIRECT_QUIC_LAN_LOSS_CAP_FLOOR_BYTES
+        );
+
+        // Clean ACKs after cooldown smoothly relax `loss_cap_bytes` back up.
+        let t6 = t5 + Duration::from_millis(200);
+        ctrl.handle_ack_rtt(t6, t5, 64_000, false, Duration::from_millis(4));
+        assert!(ctrl.state.loss_cap_bytes() > DIRECT_QUIC_LAN_LOSS_CAP_FLOOR_BYTES);
+
+        // Verify graceful OS socket buffer step-down requests 4 MiB first and falls back cleanly.
+        let mut tried = Vec::new();
+        set_socket_buffer_best_effort(|sz| {
+            tried.push(sz);
+            if sz > 1024 * 1024 {
+                Err(std::io::Error::from_raw_os_error(libc_enobufs_like()))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(tried, vec![4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024]);
+    }
+
+    fn libc_enobufs_like() -> i32 {
+        #[cfg(unix)]
+        {
+            55
+        }
+        #[cfg(not(unix))]
+        {
+            10055
+        }
     }
 }
