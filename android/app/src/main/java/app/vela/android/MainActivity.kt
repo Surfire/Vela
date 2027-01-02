@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -80,6 +81,7 @@ import app.vela.android.ui.VelaTvMetrics
 import app.vela.android.ui.applyVelaEdgeToEdge
 import app.vela.android.ui.gesturePresetShortLabel
 import app.vela.android.ui.gesturePresetSubtitle
+import app.vela.android.ui.requestTvKeyboardInputMode
 import app.vela.android.ui.velaTvFocusable
 import app.vela.android.update.VelaAndroidRelease
 import app.vela.android.update.VelaDownloadProgress
@@ -574,8 +576,11 @@ internal fun VelaHomeScreen(
         }
     }
 
+    val inputModeManager = LocalInputModeManager.current
     LaunchedEffect(isTvMode, isInitialLoadComplete, savedHosts.isEmpty(), unpairedDiscoveredHosts.isNotEmpty()) {
         if (isTvMode && isInitialLoadComplete && !showConfigSheet && !showSettingsSheet && cameraFreePairingHost == null) {
+            withFrameNanos { }
+            requestTvKeyboardInputMode(inputModeManager)
             runCatching { heroPrimaryFocusRequester.requestFocus() }
         }
     }
@@ -2674,6 +2679,8 @@ private fun HostPrimaryActionsRow(
                 .clip(RoundedCornerShape(28.dp))
                 .velaTvFocusable(
                     shape = RoundedCornerShape(28.dp),
+                    accentColor = Color.White,
+                    scaleOnFocus = 1.03f,
                     focusRequester = primaryFocusRequester
                 )
                 .semantics {
@@ -3198,11 +3205,7 @@ private fun DiscoveredHostsSection(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (showRequiresPairBadge) {
-                                    "${host.lanIp} · $pairBadgeLabel"
-                                } else {
-                                    host.lanIp
-                                },
+                                text = host.lanIp,
                                 fontSize = 12.sp,
                                 color = palette.inkSecondary,
                                 maxLines = 1,
@@ -3235,7 +3238,7 @@ private fun DiscoveredHostsSection(
                                     border = BorderStroke(1.dp, palette.warning.copy(alpha = 0.45f))
                                 ) {
                                     Text(
-                                        text = HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL,
+                                        text = pairBadgeLabel,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = palette.warning,

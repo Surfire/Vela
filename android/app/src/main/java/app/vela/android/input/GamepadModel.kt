@@ -129,6 +129,35 @@ data class GamepadDeviceDescriptor(
         preferredMode: GamepadEmulationMode = GamepadEmulationMode.AUTO
     ): GamepadTargetKind = profile.defaultTargetKind(preferredMode)
 
+    /**
+     * Slot allocation priority so genuine game controllers always claim Slot 0 (XInput Player 1)
+     * ahead of ambiguous generic HID receivers (such as Android TV 2.4G air-mouse/gyro remotes
+     * that advertise `SOURCE_GAMEPAD | SOURCE_JOYSTICK` under a lower Linux `deviceId`).
+     *
+     * - `3`: Recognized console controller family (Xbox / PlayStation / Nintendo Switch).
+     * - `2`: Generic controller with hardware rumble or an explicit gamepad/controller name.
+     * - `1`: Generic/ambiguous HID joystick (still works when alone, never steals P1).
+     */
+    fun slotPriority(): Int {
+        if (profile != GamepadHardwareProfile.GENERIC) return 3
+        if (hasVibrator) return 2
+        val lower = name.lowercase()
+        val looksLikeDedicatedController = lower.contains("gamepad") ||
+            lower.contains("controller") ||
+            lower.contains("joystick") ||
+            lower.contains("8bitdo") ||
+            lower.contains("gamesir") ||
+            lower.contains("flydigi") ||
+            lower.contains("backbone") ||
+            lower.contains("gulikit") ||
+            lower.contains("logitech") ||
+            lower.contains("razer") ||
+            lower.contains("stadia") ||
+            lower.contains("luna") ||
+            lower.contains("beitong")
+        return if (looksLikeDedicatedController) 2 else 1
+    }
+
     companion object {
         const val VENDOR_SONY: Int = 0x054C
         const val PID_DUALSENSE: Int = 0x0CE6

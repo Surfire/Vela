@@ -4002,6 +4002,7 @@ class SessionActivity : FragmentActivity() {
 
     private fun handleHardwareGamepadAdded(deviceId: Int, device: InputDevice? = null) {
         val bridge = hardwareGamepadBridge ?: return
+        val previousSlots = currentHardwareSlotMap()
         val previouslyKnownSlot = bridge.activeSlotForDevice(deviceId)
         val previousDescriptor = previouslyKnownSlot?.let { bridge.descriptorForSlot(it) }
         val slot = bridge.onInputDeviceAdded(
@@ -4044,6 +4045,17 @@ class SessionActivity : FragmentActivity() {
             forceAnnounceHardware = true
         )
         applyHardwareAnnouncementResult(result)
+        // If priority preemption shifted an existing lower-priority device to another slot, announce
+        // its new slot on the host cleanly as well.
+        if (connectedAndForeground) {
+            val mode = sessionStore.current.gamepadEmulationMode
+            for ((otherSlot, otherDesc) in occupied) {
+                if (otherSlot != slot && previousSlots[otherSlot] != otherDesc) {
+                    client.sendGamepadConnect(otherSlot, otherDesc.defaultTargetKind(mode), otherDesc.name)
+                    announcedHostGamepadSlots.add(otherSlot)
+                }
+            }
+        }
         syncVideoUltraLowLatencyMode()
         showToast("已连接手柄：${desc.name}", 1800L)
     }
@@ -6565,9 +6577,12 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
-    private val thermalStatusListener = PowerManager.OnThermalStatusChangedListener { status ->
+    private var thermalStatusListener: Any? = null
+
+    private fun handleThermalStatusChanged(status: Int) {
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@post
             val snap = sessionStore.current
             if (status >= PowerManager.THERMAL_STATUS_SEVERE) {
                 if (!snap.thermalThrottled) {
@@ -6599,7 +6614,7 @@ class SessionActivity : FragmentActivity() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
             powerManager = pm
-            pm.addThermalStatusListener(thermalStatusListener)
+            thermalStatusListener = ThermalStatusApi29.register(pm, ::handleThermalStatusChanged)
             thermalListenerRegistered = true
         } catch (_: Throwable) {
         }
@@ -6608,9 +6623,34 @@ class SessionActivity : FragmentActivity() {
     private fun unregisterThermalStatusListener() {
         if (!thermalListenerRegistered || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         thermalListenerRegistered = false
+        val listener = thermalStatusListener
+        thermalStatusListener = null
         try {
-            powerManager?.removeThermalStatusListener(thermalStatusListener)
+            val pm = powerManager
+            if (pm != null && listener != null) {
+                ThermalStatusApi29.unregister(pm, listener)
+            }
         } catch (_: Throwable) {
+        }
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    private object ThermalStatusApi29 {
+        fun register(
+            powerManager: PowerManager,
+            onStatusChanged: (Int) -> Unit
+        ): Any {
+            val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                onStatusChanged(status)
+            }
+            powerManager.addThermalStatusListener(listener)
+            return listener
+        }
+
+        fun unregister(powerManager: PowerManager, listener: Any) {
+            (listener as? PowerManager.OnThermalStatusChangedListener)?.let {
+                powerManager.removeThermalStatusListener(it)
+            }
         }
     }
 
