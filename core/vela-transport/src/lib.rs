@@ -412,7 +412,7 @@ impl VelaSession {
         let rtc_active_mode = Arc::new(AtomicBool::new(false));
         let (initial_pacer_bps, initial_abr_action) = {
             let sender = rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-            (sender.pacer_rate_bps(), sender.current_abr_action())
+            (sender.base_pacer_rate_bps(), sender.current_abr_action())
         };
         let rtc_pacer_rate_bps = Arc::new(AtomicU64::new(initial_pacer_bps));
         let abr_action_watch = Arc::new(AbrActionWatch::new(initial_abr_action));
@@ -702,7 +702,7 @@ impl VelaSession {
             sender.seed_cold_start(kbps, fps, now);
             let abr_seq = self.abr_action_watch.reserve_seq();
             (
-                sender.pacer_rate_bps(),
+                sender.base_pacer_rate_bps(),
                 abr_seq,
                 sender.current_abr_action(),
             )
@@ -740,7 +740,7 @@ impl VelaSession {
             (
                 reset,
                 sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
-                sender.pacer_rate_bps(),
+                sender.base_pacer_rate_bps(),
                 abr_seq,
                 sender.current_abr_action(),
             )
@@ -1058,7 +1058,7 @@ impl VelaSession {
             sender.seed_rate(kbps, fps, Instant::now());
             let abr_seq = self.abr_action_watch.reserve_seq();
             (
-                sender.pacer_rate_bps(),
+                sender.base_pacer_rate_bps(),
                 abr_seq,
                 sender.current_abr_action(),
             )
@@ -1202,7 +1202,7 @@ impl VelaSession {
             let abr_seq = self.abr_action_watch.reserve_seq();
             (
                 sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
-                sender.pacer_rate_bps(),
+                sender.base_pacer_rate_bps(),
                 abr_seq,
                 sender.current_abr_action(),
             )
@@ -1445,7 +1445,7 @@ impl VelaSession {
                     // VelaRtc would trigger a receiver reference-frame gap; fence on a clean IDR.
                     sender.arm_handoff_idr();
                 }
-                let bps = sender.pacer_rate_bps();
+                let bps = sender.base_pacer_rate_bps();
                 let abr_seq = self.abr_action_watch.reserve_seq();
                 let abr_action = sender.current_abr_action();
                 let step = if active {
@@ -1576,7 +1576,7 @@ impl VelaSession {
                         let exited_needs_idr = !active
                             && (sender.take_pending_stream_exit_idr()
                                 || (!outcome.is_committed() && !header.is_disposable()));
-                        let bps = sender.pacer_rate_bps();
+                        let bps = sender.base_pacer_rate_bps();
                         let floor = compute_gated_rtc_cwnd_floor_bytes(
                             active,
                             bps,
@@ -1801,6 +1801,7 @@ impl VelaSession {
                 self.conn.rtt(),
                 sender.gcc().rtt_jitter_ewma_ms(),
                 sender.gcc().phase(),
+                sender.is_micro_probing(),
                 tel.wire_budget_kbps,
             );
             (
@@ -3251,14 +3252,16 @@ pub(crate) fn should_defer_wan_cold_start_on_unmeasured_rtt(
 
 /// Pure predicate for proactive downlink `1x` audio RED floor (`0.005`) on WAN `VelaRtc` paths:
 /// - Zero overhead (`0.0`) on clean LAN/USB (`rtt < 15ms` or `StreamPerFrame`) and client uplink.
-/// - Active during `Startup | ProbeUp` on WAN (`rtt >= 15ms`) and during `Cruise` on elevated-RTT
-///   (`>= 25ms`) or jittery (`rtt >= 15ms && jitter >= 6ms`) WAN paths when `wire_budget >= 2500k`.
+/// - Active during `Startup` or active micro-probing on WAN (`rtt >= 15ms`) and during `Cruise` on
+///   elevated-RTT (`>= 25ms`) or jittery (`rtt >= 15ms && jitter >= 6ms`) WAN paths when
+///   `wire_budget >= 2500k`.
 pub(crate) fn compute_proactive_wan_audio_red_loss(
     is_client_uplink: bool,
     mode: rtc::VideoTransportMode,
     rtt: Duration,
     rtt_jitter_ewma_ms: f64,
     phase: rtc::gcc::BbrPhase,
+    is_probing: bool,
     wire_budget_kbps: u32,
 ) -> f64 {
     if is_client_uplink
@@ -3269,10 +3272,9 @@ pub(crate) fn compute_proactive_wan_audio_red_loss(
     }
     let wan_audio_jitter_or_rtt = rtt >= Duration::from_millis(25)
         || (rtt >= Duration::from_millis(15) && rtt_jitter_ewma_ms >= 6.0);
-    if matches!(
-        phase,
-        rtc::gcc::BbrPhase::Startup | rtc::gcc::BbrPhase::ProbeUp
-    ) || (wan_audio_jitter_or_rtt && wire_budget_kbps >= 2_500)
+    if phase == rtc::gcc::BbrPhase::Startup
+        || is_probing
+        || (wan_audio_jitter_or_rtt && wire_budget_kbps >= 2_500)
     {
         0.005
     } else {
@@ -3512,7 +3514,7 @@ mod tests {
     #[test]
     fn proactive_wan_audio_red_protects_wan_cruise_without_lan_or_low_bw_tax() {
         use rtc::VideoTransportMode::{StreamPerFrame, VelaRtc};
-        use rtc::gcc::BbrPhase::{Cruise, ProbeUp, Startup};
+        use rtc::gcc::BbrPhase::{Cruise, Startup};
 
         // Clean LAN/USB & StreamPerFrame: strictly 0.0 overhead.
         assert_eq!(
@@ -3522,6 +3524,7 @@ mod tests {
                 Duration::from_millis(30),
                 10.0,
                 Cruise,
+                false,
                 10_000
             ),
             0.0
@@ -3533,6 +3536,7 @@ mod tests {
                 Duration::from_millis(3),
                 1.0,
                 Cruise,
+                false,
                 20_000
             ),
             0.0
@@ -3545,6 +3549,7 @@ mod tests {
                 Duration::from_millis(35),
                 10.0,
                 Cruise,
+                false,
                 10_000
             ),
             0.0
@@ -3557,6 +3562,7 @@ mod tests {
                 Duration::from_millis(28),
                 2.0,
                 Cruise,
+                false,
                 4_000
             ),
             0.005
@@ -3568,6 +3574,7 @@ mod tests {
                 Duration::from_millis(18),
                 7.5,
                 Cruise,
+                false,
                 4_000
             ),
             0.005
@@ -3580,6 +3587,7 @@ mod tests {
                 Duration::from_millis(18),
                 2.0,
                 Cruise,
+                false,
                 4_000
             ),
             0.0
@@ -3591,11 +3599,12 @@ mod tests {
                 Duration::from_millis(35),
                 10.0,
                 Cruise,
+                false,
                 1_800
             ),
             0.0
         );
-        // Startup / ProbeUp on WAN >= 15ms remains protected regardless of budget.
+        // Startup or active micro-probing on WAN >= 15ms remains protected regardless of budget.
         assert_eq!(
             compute_proactive_wan_audio_red_loss(
                 false,
@@ -3603,6 +3612,7 @@ mod tests {
                 Duration::from_millis(18),
                 1.0,
                 Startup,
+                false,
                 2_000
             ),
             0.005
@@ -3613,7 +3623,8 @@ mod tests {
                 VelaRtc,
                 Duration::from_millis(18),
                 1.0,
-                ProbeUp,
+                Cruise,
+                true,
                 2_000
             ),
             0.005

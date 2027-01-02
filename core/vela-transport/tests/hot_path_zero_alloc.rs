@@ -297,3 +297,56 @@ fn hot_path_vision_engine_zero_alloc_and_pathological_inputs() {
         engine.reset();
     });
 }
+
+#[test]
+fn hot_path_micro_probe_controller_zero_alloc() {
+    use vela_transport::rtc::probe::{MicroProbeController, ProbeStartContext};
+
+    let t0 = Instant::now();
+    let mut ctrl = MicroProbeController::new(t0);
+    assert_zero_allocs("MicroProbeController", || {
+        let mut now = t0 + Duration::from_secs(5);
+        for cycle in 0..40u32 {
+            let started = ctrl.maybe_start(ProbeStartContext {
+                now,
+                epoch: t0,
+                rtt: Duration::from_millis(30),
+                c_hat_kbps: 8_000,
+                max_kbps: 50_000,
+                send_kbps: 7_400,
+                deliv_kbps: 7_400,
+                loss_rate: 0.0,
+                standing_queue_ms: 0.5,
+                standing_queue_hold_ms: 12.0,
+                is_static_idle: false,
+                peer_supports_probe_pad: true,
+            });
+            if started {
+                let pid = ctrl.active_probe_id();
+                for step in 0..20u64 {
+                    let t = now + Duration::from_millis(step * 2);
+                    if let Some((pad_pid, pad_len)) = ctrl.poll_next_probe_pad(t, t0) {
+                        ctrl.on_datagram_admitted(pad_pid, usize::from(pad_len) + 16, true);
+                    }
+                    let ts_us = t.saturating_duration_since(t0).as_micros() as u32;
+                    ctrl.observe_twcc_sample(pid, 1_000, ts_us, ts_us.wrapping_add(15_000));
+                }
+                let fb_t = now + Duration::from_millis(120);
+                let out = ctrl.on_feedback(
+                    fb_t,
+                    t0,
+                    fb_t.saturating_duration_since(t0).as_micros() as u32,
+                    0.5,
+                    12.0,
+                    0.0,
+                    Some(8_000 + (cycle % 2) * 1_200),
+                    None,
+                    false,
+                    false,
+                );
+                std::hint::black_box(out);
+            }
+            now += Duration::from_secs(35);
+        }
+    });
+}
