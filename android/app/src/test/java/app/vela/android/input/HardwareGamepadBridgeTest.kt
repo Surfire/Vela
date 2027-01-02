@@ -474,4 +474,81 @@ class HardwareGamepadBridgeTest {
         assertEquals(0, triggerRelease.snapshot.rt)
         assertTrue(triggerRelease.reliableEdge)
     }
+
+    @Test
+    fun androidTvPhantomRemotesAreFilteredAndRealXboxAlwaysClaimsPlayerOneSlot() {
+        // 1. Android TV system `virtual-search` (uinput, isVirtual=false, vid=0, pid=0, no joystick axes)
+        //    MUST be rejected so it never steals a gamepad slot or triggers a connect toast.
+        assertFalse(
+            HardwareGamepadBridge.isEligibleHardwareGamepad(
+                deviceId = 10,
+                isVirtual = false,
+                sources = InputDevice.SOURCE_GAMEPAD or InputDevice.SOURCE_DPAD or InputDevice.SOURCE_KEYBOARD,
+                name = "virtual-search",
+                vendorId = 0,
+                productId = 0,
+                hasJoystickAxes = false
+            )
+        )
+        // 2. Real Xbox One controller (045e:02d1) and 2.4G generic HID air-mouse (0c45:8101)
+        assertTrue(
+            HardwareGamepadBridge.isEligibleHardwareGamepad(
+                deviceId = 11,
+                isVirtual = false,
+                sources = InputDevice.SOURCE_GAMEPAD or InputDevice.SOURCE_JOYSTICK,
+                name = "Microsoft X-Box One pad",
+                vendorId = GamepadDeviceDescriptor.VENDOR_MICROSOFT,
+                productId = 0x02D1,
+                hasJoystickAxes = true
+            )
+        )
+
+        val airMouse = GamepadDeviceDescriptor.from(
+            deviceId = 5,
+            name = "USB USB Device",
+            vendorId = 0x0C45,
+            productId = 0x8101,
+            hasVibrator = false
+        )
+        val xboxOne = GamepadDeviceDescriptor.from(
+            deviceId = 11,
+            name = "Microsoft X-Box One pad",
+            vendorId = GamepadDeviceDescriptor.VENDOR_MICROSOFT,
+            productId = 0x02D1,
+            hasVibrator = true
+        )
+        assertEquals(1, airMouse.slotPriority())
+        assertEquals(3, xboxOne.slotPriority())
+
+        // 3. Cold-boot sync: even though air-mouse has lower deviceId (5 < 11), Xbox MUST get Slot 0 (P1)
+        val syncBridge = HardwareGamepadBridge(clockMs = { 100L })
+        syncBridge.syncConnectedDescriptors(listOf(airMouse, xboxOne))
+        assertEquals(0, syncBridge.activeSlotForDevice(11))
+        assertEquals(1, syncBridge.activeSlotForDevice(5))
+
+        // 4. Hot-plug preemption: air-mouse connects first into Slot 0 and holds a button, then Xbox
+        //    hot-plugs later -> Xbox MUST preempt Slot 0 (emitting reliable neutral first) and demote air-mouse to Slot 1.
+        val emitted = mutableListOf<GamepadEmittedState>()
+        val hotPlugBridge = HardwareGamepadBridge(clockMs = { 200L }, onSnapshot = { emitted.add(it) })
+        assertEquals(0, hotPlugBridge.onDeviceAdded(airMouse))
+        hotPlugBridge.handleKeyEvent(deviceId = 5, keyCode = KeyEvent.KEYCODE_BUTTON_A, isDown = true, nowMs = 200L)
+        assertFalse(hotPlugBridge.currentSnapshot(0).isNeutral())
+
+        val xboxSlot = hotPlugBridge.onDeviceAdded(xboxOne)
+        assertEquals(0, xboxSlot)
+        assertEquals(0, hotPlugBridge.activeSlotForDevice(11))
+        assertEquals(1, hotPlugBridge.activeSlotForDevice(5))
+        assertTrue(
+            "Preempting an active lower-priority Slot 0 must emit a reliable neutral snapshot first",
+            emitted.last().snapshot.slot == 0 && emitted.last().snapshot.isNeutral() && emitted.last().reliableEdge
+        )
+
+        // 5. Equal-priority real controllers NEVER preempt an existing real Player 1
+        val dualSense = dualSenseDescriptor(22)
+        val dsSlot = hotPlugBridge.onDeviceAdded(dualSense)
+        assertEquals(1, dsSlot) // DualSense (tier 3) preempts air-mouse (tier 1) on Slot 1, leaving Xbox on Slot 0!
+        assertEquals(0, hotPlugBridge.activeSlotForDevice(11))
+        assertEquals(1, hotPlugBridge.activeSlotForDevice(22))
+        assertEquals(2, hotPlugBridge.activeSlotForDevice(5))
+    }
 }

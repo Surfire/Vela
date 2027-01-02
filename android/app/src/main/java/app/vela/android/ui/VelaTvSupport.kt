@@ -59,7 +59,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -86,6 +89,10 @@ object VelaTvMetrics {
     const val FIRST_CONNECT_HINT_DURATION_MS = 3_000L
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
+fun requestTvKeyboardInputMode(inputModeManager: InputModeManager): Boolean =
+    runCatching { inputModeManager.requestInputMode(InputMode.Keyboard) }.getOrDefault(false)
+
 /**
  * Adds crisp 10-foot D-pad/keyboard focus visual feedback (`2.5dp` [accentColor] ring + subtle
  * scale lift) ONLY when the item holds focus in non-touch (`InputMode.Keyboard`) navigation.
@@ -100,9 +107,11 @@ fun Modifier.velaTvFocusable(
     focusRequester: FocusRequester? = null,
     addFocusable: Boolean = false
 ): Modifier {
+    val context = LocalContext.current
+    val isTv = remember(context) { VelaDeviceFormFactor.resolve(context).isTv }
     val inputModeManager = LocalInputModeManager.current
     var isFocused by remember { mutableStateOf(false) }
-    val showRing = enabled && isFocused && inputModeManager.inputMode == InputMode.Keyboard
+    val showRing = enabled && isFocused && (isTv || inputModeManager.inputMode == InputMode.Keyboard)
     val scale by animateFloatAsState(
         targetValue = if (showRing) scaleOnFocus else 1f,
         animationSpec = tween(durationMillis = 120),
