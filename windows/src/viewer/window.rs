@@ -2825,7 +2825,7 @@ pub(crate) fn toolbar_pill_width(text_w: i32, dpi: u32) -> i32 {
 }
 
 /// Lays out right-side toolbar pills right-to-left and returns each pill's `(left, right)` span.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn layout_right_toolbar_pills(
     client_right: i32,
     dpi: u32,
