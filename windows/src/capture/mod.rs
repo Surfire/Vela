@@ -2816,7 +2816,8 @@ mod windows_pipeline {
     };
     use super::mf_encoder::win32::{MfEncoderSession, ensure_mf_platform_started};
     use super::mf_encoder::{
-        ASYNC_MFT_IDLE_DRAIN_WAIT_MS, apply_video_color_flags, make_video_header,
+        ASYNC_MFT_IDLE_DRAIN_WAIT_MS, Hdr10MasteringMetadata, apply_video_color_flags,
+        inject_hevc_hdr10_sei_if_needed, make_video_header,
     };
     use super::sources::win32::{
         AcquireTextureOutcome, CaptureSource, open_capture_source,
@@ -2855,6 +2856,7 @@ mod windows_pipeline {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         monitor_bounds: (i32, i32, i32, i32),
+        sdr_white_nits: f32,
         latest_tex: Option<ID3D11Texture2D>,
     }
     // SAFETY: `ID3D11Device`/`ID3D11DeviceContext` are created with `SetMultithreadProtected(true)`
@@ -2868,14 +2870,19 @@ mod windows_pipeline {
         monitor_bounds: (i32, i32, i32, i32),
         max_width: u16,
     ) -> Option<(u32, u32, Vec<u8>)> {
-        let (device, context, src_tex) = {
+        let (device, context, sdr_white_nits, src_tex) = {
             let guard = ACTIVE_GPU_SNAPSHOT.try_lock().ok()?;
             let anchor = guard.as_ref()?;
             if anchor.monitor_bounds != monitor_bounds {
                 return None;
             }
             let tex = anchor.latest_tex.as_ref()?.clone();
-            (anchor.device.clone(), anchor.context.clone(), tex)
+            (
+                anchor.device.clone(),
+                anchor.context.clone(),
+                anchor.sdr_white_nits,
+                tex,
+            )
         };
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -2903,6 +2910,7 @@ mod windows_pipeline {
                 src_is_fp16,
             )
             .ok()?;
+            scaler.set_sdr_white_nits(sdr_white_nits);
             scaler.scale(&src_tex).ok()?
         } else {
             src_tex
@@ -2963,6 +2971,8 @@ mod windows_pipeline {
         pub is_hw_encoder: bool,
         pub dxgi_zero_copy: bool,
         pub color_profile: CaptureColorProfile,
+        hdr_metadata: Hdr10MasteringMetadata,
+        sdr_white_nits: f32,
         yuv_buf: Vec<u8>,
         has_valid_frame: bool,
         last_motion: CaptureFrameMotionStats,
@@ -3072,7 +3082,7 @@ mod windows_pipeline {
                     let fps = u32::from(config.fps.clamp(15, 120));
                     let bitrate_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
                     let is_wan = extras.is_wan.unwrap_or(false);
-                    let encoder = match MfEncoderSession::open(
+                    let mut encoder = match MfEncoderSession::open(
                         &opened.device,
                         &opened.context,
                         u32::from(opened.mon_w),
@@ -3126,17 +3136,23 @@ mod windows_pipeline {
                             }
                         }
                     };
+                    if let Some(conv) = encoder.gpu_conv.as_mut() {
+                        conv.set_sdr_white_nits(opened.sdr_white_nits);
+                    }
 
                     let is_hw_encoder = encoder.is_hw_encoder;
                     let dxgi_zero_copy = encoder.dxgi_zero_copy;
                     let color_profile = encoder.color_profile;
                     let active_codec = encoder.codec;
+                    let hdr_metadata = opened.hdr_metadata;
+                    let sdr_white_nits = opened.sdr_white_nits;
 
                     if let Ok(mut slot) = ACTIVE_GPU_SNAPSHOT.lock() {
                         *slot = Some(ActiveGpuSnapshotAnchor {
                             device: opened.device.clone(),
                             context: opened.context.clone(),
                             monitor_bounds,
+                            sdr_white_nits,
                             latest_tex: None,
                         });
                     }
@@ -3158,6 +3174,8 @@ mod windows_pipeline {
                         is_hw_encoder,
                         dxgi_zero_copy,
                         color_profile,
+                        hdr_metadata,
+                        sdr_white_nits,
                         yuv_buf: Vec::new(),
                         has_valid_frame: false,
                         last_motion: CaptureFrameMotionStats::FULL_REDRAW,
@@ -3214,6 +3232,7 @@ mod windows_pipeline {
                 anchor.latest_tex = Some(src_tex.clone());
             }
             let dxgi_zero_copy = self.dxgi_zero_copy;
+            let sdr_white_nits = self.sdr_white_nits;
             let (readback_info, need_cpu_fallback) = {
                 let res = self.res_mut()?;
                 let mut rebuilt_conv = false;
@@ -3222,7 +3241,7 @@ mod windows_pipeline {
                     unsafe { src_tex.GetDesc(&mut desc) };
                     let actual_fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
                     if (desc.Width != conv.src_w || desc.Height != conv.src_h)
-                        && let Ok(rebuilt) = GpuYuvConverter::create(
+                        && let Ok(mut rebuilt) = GpuYuvConverter::create(
                             &res.device,
                             &res.context,
                             desc.Width,
@@ -3233,6 +3252,7 @@ mod windows_pipeline {
                             actual_fp16,
                         )
                     {
+                        rebuilt.set_sdr_white_nits(sdr_white_nits);
                         *conv = rebuilt;
                         rebuilt_conv = true;
                     }
@@ -3270,6 +3290,13 @@ mod windows_pipeline {
                 self.enc_height,
                 self.codec,
                 &payload,
+            );
+            let payload = inject_hevc_hdr10_sei_if_needed(
+                self.codec,
+                self.color_profile,
+                header.is_keyframe(),
+                payload,
+                &self.hdr_metadata,
             );
             apply_video_color_flags(
                 &mut header,

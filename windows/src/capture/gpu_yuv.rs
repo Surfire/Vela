@@ -489,11 +489,84 @@ pub fn scrgb_linear_to_bt2020_pq_p010(r709: f32, g709: f32, b709: f32) -> (u16, 
     (y10 << 6, cb10 << 6, cr10 << 6)
 }
 
+/// Default Windows SDR content white level in nits when CCD `GET_SDR_WHITE_LEVEL` is unavailable
+/// (Windows 11 HDR default SDR brightness slider ≈ 200 nits).
+pub const DEFAULT_SDR_WHITE_NITS: f32 = 200.0;
+
+/// Pure-Rust reference tone mapper converting linear scRGB (`1.0 = 80 nits`, Rec.709 primaries)
+/// into display-encoded sRGB `[0.0, 1.0]` using a luminance-preserving Reinhard-Jodie highlight
+/// rolloff normalized by Windows' live `sdr_white_nits` (`80..=480` nits).
+///
+/// Matches `scrgb_tonemap_srgb()` in `HDR_SHADER_HLSL` bit-for-bit:
+/// - Below the soft knee (`0.85` of SDR paper white, covering `~93%` of sRGB tonal steps), output
+///   is strictly 1:1 linear with zero contrast or chromaticity distortion.
+/// - Between `0.85` and `1.0` (SDR white), pure peak-ratio scaling preserves exact hue (`0%` hue
+///   shift) while maintaining crisp SDR desktop white (`~0.966` sRGB) across every Windows SDR
+///   brightness slider setting (`80..=480` nits).
+/// - Above `1.0` (HDR specular peaks), smoothly blends peak-ratio scaling with luminance-preserving
+///   Reinhard-Jodie rolloff so highlights compress asymptotically toward `1.0` without clipping or
+///   channel-clip hue twists.
+pub fn scrgb_tonemap_srgb(r709: f32, g709: f32, b709: f32, sdr_white_nits: f32) -> (f32, f32, f32) {
+    let sdr_nits = if sdr_white_nits.is_finite() {
+        sdr_white_nits.clamp(80.0, 480.0)
+    } else {
+        DEFAULT_SDR_WHITE_NITS
+    };
+    let sdr_scale = sdr_nits / 80.0;
+    let r = r709.max(0.0) / sdr_scale;
+    let g = g709.max(0.0) / sdr_scale;
+    let b = b709.max(0.0) / sdr_scale;
+
+    const KNEE: f32 = 0.85;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    let rolloff = |x: f32| -> f32 {
+        if x <= KNEE {
+            x
+        } else {
+            let d = x - KNEE;
+            KNEE + HEADROOM * (d / (d + HEADROOM))
+        }
+    };
+
+    let max_c = r.max(g).max(b);
+    let (mr, mg, mb) = if max_c <= KNEE {
+        (r, g, b)
+    } else {
+        let peak_scale = rolloff(max_c) / max_c;
+        let pr = r * peak_scale;
+        let pg = g * peak_scale;
+        let pb = b * peak_scale;
+
+        let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(1e-6);
+        let luma_scale = rolloff(luma) / luma;
+        let lr = (r * luma_scale).clamp(0.0, 1.0);
+        let lg = (g * luma_scale).clamp(0.0, 1.0);
+        let lb = (b * luma_scale).clamp(0.0, 1.0);
+
+        let hdr_t = ((max_c - 1.0) / (max_c + 1.0)).clamp(0.0, 0.35);
+        (
+            pr + (lr - pr) * hdr_t,
+            pg + (lg - pg) * hdr_t,
+            pb + (lb - pb) * hdr_t,
+        )
+    };
+
+    let to_srgb = |x: f32| -> f32 {
+        let v = x.clamp(0.0, 1.0);
+        if v <= 0.003_130_8 {
+            v * 12.92
+        } else {
+            (1.055 * v.max(1e-6).powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
+        }
+    };
+    (to_srgb(mr), to_srgb(mg), to_srgb(mb))
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
     use super::{
-        CaptureColorProfile, CaptureRotation, GpuYuvSlotDamageTracker, YUV_RING_SLOTS,
-        plan_video_processor_colors,
+        CaptureColorProfile, CaptureRotation, DEFAULT_SDR_WHITE_NITS, GpuYuvSlotDamageTracker,
+        YUV_RING_SLOTS, plan_video_processor_colors,
     };
     use crate::capture::sources::DirtyRect;
     use anyhow::{Context, Result, anyhow};
@@ -506,24 +579,24 @@ pub(crate) mod win32 {
         ID3DBlob,
     };
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_COMPARISON_NEVER,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CULL_NONE,
-        D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC,
-        D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0,
-        D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_RTV,
-        D3D11_TEX2D_SRV, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE_ADDRESS_CLAMP,
-        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-        D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-        D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VIEWPORT,
-        D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
-        ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader,
-        ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-        ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, ID3D11VideoContext,
-        ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-        ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+        D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+        D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+        D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
+        D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC,
+        D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+        D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV, D3D11_TEX2D_VPIV,
+        D3D11_TEX2D_VPOV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+        D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D,
+        D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Buffer, ID3D11Device,
+        ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader, ID3D11RasterizerState,
+        ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+        ID3D11VertexShader, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+        ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
         ID3D11VideoProcessorOutputView,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
@@ -546,6 +619,11 @@ pub(crate) mod win32 {
     const HDR_SHADER_HLSL: &str = r#"
 Texture2D<float4> g_src : register(t0);
 SamplerState g_sampler : register(s0);
+
+cbuffer TonemapParams : register(b0) {
+    float g_sdr_white_nits;
+    float3 g_tonemap_pad;
+};
 
 struct VsOut {
     float4 pos : SV_Position;
@@ -577,10 +655,27 @@ float3 scrgb_to_pq_bt2020(float3 rgb709) {
     return (L > 0.0) ? saturate(pq) : float3(0.0, 0.0, 0.0);
 }
 
+float tonemap_rolloff(float x) {
+    const float KNEE = 0.85;
+    const float HEADROOM = 0.15;
+    float d = max(x - KNEE, 0.0);
+    return (x <= KNEE) ? x : (KNEE + HEADROOM * (d / (d + HEADROOM)));
+}
+
 float3 scrgb_tonemap_srgb(float3 rgb709) {
-    float3 c = max(rgb709, 0.0);
-    // Soft Reinhard roll-off preserving SDR paper white (1.0 = 80 nits) while compressing HDR peaks.
-    float3 mapped = c / (1.0 + max(c - 1.0, 0.0) * 0.5);
+    float sdr_scale = clamp(g_sdr_white_nits, 80.0, 480.0) / 80.0;
+    float3 c = max(rgb709, 0.0) / sdr_scale;
+    float max_c = max(c.r, max(c.g, c.b));
+    float3 mapped;
+    if (max_c <= 0.85) {
+        mapped = c;
+    } else {
+        float3 c_peak = c * (tonemap_rolloff(max_c) / max_c);
+        float luma = max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-6);
+        float3 c_luma = saturate(c * (tonemap_rolloff(luma) / luma));
+        float hdr_t = clamp((max_c - 1.0) / (max_c + 1.0), 0.0, 0.35);
+        mapped = lerp(c_peak, c_luma, hdr_t);
+    }
     mapped = saturate(mapped);
     float3 low = mapped * 12.92;
     float3 high = 1.055 * pow(max(mapped, 1e-6), 1.0 / 2.4) - 0.055;
@@ -920,13 +1015,19 @@ float4 ps_rot270(VsOut i) : SV_Target {
         sampler: ID3D11SamplerState,
         rasterizer: ID3D11RasterizerState,
         rasterizer_scissor: ID3D11RasterizerState,
+        tonemap_cb: ID3D11Buffer,
+        sdr_white_nits: f32,
         srv_staging: Option<ID3D11Texture2D>,
         srv_view: Option<ID3D11ShaderResourceView>,
         srv_staging_key: Option<(u32, u32, i32)>,
     }
 
     impl HdrShaderConverter {
-        pub(crate) fn create(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<Self> {
+        pub(crate) fn create(
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            sdr_white_nits: f32,
+        ) -> Result<Self> {
             let vs_bc = compile_hlsl(HDR_SHADER_HLSL, "vs_fullscreen", "vs_5_0")?;
             let ps_p010_y_bc = compile_hlsl(HDR_SHADER_HLSL, "ps_p010_y", "ps_5_0")?;
             let ps_p010_uv_bc = compile_hlsl(HDR_SHADER_HLSL, "ps_p010_uv", "ps_5_0")?;
@@ -986,6 +1087,30 @@ float4 ps_rot270(VsOut i) : SV_Target {
             let rasterizer_scissor = rast_sc_opt
                 .ok_or_else(|| anyhow!("CreateRasterizerState(scissor) returned null"))?;
 
+            let clamped_nits = if sdr_white_nits.is_finite() {
+                sdr_white_nits.clamp(80.0, 480.0)
+            } else {
+                DEFAULT_SDR_WHITE_NITS
+            };
+            let cb_init: [f32; 4] = [clamped_nits, 0.0, 0.0, 0.0];
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<[f32; 4]>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let cb_data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: cb_init.as_ptr().cast(),
+                SysMemPitch: 0,
+                SysMemSlicePitch: 0,
+            };
+            let mut cb_opt: Option<ID3D11Buffer> = None;
+            unsafe { device.CreateBuffer(&cb_desc, Some(&cb_data), Some(&mut cb_opt)) }?;
+            let tonemap_cb =
+                cb_opt.ok_or_else(|| anyhow!("CreateBuffer(TonemapParams) returned null"))?;
+
             Ok(Self {
                 device: device.clone(),
                 context: context.clone(),
@@ -998,10 +1123,35 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 sampler,
                 rasterizer,
                 rasterizer_scissor,
+                tonemap_cb,
+                sdr_white_nits: clamped_nits,
                 srv_staging: None,
                 srv_view: None,
                 srv_staging_key: None,
             })
+        }
+
+        pub(crate) fn set_sdr_white_nits(&mut self, sdr_white_nits: f32) {
+            let clamped = if sdr_white_nits.is_finite() {
+                sdr_white_nits.clamp(80.0, 480.0)
+            } else {
+                DEFAULT_SDR_WHITE_NITS
+            };
+            if (clamped - self.sdr_white_nits).abs() <= 0.5 {
+                return;
+            }
+            self.sdr_white_nits = clamped;
+            let params: [f32; 4] = [clamped, 0.0, 0.0, 0.0];
+            unsafe {
+                self.context.UpdateSubresource(
+                    &self.tonemap_cb,
+                    0,
+                    None,
+                    params.as_ptr().cast(),
+                    0,
+                    0,
+                );
+            }
         }
 
         pub(crate) fn create_srv(
@@ -1105,6 +1255,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
             };
             let srvs = [Some(src_srv.clone())];
             let samplers = [Some(self.sampler.clone())];
+            let cbs = [Some(self.tonemap_cb.clone())];
             let y_rtvs = [Some(y_rtv.clone())];
             let uv_rtvs = [Some(uv_rtv.clone())];
             let empty_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
@@ -1121,6 +1272,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 }
                 self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
                 self.context.OMSetDepthStencilState(None, 0);
+                self.context.PSSetConstantBuffers(0, Some(&cbs));
                 self.context.PSSetSamplers(0, Some(&samplers));
                 self.context.PSSetShaderResources(0, Some(&srvs));
 
@@ -1177,6 +1329,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
             };
             let srvs = [Some(src_srv.clone())];
             let samplers = [Some(self.sampler.clone())];
+            let cbs = [Some(self.tonemap_cb.clone())];
             let rtvs = [Some(bgra_rtv.clone())];
             let empty_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
 
@@ -1188,6 +1341,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 self.context.RSSetState(&self.rasterizer);
                 self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
                 self.context.OMSetDepthStencilState(None, 0);
+                self.context.PSSetConstantBuffers(0, Some(&cbs));
                 self.context.PSSetSamplers(0, Some(&samplers));
                 self.context.PSSetShaderResources(0, Some(&srvs));
                 self.context.RSSetViewports(Some(&[vp]));
@@ -1373,6 +1527,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
         hdr_shader: Option<HdrShaderConverter>,
         slot_damage: GpuYuvSlotDamageTracker,
         applied_vp_rect: Option<DirtyRect>,
+        pub(crate) sdr_white_nits: f32,
         pub(crate) color_profile: CaptureColorProfile,
         pub(crate) src_is_fp16: bool,
         pub(crate) src_w: u32,
@@ -1503,6 +1658,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 hdr_shader: None,
                 slot_damage: GpuYuvSlotDamageTracker::new(slot_count),
                 applied_vp_rect: initial_vp_rect,
+                sdr_white_nits: DEFAULT_SDR_WHITE_NITS,
                 color_profile,
                 src_is_fp16,
                 src_w,
@@ -1547,6 +1703,18 @@ float4 ps_rot270(VsOut i) : SV_Target {
 
         pub(crate) fn is_p010(&self) -> bool {
             self.color_profile.is_ten_bit()
+        }
+
+        pub(crate) fn set_sdr_white_nits(&mut self, sdr_white_nits: f32) {
+            let clamped = if sdr_white_nits.is_finite() {
+                sdr_white_nits.clamp(80.0, 480.0)
+            } else {
+                DEFAULT_SDR_WHITE_NITS
+            };
+            self.sdr_white_nits = clamped;
+            if let Some(shader) = self.hdr_shader.as_mut() {
+                shader.set_sdr_white_nits(clamped);
+            }
         }
 
         fn get_or_create_input_view(
@@ -1607,7 +1775,11 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 return Ok(srv.clone());
             }
             if self.hdr_shader.is_none() {
-                self.hdr_shader = Some(HdrShaderConverter::create(&self.device, &self.context)?);
+                self.hdr_shader = Some(HdrShaderConverter::create(
+                    &self.device,
+                    &self.context,
+                    self.sdr_white_nits,
+                )?);
             }
             let srv = self
                 .hdr_shader
@@ -1877,7 +2049,7 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 let mut rtv_opt = None;
                 unsafe { device.CreateRenderTargetView(&output_tex, None, Some(&mut rtv_opt)) }?;
                 let rtv = rtv_opt.ok_or_else(|| anyhow!("BGRA still RenderTargetView missing"))?;
-                let shader = HdrShaderConverter::create(device, context)?;
+                let shader = HdrShaderConverter::create(device, context, DEFAULT_SDR_WHITE_NITS)?;
                 (Some(rtv), Some(shader))
             } else {
                 (None, None)
@@ -1896,6 +2068,12 @@ float4 ps_rot270(VsOut i) : SV_Target {
                 dst_w,
                 dst_h,
             })
+        }
+
+        pub(crate) fn set_sdr_white_nits(&mut self, sdr_white_nits: f32) {
+            if let Some(shader) = self.hdr_shader.as_mut() {
+                shader.set_sdr_white_nits(sdr_white_nits);
+            }
         }
 
         pub(crate) fn scale(&mut self, src_tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
@@ -2231,6 +2409,59 @@ mod tests {
                 1080
             ),
             None
+        );
+    }
+
+    #[test]
+    fn scrgb_tonemap_srgb_preserves_sdr_white_rolls_off_hdr_peaks_and_avoids_hue_shift() {
+        // 1. Black stays exact black.
+        assert_eq!(scrgb_tonemap_srgb(0.0, 0.0, 0.0, 200.0), (0.0, 0.0, 0.0));
+        assert_eq!(scrgb_tonemap_srgb(-0.5, -1.0, 0.0, 200.0), (0.0, 0.0, 0.0));
+
+        // 2. Respects Windows `sdr_white_nits` slider (80, 200, 240, 480 nits):
+        //    SDR paper white (`sdr_white_nits / 80.0` in scRGB) maps to identical crisp white
+        //    (~0.966 sRGB) across every slider setting, AND mid-gray (50% linear SDR) stays
+        //    strictly 1:1 exact sRGB (~0.735357)!
+        for &nits in &[80.0f32, 200.0, 240.0, 480.0] {
+            let scale = nits / 80.0;
+            let (wr, wg, wb) = scrgb_tonemap_srgb(scale, scale, scale, nits);
+            assert!((wr - wg).abs() < 1e-6 && (wg - wb).abs() < 1e-6);
+            assert!(
+                (wr - 0.966).abs() < 0.01,
+                "SDR white at {nits} nits should be crisp white (~0.966 sRGB), got {wr}"
+            );
+
+            let mid = 0.5 * scale;
+            let (mr, mg, mb) = scrgb_tonemap_srgb(mid, mid, mid, nits);
+            let expected_srgb = 1.055 * 0.5f32.powf(1.0 / 2.4) - 0.055;
+            assert!(
+                (mr - expected_srgb).abs() < 1e-5
+                    && (mg - expected_srgb).abs() < 1e-5
+                    && (mb - expected_srgb).abs() < 1e-5,
+                "50% SDR midtone at {nits} nits must stay 1:1 linear (expected {expected_srgb}, got {mr})"
+            );
+        }
+
+        // 3. Monotonic HDR highlight rolloff without hard clipping at SDR white (200 nits = 2.5 scRGB):
+        let w_sdr = scrgb_tonemap_srgb(2.5, 2.5, 2.5, 200.0).0; // 200 nits
+        let w_400 = scrgb_tonemap_srgb(5.0, 5.0, 5.0, 200.0).0; // 400 nits
+        let w_1000 = scrgb_tonemap_srgb(12.5, 12.5, 12.5, 200.0).0; // 1000 nits
+        let w_4000 = scrgb_tonemap_srgb(50.0, 50.0, 50.0, 200.0).0; // 4000 nits
+        assert!(
+            w_sdr < w_400 && w_400 < w_1000 && w_1000 < w_4000 && w_4000 <= 1.0,
+            "HDR peaks must roll off strictly monotonically: {w_sdr} < {w_400} < {w_1000} < {w_4000}"
+        );
+
+        // 4. Hue preservation:
+        //    - Saturated SDR colors up to paper white preserve exact channel ordering & pure primaries.
+        let (rr, rg, rb) = scrgb_tonemap_srgb(2.5, 0.0, 0.0, 200.0);
+        assert!(rr > 0.95 && rg == 0.0 && rb == 0.0);
+        //    - Bright HDR warm orange (4x/1.5x/0.2x SDR white) retains dominant R > G > B without
+        //      collapsing R and G together (unlike naive per-channel clipping to yellow/white).
+        let (or, og, ob) = scrgb_tonemap_srgb(4.0 * 2.5, 1.5 * 2.5, 0.2 * 2.5, 200.0);
+        assert!(
+            or > og + 0.15 && og > ob + 0.25 && or <= 1.0,
+            "HDR orange must retain vivid warm separation without clipping to yellow: ({or}, {og}, {ob})"
         );
     }
 }

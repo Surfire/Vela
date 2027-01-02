@@ -87,6 +87,13 @@ pub struct DisplayLease {
     /// restore `original_primary_device` BEFORE detaching or restoring display mode.
     #[serde(default)]
     pub pending_primary_restore: bool,
+    /// True strictly when Vela auto-enabled Windows Advanced Color (HDR) on this virtual display
+    /// and MUST restore `original_hdr_enabled` BEFORE primary restore, detach, or mode restore.
+    #[serde(default)]
+    pub pending_hdr_restore: bool,
+    /// Original Windows Advanced Color (HDR) enabled state persisted write-before-mutate.
+    #[serde(default)]
+    pub original_hdr_enabled: Option<bool>,
     pub status: DisplayLeaseStatus,
     #[serde(default)]
     pub pending_window_evacuation: bool,
@@ -103,6 +110,7 @@ pub struct DisplayLease {
 impl DisplayLease {
     pub fn has_any_pending(&self) -> bool {
         self.pending_window_evacuation
+            || self.pending_hdr_restore
             || self.pending_primary_restore
             || self.pending_mode_restore
             || self.pending_dpi_restore
@@ -266,29 +274,27 @@ pub fn resolve_pending_attach_orphan_device(
 /// 1. If `desktop_unavailable` (e.g. locked / unresponsive), retains all pending flags (`PendingRetry`).
 /// 2. Step 1: Evacuates stranded windows from the leased virtual monitor and clears
 ///    `pending_window_evacuation` ONLY when `evacuate_windows` verifies clean evacuation.
-/// 3. Step 1.5: If `pending_primary_restore` is set, restores the original Windows primary monitor
+/// 3. Step 1.25: If `pending_hdr_restore` is set, restores `original_hdr_enabled` on the virtual
+///    display STRICTLY BEFORE `pending_primary_restore` and `pending_detach`, verifying live
+///    end-state via `restore_hdr` before clearing `pending_hdr_restore`. If restore fails or cannot
+///    be verified, marks `PendingRetry` and returns `Deferred`.
+/// 4. Step 1.5: If `pending_primary_restore` is set, restores the original Windows primary monitor
 ///    and multi-monitor layout STRICTLY BEFORE `pending_detach` and `pending_mode_restore`,
 ///    re-probing `probe_monitors()` to verify `original_primary_device` is actually primary (or
 ///    no longer present) before clearing `pending_primary_restore`. If restore fails, marks
 ///    `PendingRetry` and returns `Deferred` — never detaching while the VDD is still primary.
-/// 4. Step 2: If `pending_detach` is set and [`can_safely_reclaim_lease_detach`] passes, detaches
+/// 5. Step 2: If `pending_detach` is set and [`can_safely_reclaim_lease_detach`] passes, detaches
 ///    the VDD and clears `pending_detach` / `pending_mode_restore` / `pending_dpi_restore` ONLY
 ///    after `probe_monitors()` confirms the device actually disappeared from live topology.
-/// 5. Step 3: Otherwise restores mode & DPI from `original_snapshot`, verifying actual live
+/// 6. Step 3: Otherwise restores mode & DPI from `original_snapshot`, verifying actual live
 ///    monitor rect matches before clearing `pending_mode_restore`.
 #[allow(clippy::too_many_arguments)]
-pub fn reconcile_single_lease_with_primary_ops<
-    FProbe,
-    FEvac,
-    FRestorePrimary,
-    FDetach,
-    FMode,
-    FDpi,
->(
+pub fn reclaim_lease_ordered<FProbe, FEvac, FRestoreHdr, FRestorePrimary, FDetach, FMode, FDpi>(
     lease: &DisplayLease,
     desktop_unavailable: bool,
     mut probe_monitors: FProbe,
     mut evacuate_windows: FEvac,
+    mut restore_hdr: FRestoreHdr,
     mut restore_primary: FRestorePrimary,
     mut detach_vdd: FDetach,
     mut restore_mode: FMode,
@@ -297,6 +303,7 @@ pub fn reconcile_single_lease_with_primary_ops<
 where
     FProbe: FnMut() -> Vec<MonitorDescriptor>,
     FEvac: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
+    FRestoreHdr: FnMut(&DisplayLease, bool) -> bool,
     FRestorePrimary: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
     FDetach: FnMut(&DisplayLease) -> bool,
     FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
@@ -346,6 +353,35 @@ where
             );
             next.status = DisplayLeaseStatus::PendingRetry;
             return (LeaseReclaimOutcome::Deferred, Some(next));
+        }
+    }
+
+    // Step 1.25: Restore original HDR state STRICTLY BEFORE primary restore & detach while the
+    // virtual display target is still attached and addressable via CCD.
+    if next.pending_hdr_restore {
+        let target_still_active = live_monitors
+            .iter()
+            .any(|m| m.device_name.eq_ignore_ascii_case(&next.device_name));
+        if !target_still_active {
+            next.pending_hdr_restore = false;
+            next.original_hdr_enabled = None;
+            any_progressed = true;
+        } else if let Some(orig_hdr) = next.original_hdr_enabled {
+            if restore_hdr(&next, orig_hdr) {
+                next.pending_hdr_restore = false;
+                next.original_hdr_enabled = None;
+                any_progressed = true;
+            } else {
+                warn!(
+                    "DisplayLease '{}': HDR restore to enabled={} failed/unverified; deferring primary restore & detach",
+                    next.device_name, orig_hdr
+                );
+                next.status = DisplayLeaseStatus::PendingRetry;
+                return (LeaseReclaimOutcome::Deferred, Some(next));
+            }
+        } else {
+            next.pending_hdr_restore = false;
+            any_progressed = true;
         }
     }
 
@@ -498,8 +534,49 @@ where
     }
 }
 
-/// Backward-compatible wrapper around [`reconcile_single_lease_with_primary_ops`] for callers
-/// without a custom primary-restore hook.
+/// Backward-compatible wrapper around [`reclaim_lease_ordered`] for callers without a custom
+/// HDR-restore hook.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_single_lease_with_primary_ops<
+    FProbe,
+    FEvac,
+    FRestorePrimary,
+    FDetach,
+    FMode,
+    FDpi,
+>(
+    lease: &DisplayLease,
+    desktop_unavailable: bool,
+    probe_monitors: FProbe,
+    evacuate_windows: FEvac,
+    restore_primary: FRestorePrimary,
+    detach_vdd: FDetach,
+    restore_mode: FMode,
+    restore_dpi: FDpi,
+) -> (LeaseReclaimOutcome, Option<DisplayLease>)
+where
+    FProbe: FnMut() -> Vec<MonitorDescriptor>,
+    FEvac: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
+    FRestorePrimary: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
+    FDetach: FnMut(&DisplayLease) -> bool,
+    FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
+    FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
+{
+    reclaim_lease_ordered(
+        lease,
+        desktop_unavailable,
+        probe_monitors,
+        evacuate_windows,
+        |_lease, _orig_hdr| true,
+        restore_primary,
+        detach_vdd,
+        restore_mode,
+        restore_dpi,
+    )
+}
+
+/// Backward-compatible wrapper around [`reclaim_lease_ordered`] for callers without custom HDR or
+/// primary-restore hooks.
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_single_lease_with_ops<FProbe, FEvac, FDetach, FMode, FDpi>(
     lease: &DisplayLease,
@@ -517,11 +594,12 @@ where
     FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
     FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
 {
-    reconcile_single_lease_with_primary_ops(
+    reclaim_lease_ordered(
         lease,
         desktop_unavailable,
         probe_monitors,
         evacuate_windows,
+        |_lease, _orig_hdr| true,
         |_lease, _live| true,
         detach_vdd,
         restore_mode,
@@ -529,14 +607,16 @@ where
     )
 }
 
-/// Recovers all orphaned or `PendingRetry` leases stored at `path` (including Step 1.5 original
-/// primary monitor restoration), skipping any device currently owned by a live active session
-/// (`exclude_active_device`) or alive `owner_pid` in `Active` state.
+/// Recovers all orphaned or `PendingRetry` leases stored at `path` in strict ordered sequence
+/// (evacuate -> HDR restore -> primary restore -> detach -> mode/DPI restore), skipping any device
+/// currently owned by a live active session (`exclude_active_device`) or alive `owner_pid` in
+/// `Active` state.
 #[allow(clippy::too_many_arguments)]
-pub fn recover_orphaned_leases_at_with_primary_ops<
+pub fn recover_orphaned_leases_at_ordered<
     FAlive,
     FProbe,
     FEvac,
+    FRestoreHdr,
     FRestorePrimary,
     FDetach,
     FMode,
@@ -548,6 +628,7 @@ pub fn recover_orphaned_leases_at_with_primary_ops<
     mut is_pid_alive: FAlive,
     mut probe_monitors: FProbe,
     mut evacuate_windows: FEvac,
+    mut restore_hdr: FRestoreHdr,
     mut restore_primary: FRestorePrimary,
     mut detach_vdd: FDetach,
     mut restore_mode: FMode,
@@ -557,6 +638,7 @@ where
     FAlive: FnMut(u32) -> bool,
     FProbe: FnMut() -> Vec<MonitorDescriptor>,
     FEvac: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
+    FRestoreHdr: FnMut(&DisplayLease, bool) -> bool,
     FRestorePrimary: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
     FDetach: FnMut(&DisplayLease) -> bool,
     FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
@@ -591,11 +673,12 @@ where
         }
 
         attempted += 1;
-        let (outcome, next_opt) = reconcile_single_lease_with_primary_ops(
+        let (outcome, next_opt) = reclaim_lease_ordered(
             &lease,
             desktop_unavailable,
             &mut probe_monitors,
             &mut evacuate_windows,
+            &mut restore_hdr,
             &mut restore_primary,
             &mut detach_vdd,
             &mut restore_mode,
@@ -631,6 +714,53 @@ where
     } else {
         LeaseReclaimOutcome::Deferred
     }
+}
+
+/// Backward-compatible wrapper around [`recover_orphaned_leases_at_ordered`] for callers without
+/// a custom HDR-restore hook.
+#[allow(clippy::too_many_arguments)]
+pub fn recover_orphaned_leases_at_with_primary_ops<
+    FAlive,
+    FProbe,
+    FEvac,
+    FRestorePrimary,
+    FDetach,
+    FMode,
+    FDpi,
+>(
+    path: &Path,
+    exclude_active_device: Option<&str>,
+    desktop_unavailable: bool,
+    is_pid_alive: FAlive,
+    probe_monitors: FProbe,
+    evacuate_windows: FEvac,
+    restore_primary: FRestorePrimary,
+    detach_vdd: FDetach,
+    restore_mode: FMode,
+    restore_dpi: FDpi,
+) -> LeaseReclaimOutcome
+where
+    FAlive: FnMut(u32) -> bool,
+    FProbe: FnMut() -> Vec<MonitorDescriptor>,
+    FEvac: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
+    FRestorePrimary: FnMut(&DisplayLease, &[MonitorDescriptor]) -> bool,
+    FDetach: FnMut(&DisplayLease) -> bool,
+    FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
+    FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
+{
+    recover_orphaned_leases_at_ordered(
+        path,
+        exclude_active_device,
+        desktop_unavailable,
+        is_pid_alive,
+        probe_monitors,
+        evacuate_windows,
+        |_lease, _orig_hdr| true,
+        restore_primary,
+        detach_vdd,
+        restore_mode,
+        restore_dpi,
+    )
 }
 
 /// Backward-compatible wrapper around [`recover_orphaned_leases_at_with_primary_ops`] for callers
@@ -720,6 +850,8 @@ mod tests {
             original_primary_device: None,
             original_monitor_positions: Vec::new(),
             pending_primary_restore: false,
+            pending_hdr_restore: false,
+            original_hdr_enabled: None,
             status: DisplayLeaseStatus::Active,
             pending_window_evacuation: true,
             pending_mode_restore: true,
@@ -841,6 +973,8 @@ mod tests {
             original_primary_device: None,
             original_monitor_positions: Vec::new(),
             pending_primary_restore: false,
+            pending_hdr_restore: false,
+            original_hdr_enabled: None,
             status: DisplayLeaseStatus::PendingAttach,
             pending_window_evacuation: true,
             pending_mode_restore: false,
@@ -1112,5 +1246,121 @@ mod tests {
         assert_eq!(outcome, LeaseReclaimOutcome::Complete);
         assert!(rem.is_none());
         assert!(!detach_called);
+    }
+
+    #[test]
+    fn hdr_restore_runs_strictly_before_primary_restore_and_detach_and_defers_if_unverified() {
+        let mut lease = sample_lease(r"\\.\DISPLAY6", true, true);
+        lease.original_primary_device = Some(r"\\.\DISPLAY1".into());
+        lease.pending_primary_restore = true;
+        lease.pending_hdr_restore = true;
+        lease.original_hdr_enabled = Some(false);
+        assert!(lease.has_any_pending());
+
+        // Case 1: Unverified HDR restore defers BEFORE primary restore & detach ever run.
+        let mut primary_called = false;
+        let mut detach_called = false;
+        let (outcome_fail, rem_fail) = reclaim_lease_ordered(
+            &lease,
+            false,
+            || {
+                vec![
+                    mon(r"\\.\DISPLAY6", true, true, 0, 2560, 1600),
+                    mon(r"\\.\DISPLAY1", false, false, -3840, 3840, 2160),
+                ]
+            },
+            |_, _| true,
+            |_, orig_hdr| {
+                assert!(!orig_hdr);
+                false
+            },
+            |_, _| {
+                primary_called = true;
+                true
+            },
+            |_| {
+                detach_called = true;
+                true
+            },
+            |_| Ok(()),
+            |_, _| true,
+        );
+        assert_eq!(outcome_fail, LeaseReclaimOutcome::Deferred);
+        assert!(!primary_called, "primary restore must wait for HDR restore");
+        assert!(!detach_called, "detach must wait for HDR restore");
+        let rem_fail = rem_fail.expect("unverified HDR restore must stay pending");
+        assert_eq!(rem_fail.status, DisplayLeaseStatus::PendingRetry);
+        assert!(rem_fail.pending_hdr_restore);
+        assert_eq!(rem_fail.original_hdr_enabled, Some(false));
+
+        // Case 2: Successful HDR restore executes in exact order:
+        // evacuate -> restore_hdr(false) -> restore_primary -> detach.
+        let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let primary_restored = Rc::new(RefCell::new(false));
+        let detached = Rc::new(RefCell::new(false));
+
+        let pr_probe = Rc::clone(&primary_restored);
+        let det_probe = Rc::clone(&detached);
+        let ev_evac = Rc::clone(&events);
+        let ev_hdr = Rc::clone(&events);
+        let ev_pr = Rc::clone(&events);
+        let pr_op = Rc::clone(&primary_restored);
+        let ev_det = Rc::clone(&events);
+        let det_op = Rc::clone(&detached);
+
+        let (outcome_ok, rem_ok) = reclaim_lease_ordered(
+            &lease,
+            false,
+            move || {
+                if *det_probe.borrow() {
+                    vec![mon(r"\\.\DISPLAY1", true, false, 0, 3840, 2160)]
+                } else if *pr_probe.borrow() {
+                    vec![
+                        mon(r"\\.\DISPLAY1", true, false, 0, 3840, 2160),
+                        mon(r"\\.\DISPLAY6", false, true, 3840, 2560, 1600),
+                    ]
+                } else {
+                    vec![
+                        mon(r"\\.\DISPLAY6", true, true, 0, 2560, 1600),
+                        mon(r"\\.\DISPLAY1", false, false, -3840, 3840, 2160),
+                    ]
+                }
+            },
+            move |_, _| {
+                ev_evac.borrow_mut().push("evacuate");
+                true
+            },
+            move |l, orig_hdr| {
+                assert_eq!(l.device_name, r"\\.\DISPLAY6");
+                assert!(!orig_hdr);
+                ev_hdr.borrow_mut().push("restore_hdr");
+                true
+            },
+            move |l, _| {
+                assert!(
+                    !l.pending_hdr_restore,
+                    "pending_hdr_restore must be cleared BEFORE primary restore"
+                );
+                ev_pr.borrow_mut().push("restore_primary");
+                *pr_op.borrow_mut() = true;
+                true
+            },
+            move |l| {
+                assert!(!l.pending_hdr_restore);
+                assert!(!l.pending_primary_restore);
+                ev_det.borrow_mut().push("detach");
+                *det_op.borrow_mut() = true;
+                true
+            },
+            |_| Ok(()),
+            |_, _| true,
+        );
+
+        assert_eq!(outcome_ok, LeaseReclaimOutcome::Complete);
+        assert!(rem_ok.is_none());
+        assert_eq!(
+            *events.borrow(),
+            vec!["evacuate", "restore_hdr", "restore_primary", "detach"]
+        );
     }
 }

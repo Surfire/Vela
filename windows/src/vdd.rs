@@ -32,7 +32,8 @@ pub use lease::{
     DISPLAY_LEASE_STORE_VERSION, DisplayLease, DisplayLeaseStatus, DisplayLeaseStore,
     LeaseReclaimOutcome, PENDING_ATTACH_LEASE_KEY, SavedMonitorPosition,
     can_safely_reclaim_lease_detach, load_display_leases_from, monitor_matches_restored_snapshot,
-    reconcile_single_lease_with_ops, reconcile_single_lease_with_primary_ops,
+    reclaim_lease_ordered, reconcile_single_lease_with_ops,
+    reconcile_single_lease_with_primary_ops, recover_orphaned_leases_at_ordered,
     recover_orphaned_leases_at_with_ops, recover_orphaned_leases_at_with_primary_ops,
     remove_display_lease_at, resolve_pending_attach_orphan_device, save_display_leases_to,
     upsert_display_lease_at,
@@ -1691,7 +1692,7 @@ pub fn recover_orphaned_leases_excluding(
 ) -> LeaseReclaimOutcome {
     let lease_path = config::vdd_display_lease_path(crate::service::is_running_as_system());
     let desktop_unavailable = crate::lock_screen::probe_lock_state().state.is_isolated();
-    recover_orphaned_leases_at_with_primary_ops(
+    recover_orphaned_leases_at_ordered(
         &lease_path,
         exclude_active_device,
         desktop_unavailable,
@@ -1750,6 +1751,17 @@ pub fn recover_orphaned_leases_excluding(
             let (_count, verified) =
                 crate::windows_mgr::evacuate_windows_from_monitor_verified(vdd_bounds, dest_work);
             verified
+        },
+        |lease, orig_hdr_enabled| {
+            #[cfg(windows)]
+            {
+                set_monitor_advanced_color_enabled_verified(&lease.device_name, orig_hdr_enabled)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (lease, orig_hdr_enabled);
+                true
+            }
         },
         |lease, live_monitors| {
             #[cfg(windows)]
@@ -2214,6 +2226,144 @@ pub fn query_monitor_dpi_percent(device_name: &str) -> Option<u32> {
     {
         let _ = device_name;
         None
+    }
+}
+
+/// Default SDR content white level in nits when Windows CCD `GET_SDR_WHITE_LEVEL` is unavailable.
+pub const DEFAULT_SDR_WHITE_NITS: f32 = crate::capture::gpu_yuv::DEFAULT_SDR_WHITE_NITS;
+
+/// Decoded Windows CCD `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` capability & live HDR state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdvancedColorInfo {
+    pub supported: bool,
+    pub enabled: bool,
+    pub wide_color_enforced: bool,
+    pub force_disabled: bool,
+}
+
+impl AdvancedColorInfo {
+    /// Returns `true` when Windows permits enabling Advanced Color (HDR) on this target.
+    pub const fn can_enable_hdr(self) -> bool {
+        self.supported && !self.force_disabled
+    }
+}
+
+/// Decodes the raw bitfield of `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO.Anonymous.value`:
+/// - bit 0: `advancedColorSupported`
+/// - bit 1: `advancedColorEnabled`
+/// - bit 2: `wideColorEnforced`
+/// - bit 3: `advancedColorForceDisabled`
+pub const fn decode_advanced_color_flags(flags: u32) -> AdvancedColorInfo {
+    AdvancedColorInfo {
+        supported: (flags & 0x01) != 0,
+        enabled: (flags & 0x02) != 0,
+        wide_color_enforced: (flags & 0x04) != 0,
+        force_disabled: (flags & 0x08) != 0,
+    }
+}
+
+/// Converts Windows CCD `DISPLAYCONFIG_SDR_WHITE_LEVEL.SDRWhiteLevel` (`1000` = `80 nits`,
+/// `6000` = `480 nits`) to nits clamped to `[80.0, 480.0]`, defaulting to [`DEFAULT_SDR_WHITE_NITS`]
+/// (`200.0`) when zero/unavailable.
+pub fn decode_ccd_sdr_white_level_nits(raw_level: u32) -> f32 {
+    if raw_level == 0 {
+        return DEFAULT_SDR_WHITE_NITS;
+    }
+    ((raw_level as f32) * 80.0 / 1000.0).clamp(80.0, 480.0)
+}
+
+/// Policy action computed by [`evaluate_virtual_display_hdr_policy`] for Auto-HDR toggling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VirtualDisplayHdrAction {
+    /// Persist `DisplayLease { pending_hdr_restore: true, original_hdr_enabled: Some(false) }`
+    /// write-before-mutate, then enable Windows HDR and verify live end-state.
+    EnableAndTrackRestore,
+    /// Restore the virtual display's original HDR state (e.g. client switched to SDR or
+    /// non-HDR client connected).
+    RestoreOriginal(bool),
+    /// Leave live Windows HDR state untouched.
+    NoOp,
+}
+
+/// Pure-Rust policy engine for crash-safe Windows Virtual Display Auto-HDR toggling.
+///
+/// Hard invariants:
+/// - **NEVER** auto-toggles physical monitors (`is_virtual_display == false` -> always `NoOp`).
+/// - Enables HDR strictly when `client_supports_hdr_pq && requested_color_mode != Sdr8Bit420 &&
+///   supports_hdr && !hdr_already_enabled`.
+/// - Restores original HDR state whenever an active Vela HDR lease (`lease_pending_hdr_restore`)
+///   is no longer wanted (e.g. user switches to `Sdr8Bit420` or an SDR client takes over).
+pub fn evaluate_virtual_display_hdr_policy(
+    is_virtual_display: bool,
+    client_supports_hdr_pq: bool,
+    requested_color_mode: crate::capture::VideoColorMode,
+    supports_hdr: bool,
+    hdr_already_enabled: bool,
+    lease_pending_hdr_restore: bool,
+    lease_original_hdr_enabled: Option<bool>,
+) -> VirtualDisplayHdrAction {
+    if !is_virtual_display {
+        return VirtualDisplayHdrAction::NoOp;
+    }
+    let wants_auto_hdr = client_supports_hdr_pq
+        && !matches!(
+            requested_color_mode,
+            crate::capture::VideoColorMode::Sdr8Bit420
+        );
+    if wants_auto_hdr {
+        if supports_hdr && !hdr_already_enabled {
+            VirtualDisplayHdrAction::EnableAndTrackRestore
+        } else {
+            VirtualDisplayHdrAction::NoOp
+        }
+    } else if lease_pending_hdr_restore {
+        VirtualDisplayHdrAction::RestoreOriginal(lease_original_hdr_enabled.unwrap_or(false))
+    } else {
+        VirtualDisplayHdrAction::NoOp
+    }
+}
+
+/// Queries live Windows Advanced Color (HDR) capability and enabled state for `device_name`
+/// via CCD `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO`.
+pub fn query_monitor_advanced_color_info(device_name: &str) -> Option<AdvancedColorInfo> {
+    #[cfg(windows)]
+    {
+        windows_impl::get_advanced_color_info_win32(device_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device_name;
+        None
+    }
+}
+
+/// Queries the live Windows SDR content white level (in nits, `80.0..=480.0`) for `device_name`
+/// via CCD `DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL`, falling back cleanly to
+/// [`DEFAULT_SDR_WHITE_NITS`] (`200.0`) when unavailable.
+pub fn query_monitor_sdr_white_nits(device_name: &str) -> f32 {
+    #[cfg(windows)]
+    {
+        windows_impl::get_sdr_white_level_nits_win32(device_name).unwrap_or(DEFAULT_SDR_WHITE_NITS)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device_name;
+        DEFAULT_SDR_WHITE_NITS
+    }
+}
+
+/// Toggles Windows Advanced Color (HDR) on `device_name` via CCD
+/// `DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE` and verifies the live end-state via
+/// `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO`.
+pub fn set_monitor_advanced_color_enabled_verified(device_name: &str, enable: bool) -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::set_advanced_color_state_verified_win32(device_name, enable)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (device_name, enable);
+        false
     }
 }
 
@@ -3231,6 +3381,176 @@ impl VirtualDisplayManager {
         self.state.lock().ok().and_then(|g| g.active_lease.clone())
     }
 
+    /// Reconciles Windows Virtual Display Auto-HDR state for the currently active virtual display
+    /// using write-before-mutate `DisplayLease` persistence and live CCD end-state verification.
+    ///
+    /// Returns `true` strictly when the virtual display's live HDR state actually changed.
+    /// Never toggles physical monitors.
+    pub fn reconcile_virtual_display_hdr(
+        &self,
+        client_supports_hdr_pq: bool,
+        requested_color_mode: crate::capture::VideoColorMode,
+    ) -> bool {
+        let lease_path = config::vdd_display_lease_path(crate::service::is_running_as_system());
+        self.reconcile_virtual_display_hdr_at_with_ops(
+            &lease_path,
+            client_supports_hdr_pq,
+            requested_color_mode,
+            query_monitor_advanced_color_info,
+            set_monitor_advanced_color_enabled_verified,
+        )
+    }
+
+    /// Testable core for [`Self::reconcile_virtual_display_hdr`] accepting injected CCD query/set
+    /// hooks and an explicit `lease_path`.
+    pub fn reconcile_virtual_display_hdr_at_with_ops<FQuery, FSet>(
+        &self,
+        lease_path: &Path,
+        client_supports_hdr_pq: bool,
+        requested_color_mode: crate::capture::VideoColorMode,
+        mut query_hdr: FQuery,
+        mut set_hdr_verified: FSet,
+    ) -> bool
+    where
+        FQuery: FnMut(&str) -> Option<AdvancedColorInfo>,
+        FSet: FnMut(&str, bool) -> bool,
+    {
+        let _op_guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (dev_name, is_virtual, lease_opt) = {
+            let Ok(guard) = self.state.lock() else {
+                return false;
+            };
+            if guard.simulated_only || !guard.active_is_virtual {
+                return false;
+            }
+            let Some(dev) = guard.active_device.clone() else {
+                return false;
+            };
+            (dev, guard.active_is_virtual, guard.active_lease.clone())
+        };
+
+        let Some(info) = query_hdr(&dev_name) else {
+            return false;
+        };
+        let lease_pending = lease_opt.as_ref().is_some_and(|l| l.pending_hdr_restore);
+        let lease_orig = lease_opt.as_ref().and_then(|l| l.original_hdr_enabled);
+
+        let action = evaluate_virtual_display_hdr_policy(
+            is_virtual,
+            client_supports_hdr_pq,
+            requested_color_mode,
+            info.can_enable_hdr(),
+            info.enabled,
+            lease_pending,
+            lease_orig,
+        );
+
+        match action {
+            VirtualDisplayHdrAction::NoOp => false,
+            VirtualDisplayHdrAction::EnableAndTrackRestore => {
+                // Write-before-mutate: persist `pending_hdr_restore=true, original_hdr_enabled=Some(false)`
+                // atomically BEFORE calling Win32 CCD `SET_ADVANCED_COLOR_STATE`.
+                let mut updated_lease = lease_opt.unwrap_or_else(|| DisplayLease {
+                    lease_id: format!(
+                        "vela-lease-{}-{}",
+                        std::process::id(),
+                        self.lease_generation.load(Ordering::Acquire)
+                    ),
+                    generation: self.lease_generation.load(Ordering::Acquire),
+                    owner_pid: std::process::id(),
+                    wts_session_id: crate::service::current_windows_session_id(),
+                    stable_device_id: crate::display::stable_device_id_for_device(&dev_name)
+                        .unwrap_or_default(),
+                    device_name: dev_name.clone(),
+                    created_by_vela: false,
+                    auto_detach_allowed: false,
+                    pre_existing_virtual_devices: Vec::new(),
+                    original_snapshot: None,
+                    original_primary_device: None,
+                    original_monitor_positions: Vec::new(),
+                    pending_primary_restore: false,
+                    pending_hdr_restore: false,
+                    original_hdr_enabled: None,
+                    status: DisplayLeaseStatus::Active,
+                    pending_window_evacuation: true,
+                    pending_mode_restore: false,
+                    pending_dpi_restore: false,
+                    pending_detach: false,
+                    updated_unix_ms: config::current_unix_ms(),
+                });
+                updated_lease.pending_hdr_restore = true;
+                updated_lease.original_hdr_enabled = Some(false);
+                updated_lease.updated_unix_ms = config::current_unix_ms();
+                if let Err(err) = upsert_display_lease_at(lease_path, &updated_lease) {
+                    warn!(
+                        "DisplayLease '{}': failed to persist pending_hdr_restore before enabling HDR: {err:#}; skipping Auto-HDR toggle",
+                        dev_name
+                    );
+                    return false;
+                }
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.active_lease = Some(updated_lease.clone());
+                }
+
+                if set_hdr_verified(&dev_name, true) {
+                    info!(
+                        "Auto-enabled Windows HDR on virtual display '{}' for HDR10 client (original_hdr_enabled=false tracked in DisplayLease)",
+                        dev_name
+                    );
+                    true
+                } else {
+                    warn!(
+                        "Failed/unverified enabling Windows HDR on virtual display '{}'; checking live state to clean lease",
+                        dev_name
+                    );
+                    let still_sdr = query_hdr(&dev_name).is_some_and(|live| !live.enabled);
+                    if still_sdr {
+                        updated_lease.pending_hdr_restore = false;
+                        updated_lease.original_hdr_enabled = None;
+                        updated_lease.updated_unix_ms = config::current_unix_ms();
+                        if updated_lease.has_any_pending() {
+                            let _ = upsert_display_lease_at(lease_path, &updated_lease);
+                        } else {
+                            remove_display_lease_at(lease_path, &updated_lease.store_key());
+                        }
+                        if let Ok(mut guard) = self.state.lock() {
+                            guard.active_lease = Some(updated_lease);
+                        }
+                    }
+                    false
+                }
+            }
+            VirtualDisplayHdrAction::RestoreOriginal(orig_enabled) => {
+                if set_hdr_verified(&dev_name, orig_enabled) {
+                    info!(
+                        "Restored Windows HDR state on virtual display '{}' to enabled={} (SDR/non-HDR client switch)",
+                        dev_name, orig_enabled
+                    );
+                    if let Some(mut lease) = lease_opt {
+                        lease.pending_hdr_restore = false;
+                        lease.original_hdr_enabled = None;
+                        lease.updated_unix_ms = config::current_unix_ms();
+                        if lease.has_any_pending() {
+                            let _ = upsert_display_lease_at(lease_path, &lease);
+                        } else {
+                            remove_display_lease_at(lease_path, &lease.store_key());
+                        }
+                        if let Ok(mut guard) = self.state.lock() {
+                            guard.active_lease = Some(lease);
+                        }
+                    }
+                    true
+                } else {
+                    warn!(
+                        "Failed/unverified restoring Windows HDR state on virtual display '{}' to enabled={}; retaining pending_hdr_restore in DisplayLease",
+                        dev_name, orig_enabled
+                    );
+                    false
+                }
+            }
+        }
+    }
+
     /// Generation-fenced disconnect reclaim: if a hot-reconnecting session already bumped
     /// `lease_generation`, returns `false` immediately without touching the handed-over VDD.
     pub fn restore_and_release_for_generation(
@@ -3665,6 +3985,65 @@ impl VirtualDisplayManager {
         drop(guard);
 
         let lease_path = config::vdd_display_lease_path(crate::service::is_running_as_system());
+
+        // Step 1.25 (STRICTLY BEFORE primary restore, detach, and mode/DPI restore): restore
+        // original Windows Advanced Color (HDR) state if Vela auto-enabled HDR on this virtual
+        // display during the session.
+        if let Some(ref mut lease) = active_lease
+            && lease.pending_hdr_restore
+        {
+            #[cfg(windows)]
+            if !simulated {
+                let target_live = enumerate_monitors()
+                    .iter()
+                    .any(|m| m.device_name.eq_ignore_ascii_case(&lease.device_name));
+                let restored = if !target_live {
+                    true
+                } else if let Some(orig_hdr) = lease.original_hdr_enabled {
+                    set_monitor_advanced_color_enabled_verified(&lease.device_name, orig_hdr)
+                } else {
+                    true
+                };
+                if restored {
+                    lease.pending_hdr_restore = false;
+                    lease.original_hdr_enabled = None;
+                    lease.updated_unix_ms = config::current_unix_ms();
+                    let _ = upsert_display_lease_at(&lease_path, lease);
+                } else {
+                    lease.status = DisplayLeaseStatus::PendingRetry;
+                    lease.updated_unix_ms = config::current_unix_ms();
+                    let _ = upsert_display_lease_at(&lease_path, lease);
+                    if let Ok(mut g) = self.state.lock() {
+                        for (k, v) in &snapshots {
+                            g.snapshots.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        for (k, dm) in saved_devmodes {
+                            g.original_devmodes.entry(k).or_insert(dm);
+                        }
+                        if let Some(dev) = detach_candidate {
+                            g.detach_candidate_device = Some(dev);
+                            g.detach_candidate_created_by_vela = detach_candidate_created_by_vela;
+                        }
+                        g.active_lease = Some(lease.clone());
+                    }
+                    warn!(
+                        "DisplayLease '{}': HDR state restore deferred; refusing to restore primary or detach while VDD HDR state is unverified",
+                        lease.device_name
+                    );
+                    return if snapshots.is_empty() {
+                        None
+                    } else {
+                        Some(SnapshotRestoreStatus::Failed)
+                    };
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = simulated;
+                lease.pending_hdr_restore = false;
+                lease.original_hdr_enabled = None;
+            }
+        }
 
         // Step 1.5 (STRICTLY BEFORE detach and mode/DPI restore): restore original Windows primary
         // monitor if Vela temporarily promoted the virtual display during this session.
@@ -4327,6 +4706,8 @@ impl VirtualDisplayManager {
                 original_primary_device: None,
                 original_monitor_positions: Vec::new(),
                 pending_primary_restore: false,
+                pending_hdr_restore: false,
+                original_hdr_enabled: None,
                 status: DisplayLeaseStatus::PendingAttach,
                 pending_window_evacuation: true,
                 pending_mode_restore: false,
@@ -4553,7 +4934,7 @@ impl VirtualDisplayManager {
         // an existing Vela lease) vs a user's pre-existing virtual display (NEVER auto-detached!).
         let prior_disk_lease = load_display_leases_from(&lease_path)
             .remove(&normalize_device_key(&target.device_name));
-        let (prior_mem_created, prior_mem_primary_restore) = self
+        let (prior_mem_created, prior_mem_primary_restore, prior_mem_hdr_restore) = self
             .state
             .lock()
             .ok()
@@ -4570,11 +4951,12 @@ impl VirtualDisplayManager {
                                         l.original_monitor_positions.clone(),
                                     )
                                 }),
+                                l.pending_hdr_restore.then_some(l.original_hdr_enabled),
                             )
                         })
                 })
             })
-            .unwrap_or((false, None));
+            .unwrap_or((false, None, None));
         let prior_primary_restore = prior_mem_primary_restore.or_else(|| {
             prior_disk_lease
                 .as_ref()
@@ -4586,6 +4968,12 @@ impl VirtualDisplayManager {
                     )
                 })
         });
+        let prior_hdr_restore = prior_mem_hdr_restore.or_else(|| {
+            prior_disk_lease
+                .as_ref()
+                .filter(|l| l.pending_hdr_restore)
+                .map(|l| l.original_hdr_enabled)
+        });
         let (
             saved_original_primary_device,
             saved_original_monitor_positions,
@@ -4593,6 +4981,10 @@ impl VirtualDisplayManager {
         ) = match prior_primary_restore {
             Some((orig_dev, orig_pos)) => (orig_dev, orig_pos, true),
             None => (None, Vec::new(), false),
+        };
+        let (saved_pending_hdr_restore, saved_original_hdr_enabled) = match prior_hdr_restore {
+            Some(orig_hdr) => (true, orig_hdr),
+            None => (false, None),
         };
         let created_by_vela = is_virtual
             && (attached_by_vela_now
@@ -4661,6 +5053,8 @@ impl VirtualDisplayManager {
             original_primary_device: saved_original_primary_device,
             original_monitor_positions: saved_original_monitor_positions,
             pending_primary_restore: saved_pending_primary_restore,
+            pending_hdr_restore: saved_pending_hdr_restore,
+            original_hdr_enabled: saved_original_hdr_enabled,
             status: DisplayLeaseStatus::Active,
             pending_window_evacuation: is_virtual,
             pending_mode_restore: lease_snapshot_for_disk
@@ -5048,10 +5442,11 @@ impl Drop for VirtualDisplayManager {
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        CcdVirtualPathCandidate, DISPLAY_CLASS_REGISTRY_SUBKEY, DisplayModeCandidate,
-        DisplaySnapshot, SESSION_MANAGER_REGISTRY_SUBKEY, SUDOVDA_REGISTRY_SUBKEY,
-        SavedMonitorPosition, VddDevnodeEvidence, VddDriverKind, VddProbeEvidence,
-        compute_relative_dpi_scale_step, detect_driver_kind, devmode_already_matches,
+        AdvancedColorInfo, CcdVirtualPathCandidate, DISPLAY_CLASS_REGISTRY_SUBKEY,
+        DisplayModeCandidate, DisplaySnapshot, SESSION_MANAGER_REGISTRY_SUBKEY,
+        SUDOVDA_REGISTRY_SUBKEY, SavedMonitorPosition, VddDevnodeEvidence, VddDriverKind,
+        VddProbeEvidence, compute_relative_dpi_scale_step, decode_advanced_color_flags,
+        decode_ccd_sdr_white_level_nits, detect_driver_kind, devmode_already_matches,
         disp_change_code_name, filter_vdd_pending_rename_entries, parse_utf16_multi_sz,
         rank_ccd_virtual_path_candidates,
     };
@@ -5068,14 +5463,18 @@ mod windows_impl {
     };
     use windows::Win32::Devices::Display::{
         DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
-        DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
-        QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig,
-        SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
-        SetDisplayConfig,
+        DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE,
+        DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
+        GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
+        QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
+        SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
     };
     use windows::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, LUID,
@@ -6606,6 +7005,134 @@ mod windows_impl {
             );
         }
         ok
+    }
+
+    /// Finds the CCD `(adapter_id, target_id)` matching a Win32 GDI device name (`\\.\DISPLAYx`).
+    /// Note: Advanced Color and SDR White Level CCD queries operate on `targetInfo`, not `sourceInfo`.
+    fn find_ccd_target_for_device(device_name: &str) -> Option<(LUID, u32)> {
+        let (paths, _modes) = query_display_config_win32(QDC_ONLY_ACTIVE_PATHS).ok()?;
+        for path in &paths {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            let rc = unsafe {
+                DisplayConfigGetDeviceInfo(
+                    (&raw mut src_name).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
+                )
+            };
+            if rc == ERROR_SUCCESS.0 as i32 {
+                let gdi_name = utf16_z_to_string(&src_name.viewGdiDeviceName);
+                if gdi_name.eq_ignore_ascii_case(device_name) {
+                    return Some((path.targetInfo.adapterId, path.targetInfo.id));
+                }
+            }
+        }
+        None
+    }
+
+    /// Queries live Windows Advanced Color (HDR) support and enabled state via CCD
+    /// `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO`.
+    pub fn get_advanced_color_info_win32(device_name: &str) -> Option<AdvancedColorInfo> {
+        let (adapter_id, target_id) = find_ccd_target_for_device(device_name)?;
+        let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                adapterId: adapter_id,
+                id: target_id,
+            },
+            ..Default::default()
+        };
+        let rc = unsafe {
+            DisplayConfigGetDeviceInfo((&raw mut info).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>())
+        };
+        if rc == ERROR_SUCCESS.0 as i32 {
+            let raw_flags = unsafe { info.Anonymous.value };
+            Some(decode_advanced_color_flags(raw_flags))
+        } else {
+            None
+        }
+    }
+
+    /// Queries Windows SDR content white level in nits (`80..=480`) via CCD
+    /// `DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL`.
+    pub fn get_sdr_white_level_nits_win32(device_name: &str) -> Option<f32> {
+        let (adapter_id, target_id) = find_ccd_target_for_device(device_name)?;
+        let mut pkt = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                adapterId: adapter_id,
+                id: target_id,
+            },
+            SDRWhiteLevel: 0,
+        };
+        let rc = unsafe {
+            DisplayConfigGetDeviceInfo((&raw mut pkt).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>())
+        };
+        if rc == ERROR_SUCCESS.0 as i32 && pkt.SDRWhiteLevel > 0 {
+            Some(decode_ccd_sdr_white_level_nits(pkt.SDRWhiteLevel))
+        } else {
+            None
+        }
+    }
+
+    /// Toggles Windows Advanced Color (HDR) on `device_name` via CCD
+    /// `DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE` and polls
+    /// `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO` (bounded 400ms) to verify live
+    /// end-state.
+    pub fn set_advanced_color_state_verified_win32(device_name: &str, enable: bool) -> bool {
+        let Some(current) = get_advanced_color_info_win32(device_name) else {
+            return false;
+        };
+        if current.enabled == enable {
+            return true;
+        }
+        if enable && !current.can_enable_hdr() {
+            return false;
+        }
+        let Some((adapter_id, target_id)) = find_ccd_target_for_device(device_name) else {
+            return false;
+        };
+        let pkt = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+                size: std::mem::size_of::<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>() as u32,
+                adapterId: adapter_id,
+                id: target_id,
+            },
+            Anonymous: DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0 {
+                value: u32::from(enable),
+            },
+        };
+        let rc = unsafe {
+            DisplayConfigSetDeviceInfo((&raw const pkt).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>())
+        };
+        if rc != ERROR_SUCCESS.0 as i32 {
+            warn!(
+                "DisplayConfigSetDeviceInfo(SET_ADVANCED_COLOR_STATE={enable}) failed for '{device_name}' (rc={rc})"
+            );
+            return false;
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        loop {
+            if let Some(live) = get_advanced_color_info_win32(device_name)
+                && live.enabled == enable
+            {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
 }
 
@@ -8836,6 +9363,8 @@ mod tests {
                 original_primary_device: None,
                 original_monitor_positions: Vec::new(),
                 pending_primary_restore: false,
+                pending_hdr_restore: false,
+                original_hdr_enabled: None,
                 status: DisplayLeaseStatus::Active,
                 pending_window_evacuation: true,
                 pending_mode_restore: false,
@@ -9400,5 +9929,197 @@ mod tests {
             || true,
         );
         assert!(cancelled.is_none());
+    }
+
+    #[test]
+    fn ccd_advanced_color_flags_sdr_white_nits_and_auto_hdr_policy_are_strict_and_safe() {
+        use crate::capture::VideoColorMode;
+
+        // 1. Advanced Color bitfield decoding.
+        let supported_off = decode_advanced_color_flags(0x01);
+        assert!(supported_off.supported);
+        assert!(!supported_off.enabled);
+        assert!(supported_off.can_enable_hdr());
+
+        let supported_on = decode_advanced_color_flags(0x03);
+        assert!(supported_on.supported);
+        assert!(supported_on.enabled);
+
+        let force_disabled = decode_advanced_color_flags(0x09);
+        assert!(force_disabled.supported);
+        assert!(force_disabled.force_disabled);
+        assert!(!force_disabled.can_enable_hdr());
+
+        // 2. SDR white level decoding (1000 = 80 nits, 2500 = 200 nits, 6000 = 480 nits, 0 -> default 200).
+        assert!((decode_ccd_sdr_white_level_nits(0) - 200.0).abs() < 1e-4);
+        assert!((decode_ccd_sdr_white_level_nits(1000) - 80.0).abs() < 1e-4);
+        assert!((decode_ccd_sdr_white_level_nits(3000) - 240.0).abs() < 1e-4);
+        assert!((decode_ccd_sdr_white_level_nits(6000) - 480.0).abs() < 1e-4);
+        assert!((decode_ccd_sdr_white_level_nits(9999) - 480.0).abs() < 1e-4);
+
+        // 3. Policy MUST NEVER auto-toggle physical monitors!
+        assert_eq!(
+            evaluate_virtual_display_hdr_policy(
+                false,
+                true,
+                VideoColorMode::Auto,
+                true,
+                false,
+                false,
+                None
+            ),
+            VirtualDisplayHdrAction::NoOp
+        );
+
+        // 4. Virtual display + HDR PQ client + Auto/10bit_420 + supports HDR + currently off -> Enable.
+        assert_eq!(
+            evaluate_virtual_display_hdr_policy(
+                true,
+                true,
+                VideoColorMode::Auto,
+                true,
+                false,
+                false,
+                None
+            ),
+            VirtualDisplayHdrAction::EnableAndTrackRestore
+        );
+        assert_eq!(
+            evaluate_virtual_display_hdr_policy(
+                true,
+                true,
+                VideoColorMode::Hdr10Bit420,
+                true,
+                false,
+                false,
+                None
+            ),
+            VirtualDisplayHdrAction::EnableAndTrackRestore
+        );
+
+        // 5. Already HDR on virtual display -> NoOp (never overwrites user's pre-existing HDR!).
+        assert_eq!(
+            evaluate_virtual_display_hdr_policy(
+                true,
+                true,
+                VideoColorMode::Auto,
+                true,
+                true,
+                false,
+                None
+            ),
+            VirtualDisplayHdrAction::NoOp
+        );
+
+        // 6. Client switches to Sdr8Bit420 or non-HDR client connects while Vela holds HDR lease -> RestoreOriginal(false).
+        assert_eq!(
+            evaluate_virtual_display_hdr_policy(
+                true,
+                true,
+                VideoColorMode::Sdr8Bit420,
+                true,
+                true,
+                true,
+                Some(false)
+            ),
+            VirtualDisplayHdrAction::RestoreOriginal(false)
+        );
+        assert_eq!(
+            evaluate_virtual_display_hdr_policy(
+                true,
+                false,
+                VideoColorMode::Auto,
+                true,
+                true,
+                true,
+                Some(false)
+            ),
+            VirtualDisplayHdrAction::RestoreOriginal(false)
+        );
+    }
+
+    #[test]
+    fn reconcile_virtual_display_hdr_persists_write_before_mutate_and_restores_on_sdr_switch() {
+        use crate::capture::VideoColorMode;
+        use std::cell::Cell;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vela-vdd-hdr-lease-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lease_path = dir.join("vdd-display-lease.json");
+
+        let mgr = VirtualDisplayManager::new();
+        {
+            let mut g = mgr.state.lock().unwrap();
+            g.active_device = Some(r"\\.\DISPLAY4".into());
+            g.active_is_virtual = true;
+            g.simulated_only = false;
+        }
+
+        let live_hdr = Cell::new(false);
+        let saw_persisted_before_mutate = Cell::new(false);
+        let lease_path_check = lease_path.clone();
+
+        // 1. HDR10 PQ client enables Auto-HDR -> lease MUST be on disk BEFORE set_hdr runs!
+        let changed = mgr.reconcile_virtual_display_hdr_at_with_ops(
+            &lease_path,
+            true,
+            VideoColorMode::Auto,
+            |_dev| {
+                Some(AdvancedColorInfo {
+                    supported: true,
+                    enabled: live_hdr.get(),
+                    wide_color_enforced: false,
+                    force_disabled: false,
+                })
+            },
+            |dev, enable| {
+                assert_eq!(dev, r"\\.\DISPLAY4");
+                assert!(enable);
+                let disk = load_display_leases_from(&lease_path_check);
+                let entry = disk
+                    .get(r"\\.\DISPLAY4")
+                    .expect("DisplayLease must be written BEFORE CCD HDR mutation");
+                assert!(entry.pending_hdr_restore);
+                assert_eq!(entry.original_hdr_enabled, Some(false));
+                saw_persisted_before_mutate.set(true);
+                live_hdr.set(true);
+                true
+            },
+        );
+        assert!(changed);
+        assert!(saw_persisted_before_mutate.get());
+        assert!(mgr.active_lease().unwrap().pending_hdr_restore);
+
+        // 2. Switching to SDR client cleanly restores HDR -> false and clears pending_hdr_restore.
+        let restored = mgr.reconcile_virtual_display_hdr_at_with_ops(
+            &lease_path,
+            false,
+            VideoColorMode::Auto,
+            |_dev| {
+                Some(AdvancedColorInfo {
+                    supported: true,
+                    enabled: live_hdr.get(),
+                    wide_color_enforced: false,
+                    force_disabled: false,
+                })
+            },
+            |_dev, enable| {
+                assert!(!enable);
+                live_hdr.set(false);
+                true
+            },
+        );
+        assert!(restored);
+        assert!(!live_hdr.get());
+        assert!(!mgr.active_lease().unwrap().pending_hdr_restore);
+        assert_eq!(mgr.active_lease().unwrap().original_hdr_enabled, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
