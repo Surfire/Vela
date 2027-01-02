@@ -11,8 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Android 9（API 28）实机建连闪退与 TV 焦点体验修复**
+- **Android 9（API 28）实机建连闪退、TV 焦点与 TV 手柄 Player 1 抢占修复**
   - 将 API 29 才引入的 `PowerManager.OnThermalStatusChangedListener` 隔离到 `@RequiresApi(Build.VERSION_CODES.Q)` 的 `ThermalStatusApi29` 辅助对象，根治 Android 9 手机与电视盒子（如 S905X3）打开 `SessionActivity` 时抛 `NoClassDefFoundError` 闪退的问题，并补充 API 28 Robolectric 实例化回归测试。
+  - 修复 Android TV 盒子上 `virtual-search` 虚拟语音遥控器及 2.4G 飞鼠接收器（如 `USB USB Device 0c45:8101`）按 `deviceId` 顺序抢占 XInput Player 1（Slot 0）导致真 Xbox/PS/Switch 手柄被挤到 Slot 2 无法游玩单机游戏（如 GTA）的 P0 缺陷：过滤系统幽灵遥控器并对实体手柄实行按可信度分级排序与热插拔 Slot 0 优先抢占，确保真手柄在冷启动与热插拔下始终稳占 Player 1。
   - 修复 Android TV 冷启动未切换至 `InputMode.Keyboard` 且青色主操作按钮焦点环对比度不足的问题，冷启动首帧即以高对比白色外环高亮主按钮，遥控器按一次确认键即可直连；同时修复 TV 附近局域网卡片硬编码「需要扫码配对」角标与 IP 副标题截断问题。
 
 ### Highlights (v0.9.0 正式版核心汇总)
@@ -23,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Highlights (English)
 
-- **Android 9 (API 28) TV Crash & Focus Hotfix**: Isolates API 29 `PowerManager.OnThermalStatusChangedListener` inside an `@RequiresApi(Build.VERSION_CODES.Q)` helper (fixing `NoClassDefFoundError` when opening `SessionActivity` on Android 9 TV boxes, covered by a new API 28 Robolectric regression test), switches TV launch to `InputMode.Keyboard` with a high-contrast white focus ring on the primary CTA for 1-press OK launch, and fixes the camera-free nearby-host badge label & IP subtitle truncation on TV.
+- **Android 9 (API 28) TV Crash, Focus & Gamepad P1 Slot-Hijack Hotfix**: Isolates API 29 `PowerManager.OnThermalStatusChangedListener` inside an `@RequiresApi(Build.VERSION_CODES.Q)` helper (fixing `NoClassDefFoundError` on Android 9 TV boxes), filters phantom Android TV remotes (`virtual-search`) and priority-ranks / preempts Slot 0 so real Xbox/PlayStation/Switch controllers always claim XInput Player 1 ahead of 2.4G air-mouse dongles (fixing GTA and single-player games on TV boxes), switches TV launch to `InputMode.Keyboard` with a high-contrast white focus ring on the primary CTA, and fixes the camera-free nearby-host badge label & IP subtitle truncation on TV.
 - **v0.9.0 General Availability**: Ships the complete cross-platform UI/UX redesign (Android, macOS, Windows), first-class Android TV & 32-bit `armeabi-v7a` dual-APK support with ABI-safe updates, low-RTT LAN/Wi-Fi congestion control & host MFT/MMCSS streaming upgrades, fixed/custom virtual display gaming resolutions, and Android SDR color fidelity.
 
 ---

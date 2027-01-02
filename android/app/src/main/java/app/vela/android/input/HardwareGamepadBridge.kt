@@ -187,20 +187,59 @@ class HardwareGamepadBridge(
     }
 
     /**
-     * Registers a hardware gamepad and assigns the lowest free slot (`0..3`).
-     * If `descriptor.deviceId` is already assigned, updates its metadata and returns the same slot.
-     * Returns `null` if all 4 slots are already occupied by other devices.
+     * Registers a hardware gamepad and assigns the best slot (`0..3`).
+     *
+     * - If `descriptor.deviceId` is already assigned, updates its metadata and returns the same slot.
+     * - If a strictly lower-priority generic device (e.g. a TV 2.4G air-mouse dongle with
+     *   [GamepadDeviceDescriptor.slotPriority] == 1) occupies a lower slot (such as Slot 0 / Player 1),
+     *   the higher-priority real controller preempts that slot and shifts the displaced device to the
+     *   lowest free slot (emitting a reliable neutral snapshot on the displaced slot if it was active).
+     * - Equal-priority controllers never preempt each other; Player 1 stays pinned to Slot 0.
+     * - Returns `null` if all 4 slots are occupied by devices of equal or higher priority.
      */
-    fun onDeviceAdded(descriptor: GamepadDeviceDescriptor): Int? = synchronized(lock) {
-        val existingSlot = deviceToSlot[descriptor.deviceId]
-        if (existingSlot != null) {
-            slots[existingSlot]?.descriptor = descriptor
-            return existingSlot
+    fun onDeviceAdded(descriptor: GamepadDeviceDescriptor): Int? {
+        var preemptedNeutral: GamepadEmittedState? = null
+        val assignedSlot = synchronized(lock) {
+            val existingSlot = deviceToSlot[descriptor.deviceId]
+            if (existingSlot != null) {
+                slots[existingSlot]?.descriptor = descriptor
+                return@synchronized existingSlot
+            }
+
+            val incomingPriority = descriptor.slotPriority()
+            val preemptSlot = (0 until GAMEPAD_MAX_SLOTS).firstOrNull { idx ->
+                val occupant = slots[idx]
+                occupant != null && occupant.descriptor.slotPriority() < incomingPriority
+            }
+
+            if (preemptSlot != null) {
+                val displaced = slots[preemptSlot]!!
+                if (!displaced.lastEmitted.isNeutral()) {
+                    preemptedNeutral = GamepadEmittedState(
+                        snapshot = GamepadSnapshot.neutral(preemptSlot),
+                        reliableEdge = true
+                    )
+                }
+                deviceToSlot.remove(displaced.descriptor.deviceId)
+                slots[preemptSlot] = SlotState(slot = preemptSlot, descriptor = descriptor)
+                deviceToSlot[descriptor.deviceId] = preemptSlot
+
+                val relocationSlot = (0 until GAMEPAD_MAX_SLOTS).firstOrNull { slots[it] == null }
+                if (relocationSlot != null) {
+                    slots[relocationSlot] = SlotState(slot = relocationSlot, descriptor = displaced.descriptor)
+                    deviceToSlot[displaced.descriptor.deviceId] = relocationSlot
+                }
+                return@synchronized preemptSlot
+            }
+
+            val freeSlot = (0 until GAMEPAD_MAX_SLOTS).firstOrNull { slots[it] == null }
+                ?: return@synchronized null
+            slots[freeSlot] = SlotState(slot = freeSlot, descriptor = descriptor)
+            deviceToSlot[descriptor.deviceId] = freeSlot
+            freeSlot
         }
-        val freeSlot = (0 until GAMEPAD_MAX_SLOTS).firstOrNull { slots[it] == null } ?: return null
-        slots[freeSlot] = SlotState(slot = freeSlot, descriptor = descriptor)
-        deviceToSlot[descriptor.deviceId] = freeSlot
-        freeSlot
+        preemptedNeutral?.let { onSnapshot?.invoke(it) }
+        return assignedSlot
     }
 
     /**
@@ -425,25 +464,43 @@ class HardwareGamepadBridge(
     // ── Android Framework Adapters ─────────────────────────────────────────────────────────────
 
     /**
-     * Scans connected Android [InputDevice] IDs, adds newly discovered gamepads, and removes any
-     * previously registered devices that are no longer connected.
+     * Scans connected Android [InputDevice] IDs, removes stale devices, filters out phantom TV
+     * remotes (such as `virtual-search`), and registers real gamepads in descending
+     * [GamepadDeviceDescriptor.slotPriority] order so genuine controllers always claim Slot 0 (P1).
      */
     fun syncConnectedDevices(
         deviceIds: IntArray = InputDevice.getDeviceIds(),
         deviceLookup: (Int) -> InputDevice? = { InputDevice.getDevice(it) }
     ) {
-        val presentGamepadIds = HashSet<Int>(deviceIds.size)
+        val eligibleDescriptors = ArrayList<GamepadDeviceDescriptor>(deviceIds.size)
         for (id in deviceIds) {
             val device = deviceLookup(id) ?: continue
             if (!isGamepadDevice(device)) continue
-            presentGamepadIds.add(id)
-            onDeviceAdded(descriptorFromInputDevice(device))
+            eligibleDescriptors.add(descriptorFromInputDevice(device))
+        }
+        syncConnectedDescriptors(eligibleDescriptors)
+    }
+
+    /**
+     * Pure JVM-testable descriptor sync used by [syncConnectedDevices].
+     */
+    fun syncConnectedDescriptors(descriptors: List<GamepadDeviceDescriptor>) {
+        val presentGamepadIds = HashSet<Int>(descriptors.size)
+        for (desc in descriptors) {
+            presentGamepadIds.add(desc.deviceId)
         }
         val staleIds = synchronized(lock) {
             deviceToSlot.keys.filter { it !in presentGamepadIds }
         }
         for (staleId in staleIds) {
             onDeviceRemoved(staleId)
+        }
+        val prioritized = descriptors.sortedWith(
+            compareByDescending<GamepadDeviceDescriptor> { it.slotPriority() }
+                .thenBy { it.deviceId }
+        )
+        for (desc in prioritized) {
+            onDeviceAdded(desc)
         }
     }
 
@@ -470,7 +527,7 @@ class HardwareGamepadBridge(
         val device = event.device
         val sources = event.source or (device?.sources ?: 0)
         if (!isGamepadSource(sources)) return false
-        if (device != null && device.isVirtual) return false
+        if (device != null && !isGamepadDevice(device)) return false
 
         val descriptor = device?.let { descriptorFromInputDevice(it) }
         val result = handleKeyEvent(
@@ -493,7 +550,7 @@ class HardwareGamepadBridge(
         val device = event.device
         val sources = event.source or (device?.sources ?: 0)
         if (!isGamepadSource(sources)) return false
-        if (device != null && device.isVirtual) return false
+        if (device != null && !isGamepadDevice(device)) return false
 
         val hasZOrRz = device == null ||
             device.getMotionRange(MotionEvent.AXIS_Z) != null ||
@@ -625,8 +682,52 @@ class HardwareGamepadBridge(
                 (sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
 
         fun isGamepadDevice(device: InputDevice?): Boolean {
-            if (device == null || device.id < 0 || device.isVirtual) return false
-            return isGamepadSource(device.sources)
+            if (device == null) return false
+            val hasJoystickAxes =
+                device.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null &&
+                    device.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_JOYSTICK) != null
+            return isEligibleHardwareGamepad(
+                deviceId = device.id,
+                isVirtual = device.isVirtual,
+                sources = device.sources,
+                name = device.name ?: "",
+                vendorId = device.vendorId,
+                productId = device.productId,
+                hasJoystickAxes = hasJoystickAxes
+            )
+        }
+
+        /**
+         * Pure JVM-testable eligibility filter that accepts genuine physical controllers while
+         * rejecting Android TV system phantom remotes (e.g. `virtual-search` uinput devices that
+         * report `isVirtual == false` and `SOURCE_GAMEPAD` with `vid=0, pid=0` and zero stick axes).
+         */
+        fun isEligibleHardwareGamepad(
+            deviceId: Int,
+            isVirtual: Boolean,
+            sources: Int,
+            name: String,
+            vendorId: Int,
+            productId: Int,
+            hasJoystickAxes: Boolean
+        ): Boolean {
+            if (deviceId < 0 || isVirtual || !isGamepadSource(sources)) return false
+            val lowerName = name.trim().lowercase()
+            if (lowerName == "virtual-search" ||
+                lowerName.contains("virtual-search") ||
+                lowerName.startsWith("virtual-") ||
+                lowerName == "cec-input"
+            ) {
+                return false
+            }
+            val profile = GamepadDeviceDescriptor.detectProfile(
+                vendorId = vendorId,
+                productId = productId,
+                name = name
+            )
+            if (profile != GamepadHardwareProfile.GENERIC) return true
+            if (vendorId == 0 && productId == 0 && !hasJoystickAxes) return false
+            return true
         }
 
         fun descriptorFromInputDevice(device: InputDevice): GamepadDeviceDescriptor =

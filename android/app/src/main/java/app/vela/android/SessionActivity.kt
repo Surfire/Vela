@@ -4002,6 +4002,7 @@ class SessionActivity : FragmentActivity() {
 
     private fun handleHardwareGamepadAdded(deviceId: Int, device: InputDevice? = null) {
         val bridge = hardwareGamepadBridge ?: return
+        val previousSlots = currentHardwareSlotMap()
         val previouslyKnownSlot = bridge.activeSlotForDevice(deviceId)
         val previousDescriptor = previouslyKnownSlot?.let { bridge.descriptorForSlot(it) }
         val slot = bridge.onInputDeviceAdded(
@@ -4044,6 +4045,17 @@ class SessionActivity : FragmentActivity() {
             forceAnnounceHardware = true
         )
         applyHardwareAnnouncementResult(result)
+        // If priority preemption shifted an existing lower-priority device to another slot, announce
+        // its new slot on the host cleanly as well.
+        if (connectedAndForeground) {
+            val mode = sessionStore.current.gamepadEmulationMode
+            for ((otherSlot, otherDesc) in occupied) {
+                if (otherSlot != slot && previousSlots[otherSlot] != otherDesc) {
+                    client.sendGamepadConnect(otherSlot, otherDesc.defaultTargetKind(mode), otherDesc.name)
+                    announcedHostGamepadSlots.add(otherSlot)
+                }
+            }
+        }
         syncVideoUltraLowLatencyMode()
         showToast("已连接手柄：${desc.name}", 1800L)
     }
