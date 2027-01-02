@@ -1125,7 +1125,7 @@ where
 /// On cached open failure, invalidates the stale entry (and blocks direct-create re-caching when
 /// the driver does not support bare `CoCreateInstance`) and falls back seamlessly to the full
 /// `SameAdapterHardware -> AnyAdapterHardware -> Software` lazy tiered enumeration.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_open_mft_with_cache<
     Id,
