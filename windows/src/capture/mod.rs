@@ -857,8 +857,7 @@ impl EncodeResolutionLadder {
             .iter()
             .position(|&r| r <= target_long)
             .unwrap_or(self.rungs.len().saturating_sub(1));
-        // PR-4 core hook: once `BppDrsController::sync_external_long_edge(u32::from(target_long))`
-        // lands in `core/vela-transport/src/rate_control.rs`, invoke `self.bpp_drs.sync_external_long_edge(...)` here.
+        self.bpp_drs.sync_external_long_edge(u32::from(target_long));
         self.record_external_step(now);
     }
 
@@ -6973,6 +6972,11 @@ mod tests {
             (2560, 1440),
             "ladder.current_dimensions() must stay synced with four_k_guard for telemetry & upscale"
         );
+        assert_eq!(
+            ladder.bpp_drs.current_advice(17_500).max_long_edge,
+            2560,
+            "sync_external_step must align bpp_drs rung immediately on four_k_guard downscale"
+        );
 
         // 2. Drop to 6.5 Mbps (< 7.96 Mbps 1440p floor) after cooldown -> steps `2560 -> 1920`
         //    exactly ONCE without duplicate MFT restarts.
@@ -6995,6 +6999,7 @@ mod tests {
         }
         assert_eq!(step_1920_count, 1);
         assert_eq!(ladder.current_dimensions(), (1920, 1080));
+        assert_eq!(ladder.bpp_drs.current_advice(6_500).max_long_edge, 1920);
 
         // 3. Hysteresis deadband check: at 8.5 Mbps (between 7.96M downscale & 9.73M upscale),
         //    `blocks_upscale` & `coordinate_resolution_step` MUST NOT oscillate back to 2560!
@@ -7028,6 +7033,11 @@ mod tests {
             "4K VDD/physical display must recover 1920 -> 2560 at 15 Mbps without getting stranded"
         );
         assert_eq!(ladder.current_dimensions(), (2560, 1440));
+        assert_eq!(
+            ladder.bpp_drs.current_advice(15_000).max_long_edge,
+            2560,
+            "sync_external_step must align bpp_drs rung immediately on 1920 -> 2560 recovery"
+        );
 
         // 5. Sustain 26.0 Mbps (>= 24M, >= 52 mBPP SmoothMotion 4K threshold) -> restores native
         //    `3840x2160` once SmoothMotion's 15s upscale hold completes.
@@ -7051,6 +7061,7 @@ mod tests {
         }
         assert!(restored_4k);
         assert_eq!(ladder.current_dimensions(), (3840, 2160));
+        assert_eq!(ladder.bpp_drs.current_advice(26_000).max_long_edge, 3840);
         assert!(!four_k.is_downscaled());
     }
 
