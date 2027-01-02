@@ -166,17 +166,28 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
         rel_text = RELEASE_YML.read_text(encoding="utf-8")
 
         self.assertIn("targets: aarch64-linux-android, armv7-linux-androideabi", ci_text)
+        self.assertIn("if: needs.scope.outputs.android_armv7 == 'true'", ci_text)
         self.assertIn("--target armv7-linux-androideabi -- -D warnings", ci_text)
         self.assertIn("--expected-abi armeabi-v7a", ci_text)
+        self.assertIn("if: needs.scope.outputs.full_release_check == 'true' && needs.scope.outputs.android_armv7 == 'true'", ci_text)
 
         self.assertIn("targets: aarch64-linux-android, armv7-linux-androideabi", rel_text)
-        self.assertIn('VELA_ANDROID_ABIS="arm64-v8a,armeabi-v7a" ./scripts/build-rust-android.sh', rel_text)
-        self.assertIn("VELA_INCLUDE_ARMV7=1 scripts/package-android-release.sh", rel_text)
+        self.assertIn("include_armv7:", rel_text)
+        self.assertIn('VELA_ANDROID_ABIS="arm64-v8a,armeabi-v7a"', rel_text)
+        self.assertIn('VELA_ANDROID_ABIS="arm64-v8a"', rel_text)
+        self.assertIn("export VELA_INCLUDE_ARMV7=1", rel_text)
+        self.assertIn("export VELA_INCLUDE_ARMV7=0", rel_text)
         self.assertIn("--apk android-dist/Vela-android-armv7.apk", rel_text)
         self.assertIn("--expected-abi armeabi-v7a", rel_text)
         self.assertIn("--manifest android-dist/vela-update-android.json", rel_text)
+        self.assertIn("--skip-armv7", rel_text)
+        self.assertNotIn(
+            "Lint Rust vela-ffi for Android armeabi-v7a|Run Android unit tests",
+            rel_text,
+            "release.yml must not require armeabi-v7a lint to reuse verified arm64 CI",
+        )
 
-        for script_name in ("build-rust-android.sh", "package-android-release.sh"):
+        for script_name in ("build-rust-android.sh", "package-android-release.sh", "dev-install.sh"):
             proc = subprocess.run(
                 ["bash", "-n", str(REPO_ROOT / "scripts" / script_name)],
                 capture_output=True,

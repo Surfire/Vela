@@ -577,6 +577,7 @@ fun BoxScope.SessionTelemetryHudOverlay(
             hasReceivedFpsSample = uiState.hasReceivedFpsSample,
             disconnectedStatusText = uiState.statusText
         )
+        val hdrBadge = resolveHdr10StatusBadge(uiState.negotiatedColorTransfer)
         val pathDotColor = when {
             health.kind == StreamHealthKind.STALLED -> VelaColors.DestructiveRed
             health.kind == StreamHealthKind.LOW_FPS -> VelaColors.WarningAmber
@@ -608,32 +609,26 @@ fun BoxScope.SessionTelemetryHudOverlay(
                     )
                     val thermalSuffix = stringResource(R.string.overlay_thermal_suffix)
                     Text(
-                        text = buildString {
-                            append(pathKind.label)
-                            append(" · ")
-                            append(rttLabel)
-                            if (p95Label != null) {
-                                append(" (")
-                                append(p95Label)
-                                append(")")
-                            }
-                            append(" · ")
-                            append(health.hudFpsLabel)
-                            if (t.bitrateKbps > 0) {
-                                append(" · ")
-                                append(t.formattedBitrate)
-                            }
-                            if (t.thermalThrottled && health.kind != StreamHealthKind.LOW_FPS) {
-                                append(thermalSuffix)
-                            }
-                        },
+                        text = formatTelemetryHudReadout(
+                            pathLabel = pathKind.label,
+                            rttLabel = rttLabel,
+                            p95Label = p95Label,
+                            hudFpsLabel = health.hudFpsLabel,
+                            formattedBitrate = if (t.bitrateKbps > 0) t.formattedBitrate else null,
+                            showThermalTag = t.thermalThrottled && health.kind != StreamHealthKind.LOW_FPS,
+                            thermalSuffix = thermalSuffix
+                        ),
                         fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextPrimary,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (hdrBadge != null) {
+                        SessionHdr10BadgePill(label = hdrBadge, compact = true)
+                    }
                 }
             }
 
@@ -1019,17 +1014,89 @@ internal fun shouldShowMultiHostSwitcherCard(hosts: List<SessionHostSummary>): B
 internal fun shouldShowDisplayPlacementInMoreSheet(uiState: SessionUiState): Boolean =
     !uiState.hostSupportsDisplaySwitch || uiState.activeDisplayId.isBlank() || uiState.activeDisplayId == "virtual"
 
+internal fun isHdr10Negotiated(colorTransfer: String?): Boolean =
+    when (colorTransfer?.trim()?.lowercase()) {
+        "pq", "st2084", "smpte2084" -> true
+        else -> false
+    }
+
+internal fun resolveHdr10StatusBadge(colorTransfer: String?): String? =
+    if (isHdr10Negotiated(colorTransfer)) "HDR10" else null
+
+internal fun formatActiveColorQualityLabel(
+    videoColorMode: String,
+    negotiatedColorTransfer: String? = null
+): String {
+    val isHdr10 = isHdr10Negotiated(negotiatedColorTransfer)
+    return when (videoColorMode) {
+        "10bit_420" -> if (isHdr10) "10-bit HDR10" else "10-bit"
+        "444" -> if (isHdr10) "4:4:4 HDR10" else "4:4:4"
+        "8bit_420" -> "8-bit"
+        else -> if (isHdr10) "HDR10" else "自动画质"
+    }
+}
+
+internal fun formatTelemetryHudReadout(
+    pathLabel: String,
+    rttLabel: String,
+    p95Label: String?,
+    hudFpsLabel: String,
+    formattedBitrate: String?,
+    showThermalTag: Boolean,
+    thermalSuffix: String = " · 温控"
+): String = buildString {
+    append(pathLabel)
+    append(" · ")
+    append(rttLabel)
+    if (p95Label != null) {
+        append(" (")
+        append(p95Label)
+        append(")")
+    }
+    append(" · ")
+    append(hudFpsLabel)
+    if (!formattedBitrate.isNullOrBlank()) {
+        append(" · ")
+        append(formattedBitrate)
+    }
+    if (showThermalTag) {
+        append(thermalSuffix)
+    }
+}
+
+@Composable
+private fun SessionHdr10BadgePill(
+    label: String = "HDR10",
+    compact: Boolean = false
+) {
+    Surface(
+        color = VelaColors.AccentCyan.copy(alpha = 0.16f),
+        shape = RoundedCornerShape(if (compact) 7.dp else 8.dp),
+        border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
+    ) {
+        Text(
+            text = label,
+            fontSize = if (compact) 9.5.sp else 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = VelaColors.AccentCyan,
+            maxLines = 1,
+            modifier = Modifier.padding(
+                horizontal = if (compact) 5.5.dp else 6.dp,
+                vertical = if (compact) 1.5.dp else 2.dp
+            )
+        )
+    }
+}
+
 internal fun formatMoreSheetAdvancedSummary(
     uiState: SessionUiState,
     maxPanelRefreshHz: Int
 ): String {
     val hzLabel = if (uiState.preferredRefreshHz == 60) "60Hz" else "自动 ${maxPanelRefreshHz}Hz"
-    val colorLabel = when (uiState.videoColorMode) {
-        "10bit_420" -> "10-bit"
-        "444" -> "4:4:4"
-        "8bit_420" -> "8-bit"
-        else -> "自动画质"
-    }
+    val colorLabel = formatActiveColorQualityLabel(
+        videoColorMode = uiState.videoColorMode,
+        negotiatedColorTransfer = uiState.negotiatedColorTransfer
+    )
     val resolutionBadge = when (uiState.virtualDisplayResolutionMode) {
         VirtualDisplayResolutionMode.AUTO -> null
         VirtualDisplayResolutionMode.CUSTOM -> {
@@ -1089,12 +1156,10 @@ internal fun formatDisplayAndAudioSummary(
     maxPanelRefreshHz: Int
 ): String {
     val hzLabel = if (uiState.preferredRefreshHz == 60) "60Hz" else "自动 ${maxPanelRefreshHz}Hz"
-    val colorLabel = when (uiState.videoColorMode) {
-        "10bit_420" -> "10-bit"
-        "444" -> "4:4:4"
-        "8bit_420" -> "8-bit"
-        else -> "自动画质"
-    }
+    val colorLabel = formatActiveColorQualityLabel(
+        videoColorMode = uiState.videoColorMode,
+        negotiatedColorTransfer = uiState.negotiatedColorTransfer
+    )
     val audioLabel = if (uiState.remoteAudioEnabled) "声音开" else "已静音"
     return "$hzLabel · $colorLabel · $audioLabel"
 }
@@ -1236,6 +1301,7 @@ fun SessionMoreSheetContent(
     }
     val isUnhealthy = !uiState.isConnected || streamHealth.needsRecoveryAction
     val isWindowsHost = WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)
+    val hdrBadge = resolveHdr10StatusBadge(uiState.negotiatedColorTransfer)
     val showGamepadTile = shouldShowGamepadQuickTile(uiState.hostOs)
     val isManualRotation = uiState.orientationMode == SessionOrientationMode.FORCE_PORTRAIT ||
         uiState.orientationMode == SessionOrientationMode.FORCE_LANDSCAPE
@@ -1314,6 +1380,9 @@ fun SessionMoreSheetContent(
                                                 color = badgeColor,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                             )
+                                        }
+                                        if (hdrBadge != null) {
+                                            SessionHdr10BadgePill(label = hdrBadge)
                                         }
                                     }
                                 }
@@ -1712,7 +1781,8 @@ fun SessionMoreSheetContent(
                                 "8bit_420" to "8-bit"
                             ),
                             selectedKey = uiState.videoColorMode,
-                            onSelect = onSelectVideoColorMode
+                            onSelect = onSelectVideoColorMode,
+                            statusBadge = if (uiState.isConnected) hdrBadge else null
                         )
 
                         SessionMoreOptionPillRow(
@@ -2268,6 +2338,11 @@ fun SessionMoreSheetContent(
                                             append(uiState.negotiatedColorPrimaries ?: "default")
                                             append("/")
                                             append(uiState.negotiatedColorTransfer ?: "default")
+                                            if (hdrBadge != null) {
+                                                append(" (")
+                                                append(hdrBadge)
+                                                append(")")
+                                            }
                                         }
                                     },
                                     fontSize = 11.5.sp,
@@ -2999,15 +3074,24 @@ internal fun <T> SessionMoreOptionPillRow(
     label: String,
     options: List<Pair<T, String>>,
     selectedKey: T,
-    onSelect: (T) -> Unit
+    onSelect: (T) -> Unit,
+    statusBadge: String? = null
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            color = VelaColors.TextSecondary
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = VelaColors.TextSecondary
+            )
+            if (!statusBadge.isNullOrBlank()) {
+                SessionHdr10BadgePill(label = statusBadge)
+            }
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()

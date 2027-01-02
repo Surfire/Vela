@@ -384,3 +384,7 @@
 "menubar.footer.update_available_help" = "Open About & Updates to view the new version";
 "settings.pairing.copy_fingerprint" = "Copy Fingerprint";
 "settings.pairing.copy_fingerprint_help" = "Copy full SHA-256 certificate fingerprint";
+
+/* Added for PR #157 HDR10 Pipeline */
+"viewer.hdr.help_edr_enabled" = "HDR10 PQ (BT.2020) · Apple EDR extended dynamic range enabled";
+"viewer.hdr.help_sdr_tonemap" = "HDR10 PQ (BT.2020) · External display is SDR, automatic tone mapping active";

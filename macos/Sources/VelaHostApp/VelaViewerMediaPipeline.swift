@@ -210,6 +210,7 @@ final class VelaViewerCanvasNSView: NSView {
 
         hdrDisplayLayer.videoGravity = .resizeAspect
         hdrDisplayLayer.backgroundColor = NSColor.black.cgColor
+        hdrDisplayLayer.wantsExtendedDynamicRangeContent = true
         hdrDisplayLayer.isHidden = true
         layer?.addSublayer(hdrDisplayLayer)
 
@@ -369,6 +370,14 @@ final class VelaViewerCanvasNSView: NSView {
         CATransaction.setDisableActions(true)
         hdrDisplayLayer.isHidden = !enabled
         sdrVideoLayer.isHidden = enabled
+        CATransaction.commit()
+    }
+
+    func setExtendedDynamicRangeEnabled(_ enabled: Bool) {
+        guard hdrDisplayLayer.wantsExtendedDynamicRangeContent != enabled else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hdrDisplayLayer.wantsExtendedDynamicRangeContent = enabled
         CATransaction.commit()
     }
 

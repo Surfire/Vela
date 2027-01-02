@@ -1046,6 +1046,15 @@ impl HostPlatform for LiveWindowsPlatform {
         vela_win::capture::is_display_hdr(self.effective_prefer_virtual(), target_device_name)
     }
 
+    fn reconcile_virtual_display_hdr(
+        &self,
+        client_supports_hdr_pq: bool,
+        requested_color_mode: VideoColorMode,
+    ) -> bool {
+        self.vdd
+            .reconcile_virtual_display_hdr(client_supports_hdr_pq, requested_color_mode)
+    }
+
     fn restore_virtual_display(&self) {
         let auto_detach = self
             .config

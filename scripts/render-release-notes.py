@@ -95,6 +95,7 @@ def render_github_release_body(
     is_prerelease: bool = False,
     macos_signed: bool = False,
     android_signed: bool = True,
+    armv7_included: bool = True,
     windows_included: bool = True,
 ) -> str:
     version = normalize_version(tag)
@@ -205,11 +206,22 @@ def render_github_release_body(
 
     # Android section
     parts.append("")
-    parts.append("##### Android Client（Android 9+ / API 28+，`arm64-v8a` / `armeabi-v7a`）")
-    parts.append(
-        "- **安装包 / Artifacts**：`Vela-android-arm64.apk`（64 位手机 / 平板，推荐）、"
-        "`Vela-android-armv7.apk`（32 位设备 / Android 9 电视盒子）、`vela-update-android.json(.sig)`"
-    )
+    if armv7_included:
+        parts.append("##### Android Client（Android 9+ / API 28+，`arm64-v8a` / `armeabi-v7a`）")
+        parts.append(
+            "- **安装包 / Artifacts**：`Vela-android-arm64.apk`（64 位手机 / 平板，推荐）、"
+            "`Vela-android-armv7.apk`（32 位设备 / Android 9 电视盒子）、`vela-update-android.json(.sig)`"
+        )
+    else:
+        parts.append("##### Android Client（Android 9+ / API 28+，`arm64-v8a`）")
+        parts.append(
+            "- **安装包 / Artifacts**：`Vela-android-arm64.apk`（64 位手机 / 平板，推荐）、"
+            "`vela-update-android.json(.sig)`"
+        )
+        parts.append(
+            "> **32 位说明 / 32-bit note**：预发布版本默认仅构建 `arm64-v8a` 以加速验证；"
+            "`Vela-android-armv7.apk`（32 位设备 / Android 9 电视盒子）随正式版（GA）或手动开启 `include_armv7=true` 提供。"
+        )
     if not android_signed:
         parts.append(
             "> **说明 / Note**：此预发布 APK 为未签名构建，如需直接安装请使用本地签名或等待配置正式签名密钥。"
@@ -299,10 +311,13 @@ def run_self_test() -> None:
         is_prerelease=True,
         macos_signed=False,
         android_signed=True,
+        armv7_included=False,
         windows_included=True,
     )
     assert "预发布候选版 / Prerelease" in pre
     assert "brew install --cask" not in pre
+    assert "Vela-android-arm64.apk" in pre
+    assert "预发布版本默认仅构建 `arm64-v8a`" in pre
 
     print("[vela] render-release-notes.py self-test passed.")
 
@@ -330,6 +345,7 @@ def main(argv: list[str]) -> int:
     p_body.add_argument("--prerelease", action="store_true")
     p_body.add_argument("--macos-signed", action="store_true")
     p_body.add_argument("--android-unsigned", action="store_true")
+    p_body.add_argument("--skip-armv7", action="store_true")
     p_body.add_argument("--skip-windows", action="store_true")
     p_body.add_argument("--strict", action="store_true")
     p_body.add_argument("--output", type=Path, default=None)
@@ -372,6 +388,7 @@ def main(argv: list[str]) -> int:
         is_prerelease=args.prerelease,
         macos_signed=args.macos_signed,
         android_signed=not args.android_unsigned,
+        armv7_included=not args.skip_armv7,
         windows_included=not args.skip_windows,
     )
     if args.output:

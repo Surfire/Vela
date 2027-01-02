@@ -2750,6 +2750,133 @@ internal struct StillOverlayStabilityGate: Sendable {
     }
 }
 
+/// Negotiated stream color metadata received from remote `DisplayChanged` control messages.
+public struct VelaViewerColorMetadata: Sendable, Equatable, Hashable {
+    public let primaries: String?
+    public let transfer: String?
+
+    public init(primaries: String?, transfer: String?) {
+        let trimmedPrimaries = primaries?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedTransfer = transfer?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.primaries = (trimmedPrimaries?.isEmpty == false) ? trimmedPrimaries : nil
+        self.transfer = (trimmedTransfer?.isEmpty == false) ? trimmedTransfer : nil
+    }
+
+    /// Strictly `true` ONLY when the negotiated transfer function is SMPTE ST 2084 PQ HDR10.
+    /// SDR 8-bit (`bt709`/`sdr`/`srgb`/`nil`) and SDR 10-bit (`display_p3`/`srgb`) ALWAYS return `false`.
+    public var isHdrPq: Bool {
+        guard let t = transfer else { return false }
+        return t == "pq" || t == "st2084" || t == "smpte2084" || t == "smpte_st_2084_pq"
+    }
+}
+
+/// Pure, deterministic state machine governing macOS Desktop Viewer EDR capability detection,
+/// `ClientCapabilities` / `VideoQualityControl` screen-change re-advertisement, `HDR10` HUD badge
+/// visibility, and `AVSampleBufferDisplayLayer.wantsExtendedDynamicRangeContent` activation.
+public struct VelaViewerEdrState: Equatable, Sendable {
+    public struct ScreenChangeDecision: Equatable, Sendable {
+        public let edrCapabilityChanged: Bool
+        public let shouldReadvertiseCapabilities: Bool
+        public let recommendedVideoQualityColorMode: String?
+        public let advertisedColorPrimaries: String
+        public let advertisedColorTransfer: String
+        public let shouldEnableLayerEdr: Bool
+
+        public init(
+            edrCapabilityChanged: Bool,
+            shouldReadvertiseCapabilities: Bool,
+            recommendedVideoQualityColorMode: String?,
+            advertisedColorPrimaries: String,
+            advertisedColorTransfer: String,
+            shouldEnableLayerEdr: Bool
+        ) {
+            self.edrCapabilityChanged = edrCapabilityChanged
+            self.shouldReadvertiseCapabilities = shouldReadvertiseCapabilities
+            self.recommendedVideoQualityColorMode = recommendedVideoQualityColorMode
+            self.advertisedColorPrimaries = advertisedColorPrimaries
+            self.advertisedColorTransfer = advertisedColorTransfer
+            self.shouldEnableLayerEdr = shouldEnableLayerEdr
+        }
+    }
+
+    public private(set) var screenSupportsEdr: Bool
+    public private(set) var colorMetadata: VelaViewerColorMetadata
+    public private(set) var isConnected: Bool
+    public private(set) var isTenBitStreamActive: Bool
+
+    public init(
+        screenSupportsEdr: Bool = false,
+        colorMetadata: VelaViewerColorMetadata = VelaViewerColorMetadata(primaries: nil, transfer: nil),
+        isConnected: Bool = false,
+        isTenBitStreamActive: Bool = false
+    ) {
+        self.screenSupportsEdr = screenSupportsEdr
+        self.colorMetadata = colorMetadata
+        self.isConnected = isConnected
+        self.isTenBitStreamActive = isTenBitStreamActive
+    }
+
+    /// Evaluates whether an Apple `NSScreen` exposes EDR headroom (`> 1.0`).
+    public static func supportsEdr(maxPotentialEdrComponentValue: CGFloat) -> Bool {
+        maxPotentialEdrComponentValue.isFinite && maxPotentialEdrComponentValue > 1.0
+    }
+
+    /// Color primaries advertised in `ClientCapabilities` (`"bt2020"` on EDR monitors, `"display_p3"` on SDR).
+    public var advertisedColorPrimaries: String {
+        screenSupportsEdr ? "bt2020" : "display_p3"
+    }
+
+    /// Color transfer advertised in `ClientCapabilities` (`"pq"` strictly when the monitor supports EDR).
+    public var advertisedColorTransfer: String {
+        screenSupportsEdr ? "pq" : "srgb"
+    }
+
+    /// Drives the subtle `HDR10` toolbar / fullscreen HUD badge strictly when connected & negotiated PQ HDR10.
+    public var isHdrPqActive: Bool {
+        isConnected && colorMetadata.isHdrPq
+    }
+
+    /// Whether `AVSampleBufferDisplayLayer.wantsExtendedDynamicRangeContent` should be enabled.
+    /// Engaged for EDR screens receiving PQ HDR10 (or awaiting negotiation), and disabled cleanly
+    /// on SDR external monitors or connected 10-bit SDR streams.
+    public var shouldEnableLayerEdr: Bool {
+        guard screenSupportsEdr else { return false }
+        if !isConnected { return true }
+        return colorMetadata.isHdrPq || !isTenBitStreamActive
+    }
+
+    public mutating func updateScreenEdr(maxPotentialEdrComponentValue: CGFloat) -> ScreenChangeDecision {
+        let nextEdr = Self.supportsEdr(maxPotentialEdrComponentValue: maxPotentialEdrComponentValue)
+        let changed = nextEdr != screenSupportsEdr
+        screenSupportsEdr = nextEdr
+        let shouldNotifyRemote = changed && isConnected
+        let qualityMode: String? = shouldNotifyRemote ? (nextEdr ? "auto" : "8bit_420") : nil
+        return ScreenChangeDecision(
+            edrCapabilityChanged: changed,
+            shouldReadvertiseCapabilities: shouldNotifyRemote,
+            recommendedVideoQualityColorMode: qualityMode,
+            advertisedColorPrimaries: advertisedColorPrimaries,
+            advertisedColorTransfer: advertisedColorTransfer,
+            shouldEnableLayerEdr: shouldEnableLayerEdr
+        )
+    }
+
+    public mutating func updateConnection(isConnected: Bool) {
+        self.isConnected = isConnected
+        if !isConnected {
+            isTenBitStreamActive = false
+        }
+    }
+
+    public mutating func updateColorMetadata(primaries: String?, transfer: String?) {
+        colorMetadata = VelaViewerColorMetadata(primaries: primaries, transfer: transfer)
+    }
+
+    public mutating func updateTenBitStreamActive(_ active: Bool) {
+        isTenBitStreamActive = active
+    }
+}
+
 /// Zero-copy, strict-FIFO off-MainActor hardware video pipeline powered directly by
 /// `VelaHardwareVideoDecoder` (`VTDecompressionSession`) with monotonic `pipelineGeneration`
 /// fencing across `videoQueue`, `stillQueue`, and MainActor presentation/stats callbacks.
@@ -2779,6 +2906,16 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         var workItem: SendableWorkItemBox? = nil
     }
 
+    private struct HdrFormatCacheKey: Equatable {
+        let width: Int
+        let height: Int
+        let pixelFormat: OSType
+        let isHdrPq: Bool
+        let colorPrimaries: String?
+        let colorTransfer: String?
+        let masteringMetadata: VelaHdr10StaticMetadata?
+    }
+
     private let decoder = VelaHardwareVideoDecoder()
     private let hdrRenderer: AVSampleBufferVideoRenderer
     private let pacedSdrFrames = PacedDecodedFrameQueue()
@@ -2788,7 +2925,11 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
     private let droppedDisposableCountAtomic = Atomic<UInt64>(0)
     private var playoutPacer = VelaAdaptivePlayoutPacer(initialFps: 60)
     private var cachedHdrFormatDescription: CMVideoFormatDescription?
-    private var cachedHdrFormatKey: (width: Int, height: Int, pixelFormat: OSType) = (0, 0, 0)
+    private var cachedHdrFormatKey: HdrFormatCacheKey?
+    private var hdrFormatCreationCountForTesting: Int = 0
+    private let colorMetadataLock = OSAllocatedUnfairLock(
+        initialState: VelaViewerColorMetadata(primaries: nil, transfer: nil)
+    )
     private let inFlightCount = OSAllocatedUnfairLock(initialState: 0)
     private let stillSyncLock = OSAllocatedUnfairLock(initialState: StillSyncState())
     private let pipelineGenerationLock = OSAllocatedUnfairLock(initialState: UInt64(0))
@@ -2847,10 +2988,23 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         }
     }
 
+    /// Updates the negotiated stream color metadata received from `DisplayChanged` so
+    /// `presentUncompressedHdrLocked` attaches BT.2020 PQ + HDR10 mastering metadata strictly for
+    /// PQ HDR10 streams and invalidates `cachedHdrFormatKey` immediately on SDR <-> HDR10 switches.
+    public func updateColorMetadata(primaries: String?, transfer: String?) {
+        let next = VelaViewerColorMetadata(primaries: primaries, transfer: transfer)
+        colorMetadataLock.withLock { $0 = next }
+    }
+
+    public var currentColorMetadata: VelaViewerColorMetadata {
+        colorMetadataLock.withLock { $0 }
+    }
+
     /// Resets decoder state & clears rendered frame cleanly (called on disconnect / slot switch).
     /// Synchronously increments `pipelineGeneration` while enqueuing `decoder.reset()` so all
     /// pre-reset frames, stills, HDR toggles, and stats callbacks are deterministically dropped.
     public func reset(removingDisplayedImage: Bool = true) {
+        colorMetadataLock.withLock { $0 = VelaViewerColorMetadata(primaries: nil, transfer: nil) }
         let resetGen: UInt64 = pipelineGenerationLock.withLock { gen in
             gen &+= 1
             let nextGen = gen
@@ -2859,7 +3013,7 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
                 self.decoder.reset()
                 self.playoutPacer.reset()
                 self.cachedHdrFormatDescription = nil
-                self.cachedHdrFormatKey = (0, 0, 0)
+                self.cachedHdrFormatKey = nil
                 self.lastKeyframeRequestTime = 0
                 self.windowFrameCount = 0
                 self.lastStatsTime = CFAbsoluteTimeGetCurrent()
@@ -3110,6 +3264,33 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         }
     }
 
+    internal func presentUncompressedHdrForTesting(
+        _ pixelBuffer: CVPixelBuffer,
+        parsedSei: VelaParsedHevcHdrSei? = nil
+    ) -> CMVideoFormatDescription? {
+        let gen = currentPipelineGeneration
+        return videoQueue.sync {
+            presentUncompressedHdrLocked(
+                pixelBuffer,
+                generation: gen,
+                parsedSeiOverride: parsedSei
+            )
+            return cachedHdrFormatDescription
+        }
+    }
+
+    internal var debugCachedHdrFormatCreationCountForTesting: Int {
+        videoQueue.sync { hdrFormatCreationCountForTesting }
+    }
+
+    internal var debugCachedHdrFormatDescriptionForTesting: CMVideoFormatDescription? {
+        videoQueue.sync { cachedHdrFormatDescription }
+    }
+
+    internal var debugDecoderLatestParsedHdrSeiForTesting: VelaParsedHevcHdrSei? {
+        videoQueue.sync { decoder.latestParsedHdrSei }
+    }
+
     // MARK: - Private Serialized Hardware Decode & Zero-Copy Present
 
     private func cancelPendingPacedDrain(upToToken token: UInt64) {
@@ -3306,7 +3487,154 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         }
     }
 
-    private func presentUncompressedHdrLocked(_ pixelBuffer: CVPixelBuffer, generation: UInt64) {
+    /// Applies BT.2020 PQ + SMPTE ST 2086 / CTA-861.3 attachments onto `pixelBuffer` strictly when
+    /// `colorMetadata.isHdrPq` is true. For SDR 10-bit (e.g. macOS Display P3 sRGB) or untagged
+    /// streams, strips any stale HDR10 mastering/PQ tags so SDR NEVER gets falsely tagged as PQ BT.2020.
+    internal static func applyPresentationColorAttachments(
+        to pixelBuffer: CVPixelBuffer,
+        colorMetadata: VelaViewerColorMetadata,
+        resolvedMastering: VelaHdr10StaticMetadata?
+    ) {
+        if colorMetadata.isHdrPq, let mastering = resolvedMastering {
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferColorPrimariesKey,
+                kCVImageBufferColorPrimaries_ITU_R_2020,
+                .shouldPropagate
+            )
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferTransferFunctionKey,
+                kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+                .shouldPropagate
+            )
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferYCbCrMatrixKey,
+                kCVImageBufferYCbCrMatrix_ITU_R_2020,
+                .shouldPropagate
+            )
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferMasteringDisplayColorVolumeKey,
+                mastering.masteringDisplayColorVolume as CFData,
+                .shouldPropagate
+            )
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferContentLightLevelInfoKey,
+                mastering.contentLightLevelInfo as CFData,
+                .shouldPropagate
+            )
+        } else {
+            CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferMasteringDisplayColorVolumeKey)
+            CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferContentLightLevelInfoKey)
+            let currentTransfer = CVBufferCopyAttachment(
+                pixelBuffer,
+                kCVImageBufferTransferFunctionKey,
+                nil
+            ) as? String
+            if currentTransfer == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) {
+                CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey)
+            }
+            let currentPrimaries = CVBufferCopyAttachment(
+                pixelBuffer,
+                kCVImageBufferColorPrimariesKey,
+                nil
+            ) as? String
+            if currentPrimaries == (kCVImageBufferColorPrimaries_ITU_R_2020 as String) {
+                CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey)
+            }
+            let currentMatrix = CVBufferCopyAttachment(
+                pixelBuffer,
+                kCVImageBufferYCbCrMatrixKey,
+                nil
+            ) as? String
+            if currentMatrix == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) {
+                CVBufferRemoveAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey)
+            }
+        }
+    }
+
+    /// Creates an uncompressed `CMVideoFormatDescription` carrying explicit BT.2020 + SMPTE ST 2084
+    /// PQ + `MasteringDisplayColorVolume` (24B) + `ContentLightLevelInfo` (4B) extensions strictly
+    /// when `colorMetadata.isHdrPq == true`, and explicitly omitting them for SDR.
+    internal static func makePresentationFormatDescription(
+        for pixelBuffer: CVPixelBuffer,
+        colorMetadata: VelaViewerColorMetadata,
+        resolvedMastering: VelaHdr10StaticMetadata?
+    ) -> CMVideoFormatDescription? {
+        applyPresentationColorAttachments(
+            to: pixelBuffer,
+            colorMetadata: colorMetadata,
+            resolvedMastering: resolvedMastering
+        )
+
+        var baseDesc: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescriptionOut: &baseDesc
+        ) == noErr, let baseDesc else {
+            return nil
+        }
+
+        let pbWidth = Int32(CVPixelBufferGetWidth(pixelBuffer))
+        let pbHeight = Int32(CVPixelBufferGetHeight(pixelBuffer))
+        let pbFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+
+        var merged: [CFString: Any] = [:]
+        if let rawExtensions = CMFormatDescriptionGetExtensions(baseDesc) as? [CFString: Any] {
+            merged = rawExtensions
+        }
+
+        if colorMetadata.isHdrPq, let mastering = resolvedMastering {
+            merged[kCVImageBufferColorPrimariesKey] = kCVImageBufferColorPrimaries_ITU_R_2020
+            merged[kCVImageBufferTransferFunctionKey] = kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+            merged[kCVImageBufferYCbCrMatrixKey] = kCVImageBufferYCbCrMatrix_ITU_R_2020
+            merged[kCMFormatDescriptionExtension_MasteringDisplayColorVolume] =
+                mastering.masteringDisplayColorVolume as CFData
+            merged[kCMFormatDescriptionExtension_ContentLightLevelInfo] =
+                mastering.contentLightLevelInfo as CFData
+        } else {
+            merged.removeValue(forKey: kCMFormatDescriptionExtension_MasteringDisplayColorVolume)
+            merged.removeValue(forKey: kCMFormatDescriptionExtension_ContentLightLevelInfo)
+            merged.removeValue(forKey: kCVImageBufferMasteringDisplayColorVolumeKey)
+            merged.removeValue(forKey: kCVImageBufferContentLightLevelInfoKey)
+            if (merged[kCVImageBufferTransferFunctionKey] as? String)
+                == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) {
+                merged.removeValue(forKey: kCVImageBufferTransferFunctionKey)
+            }
+            if (merged[kCVImageBufferColorPrimariesKey] as? String)
+                == (kCVImageBufferColorPrimaries_ITU_R_2020 as String) {
+                merged.removeValue(forKey: kCVImageBufferColorPrimariesKey)
+            }
+            if (merged[kCVImageBufferYCbCrMatrixKey] as? String)
+                == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) {
+                merged.removeValue(forKey: kCVImageBufferYCbCrMatrixKey)
+            }
+        }
+
+        var enrichedDesc: CMVideoFormatDescription?
+        let status = CMVideoFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            codecType: pbFormat,
+            width: pbWidth,
+            height: pbHeight,
+            extensions: merged as CFDictionary,
+            formatDescriptionOut: &enrichedDesc
+        )
+        if status == noErr, let enrichedDesc {
+            return enrichedDesc
+        }
+        return baseDesc
+    }
+
+    private func presentUncompressedHdrLocked(
+        _ pixelBuffer: CVPixelBuffer,
+        generation: UInt64,
+        parsedSeiOverride: VelaParsedHevcHdrSei? = nil
+    ) {
         guard isGenerationCurrent(generation) else { return }
         if !lastEmittedTenBit {
             DispatchQueue.main.async { [weak self] in
@@ -3319,23 +3647,41 @@ public final class VelaViewerVideoPipeline: @unchecked Sendable {
         let pbWidth = CVPixelBufferGetWidth(pixelBuffer)
         let pbHeight = CVPixelBufferGetHeight(pixelBuffer)
         let pbFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let colorMetadata = colorMetadataLock.withLock { $0 }
+        let isHdrPq = colorMetadata.isHdrPq
+        let effectiveSei = parsedSeiOverride ?? decoder.latestParsedHdrSei
+        let resolvedMastering: VelaHdr10StaticMetadata? = isHdrPq
+            ? (effectiveSei?.resolvedWithFallback() ?? .defaultDisplayP3_1000Nits)
+            : nil
+        let cacheKey = HdrFormatCacheKey(
+            width: pbWidth,
+            height: pbHeight,
+            pixelFormat: pbFormat,
+            isHdrPq: isHdrPq,
+            colorPrimaries: colorMetadata.primaries,
+            colorTransfer: colorMetadata.transfer,
+            masteringMetadata: resolvedMastering
+        )
+
         let formatDesc: CMVideoFormatDescription
-        if let cached = cachedHdrFormatDescription,
-           cachedHdrFormatKey.width == pbWidth,
-           cachedHdrFormatKey.height == pbHeight,
-           cachedHdrFormatKey.pixelFormat == pbFormat {
+        if let cached = cachedHdrFormatDescription, cachedHdrFormatKey == cacheKey {
+            Self.applyPresentationColorAttachments(
+                to: pixelBuffer,
+                colorMetadata: colorMetadata,
+                resolvedMastering: resolvedMastering
+            )
             formatDesc = cached
         } else {
-            var created: CMVideoFormatDescription?
-            guard CMVideoFormatDescriptionCreateForImageBuffer(
-                allocator: kCFAllocatorDefault,
-                imageBuffer: pixelBuffer,
-                formatDescriptionOut: &created
-            ) == noErr, let created else {
+            guard let created = Self.makePresentationFormatDescription(
+                for: pixelBuffer,
+                colorMetadata: colorMetadata,
+                resolvedMastering: resolvedMastering
+            ) else {
                 return
             }
             cachedHdrFormatDescription = created
-            cachedHdrFormatKey = (pbWidth, pbHeight, pbFormat)
+            cachedHdrFormatKey = cacheKey
+            hdrFormatCreationCountForTesting += 1
             formatDesc = created
         }
         var timing = CMSampleTimingInfo(

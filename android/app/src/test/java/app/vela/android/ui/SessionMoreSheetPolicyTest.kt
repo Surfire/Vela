@@ -216,4 +216,51 @@ class SessionMoreSheetPolicyTest {
         )
         assertTrue(leftEdgeItems.any { it.gesture.contains("左侧") })
     }
+
+    @Test
+    fun hdr10HudBadgeAndControlCenterSummariesSurfaceHdr10OnlyForPqAndKeepSdrClean() {
+        assertTrue(isHdr10Negotiated("pq"))
+        assertTrue(isHdr10Negotiated("  PQ "))
+        assertTrue(isHdr10Negotiated("st2084"))
+        assertTrue(isHdr10Negotiated("smpte2084"))
+        assertEquals("HDR10", resolveHdr10StatusBadge("pq"))
+
+        // SDR / HLG / unset never show HDR10 badge
+        for (sdrOrOther in listOf(null, "", "bt709", "srgb", "sdr", "hlg", "linear")) {
+            assertFalse(isHdr10Negotiated(sdrOrOther))
+            org.junit.Assert.assertNull(resolveHdr10StatusBadge(sdrOrOther))
+        }
+
+        // Control Center Display & Audio summary + Advanced summary
+        val pqAuto = SessionUiState(
+            preferredRefreshHz = 0,
+            videoColorMode = "auto",
+            remoteAudioEnabled = true,
+            negotiatedColorPrimaries = "bt2020",
+            negotiatedColorTransfer = "pq"
+        )
+        assertEquals("自动 120Hz · HDR10 · 声音开", formatDisplayAndAudioSummary(pqAuto, 120))
+        assertEquals("自动 120Hz · HDR10", formatMoreSheetAdvancedSummary(pqAuto, 120))
+
+        val pqExplicit10Bit = pqAuto.copy(preferredRefreshHz = 60, videoColorMode = "10bit_420")
+        assertEquals("60Hz · 10-bit HDR10 · 声音开", formatDisplayAndAudioSummary(pqExplicit10Bit, 120))
+
+        val sdrBt709 = pqAuto.copy(
+            negotiatedColorPrimaries = "bt709",
+            negotiatedColorTransfer = "bt709"
+        )
+        assertEquals("自动 120Hz · 自动画质 · 声音开", formatDisplayAndAudioSummary(sdrBt709, 120))
+
+        assertEquals(
+            "LAN · 2.4ms (p95 3.1) · 120 FPS · 18.5 Mbps",
+            formatTelemetryHudReadout(
+                pathLabel = "LAN",
+                rttLabel = "2.4ms",
+                p95Label = "p95 3.1",
+                hudFpsLabel = "120 FPS",
+                formattedBitrate = "18.5 Mbps",
+                showThermalTag = false
+            )
+        )
+    }
 }

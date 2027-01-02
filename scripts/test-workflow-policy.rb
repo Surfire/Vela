@@ -5,10 +5,6 @@ require "yaml"
 class WorkflowPolicyError < StandardError; end
 
 READ = { "contents" => "read" }.freeze
-CI_SCOPE_READ = {
-  "contents" => "read",
-  "statuses" => "read"
-}.freeze
 CI_VERIFY_READ = {
   "contents" => "read",
   "checks" => "read",
@@ -16,6 +12,7 @@ CI_VERIFY_READ = {
   "pull-requests" => "read"
 }.freeze
 CI_MACOS_VERIFY_READ = CI_VERIFY_READ.merge("statuses" => "read").freeze
+CI_SCOPE_READ = CI_MACOS_VERIFY_READ
 JOB_GRANTS = {
   "ci.yml" => {
     "scope" => CI_SCOPE_READ
@@ -72,8 +69,10 @@ def check_ci(workflow)
   concurrency = workflow.fetch("concurrency")
   expect('ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}',
          concurrency["group"], "CI event and ref isolation")
-  expect("github.event_name != 'workflow_dispatch'", condition(concurrency.fetch("cancel-in-progress")),
-         "Latest full main or PR run supersedes older runs")
+  expect("github.event_name == 'pull_request'", condition(concurrency.fetch("cancel-in-progress")),
+         "Only supersede runs on the same PR because main pushes are path-scoped")
+  expect(false, events(workflow).dig("workflow_dispatch", "inputs", "include_armv7", "default"),
+         "CI manual include_armv7 default disabled")
 end
 
 def check_pages(workflow)
@@ -111,6 +110,7 @@ def check_release(workflow)
   inputs = triggers.fetch("workflow_dispatch").fetch("inputs")
   expect(true, inputs.dig("tag", "required"), "Manual release tag requirement")
   expect(true, inputs.dig("include_windows", "default"), "Manual release Windows default")
+  expect("auto", inputs.dig("include_armv7", "default"), "Manual release Android armv7 auto default")
 
   publish = workflow.fetch("jobs").fetch("publish")
   expect(%w[build-android build-macos build-windows], publish.fetch("needs").sort, "Release publish build dependencies")
@@ -146,8 +146,8 @@ mutations = [
     mac = jobs.fetch("verify-macos").reject { |key, _| key == "timeout-minutes" }
     check_ci(ci.merge("jobs" => jobs.merge("verify-macos" => mac)))
   }],
-  ["Stale main run holds the queue", -> {
-    check_ci(ci.merge("concurrency" => ci.fetch("concurrency").merge("cancel-in-progress" => "github.event_name == 'pull_request'")))
+  ["Path-scoped main run cancelled by unrelated push", -> {
+    check_ci(ci.merge("concurrency" => ci.fetch("concurrency").merge("cancel-in-progress" => "github.event_name != 'workflow_dispatch'")))
   }],
   ["CI scope write permission", -> {
     scope = ci.fetch("jobs").fetch("scope")

@@ -846,6 +846,15 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn is_active_display_hdr(&self, _target_device_name: Option<&str>) -> bool {
         false
     }
+    /// Reconciles Windows Virtual Display Auto-HDR state for the active virtual display.
+    /// Returns `true` strictly when live HDR state actually changed. Never toggles physical displays.
+    fn reconcile_virtual_display_hdr(
+        &self,
+        _client_supports_hdr_pq: bool,
+        _requested_color_mode: VideoColorMode,
+    ) -> bool {
+        false
+    }
     fn restore_virtual_display(&self) {}
     /// Restores virtual display mode/DPI without detaching it from Windows display topology.
     /// Used during mid-session display target switches (`virtual -> primary`) and immediate
@@ -1532,20 +1541,60 @@ impl Drop for LockGdiPump {
     }
 }
 
-/// Gates requested [`VideoColorMode`] against client 10-bit HEVC capability so non-10-bit clients
-/// never receive Main10 P010 streams (including under `Auto` on Windows 11 HDR desktops).
+/// Returns `true` when the client's advertised `color_transfer` explicitly supports HDR10
+/// SMPTE ST.2084 PQ presentation (`"pq"`, `"st2084"`, or `"smpte2084"`, case-insensitive).
+pub(crate) fn client_color_transfer_supports_hdr_pq(color_transfer: Option<&str>) -> bool {
+    color_transfer.is_some_and(|t| {
+        let norm = t.trim().to_ascii_lowercase();
+        matches!(norm.as_str(), "pq" | "st2084" | "smpte2084")
+    })
+}
+
+/// Gates requested [`VideoColorMode`] against client 10-bit HEVC and HDR10 PQ transfer
+/// capabilities so non-10-bit clients never receive Main10 P010 streams, and non-HDR clients
+/// (`!client_supports_hdr_pq`) NEVER receive `Hdr10Bit420PqBt2020` on an HDR desktop (resolving
+/// cleanly to `Sdr8Bit420Bt709` with GPU tone mapping while `wants_fp16_surface_capture` stays
+/// `true` because `desktop_is_hdr == true`).
 fn effective_video_color_mode(
     requested: VideoColorMode,
     client_supports_hevc_10bit: Option<bool>,
+    client_supports_hdr_pq: bool,
+    desktop_is_hdr: bool,
 ) -> VideoColorMode {
     if client_supports_hevc_10bit == Some(false) {
-        match requested {
+        return match requested {
             VideoColorMode::Auto | VideoColorMode::Hdr10Bit420 => VideoColorMode::Sdr8Bit420,
             VideoColorMode::Sdr8Bit420 | VideoColorMode::Chroma444 => requested,
-        }
-    } else {
-        requested
+        };
     }
+    if !client_supports_hdr_pq {
+        return match requested {
+            VideoColorMode::Auto => VideoColorMode::Sdr8Bit420,
+            VideoColorMode::Hdr10Bit420 if desktop_is_hdr => VideoColorMode::Sdr8Bit420,
+            VideoColorMode::Hdr10Bit420
+            | VideoColorMode::Sdr8Bit420
+            | VideoColorMode::Chroma444 => requested,
+        };
+    }
+    requested
+}
+
+/// Returns whether the current session codec, client capabilities, and requested color mode can
+/// actually transport an HDR10 PQ stream — gating Virtual Display Auto-HDR so H.264, non-10-bit,
+/// `Sdr8Bit420`, and `Chroma444` sessions never needlessly flip Windows HDR on the VDD.
+fn session_eligible_for_virtual_display_hdr(
+    codec: VideoCodec,
+    client_supports_hevc_10bit: Option<bool>,
+    client_supports_hdr_pq: bool,
+    requested_color_mode: VideoColorMode,
+) -> bool {
+    client_supports_hdr_pq
+        && codec == VideoCodec::Hevc
+        && client_supports_hevc_10bit != Some(false)
+        && !matches!(
+            requested_color_mode,
+            VideoColorMode::Sdr8Bit420 | VideoColorMode::Chroma444
+        )
 }
 
 /// Maps a resolved [`CaptureColorProfile`] to honest `DisplayChanged` color space metadata so
@@ -1844,18 +1893,20 @@ struct ActiveCaptureSignature {
     fps: u8,
     codec: VideoCodec,
     color_mode: VideoColorMode,
+    color_profile: CaptureColorProfile,
     hide_cursor: bool,
     target_device_name: Option<String>,
 }
 
 impl ActiveCaptureSignature {
-    fn from_request(req: &VideoSessionRequest) -> Self {
+    fn from_request(req: &VideoSessionRequest, color_profile: CaptureColorProfile) -> Self {
         Self {
             width: req.width,
             height: req.height,
             fps: req.fps,
             codec: req.codec,
             color_mode: req.color_mode,
+            color_profile,
             hide_cursor: req.hide_cursor,
             target_device_name: req.target_device_name.clone(),
         }
@@ -2036,7 +2087,7 @@ impl ActiveVideoHandles {
         color_profile: CaptureColorProfile,
         policy: RestartPolicy,
     ) {
-        let sig = ActiveCaptureSignature::from_request(&req);
+        let sig = ActiveCaptureSignature::from_request(&req, color_profile);
         if matches!(policy, RestartPolicy::IfChanged)
             && self.started.is_some()
             && self.active_sig.as_ref() == Some(&sig)
@@ -3209,6 +3260,7 @@ async fn handle_session_with_endpoints(
     let mut client_cursor_enabled = true;
     let mut keyframe_req_dedup = KeyframeRequestDedup::new();
     let mut client_supports_hevc_10bit: Option<bool> = None;
+    let mut client_supports_hdr_pq = false;
     let mut has_completed_hello = false;
     let mut sent_rtc_caps = false;
     let mut active_profile_key = String::new();
@@ -3358,12 +3410,14 @@ async fn handle_session_with_endpoints(
                             {
                                 current_enc_width = new_w;
                                 current_enc_height = new_h;
+                                let desktop_is_hdr =
+                                    platform.is_active_display_hdr(active_device_name.as_deref());
                                 let effective_color = effective_video_color_mode(
                                     current_color_mode,
                                     client_supports_hevc_10bit,
+                                    client_supports_hdr_pq,
+                                    desktop_is_hdr,
                                 );
-                                let desktop_is_hdr =
-                                    platform.is_active_display_hdr(active_device_name.as_deref());
                                 let profile = resolve_capture_color_profile(
                                     current_codec,
                                     effective_color,
@@ -3699,12 +3753,29 @@ async fn handle_session_with_endpoints(
                                     })
                                     .await;
                                 }
+                                if active_target_is_virtual {
+                                    let plat_hdr = Arc::clone(&platform);
+                                    let hdr_eligible = session_eligible_for_virtual_display_hdr(
+                                        current_codec,
+                                        client_supports_hevc_10bit,
+                                        client_supports_hdr_pq,
+                                        current_color_mode,
+                                    );
+                                    let color_req = current_color_mode;
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        plat_hdr
+                                            .reconcile_virtual_display_hdr(hdr_eligible, color_req)
+                                    })
+                                    .await;
+                                }
+                                let desktop_is_hdr =
+                                    platform.is_active_display_hdr(active_device_name.as_deref());
                                 let effective_color = effective_video_color_mode(
                                     current_color_mode,
                                     client_supports_hevc_10bit,
+                                    client_supports_hdr_pq,
+                                    desktop_is_hdr,
                                 );
-                                let desktop_is_hdr =
-                                    platform.is_active_display_hdr(active_device_name.as_deref());
                                 let profile = resolve_capture_color_profile(
                                     current_codec,
                                     effective_color,
@@ -3916,12 +3987,14 @@ async fn handle_session_with_endpoints(
                                         } else {
                                             Orientation::Portrait
                                         };
+                                        let desktop_is_hdr = platform
+                                            .is_active_display_hdr(active_device_name.as_deref());
                                         let effective_color = effective_video_color_mode(
                                             current_color_mode,
                                             client_supports_hevc_10bit,
+                                            client_supports_hdr_pq,
+                                            desktop_is_hdr,
                                         );
-                                        let desktop_is_hdr = platform
-                                            .is_active_display_hdr(active_device_name.as_deref());
                                         let profile = resolve_capture_color_profile(
                                             current_codec,
                                             effective_color,
@@ -4009,12 +4082,14 @@ async fn handle_session_with_endpoints(
                                     }
                                     current_enc_scale = resolved_scale;
                                     video_handles.set_display_scale(resolved_scale);
+                                    let desktop_is_hdr = platform
+                                        .is_active_display_hdr(active_device_name.as_deref());
                                     let effective_color = effective_video_color_mode(
                                         current_color_mode,
                                         client_supports_hevc_10bit,
+                                        client_supports_hdr_pq,
+                                        desktop_is_hdr,
                                     );
-                                    let desktop_is_hdr = platform
-                                        .is_active_display_hdr(active_device_name.as_deref());
                                     let profile = resolve_capture_color_profile(
                                         current_codec,
                                         effective_color,
@@ -4184,6 +4259,7 @@ async fn handle_session_with_endpoints(
                     current_codec = prefer_codec;
                     current_placement = DisplayPlacement::Corner;
                     current_color_mode = VideoColorMode::Auto;
+                    client_supports_hdr_pq = false;
                     current_target_hz = 60;
                     active_vdd_hz = None;
                     desired_display_target = None;
@@ -4572,13 +4648,17 @@ async fn handle_session_with_endpoints(
                         }));
                     }
 
-                    let effective_color =
-                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
                     let desktop_is_hdr = if hello_is_interactive {
                         platform.is_active_display_hdr(active_device_name.as_deref())
                     } else {
                         false
                     };
+                    let effective_color = effective_video_color_mode(
+                        current_color_mode,
+                        client_supports_hevc_10bit,
+                        client_supports_hdr_pq,
+                        desktop_is_hdr,
+                    );
                     let resolved_profile = resolve_capture_color_profile(
                         prefer_codec,
                         effective_color,
@@ -4666,6 +4746,7 @@ async fn handle_session_with_endpoints(
                     display_placement,
                     supports_hevc_10bit,
                     supports_client_cursor,
+                    color_transfer,
                     ..
                 } => {
                     platform.set_windows_native_keys(
@@ -4683,11 +4764,46 @@ async fn handle_session_with_endpoints(
                         warm_pause_deadline = None;
                         video_handles.stop().await;
                     }
-                    let prev_effective_color =
-                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
+                    let is_interactive_now = desktop_coordinator.state().is_interactive();
+                    let prev_desktop_is_hdr = if is_interactive_now {
+                        platform.is_active_display_hdr(active_device_name.as_deref())
+                    } else {
+                        false
+                    };
+                    let prev_effective_color = effective_video_color_mode(
+                        current_color_mode,
+                        client_supports_hevc_10bit,
+                        client_supports_hdr_pq,
+                        prev_desktop_is_hdr,
+                    );
+                    let prev_profile = resolve_capture_color_profile(
+                        current_codec,
+                        prev_effective_color,
+                        prev_desktop_is_hdr,
+                    );
                     client_supports_hevc_10bit = Some(supports_hevc_10bit);
-                    let new_effective_color =
-                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
+                    client_supports_hdr_pq =
+                        client_color_transfer_supports_hdr_pq(color_transfer.as_deref());
+                    let hdr_toggled = if has_completed_hello
+                        && is_interactive_now
+                        && active_target_is_virtual
+                    {
+                        let plat_hdr = Arc::clone(&platform);
+                        let hdr_eligible = session_eligible_for_virtual_display_hdr(
+                            current_codec,
+                            client_supports_hevc_10bit,
+                            client_supports_hdr_pq,
+                            current_color_mode,
+                        );
+                        let color_req = current_color_mode;
+                        tokio::task::spawn_blocking(move || {
+                            plat_hdr.reconcile_virtual_display_hdr(hdr_eligible, color_req)
+                        })
+                        .await
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
                     let mut profile_dirty = false;
                     if max_refresh_hz > 0 {
                         let cap_fps = max_refresh_hz.clamp(30, 120) as u8;
@@ -4710,15 +4826,15 @@ async fn handle_session_with_endpoints(
                         video_handles
                             .sync_live_control(synced_action.target_fps, supports_client_cursor);
                     }
-                    let is_interactive_now = desktop_coordinator.state().is_interactive();
                     let desktop_is_hdr = if is_interactive_now {
                         platform.is_active_display_hdr(active_device_name.as_deref())
                     } else {
                         false
                     };
-                    let prev_profile = resolve_capture_color_profile(
-                        current_codec,
-                        prev_effective_color,
+                    let new_effective_color = effective_video_color_mode(
+                        current_color_mode,
+                        client_supports_hevc_10bit,
+                        client_supports_hdr_pq,
                         desktop_is_hdr,
                     );
                     let new_profile = resolve_capture_color_profile(
@@ -4728,8 +4844,7 @@ async fn handle_session_with_endpoints(
                     );
                     if has_completed_hello
                         && is_interactive_now
-                        && new_effective_color != prev_effective_color
-                        && new_profile != prev_profile
+                        && (hdr_toggled || new_profile != prev_profile)
                     {
                         warm_pause_deadline = None;
                         let (color_primaries, color_transfer) =
@@ -4761,7 +4876,11 @@ async fn handle_session_with_endpoints(
                                     req,
                                     current_enc_scale,
                                     new_profile,
-                                    RestartPolicy::IfChanged,
+                                    if hdr_toggled {
+                                        RestartPolicy::Always
+                                    } else {
+                                        RestartPolicy::IfChanged
+                                    },
                                 )
                                 .await;
                         } else {
@@ -5049,12 +5168,14 @@ async fn handle_session_with_endpoints(
                                     .reset_base(enc_w, enc_h);
                                 current_enc_scale = resolved_scale;
                                 current_enc_orientation = resolved_orientation;
+                                let desktop_is_hdr =
+                                    platform.is_active_display_hdr(active_device_name.as_deref());
                                 let eff_color = effective_video_color_mode(
                                     current_color_mode,
                                     client_supports_hevc_10bit,
+                                    client_supports_hdr_pq,
+                                    desktop_is_hdr,
                                 );
-                                let desktop_is_hdr =
-                                    platform.is_active_display_hdr(active_device_name.as_deref());
                                 let profile = resolve_capture_color_profile(
                                     current_codec,
                                     eff_color,
@@ -5079,12 +5200,14 @@ async fn handle_session_with_endpoints(
 
                         if !video_paused {
                             let target_kbps = clamped_latest_abr_bitrate_kbps(&latest_abr);
+                            let desktop_is_hdr =
+                                platform.is_active_display_hdr(active_device_name.as_deref());
                             let eff_color = effective_video_color_mode(
                                 current_color_mode,
                                 client_supports_hevc_10bit,
+                                client_supports_hdr_pq,
+                                desktop_is_hdr,
                             );
-                            let desktop_is_hdr =
-                                platform.is_active_display_hdr(active_device_name.as_deref());
                             let profile = resolve_capture_color_profile(
                                 current_codec,
                                 eff_color,
@@ -5122,11 +5245,24 @@ async fn handle_session_with_endpoints(
                     let parsed = VideoColorMode::from_wire(&color_mode);
                     let (_, abr_max_fps) =
                         session.set_abr_caps(ABR_HARD_MAX_KBPS, session.abr_caps().1);
-                    let prev_effective_color =
-                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
+                    let is_interactive_now = desktop_coordinator.state().is_interactive();
+                    let prev_desktop_is_hdr = if is_interactive_now {
+                        platform.is_active_display_hdr(active_device_name.as_deref())
+                    } else {
+                        false
+                    };
+                    let prev_effective_color = effective_video_color_mode(
+                        current_color_mode,
+                        client_supports_hevc_10bit,
+                        client_supports_hdr_pq,
+                        prev_desktop_is_hdr,
+                    );
+                    let prev_profile = resolve_capture_color_profile(
+                        current_codec,
+                        prev_effective_color,
+                        prev_desktop_is_hdr,
+                    );
                     current_color_mode = parsed;
-                    let effective_color =
-                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
                     persist_profile(
                         &profile_store,
                         &active_profile_key,
@@ -5136,14 +5272,32 @@ async fn handle_session_with_endpoints(
                         current_req_scale,
                         desired_display_target.as_deref(),
                     );
-                    if !desktop_coordinator.state().is_interactive() {
+                    if !is_interactive_now {
                         continue;
                     }
+                    let hdr_toggled = if active_target_is_virtual {
+                        let plat_hdr = Arc::clone(&platform);
+                        let hdr_eligible = session_eligible_for_virtual_display_hdr(
+                            current_codec,
+                            client_supports_hevc_10bit,
+                            client_supports_hdr_pq,
+                            current_color_mode,
+                        );
+                        let color_req = current_color_mode;
+                        tokio::task::spawn_blocking(move || {
+                            plat_hdr.reconcile_virtual_display_hdr(hdr_eligible, color_req)
+                        })
+                        .await
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
                     let desktop_is_hdr =
                         platform.is_active_display_hdr(active_device_name.as_deref());
-                    let prev_profile = resolve_capture_color_profile(
-                        current_codec,
-                        prev_effective_color,
+                    let effective_color = effective_video_color_mode(
+                        current_color_mode,
+                        client_supports_hevc_10bit,
+                        client_supports_hdr_pq,
                         desktop_is_hdr,
                     );
                     let profile = resolve_capture_color_profile(
@@ -5151,8 +5305,7 @@ async fn handle_session_with_endpoints(
                         effective_color,
                         desktop_is_hdr,
                     );
-                    let color_changed =
-                        effective_color != prev_effective_color && profile != prev_profile;
+                    let color_changed = hdr_toggled || profile != prev_profile;
                     if color_changed && has_completed_hello {
                         warm_pause_deadline = None;
                         let (color_primaries, color_transfer) =
@@ -5184,7 +5337,11 @@ async fn handle_session_with_endpoints(
                                     req,
                                     current_enc_scale,
                                     profile,
-                                    RestartPolicy::IfChanged,
+                                    if hdr_toggled {
+                                        RestartPolicy::Always
+                                    } else {
+                                        RestartPolicy::IfChanged
+                                    },
                                 )
                                 .await;
                         } else {
@@ -6002,12 +6159,14 @@ async fn handle_session_with_endpoints(
                         has_vdd_flag.store(false, Ordering::Relaxed);
                         platform.bind_session_display_target(active_device_name.clone(), false);
 
+                        let desktop_is_hdr =
+                            platform.is_active_display_hdr(active_device_name.as_deref());
                         let effective_color = effective_video_color_mode(
                             current_color_mode,
                             client_supports_hevc_10bit,
+                            client_supports_hdr_pq,
+                            desktop_is_hdr,
                         );
-                        let desktop_is_hdr =
-                            platform.is_active_display_hdr(active_device_name.as_deref());
                         let profile = resolve_capture_color_profile(
                             current_codec,
                             effective_color,
@@ -6163,12 +6322,14 @@ async fn handle_session_with_endpoints(
                             );
                         }
 
+                        let desktop_is_hdr =
+                            platform.is_active_display_hdr(active_device_name.as_deref());
                         let effective_color = effective_video_color_mode(
                             current_color_mode,
                             client_supports_hevc_10bit,
+                            client_supports_hdr_pq,
+                            desktop_is_hdr,
                         );
-                        let desktop_is_hdr =
-                            platform.is_active_display_hdr(active_device_name.as_deref());
                         let profile = resolve_capture_color_profile(
                             current_codec,
                             effective_color,
@@ -6440,10 +6601,29 @@ async fn handle_session_with_endpoints(
                             .map(|dev| (dev, current_enc_width, current_enc_height)),
                     );
 
-                    let effective_color =
-                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
+                    if active_target_is_virtual {
+                        let plat_hdr = Arc::clone(&platform);
+                        let hdr_eligible = session_eligible_for_virtual_display_hdr(
+                            current_codec,
+                            client_supports_hevc_10bit,
+                            client_supports_hdr_pq,
+                            current_color_mode,
+                        );
+                        let color_req = current_color_mode;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            plat_hdr.reconcile_virtual_display_hdr(hdr_eligible, color_req)
+                        })
+                        .await;
+                    }
+
                     let desktop_is_hdr =
                         platform.is_active_display_hdr(active_device_name.as_deref());
+                    let effective_color = effective_video_color_mode(
+                        current_color_mode,
+                        client_supports_hevc_10bit,
+                        client_supports_hdr_pq,
+                        desktop_is_hdr,
+                    );
                     let profile = resolve_capture_color_profile(
                         current_codec,
                         effective_color,
@@ -6576,12 +6756,14 @@ async fn handle_session_with_endpoints(
                                     ctrl.request_keyframe();
                                     ctrl.set_paused(false);
                                 } else {
+                                    let desktop_is_hdr = platform
+                                        .is_active_display_hdr(active_device_name.as_deref());
                                     let effective_color = effective_video_color_mode(
                                         current_color_mode,
                                         client_supports_hevc_10bit,
+                                        client_supports_hdr_pq,
+                                        desktop_is_hdr,
                                     );
-                                    let desktop_is_hdr = platform
-                                        .is_active_display_hdr(active_device_name.as_deref());
                                     let profile = resolve_capture_color_profile(
                                         current_codec,
                                         effective_color,
@@ -6933,6 +7115,9 @@ mod tests {
         emergency_stop_starts: AtomicUsize,
         emergency_stop_stops: AtomicUsize,
         lock_screen_payload_override: Mutex<Option<(StillFormat, Bytes)>>,
+        active_display_is_hdr: AtomicBool,
+        vdd_hdr_supported: AtomicBool,
+        vdd_hdr_reconcile_calls: AtomicUsize,
     }
 
     impl MockPlatform {
@@ -7037,6 +7222,9 @@ mod tests {
                 emergency_stop_starts: AtomicUsize::new(0),
                 emergency_stop_stops: AtomicUsize::new(0),
                 lock_screen_payload_override: Mutex::new(None),
+                active_display_is_hdr: AtomicBool::new(false),
+                vdd_hdr_supported: AtomicBool::new(false),
+                vdd_hdr_reconcile_calls: AtomicUsize::new(0),
             }
         }
     }
@@ -7602,6 +7790,25 @@ mod tests {
                         .find(|m| m.is_virtual)
                         .map(|m| m.device_name.clone())
                 })
+        }
+        fn is_active_display_hdr(&self, _target_device_name: Option<&str>) -> bool {
+            self.active_display_is_hdr.load(Ordering::SeqCst)
+        }
+        fn reconcile_virtual_display_hdr(
+            &self,
+            client_supports_hdr_pq: bool,
+            requested_color_mode: VideoColorMode,
+        ) -> bool {
+            self.vdd_hdr_reconcile_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.vdd_hdr_supported.load(Ordering::SeqCst)
+                || !self.bound_target_is_virtual.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            let wants_hdr = client_supports_hdr_pq
+                && !matches!(requested_color_mode, VideoColorMode::Sdr8Bit420);
+            let prev = self.active_display_is_hdr.swap(wants_hdr, Ordering::SeqCst);
+            prev != wants_hdr
         }
         fn restore_virtual_display(&self) {
             let stopped_before = self
@@ -15852,5 +16059,369 @@ mod tests {
         assert!(!dedup.should_accept_congestion(t1 + Duration::from_millis(1_500), high_rtt));
         assert!(!dedup.should_accept_congestion(t1 + Duration::from_millis(1_799), high_rtt));
         assert!(dedup.should_accept_congestion(t1 + Duration::from_millis(1_800), high_rtt));
+    }
+
+    #[test]
+    fn non_hdr_client_never_selects_hdr10_pq_and_keeps_fp16_tonemap_capture_on_hdr_desktop() {
+        use crate::capture::gpu_yuv::{CaptureColorProfile, wants_fp16_surface_capture};
+
+        // 1. Client color_transfer PQ parser (case-insensitive).
+        assert!(client_color_transfer_supports_hdr_pq(Some("pq")));
+        assert!(client_color_transfer_supports_hdr_pq(Some("PQ")));
+        assert!(client_color_transfer_supports_hdr_pq(Some("st2084")));
+        assert!(client_color_transfer_supports_hdr_pq(Some("SMPTE2084")));
+        assert!(!client_color_transfer_supports_hdr_pq(Some("sdr")));
+        assert!(!client_color_transfer_supports_hdr_pq(Some("bt709")));
+        assert!(!client_color_transfer_supports_hdr_pq(Some("hlg")));
+        assert!(!client_color_transfer_supports_hdr_pq(None));
+
+        // 2. Non-HDR client (even with 10-bit HEVC!) on an active HDR desktop MUST resolve to
+        //    Sdr8Bit420Bt709 + DisplayChanged(bt709, sdr) while keeping wants_fp16_surface_capture=true!
+        for req in [VideoColorMode::Auto, VideoColorMode::Hdr10Bit420] {
+            let eff = effective_video_color_mode(req, Some(true), false, true);
+            assert_eq!(eff, VideoColorMode::Sdr8Bit420);
+            let prof = resolve_capture_color_profile(VideoCodec::Hevc, eff, true);
+            assert_eq!(prof, CaptureColorProfile::Sdr8Bit420Bt709);
+            assert!(!prof.is_hdr_pq());
+            assert!(
+                wants_fp16_surface_capture(VideoCodec::Hevc, eff, true),
+                "FP16 scRGB capture must stay enabled on HDR desktop for GPU tone mapping"
+            );
+            assert_eq!(
+                display_color_metadata_for_profile(prof),
+                (Some("bt709".to_string()), Some("sdr".to_string()))
+            );
+        }
+
+        // 3. Genuine HDR10 PQ client (supports_hevc_10bit=true && client_supports_hdr_pq=true)
+        //    on HDR desktop gets Hdr10Bit420PqBt2020 + DisplayChanged(bt2020, pq).
+        let eff_hdr = effective_video_color_mode(VideoColorMode::Auto, Some(true), true, true);
+        let prof_hdr = resolve_capture_color_profile(VideoCodec::Hevc, eff_hdr, true);
+        assert_eq!(prof_hdr, CaptureColorProfile::Hdr10Bit420PqBt2020);
+        // 4. Virtual Display Auto-HDR eligibility strictly requires HEVC + 10-bit capable + PQ
+        //    + Auto/Hdr10Bit420 (never H.264, non-10-bit, Sdr8Bit420, or Chroma444).
+        assert!(session_eligible_for_virtual_display_hdr(
+            VideoCodec::Hevc,
+            Some(true),
+            true,
+            VideoColorMode::Auto,
+        ));
+        assert!(session_eligible_for_virtual_display_hdr(
+            VideoCodec::Hevc,
+            None,
+            true,
+            VideoColorMode::Hdr10Bit420,
+        ));
+        assert!(!session_eligible_for_virtual_display_hdr(
+            VideoCodec::H264,
+            Some(true),
+            true,
+            VideoColorMode::Auto,
+        ));
+        assert!(!session_eligible_for_virtual_display_hdr(
+            VideoCodec::Hevc,
+            Some(false),
+            true,
+            VideoColorMode::Auto,
+        ));
+        assert!(!session_eligible_for_virtual_display_hdr(
+            VideoCodec::Hevc,
+            Some(true),
+            true,
+            VideoColorMode::Sdr8Bit420,
+        ));
+        assert!(!session_eligible_for_virtual_display_hdr(
+            VideoCodec::Hevc,
+            Some(true),
+            true,
+            VideoColorMode::Chroma444,
+        ));
+
+        // 5. ActiveCaptureSignature includes CaptureColorProfile so Hdr10Bit420 transitions
+        //    between Sdr10Bit420Bt709 and Hdr10Bit420PqBt2020 NEVER skip capture restart!
+        let sample_req = VideoSessionRequest {
+            width: 2560,
+            height: 1600,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            codec: VideoCodec::Hevc,
+            hide_cursor: false,
+            color_mode: VideoColorMode::Hdr10Bit420,
+            target_device_name: Some(r"\\.\DISPLAY6".into()),
+        };
+        assert_ne!(
+            ActiveCaptureSignature::from_request(
+                &sample_req,
+                CaptureColorProfile::Sdr10Bit420Bt709
+            ),
+            ActiveCaptureSignature::from_request(
+                &sample_req,
+                CaptureColorProfile::Hdr10Bit420PqBt2020
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn session_restarts_capture_on_hdr10bit420_vdd_auto_hdr_upgrade_and_downgrade() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        platform.vdd_hdr_supported.store(true, Ordering::SeqCst);
+        platform
+            .active_display_is_hdr
+            .store(false, Ordering::SeqCst);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Hdr10Bit420SwitchClient".into(),
+                width: 2560,
+                height: 1600,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Select explicit 10bit_420 while client is still SDR -> resolves Sdr10Bit420Bt709.
+        client
+            .send_control(&ControlMessage::VideoQualityControl {
+                color_mode: "10bit_420".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                color_primaries: Some(ref p),
+                color_transfer: Some(ref t),
+                ..
+            } if p == "bt709" && t == "sdr"
+        ));
+        let count_after_sdr_10bit = platform.video_requests.lock().unwrap().len();
+
+        // Upgrade client to HDR10 PQ -> enables VDD Auto-HDR AND MUST restart capture into PQ!
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 60,
+                form_factor: "desktop".into(),
+                display_placement: "right".into(),
+                supports_hevc_10bit: true,
+                supports_hevc_444: false,
+                supports_client_cursor: true,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: Some("bt2020".into()),
+                color_transfer: Some("pq".into()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                color_primaries: Some(ref p),
+                color_transfer: Some(ref t),
+                ..
+            } if p == "bt2020" && t == "pq"
+        ));
+        assert!(platform.active_display_is_hdr.load(Ordering::SeqCst));
+        let count_after_hdr_upgrade = platform.video_requests.lock().unwrap().len();
+        assert!(
+            count_after_hdr_upgrade > count_after_sdr_10bit,
+            "SDR->HDR transition on Hdr10Bit420 must restart capture (before={count_after_sdr_10bit}, after={count_after_hdr_upgrade})"
+        );
+
+        // Downgrade client back to SDR -> restores VDD HDR=false AND MUST restart capture into SDR!
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 60,
+                form_factor: "desktop".into(),
+                display_placement: "right".into(),
+                supports_hevc_10bit: true,
+                supports_hevc_444: false,
+                supports_client_cursor: true,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: Some("display_p3".into()),
+                color_transfer: Some("srgb".into()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                color_primaries: Some(ref p),
+                color_transfer: Some(ref t),
+                ..
+            } if p == "bt709" && t == "sdr"
+        ));
+        assert!(!platform.active_display_is_hdr.load(Ordering::SeqCst));
+        let count_after_sdr_downgrade = platform.video_requests.lock().unwrap().len();
+        assert!(
+            count_after_sdr_downgrade > count_after_hdr_upgrade,
+            "HDR->SDR transition on Hdr10Bit420 must restart capture to avoid PQ/SEI leak (before={count_after_hdr_upgrade}, after={count_after_sdr_downgrade})"
+        );
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn session_negotiates_hdr_tonemap_for_sdr_clients_and_auto_hdr_for_pq_clients() {
+        // Part A: SDR client with 10-bit HEVC on an HDR desktop stays in SDR BT.709 tone mapping.
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        platform.active_display_is_hdr.store(true, Ordering::SeqCst);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "NonHdr10BitClient".into(),
+                width: 2560,
+                height: 1600,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Client advertises 10-bit HEVC, but color_transfer = "sdr" (NOT PQ!).
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 60,
+                form_factor: "tablet".into(),
+                display_placement: "corner".into(),
+                supports_hevc_10bit: true,
+                supports_hevc_444: false,
+                supports_client_cursor: false,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: Some("bt709".into()),
+                color_transfer: Some("sdr".into()),
+            })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 111 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::Pong { ts_us: 111, .. }
+        ));
+        {
+            let reqs = platform.video_requests.lock().unwrap();
+            assert_eq!(reqs.last().unwrap().color_mode, VideoColorMode::Sdr8Bit420);
+        }
+
+        // Now upgrade to an HDR10 PQ client (color_transfer = "ST2084") on the same HDR desktop ->
+        // emits DisplayChanged(bt2020, pq)!
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 60,
+                form_factor: "tablet".into(),
+                display_placement: "corner".into(),
+                supports_hevc_10bit: true,
+                supports_hevc_444: false,
+                supports_client_cursor: false,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: Some("bt2020".into()),
+                color_transfer: Some("ST2084".into()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                color_primaries: Some(ref p),
+                color_transfer: Some(ref t),
+                ..
+            } if p == "bt2020" && t == "pq"
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Part B: Enable Auto-HDR support on the virtual display; switching to sdr_420 restores
+        // virtual display HDR back to false and emits DisplayChanged(bt709, sdr)!
+        platform.vdd_hdr_supported.store(true, Ordering::SeqCst);
+        client
+            .send_control(&ControlMessage::VideoQualityControl {
+                color_mode: "sdr_420".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                color_primaries: Some(ref p),
+                color_transfer: Some(ref t),
+                ..
+            } if p == "bt709" && t == "sdr"
+        ));
+        assert!(
+            !platform.active_display_is_hdr.load(Ordering::SeqCst),
+            "switching to sdr_420 must restore virtual display HDR back to off"
+        );
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
     }
 }

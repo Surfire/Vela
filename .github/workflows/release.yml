@@ -19,6 +19,15 @@ on:
         required: false
         type: boolean
         default: true
+      include_armv7:
+        description: 'Include 32-bit Android armeabi-v7a APK (auto: GA tags only; true/false to override)'
+        required: false
+        type: choice
+        options:
+          - auto
+          - 'true'
+          - 'false'
+        default: auto
       force_full_checks:
         description: 'Force full fmt/clippy/test/lint gates even if this commit already passed CI'
         required: false
@@ -255,6 +264,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       signed: ${{ steps.android_meta.outputs.signed }}
+      include_armv7: ${{ steps.android_meta.outputs.include_armv7 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -269,7 +279,7 @@ jobs:
         run: |
           python3 -B scripts/check-verified-ci.py verify-release-ci \
             --sha "$(git rev-parse HEAD)" \
-            --require-job "verify-android=Lint Rust vela-ffi for Android arm64-v8a|Lint Rust vela-ffi for Android armeabi-v7a|Run Android unit tests, lint, and release assembly (full release check)" \
+            --require-job "verify-android=Lint Rust vela-ffi for Android arm64-v8a|Run Android unit tests, lint, and release assembly (full release check)" \
             --force-full "$FORCE_FULL_CHECKS"
 
       - name: Setup Java 17
@@ -321,6 +331,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_NOTES: ${{ inputs.release_notes }}
+          INPUT_INCLUDE_ARMV7: ${{ inputs.include_armv7 || 'auto' }}
           HAS_KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
           HAS_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
           HAS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
@@ -338,13 +349,26 @@ jobs:
           VC=$(( RUN_NUM > DEFAULT_VC ? RUN_NUM : DEFAULT_VC ))
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_code=$VC" >> "$GITHUB_OUTPUT"
+          if [ "$INPUT_INCLUDE_ARMV7" = "true" ]; then
+            INCLUDE_ARMV7="true"
+          elif [ "$INPUT_INCLUDE_ARMV7" = "false" ]; then
+            INCLUDE_ARMV7="false"
+          elif [[ "$VERSION" == *-* ]]; then
+            INCLUDE_ARMV7="false"
+          else
+            INCLUDE_ARMV7="true"
+          fi
+          echo "include_armv7=$INCLUDE_ARMV7" >> "$GITHUB_OUTPUT"
+          echo "Android ABI mode: include_armv7=$INCLUDE_ARMV7 (input=$INPUT_INCLUDE_ARMV7 version=$VERSION)"
           if [ -n "$INPUT_NOTES" ]; then
             printf '%s\n' "$INPUT_NOTES" > /tmp/vela-notes.txt
           else
+            FALLBACK_ABI="arm64-v8a"
+            [ "$INCLUDE_ARMV7" = "true" ] && FALLBACK_ABI="arm64-v8a / armeabi-v7a"
             python3 -B scripts/render-release-notes.py summary \
               --changelog CHANGELOG.md \
               --tag "$TAG" \
-              --fallback "Vela $TAG (Android 9+ arm64-v8a / armeabi-v7a)" \
+              --fallback "Vela $TAG (Android 9+ $FALLBACK_ABI)" \
               --strict > /tmp/vela-notes.txt
           fi
           if [ "$HAS_KS" = "true" ] && [ "$HAS_KS_PASS" = "true" ] && [ "$HAS_KEY_ALIAS" = "true" ] && [ "$HAS_KEY_PASS" = "true" ]; then
@@ -363,7 +387,7 @@ jobs:
           chmod 600 "$KS_PATH"
           echo "VELA_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
 
-      - name: Build Rust JNI, run unit tests, and package Android APKs (arm64-v8a & armeabi-v7a)
+      - name: Build Rust JNI, run unit tests, and package Android APKs
         env:
           VELA_VERSION: ${{ steps.android_meta.outputs.version }}
           VELA_VERSION_CODE: ${{ steps.android_meta.outputs.version_code }}
@@ -371,9 +395,17 @@ jobs:
           VELA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           VELA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           SIGNED: ${{ steps.android_meta.outputs.signed }}
+          INCLUDE_ARMV7: ${{ steps.android_meta.outputs.include_armv7 }}
           SKIP_TESTS: ${{ steps.ci_verified.outputs.skip_tests }}
         run: |
-          VELA_ANDROID_ABIS="arm64-v8a,armeabi-v7a" ./scripts/build-rust-android.sh
+          if [ "${INCLUDE_ARMV7:-false}" = "true" ]; then
+            export VELA_ANDROID_ABIS="arm64-v8a,armeabi-v7a"
+            export VELA_INCLUDE_ARMV7=1
+          else
+            export VELA_ANDROID_ABIS="arm64-v8a"
+            export VELA_INCLUDE_ARMV7=0
+          fi
+          ./scripts/build-rust-android.sh
           if [ "${SKIP_TESTS:-false}" != "true" ]; then
             rm -f android/app/build/outputs/apk/release/*.apk
             (
@@ -385,9 +417,9 @@ jobs:
             export VELA_SKIP_GRADLE_ASSEMBLE=1
           fi
           if [ "$SIGNED" = "true" ]; then
-            VELA_INCLUDE_ARMV7=1 scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
+            scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
           else
-            VELA_ALLOW_UNSIGNED=1 VELA_INCLUDE_ARMV7=1 scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
+            VELA_ALLOW_UNSIGNED=1 scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
           fi
           (cd android-dist && sha256sum -c SHA256SUMS.txt)
           python3 -B scripts/verify-artifact-metadata.py android \
@@ -397,13 +429,15 @@ jobs:
             --expected-build "$VELA_VERSION_CODE" \
             --manifest android-dist/vela-update-android.json \
             --require-aapt2
-          python3 -B scripts/verify-artifact-metadata.py android \
-            --apk android-dist/Vela-android-armv7.apk \
-            --expected-abi armeabi-v7a \
-            --expected-version "$VELA_VERSION" \
-            --expected-build "$VELA_VERSION_CODE" \
-            --manifest android-dist/vela-update-android.json \
-            --require-aapt2
+          if [ "${INCLUDE_ARMV7:-false}" = "true" ]; then
+            python3 -B scripts/verify-artifact-metadata.py android \
+              --apk android-dist/Vela-android-armv7.apk \
+              --expected-abi armeabi-v7a \
+              --expected-version "$VELA_VERSION" \
+              --expected-build "$VELA_VERSION_CODE" \
+              --manifest android-dist/vela-update-android.json \
+              --require-aapt2
+          fi
           ls -lh android-dist
 
       - name: Cleanup temporary keystore
@@ -749,6 +783,7 @@ jobs:
           IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
           MACOS_SIGNED: ${{ needs.build-macos.outputs.signed }}
           ANDROID_SIGNED: ${{ needs.build-android.outputs.signed }}
+          ANDROID_ARMV7_INCLUDED: ${{ needs.build-android.outputs.include_armv7 }}
           WINDOWS_INCLUDED: ${{ needs.build-windows.result == 'success' }}
           INPUT_NOTES: ${{ inputs.release_notes }}
         run: |
@@ -765,6 +800,7 @@ jobs:
           [ "$IS_PRERELEASE" = "true" ] && RENDER_ARGS+=(--prerelease)
           [ "$MACOS_SIGNED" = "true" ] && RENDER_ARGS+=(--macos-signed)
           [ "$ANDROID_SIGNED" != "true" ] && RENDER_ARGS+=(--android-unsigned)
+          [ "$ANDROID_ARMV7_INCLUDED" != "true" ] && RENDER_ARGS+=(--skip-armv7)
           [ "$WINDOWS_INCLUDED" != "true" ] && RENDER_ARGS+=(--skip-windows)
           python3 -B repo/scripts/render-release-notes.py "${RENDER_ARGS[@]}"
 

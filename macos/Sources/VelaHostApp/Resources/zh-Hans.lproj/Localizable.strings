@@ -384,3 +384,7 @@
 "menubar.footer.update_available_help" = "打开「关于与更新」查看新版本";
 "settings.pairing.copy_fingerprint" = "复制指纹";
 "settings.pairing.copy_fingerprint_help" = "复制完整 SHA-256 证书指纹";
+
+/* Added for PR #157 HDR10 Pipeline */
+"viewer.hdr.help_edr_enabled" = "HDR10 PQ (BT.2020) · Apple EDR 扩展动态范围已启用";
+"viewer.hdr.help_sdr_tonemap" = "HDR10 PQ (BT.2020) · 当前外接显示器为 SDR，正在自动色调映射";
