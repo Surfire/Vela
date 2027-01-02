@@ -424,6 +424,13 @@ impl FramePacer {
         } else if self
             .latest_gop_id
             .is_none_or(|latest| item.shard.header.gop_id >= latest)
+            || (item.shard.header.is_keyframe()
+                && self
+                    .latest_gop_id
+                    .is_some_and(|latest| item.shard.header.gop_id == latest.saturating_sub(1))
+                && self
+                    .min_retransmit_gop_id
+                    .is_none_or(|min_gop| item.shard.header.gop_id >= min_gop))
         {
             self.queued_normal_bytes = self.queued_normal_bytes.saturating_add(wire_bytes);
             if item.shard.header.is_disposable() {
@@ -1410,5 +1417,28 @@ mod tests {
             "giant 120 KiB IDR at 3 Mbps must exceed 200ms ingress backlog, got {}ms",
             p30.ingress_backlog_delay_ms()
         );
+    }
+
+    #[test]
+    fn requeue_front_preserves_draining_prior_gop_idr_only_when_not_dropped() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(10_000, t0);
+        pacer.enqueue_frame_with_policy(make_frame(1, 0, 3, 900, true), t0, true);
+
+        let shard0 = pacer.poll_ready(t0).expect("GOP 1 IDR shard 0");
+        assert_eq!(shard0.shard.header.gop_id, 1);
+
+        // Advance to GOP 2 without dropping GOP 1: draining GOP 1 IDR shard 0 must be preserved.
+        pacer.enqueue_frame_with_policy(make_frame(2, 1, 2, 900, true), t0, false);
+        pacer.requeue_front(shard0, t0);
+        let front = pacer.poll_ready(t0).expect("requeued GOP 1 IDR shard 0");
+        assert_eq!(front.shard.header.gop_id, 1);
+        assert_eq!(front.shard.header.shard_idx, 0);
+
+        // Now drop GOP 1 explicitly by advancing with drop_obsolete_gop = true: must NOT resurrect.
+        pacer.enqueue_frame_with_policy(make_frame(2, 2, 2, 900, true), t0, true);
+        pacer.requeue_front(front, t0);
+        let after_drop = pacer.poll_ready(t0).expect("GOP 2 shard after drop");
+        assert_eq!(after_drop.shard.header.gop_id, 2);
     }
 }

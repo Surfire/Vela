@@ -1329,6 +1329,7 @@ impl RtcSenderEngine {
         let delta_lost = u64::from(cur.rx_settled_lost.wrapping_sub(prev.rx_settled_lost));
 
         let idle_gap_reset = rtt.saturating_mul(3).max(ACKED_IDLE_GAP_MIN_RESET);
+        let mut idle_reset = false;
         if delta_bytes > 0 {
             if self
                 .last_v2_acked_at
@@ -1337,12 +1338,13 @@ impl RtcSenderEngine {
                 self.v2_delivery_samples.clear();
                 self.v2_delivery_window_bytes = 0;
                 self.v2_delivery_window_us = 0;
+                idle_reset = true;
             }
             self.last_v2_acked_at = Some(now);
         }
 
         let mut v2_deliv_kbps = None;
-        if delta_us > 0 && delta_us <= 2_000_000 {
+        if !idle_reset && delta_us > 0 && delta_us <= 2_000_000 {
             self.v2_delivery_samples
                 .push_back((now, delta_bytes, delta_us));
             self.v2_delivery_window_bytes =
@@ -5670,6 +5672,104 @@ mod tests {
             (tele.recent_feedback_loss_rate - 0.02).abs() < 0.002,
             "expected ~2.0% settled loss across u32 wraparound, got {:.4}",
             tele.recent_feedback_loss_rate
+        );
+    }
+
+    #[test]
+    fn v2_rx_counters_idle_gap_reanchors_without_diluting_delivery_rate() {
+        let t0 = Instant::now();
+        let mut sender = RtcSenderEngine::new(
+            10_000,
+            50_000,
+            60,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
+        sender.set_peer_capabilities_header(v2_caps_header());
+        let rtt = Duration::from_millis(25);
+        assert_eq!(
+            sender.evaluate_mode(t0, rtt, 0.0, Some(1150)),
+            VideoTransportMode::VelaRtc
+        );
+
+        let mut rx_bytes = 1_000_000u32;
+        let mut rx_us = 100_000u32;
+        let mut settled_rcvd = 100u32;
+        let settled_lost = 0u32;
+
+        let make_fb = |seq, bytes, us, rcvd, lost| VideoFeedbackDatagram {
+            flags: vela_protocol::RTC_FEEDBACK_FLAG_RX_COUNTERS_V2,
+            feedback_seq: seq,
+            echo_send_ts_us: us,
+            hold_time_us: 0,
+            highest_decoded_gop_id: 1,
+            highest_decoded_frame_id: 1,
+            pli_gop_id: 0,
+            loss_rate_q16: 0,
+            twcc_samples: Vec::new(),
+            nack_entries: Vec::new(),
+            rx_counters_v2: Some(vela_protocol::RtcFeedbackRxCountersV2 {
+                rx_total_wire_bytes: bytes,
+                rx_now_us: us,
+                rx_settled_received: rcvd,
+                rx_settled_lost: lost,
+            }),
+        };
+
+        // Prime baseline + 2 steady ticks at 10,000 kbps (125,000 B / 100,000 us).
+        let _ = sender.on_feedback(
+            &make_fb(1, rx_bytes, rx_us, settled_rcvd, settled_lost),
+            t0 + Duration::from_millis(50),
+            rtt,
+        );
+        for idx in 1..=2u32 {
+            rx_bytes = rx_bytes.wrapping_add(125_000);
+            rx_us = rx_us.wrapping_add(100_000);
+            settled_rcvd = settled_rcvd.wrapping_add(100);
+            let _ = sender.on_feedback(
+                &make_fb(1 + idx, rx_bytes, rx_us, settled_rcvd, settled_lost),
+                t0 + Duration::from_millis(50 + u64::from(idx) * 100),
+                rtt,
+            );
+        }
+        assert_eq!(sender.telemetry().acked_receive_kbps, Some(10_000));
+
+        // 500ms idle gap (> 250ms reset floor) carrying only 25,000 B across 500,000 us
+        // (would dilute to 400 kbps if pushed into v2_delivery_samples).
+        rx_bytes = rx_bytes.wrapping_add(25_000);
+        rx_us = rx_us.wrapping_add(500_000);
+        settled_rcvd = settled_rcvd.wrapping_add(20);
+        let t_post_idle = t0 + Duration::from_millis(750);
+        let (reanchor_kbps, _) = sender.ingest_v2_rx_counters(
+            &make_fb(4, rx_bytes, rx_us, settled_rcvd, settled_lost),
+            t_post_idle,
+            rtt,
+        );
+        assert_eq!(
+            reanchor_kbps, None,
+            "first post-idle feedback must re-anchor without emitting idle-average rate"
+        );
+        assert!(
+            sender.v2_delivery_samples.is_empty(),
+            "idle-spanning sample must not enter v2_delivery_samples"
+        );
+
+        // Next active tick at 10,000 kbps must report exact 10,000 kbps with zero dilution.
+        rx_bytes = rx_bytes.wrapping_add(125_000);
+        rx_us = rx_us.wrapping_add(100_000);
+        settled_rcvd = settled_rcvd.wrapping_add(100);
+        let _ = sender.on_feedback(
+            &make_fb(5, rx_bytes, rx_us, settled_rcvd, settled_lost),
+            t_post_idle + Duration::from_millis(100),
+            rtt,
+        );
+        let post_kbps = sender
+            .telemetry()
+            .acked_receive_kbps
+            .expect("first active post-idle sample must report delivery rate");
+        assert!(
+            (i64::from(post_kbps) - 10_000).abs() <= 50,
+            "expected ~10000 kbps after idle re-anchor without dilution, got {post_kbps} kbps"
         );
     }
 
