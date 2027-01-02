@@ -2333,6 +2333,20 @@ fn clamped_latest_abr_bitrate_kbps(latest_abr: &Mutex<AbrAction>) -> u32 {
         .max(800)
 }
 
+/// Computes the sustainable pixel-media video goodput (kbps) available to feed Layer-3 BPP DRS in
+/// `VelaRtc` mode after deducting audio, `VelaRtc` shard/UDP/QUIC packet header share (~3.5%),
+/// and active FEC parity (`fec_overhead_pct`), without dividing by `enc_gain_ewma`.
+fn sustainable_rtc_video_budget_kbps(
+    wire_budget_kbps: u32,
+    audio_kbps: u32,
+    fec_overhead_pct: u8,
+) -> u32 {
+    let after_audio = wire_budget_kbps.saturating_sub(audio_kbps);
+    let after_headers = (u64::from(after_audio) * 965) / 1_000;
+    let fec_denom = 100u64 + u64::from(fec_overhead_pct.min(100));
+    ((after_headers * 100) / fec_denom).max(600) as u32
+}
+
 /// Resolves the active capture/MFT FPS for video pipeline restarts from the latest ABR target
 /// (clamped within `[30, abr_max_fps]`) instead of blindly booting MFT at `abr_max_fps` (`120`),
 /// preventing `MF_MT_FRAME_RATE=120` vs `60fps` capture clock-rate mismatches on WAN rotation.
@@ -3190,10 +3204,11 @@ async fn handle_session_with_endpoints(
                     rtc_tel.bandwidth_usage,
                 );
                 let media_budget_kbps = if mode == VideoTransportMode::VelaRtc {
-                    rtc_tel
-                        .wire_budget_kbps
-                        .saturating_sub(audio_kbps_abr.load(Ordering::Relaxed))
-                        .max(600)
+                    sustainable_rtc_video_budget_kbps(
+                        rtc_tel.wire_budget_kbps,
+                        audio_kbps_abr.load(Ordering::Relaxed),
+                        rtc_tel.fec_overhead_pct,
+                    )
                 } else {
                     action.target_bitrate_kbps
                 };
@@ -3218,6 +3233,10 @@ async fn handle_session_with_endpoints(
                 );
 
                 if !is_paused {
+                    // Enable 4K BPP protection (`enforce_4k_guard = true`) on BOTH physical 4K
+                    // monitors and 4K virtual displays (`VDD`), GPU-scaling encoder output to
+                    // 2560x1440 / 1920x1080 below 18 Mbps without mutating the desktop 4K DPI mode.
+                    let _ = &has_vdd_abr;
                     let step = {
                         let mut guard = ladder_ref.lock().unwrap_or_else(|e| e.into_inner());
                         if mode == VideoTransportMode::VelaRtc {
@@ -3225,7 +3244,7 @@ async fn handle_session_with_endpoints(
                                 &mut guard,
                                 &mut four_k_guard,
                                 now,
-                                !has_vdd_abr.load(Ordering::Relaxed),
+                                true,
                                 media_budget_kbps,
                                 is_static_text,
                                 action.target_fps,
@@ -3235,7 +3254,7 @@ async fn handle_session_with_endpoints(
                                 &mut guard,
                                 &mut four_k_guard,
                                 now,
-                                !has_vdd_abr.load(Ordering::Relaxed),
+                                true,
                                 is_congested,
                                 bitrate_reduced,
                                 can_upscale,
@@ -15381,6 +15400,10 @@ mod tests {
         .join();
         assert!(poisoned.is_poisoned());
         assert_eq!(clamped_latest_abr_bitrate_kbps(&poisoned), 1_200);
+        // Sustainable RTC video budget deducts audio, ~3.5% headers, and active FEC parity.
+        assert_eq!(sustainable_rtc_video_budget_kbps(9_720, 128, 8), 8_570);
+        assert_eq!(sustainable_rtc_video_budget_kbps(9_720, 128, 25), 7_404);
+        assert_eq!(sustainable_rtc_video_budget_kbps(700, 128, 30), 600);
     }
 
     #[test]
