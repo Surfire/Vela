@@ -10643,10 +10643,16 @@ class SessionActivity : FragmentActivity() {
         val inputOwner = syncSessionInputOwner()
         val eventSources = event.source or (event.device?.sources ?: 0)
         val isFromGamepad = HardwareGamepadBridge.isGamepadSource(eventSources)
+        val keyboardType = event.device?.keyboardType ?: KeyCharacterMap.NUMERIC
 
-        // TV remote menu/settings/guide keys toggle the 10-foot TV Session Control Overlay cleanly.
-        if (!isFromGamepad &&
-            TvGamepadChordDetector.isTvMenuTriggerKey(event.keyCode)
+        // TV remote menu/settings/guide keys toggle the 10-foot TV Session Control Overlay ONLY
+        // in TV mode and NEVER for full alphabetic Bluetooth/USB keyboards (preserving context-menu).
+        if (TvGamepadChordDetector.shouldHandleTvMenuTrigger(
+                isTvMode = isTvMode,
+                isFromGamepad = isFromGamepad,
+                keyCode = event.keyCode,
+                keyboardType = keyboardType
+            )
         ) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 updateTvSessionControlVisible(!tvSessionControlVisible)
@@ -10655,7 +10661,9 @@ class SessionActivity : FragmentActivity() {
         }
 
         if (isFromGamepad && !HardwareGamepadBridge.isIgnoredSystemKey(event.keyCode)) {
-            handleTvGamepadChordEvent(event)
+            if (TvGamepadChordDetector.shouldProcessTvGamepadChord(isTvMode, isFromGamepad)) {
+                handleTvGamepadChordEvent(event)
+            }
             if (inputOwner.allowsRemoteHardwareGamepad) {
                 val bridge = hardwareGamepadBridge
                 if (bridge != null) {

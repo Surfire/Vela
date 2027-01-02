@@ -108,6 +108,8 @@ final class VelaMenuBarViewModel: ObservableObject {
     @Published var pairingToken: String = ""
     @Published var authorizedPeerCount: Int = 0
     @Published var isSettingsQRRevealed: Bool = false
+    @Published var isPairingTokenRevealed: Bool = false
+    private var pairingTokenRevealGeneration: UInt64 = 0
     @Published var magicDNSSuffix: String?
     @Published var isBonjourPublished: Bool = false
     @Published var bonjourServiceName: String?
@@ -605,6 +607,54 @@ final class VelaMenuBarViewModel: ObservableObject {
         }
     }
 
+    static func formatGroupedPairingToken(_ raw: String) -> String {
+        let cleaned = raw.filter { !$0.isWhitespace && $0 != "-" }
+        guard !cleaned.isEmpty else { return "" }
+        var groups: [String] = []
+        var idx = cleaned.startIndex
+        while idx < cleaned.endIndex {
+            let next = cleaned.index(idx, offsetBy: 4, limitedBy: cleaned.endIndex) ?? cleaned.endIndex
+            groups.append(String(cleaned[idx..<next]))
+            idx = next
+        }
+        return groups.joined(separator: " ")
+    }
+
+    static func formatFingerprintTail8(_ raw: String) -> String? {
+        let hexOnly = raw.filter(\.isHexDigit)
+        guard hexOnly.count >= 8 else { return nil }
+        let tail = String(hexOnly.suffix(8)).uppercased()
+        let splitIdx = tail.index(tail.startIndex, offsetBy: 4)
+        return "\(tail[..<splitIdx]) \(tail[splitIdx...])"
+    }
+
+    func copyPairingToken() {
+        guard !pairingToken.isEmpty else {
+            showFeedback("一次性验证码已过期或不可用，请点击「刷新一次性验证码」重新生成")
+            return
+        }
+        copyToPasteboard(pairingToken, feedback: "已复制一次性验证码")
+    }
+
+    func revealPairingTokenTemporarily() {
+        guard !pairingToken.isEmpty else {
+            showFeedback("一次性验证码已过期或不可用，请点击「刷新一次性验证码」重新生成")
+            return
+        }
+        pairingTokenRevealGeneration &+= 1
+        let gen = pairingTokenRevealGeneration
+        isPairingTokenRevealed = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self] in
+            guard let self, self.pairingTokenRevealGeneration == gen else { return }
+            self.isPairingTokenRevealed = false
+        }
+    }
+
+    func hidePairingToken() {
+        pairingTokenRevealGeneration &+= 1
+        isPairingTokenRevealed = false
+    }
+
     func copyPairingJSON() {
         guard !pairingToken.isEmpty else {
             showFeedback("一次性验证码已过期或不可用，请点击「刷新一次性验证码」重新生成")
@@ -624,6 +674,7 @@ final class VelaMenuBarViewModel: ObservableObject {
             qrImage = nil
             isQRExpanded = false
             isSettingsQRRevealed = false
+            isPairingTokenRevealed = false
             showFeedback("刷新一次性验证码失败")
             return
         }
@@ -641,12 +692,14 @@ final class VelaMenuBarViewModel: ObservableObject {
             qrImage = nil
             isQRExpanded = false
             isSettingsQRRevealed = false
+            isPairingTokenRevealed = false
             showFeedback("撤销全部授权失败")
             return
         }
         pairingToken = newToken
         authorizedPeerCount = controller?.authorizedPeerCount ?? 0
         isSettingsQRRevealed = false
+        isPairingTokenRevealed = false
         let payload = pairingInfo.toQRJSONString()
         lastQRPayload = payload
         qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)

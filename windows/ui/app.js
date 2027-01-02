@@ -1373,14 +1373,27 @@
       const hostHint = s.lan_ip || s.tailscale_ip || "UDP";
       connPreview.textContent = listeningPort ? `${hostHint}:${listeningPort}` : "—";
     }
+    const formatGroupedPairingToken = (raw) => {
+      const cleaned = String(raw || "").replace(/[\s-]+/g, "");
+      if (!cleaned) return "";
+      return cleaned.replace(/(.{4})(?=.)/g, "$1 ");
+    };
+    const formatFingerprintTail8 = (fp) => {
+      const hex = String(fp || "").replace(/[^0-9a-fA-F]/g, "");
+      if (hex.length < 8) return "--";
+      const tail = hex.slice(-8).toUpperCase();
+      return `${tail.slice(0, 4)} ${tail.slice(4, 8)}`;
+    };
     const kvFp = document.getElementById("kv-fp");
     if (kvFp) kvFp.textContent = s.fingerprint ? `${s.fingerprint.slice(0, 16)}…` : "--";
+    const kvFpTail = document.getElementById("kv-fp-tail");
+    if (kvFpTail) kvFpTail.textContent = formatFingerprintTail8(s.fingerprint);
     const kvTokenRow = document.getElementById("kv-token-row");
     const kvToken = document.getElementById("kv-token");
     if (kvTokenRow && kvToken) {
       if (hasValidPairing && s.pairing_token) {
         kvTokenRow.hidden = false;
-        kvToken.textContent = isShielded ? "••••••••••••••••" : s.pairing_token;
+        kvToken.textContent = isShielded ? "•••• •••• •••• ••••" : formatGroupedPairingToken(s.pairing_token);
       } else {
         kvToken.textContent = "";
         kvTokenRow.hidden = true;

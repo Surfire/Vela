@@ -815,6 +815,7 @@ details[open] > .disclosure-summary .disclosure-chevron {
   min-width: 0;
 }
 .mono-truncate { max-width: 175px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mono-wrap { max-width: 260px; overflow-wrap: anywhere; word-break: break-word; white-space: normal; text-align: right; line-height: 1.45; }
 
 .display-summary { margin-bottom: 6px; }
 .display-name { font-size: 14px; font-weight: 600; }

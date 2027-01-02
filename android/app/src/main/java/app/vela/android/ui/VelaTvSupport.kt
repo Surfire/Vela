@@ -1,5 +1,6 @@
 package app.vela.android.ui
 
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -20,9 +21,11 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,6 +33,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -60,11 +65,14 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import app.vela.android.transport.DiscoveredVelaHost
 import app.vela.android.transport.VelaPairingPayload
 
@@ -124,9 +132,31 @@ fun Modifier.velaTvFocusable(
  *
  * Accepts either:
  * 1. A complete JSON [VelaPairingPayload] pasted by the user, OR
- * 2. A single-use pairing code (`一次性验证码`) combined with the pre-filled mDNS [DiscoveredVelaHost].
+ * 2. A single-use pairing code (`一次性验证码`, tolerating 4-char group spaces, hyphens, and case)
+ *    combined with the pre-filled mDNS [DiscoveredVelaHost].
  */
 object CameraFreePairingBuilder {
+    /**
+     * Normalizes a human-typed one-time pairing code by stripping spaces and hyphens (`-`)
+     * and lowercasing (matching the host's 32-hex lowercase token format).
+     */
+    fun normalizePairingCode(raw: String): String =
+        raw.filter { !it.isWhitespace() && it != '-' }.lowercase()
+
+    /**
+     * Formats the last 8 hexadecimal characters of a TLS certificate fingerprint as `XXXX XXXX`
+     * for out-of-band visual verification between TV and Host screens (defending against LAN
+     * mDNS spoofing). Returns `null` when fewer than 8 hex characters are available.
+     */
+    fun formatFingerprintTail8(fingerprint: String): String? {
+        val hexOnly = fingerprint.trim().filter {
+            it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F'
+        }
+        if (hexOnly.length < 8) return null
+        val tail = hexOnly.takeLast(8).uppercase()
+        return "${tail.substring(0, 4)} ${tail.substring(4, 8)}"
+    }
+
     fun buildPayload(
         host: DiscoveredVelaHost,
         rawInput: String
@@ -139,8 +169,11 @@ object CameraFreePairingBuilder {
             return VelaPairingPayload.parse(trimmed)
         }
 
-        // Reject whitespace or control characters in one-time pairing codes.
-        if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) {
+        // Normalize 4-char visual grouping spaces / hyphens and uppercase input.
+        val normalizedToken = normalizePairingCode(trimmed)
+        if (normalizedToken.isEmpty() ||
+            normalizedToken.any { it.code < 0x21 || it.code >= 0x7F }
+        ) {
             return null
         }
 
@@ -156,7 +189,7 @@ object CameraFreePairingBuilder {
             fingerprint = host.fullFingerprint.trim(),
             p2pEndpointId = "",
             hostOs = host.hostOs.trim(),
-            pairingToken = trimmed
+            pairingToken = normalizedToken
         )
     }
 }
@@ -255,6 +288,30 @@ class TvGamepadChordDetector(
             KeyEvent.KEYCODE_GUIDE -> true
             else -> false
         }
+
+        /**
+         * Strictly gates TV menu/settings/guide key interception to TV mode and non-alphabetic
+         * remote controls so phones/tablets and full Bluetooth/USB keyboards (`ALPHA`) never lose
+         * the Windows context-menu key (`KEYCODE_MENU`).
+         */
+        fun shouldHandleTvMenuTrigger(
+            isTvMode: Boolean,
+            isFromGamepad: Boolean,
+            keyCode: Int,
+            keyboardType: Int
+        ): Boolean = isTvMode &&
+            !isFromGamepad &&
+            isTvMenuTriggerKey(keyCode) &&
+            keyboardType != KeyCharacterMap.ALPHA
+
+        /**
+         * Strictly gates the 600ms Select+Start TV overlay chord to TV mode so phone/tablet
+         * emulator users holding Select+Start never trigger a 10-foot TV overlay.
+         */
+        fun shouldProcessTvGamepadChord(
+            isTvMode: Boolean,
+            isFromGamepad: Boolean
+        ): Boolean = isTvMode && isFromGamepad
     }
 }
 
@@ -280,18 +337,18 @@ fun BoxScope.VelaTvFirstConnectHintPill(
             border = BorderStroke(1.dp, VelaColors.HairlineStrong)
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(7.dp)
+                        .size(8.dp)
                         .background(VelaColors.AccentCyan, CircleShape)
                 )
                 Text(
-                    text = "按菜单键或手柄 Select+Start 呼出控制栏",
-                    fontSize = 13.5.sp,
+                    text = "按遥控器返回键，或长按手柄 Select+Start（View+Menu）呼出控制栏",
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                     color = VelaColors.TextPrimary,
                     maxLines = 1,
@@ -346,9 +403,9 @@ fun BoxScope.VelaTvSessionControlOverlay(
             border = BorderStroke(1.dp, VelaColors.HairlineStrong)
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -356,12 +413,12 @@ fun BoxScope.VelaTvSessionControlOverlay(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
+                            .size(9.dp)
                             .background(VelaColors.ConnectedGreen, CircleShape)
                     )
                     Text(
                         text = hostName.ifBlank { "远程电脑" },
-                        fontSize = 14.sp,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.TextPrimary,
                         maxLines = 1,
@@ -369,7 +426,7 @@ fun BoxScope.VelaTvSessionControlOverlay(
                     )
                     Text(
                         text = "· 方向键选择 · 确认键执行 · 返回键继续",
-                        fontSize = 12.sp,
+                        fontSize = 14.sp,
                         color = VelaColors.TextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -377,8 +434,10 @@ fun BoxScope.VelaTvSessionControlOverlay(
                 }
 
                 Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(vertical = 3.dp, horizontal = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     TvSessionControlPillButton(
@@ -460,13 +519,13 @@ private fun TvSessionControlPillButton(
         shape = shape,
         border = BorderStroke(1.dp, borderColor),
         modifier = Modifier
-            .heightIn(min = 52.dp)
-            .clip(shape)
+            .heightIn(min = 54.dp)
             .velaTvFocusable(
                 shape = shape,
                 accentColor = focusRingColor,
                 focusRequester = focusRequester
             )
+            .clip(shape)
             .semantics {
                 contentDescription = label
                 role = Role.Button
@@ -474,7 +533,7 @@ private fun TvSessionControlPillButton(
             .clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -482,11 +541,11 @@ private fun TvSessionControlPillButton(
                 imageVector = icon,
                 contentDescription = null,
                 tint = contentTint,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(20.dp)
             )
             Text(
                 text = label,
-                fontSize = 14.sp,
+                fontSize = 16.sp,
                 fontWeight = if (highlighted || active || destructive) FontWeight.SemiBold else FontWeight.Medium,
                 color = contentTint,
                 maxLines = 1
@@ -497,8 +556,9 @@ private fun TvSessionControlPillButton(
 
 /**
  * Camera-Free Pairing Dialog for Android TV and devices without cameras.
- * Pre-fills host identity & LAN address from mDNS and requires only the host's
- * one-time pairing code (`一次性验证码`) or pasted pairing info.
+ * Pre-fills host identity & LAN address from mDNS, surfaces the last 8 hex characters of the
+ * advertised certificate fingerprint for out-of-band visual verification against the Host screen,
+ * and requires only the host's one-time pairing code (`一次性验证码`) or pasted pairing info.
  */
 @Composable
 fun CameraFreePairingDialog(
@@ -511,6 +571,9 @@ fun CameraFreePairingDialog(
     var codeInput by remember(host) { mutableStateOf("") }
     var errorMessage by remember(host) { mutableStateOf<String?>(null) }
     val fieldFocusRequester = remember { FocusRequester() }
+    val fingerprintTail8 = remember(host.fullFingerprint, host.fingerprintPrefix) {
+        CameraFreePairingBuilder.formatFingerprintTail8(host.bestFingerprint)
+    }
 
     LaunchedEffect(host) {
         runCatching { fieldFocusRequester.requestFocus() }
@@ -522,154 +585,208 @@ fun CameraFreePairingDialog(
         else -> "电脑"
     }
 
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            color = palette.card,
-            shape = RoundedCornerShape(24.dp),
-            border = BorderStroke(1.dp, palette.borderStrong),
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 520.dp)
+                .fillMaxSize()
+                .imePadding()
+                .padding(horizontal = 48.dp, vertical = 24.dp),
+            contentAlignment = Alignment.TopCenter
         ) {
-            Column(
+            Surface(
+                color = palette.card,
+                shape = RoundedCornerShape(24.dp),
+                border = BorderStroke(1.dp, palette.borderStrong),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 22.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .widthIn(max = 580.dp)
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "配对 ${host.hostName.ifBlank { "局域网电脑" }}",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.inkPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "$osBadge · ${host.lanIp}:${host.port} · 已自动填入局域网地址与安全指纹",
-                        fontSize = 12.5.sp,
-                        color = palette.inkSecondary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Text(
-                    text = "请在电脑端 Vela 配对页查看「一次性验证码」并输入下方，或直接粘贴电脑端复制的配对信息。",
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
-                    color = palette.inkSecondary
-                )
-
-                OutlinedTextField(
-                    value = codeInput,
-                    onValueChange = {
-                        codeInput = it
-                        errorMessage = null
-                    },
-                    singleLine = true,
-                    label = { Text("一次性验证码 / 配对信息") },
-                    placeholder = { Text("输入电脑端显示的一次性验证码") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = palette.inkPrimary,
-                        unfocusedTextColor = palette.inkPrimary,
-                        focusedBorderColor = palette.accentPrimary,
-                        unfocusedBorderColor = palette.borderStrong,
-                        focusedLabelColor = palette.accentPrimary,
-                        unfocusedLabelColor = palette.inkSecondary
-                    ),
-                    shape = RoundedCornerShape(14.dp),
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .focusRequester(fieldFocusRequester)
-                )
-
-                errorMessage?.let { msg ->
-                    Text(
-                        text = msg,
-                        fontSize = 12.5.sp,
-                        color = palette.danger
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 22.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            val pasted = onPasteFromClipboard()?.trim().orEmpty()
-                            if (pasted.isBlank()) {
-                                errorMessage = "剪贴板为空，请手动输入一次性验证码"
-                            } else {
-                                codeInput = pasted
-                                errorMessage = null
-                                val parsed = CameraFreePairingBuilder.buildPayload(host, pasted)
-                                if (parsed != null && pasted.startsWith("{")) {
-                                    onPairAndConnect(parsed)
-                                }
-                            }
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, palette.borderStrong),
-                        modifier = Modifier
-                            .height(48.dp)
-                            .velaTvFocusable(
-                                shape = RoundedCornerShape(14.dp),
-                                accentColor = palette.accentPrimary
-                            )
-                    ) {
-                        Icon(
-                            imageVector = VelaIcons.Clipboard,
-                            contentDescription = null,
-                            tint = palette.inkPrimary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("粘贴", color = palette.inkPrimary, fontSize = 13.5.sp)
-                    }
-
-                    OutlinedButton(
-                        onClick = onDismiss,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, palette.borderStrong),
-                        modifier = Modifier
-                            .height(48.dp)
-                            .velaTvFocusable(
-                                shape = RoundedCornerShape(14.dp),
-                                accentColor = palette.accentPrimary
-                            )
-                    ) {
-                        Text("取消", color = palette.inkPrimary, fontSize = 13.5.sp)
-                    }
-
-                    Button(
-                        onClick = {
-                            val payload = CameraFreePairingBuilder.buildPayload(host, codeInput)
-                            if (payload != null) {
-                                onPairAndConnect(payload)
-                            } else {
-                                errorMessage = "请输入有效的一次性验证码（不含空格）或完整配对信息"
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.ctaBg),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .velaTvFocusable(
-                                shape = RoundedCornerShape(14.dp),
-                                accentColor = VelaColors.AccentCyan
-                            )
-                    ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = "配对并连接",
-                            color = palette.ctaInk,
+                            text = "配对 ${host.hostName.ifBlank { "局域网电脑" }}",
+                            fontSize = 21.sp,
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp
+                            color = palette.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        Text(
+                            text = "$osBadge · ${host.lanIp}:${host.port} · 已自动填入局域网地址",
+                            fontSize = 14.sp,
+                            color = palette.inkSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    // Out-of-band visual fingerprint check defending against LAN mDNS spoofing.
+                    Surface(
+                        color = if (fingerprintTail8 != null) palette.accentSoft else palette.warningSoft,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (fingerprintTail8 != null) {
+                                palette.accentPrimary.copy(alpha = 0.45f)
+                            } else {
+                                palette.warning.copy(alpha = 0.50f)
+                            }
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = if (fingerprintTail8 != null) {
+                                    "核对电脑端安全指纹末 8 位：$fingerprintTail8"
+                                } else {
+                                    "局域网广播未携带完整指纹，建议直接粘贴电脑端完整配对信息"
+                                },
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = if (fingerprintTail8 != null) FontFamily.Monospace else FontFamily.Default,
+                                color = if (fingerprintTail8 != null) palette.accentPrimary else palette.warning
+                            )
+                            Text(
+                                text = "请与电脑端 Vela 验证码旁显示的安全指纹末 8 位核对一致后再配对，防止局域网伪造。",
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp,
+                                color = palette.inkSecondary
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "请输入电脑端显示的「一次性验证码」（空格与连字符会自动忽略），或直接粘贴完整配对信息。",
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        color = palette.inkSecondary
+                    )
+
+                    OutlinedTextField(
+                        value = codeInput,
+                        onValueChange = {
+                            codeInput = it
+                            errorMessage = null
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Ascii,
+                            autoCorrectEnabled = false
+                        ),
+                        label = { Text("一次性验证码 / 配对信息", fontSize = 14.sp) },
+                        placeholder = { Text("例如 a1b2 c3d4 …", fontSize = 14.sp) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = palette.inkPrimary,
+                            unfocusedTextColor = palette.inkPrimary,
+                            focusedBorderColor = palette.accentPrimary,
+                            unfocusedBorderColor = palette.borderStrong,
+                            focusedLabelColor = palette.accentPrimary,
+                            unfocusedLabelColor = palette.inkSecondary
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(fieldFocusRequester)
+                    )
+
+                    errorMessage?.let { msg ->
+                        Text(
+                            text = msg,
+                            fontSize = 14.sp,
+                            color = palette.danger
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val pasted = onPasteFromClipboard()?.trim().orEmpty()
+                                if (pasted.isBlank()) {
+                                    errorMessage = "剪贴板为空，请手动输入一次性验证码"
+                                } else {
+                                    codeInput = pasted
+                                    errorMessage = null
+                                    val parsed = CameraFreePairingBuilder.buildPayload(host, pasted)
+                                    if (parsed != null && pasted.startsWith("{")) {
+                                        onPairAndConnect(parsed)
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, palette.borderStrong),
+                            modifier = Modifier
+                                .height(50.dp)
+                                .velaTvFocusable(
+                                    shape = RoundedCornerShape(14.dp),
+                                    accentColor = palette.accentPrimary
+                                )
+                        ) {
+                            Icon(
+                                imageVector = VelaIcons.Clipboard,
+                                contentDescription = null,
+                                tint = palette.inkPrimary,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("粘贴", color = palette.inkPrimary, fontSize = 15.sp)
+                        }
+
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, palette.borderStrong),
+                            modifier = Modifier
+                                .height(50.dp)
+                                .velaTvFocusable(
+                                    shape = RoundedCornerShape(14.dp),
+                                    accentColor = palette.accentPrimary
+                                )
+                        ) {
+                            Text("取消", color = palette.inkPrimary, fontSize = 15.sp)
+                        }
+
+                        Button(
+                            onClick = {
+                                val payload = CameraFreePairingBuilder.buildPayload(host, codeInput)
+                                if (payload != null) {
+                                    onPairAndConnect(payload)
+                                } else {
+                                    errorMessage = "请输入有效的一次性验证码或完整配对信息"
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.ctaBg),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp)
+                                .velaTvFocusable(
+                                    shape = RoundedCornerShape(14.dp),
+                                    accentColor = VelaColors.AccentCyan
+                                )
+                        ) {
+                            Text(
+                                text = "配对并连接",
+                                color = palette.ctaInk,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 15.sp
+                            )
+                        }
                     }
                 }
             }

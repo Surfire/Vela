@@ -1,6 +1,7 @@
 package app.vela.android.ui
 
 import android.content.res.Configuration
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import app.vela.android.session.SessionBackGuard
 import app.vela.android.session.SessionInputOwner
@@ -154,6 +155,44 @@ class VelaTvSupportTest {
         assertTrue(TvGamepadChordDetector.isTvMenuTriggerKey(KeyEvent.KEYCODE_SETTINGS))
         assertTrue(TvGamepadChordDetector.isTvMenuTriggerKey(KeyEvent.KEYCODE_GUIDE))
         assertFalse(TvGamepadChordDetector.isTvMenuTriggerKey(KeyEvent.KEYCODE_DPAD_CENTER))
+
+        // Menu-key & gamepad-chord gates strictly protect phones/tablets and full ALPHA keyboards.
+        assertFalse(
+            TvGamepadChordDetector.shouldHandleTvMenuTrigger(
+                isTvMode = false,
+                isFromGamepad = false,
+                keyCode = KeyEvent.KEYCODE_MENU,
+                keyboardType = KeyCharacterMap.NUMERIC
+            )
+        )
+        assertFalse(
+            TvGamepadChordDetector.shouldHandleTvMenuTrigger(
+                isTvMode = true,
+                isFromGamepad = false,
+                keyCode = KeyEvent.KEYCODE_MENU,
+                keyboardType = KeyCharacterMap.ALPHA
+            )
+        )
+        assertTrue(
+            TvGamepadChordDetector.shouldHandleTvMenuTrigger(
+                isTvMode = true,
+                isFromGamepad = false,
+                keyCode = KeyEvent.KEYCODE_MENU,
+                keyboardType = KeyCharacterMap.NUMERIC
+            )
+        )
+        assertFalse(
+            TvGamepadChordDetector.shouldProcessTvGamepadChord(
+                isTvMode = false,
+                isFromGamepad = true
+            )
+        )
+        assertTrue(
+            TvGamepadChordDetector.shouldProcessTvGamepadChord(
+                isTvMode = true,
+                isFromGamepad = true
+            )
+        )
     }
 
     @Test
@@ -271,8 +310,8 @@ class VelaTvSupportTest {
             hostOs = "windows"
         )
 
-        // One-time verification code builds complete pre-filled payload from mDNS host.
-        val tokenPayload = CameraFreePairingBuilder.buildPayload(discovered, "  VELA-9X2K-7M4Q  ")
+        // One-time verification code strips 4-char group spaces & hyphens and lowercases.
+        val tokenPayload = CameraFreePairingBuilder.buildPayload(discovered, "  A1B2 c3d4-E5F6 0718  ")
         assertNotNull(tokenPayload)
         assertEquals("Studio-Win11", tokenPayload!!.name)
         assertEquals("192.168.1.42", tokenPayload.lanIp)
@@ -280,7 +319,14 @@ class VelaTvSupportTest {
         assertEquals(47890, tokenPayload.port)
         assertEquals(discovered.fullFingerprint, tokenPayload.fingerprint)
         assertEquals("windows", tokenPayload.hostOs)
-        assertEquals("VELA-9X2K-7M4Q", tokenPayload.pairingToken)
+        assertEquals("a1b2c3d4e5f60718", tokenPayload.pairingToken)
+
+        // Fingerprint tail-8 helper formats last 8 hex chars as "XXXX XXXX" for visual verification.
+        assertEquals(
+            "89AB CDEF",
+            CameraFreePairingBuilder.formatFingerprintTail8(discovered.fullFingerprint)
+        )
+        assertNull(CameraFreePairingBuilder.formatFingerprintTail8("abc123"))
 
         // Full pasted JSON pairing info parses directly.
         val jsonInput = """{"v":1,"name":"Mac-Mini","lan":"192.168.1.88","port":47890,"fp":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","os":"macos","pairing_token":"TOK-123"}"""
@@ -290,10 +336,11 @@ class VelaTvSupportTest {
         assertEquals("192.168.1.88", jsonPayload.lanIp)
         assertEquals("TOK-123", jsonPayload.pairingToken)
 
-        // Blank, whitespace-containing token, or host with zero endpoints fail closed.
+        // Blank, control-char token, or host with zero endpoints fail closed.
         assertNull(CameraFreePairingBuilder.buildPayload(discovered, "   "))
-        assertNull(CameraFreePairingBuilder.buildPayload(discovered, "bad token with spaces"))
+        assertNull(CameraFreePairingBuilder.buildPayload(discovered, "----"))
+        assertNull(CameraFreePairingBuilder.buildPayload(discovered, "bad\u0007token"))
         val emptyHost = discovered.copy(lanIp = "", tailscaleIp = "")
-        assertNull(CameraFreePairingBuilder.buildPayload(emptyHost, "VELA-9X2K-7M4Q"))
+        assertNull(CameraFreePairingBuilder.buildPayload(emptyHost, "a1b2 c3d4"))
     }
 }

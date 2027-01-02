@@ -1124,9 +1124,9 @@ check("Expired pairing token clears stale QR SVG and token text while keeping Re
 
   ui.emitFromHost(makeSnapshot({
     config: { language: "zh-Hans" },
-    pairing_token: "live-120s-token",
+    pairing_token: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
     qr_svg: "<svg id='active-qr'></svg>",
-    pairing_json: "{\"pairing_token\":\"live-120s-token\"}",
+    pairing_json: "{\"pairing_token\":\"a1b2c3d4e5f60718293a4b5c6d7e8f90\"}",
     can_copy_pairing: true,
     can_rotate_pairing_token: true,
   }));
@@ -1134,7 +1134,8 @@ check("Expired pairing token clears stale QR SVG and token text while keeping Re
   assert.equal(qrBox.hidden, false, "valid QR box stays visible");
   assert.equal(ui.byId.get("qr-expired-state").hidden, true, "valid QR hides expired state card");
   assert.equal(kvTokenRow.hidden, false);
-  assert.equal(kvToken.textContent, "live-120s-token");
+  assert.equal(kvToken.textContent, "a1b2 c3d4 e5f6 0718 293a 4b5c 6d7e 8f90");
+  assert.equal(ui.byId.get("kv-fp-tail").textContent, "ABAB ABAB");
   assert.equal(btnCopyQr.disabled, false);
 
   // Token expires after 120s TTL -> snapshot arrives with null token and empty qr_svg.
