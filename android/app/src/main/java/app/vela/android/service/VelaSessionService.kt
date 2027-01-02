@@ -16,6 +16,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
@@ -41,6 +42,21 @@ data class KeepaliveHealthStatus(
 ) {
     val isOptimal: Boolean
         get() = notificationsGranted && ignoringBatteryOptimizations
+
+    @get:StringRes
+    val summaryLabelRes: Int
+        get() = when {
+            notificationsGranted && ignoringBatteryOptimizations && fgsRunning ->
+                R.string.keepalive_active
+            notificationsGranted && ignoringBatteryOptimizations ->
+                R.string.keepalive_ready
+            !notificationsGranted && !ignoringBatteryOptimizations ->
+                R.string.keepalive_need_both
+            !notificationsGranted ->
+                R.string.keepalive_need_notifications
+            else ->
+                R.string.keepalive_need_battery
+        }
 
     val summaryLabel: String
         get() = when {
@@ -178,6 +194,7 @@ class VelaSessionService : Service() {
         )
 
         val contentText = formatNotificationContentText(
+            context = this,
             hostName = hostName,
             remoteAddr = remoteAddr,
             standbyCount = standbyCount
@@ -185,7 +202,7 @@ class VelaSessionService : Service() {
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_vela_notification)
-            .setContentTitle("Vela 远程副屏运行中")
+            .setContentTitle(getString(R.string.service_notif_title))
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -194,7 +211,7 @@ class VelaSessionService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setForegroundServiceBehavior(foregroundServiceNotificationBehavior())
             .setContentIntent(resumePendingIntent)
-            .addAction(0, "断开", disconnectPendingIntent)
+            .addAction(0, getString(R.string.common_disconnect), disconnectPendingIntent)
             .build()
 
         return try {
@@ -219,10 +236,10 @@ class VelaSessionService : Service() {
         if (manager.getNotificationChannel(CHANNEL_ID) != null) return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Vela 远程副屏会话",
+            getString(R.string.service_channel_name),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "保持 Vela 远程副屏连接活跃，可随时返回会话或断开连接"
+            description = getString(R.string.service_channel_desc)
             setSound(null, null)
             enableVibration(false)
             setShowBadge(false)
@@ -325,6 +342,31 @@ class VelaSessionService : Service() {
                 return ForegroundServiceAction.SKIP_BACKGROUND
             }
             return ForegroundServiceAction.START_OR_UPDATE
+        }
+
+        internal fun formatNotificationContentText(
+            context: Context,
+            hostName: String,
+            remoteAddr: String,
+            standbyCount: Int
+        ): String {
+            val cleanHost = hostName.trim()
+            val cleanAddr = remoteAddr.trim()
+            val cleanStandby = standbyCount.coerceAtLeast(0)
+            return when {
+                cleanStandby > 0 && cleanHost.isNotEmpty() ->
+                    context.getString(R.string.service_text_connected_standby_format, cleanHost, cleanStandby)
+                cleanStandby > 0 && cleanAddr.isNotEmpty() ->
+                    context.getString(R.string.service_text_connected_standby_format, cleanAddr, cleanStandby)
+                cleanStandby > 0 ->
+                    context.getString(R.string.service_text_running_standby_format, cleanStandby)
+                cleanHost.isNotEmpty() ->
+                    context.getString(R.string.service_text_connected_format, cleanHost)
+                cleanAddr.isNotEmpty() ->
+                    context.getString(R.string.service_text_connected_format, cleanAddr)
+                else ->
+                    context.getString(R.string.service_text_running)
+            }
         }
 
         internal fun formatNotificationContentText(

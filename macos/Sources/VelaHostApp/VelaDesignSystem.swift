@@ -397,7 +397,7 @@ struct VelaSwitch: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .accessibilityAddTraits(.isButton)
-        .accessibilityValue(isOn ? "已开启" : "已关闭")
+        .accessibilityValue(isOn ? VelaAppL10n.string("common.on") : VelaAppL10n.string("common.off"))
     }
 }
 
@@ -449,26 +449,33 @@ struct VelaSegmentedPicker<Option: Hashable & Identifiable>: View {
 struct VelaLoveGeminiColophon: View {
     @Environment(\.colorScheme) private var colorScheme
 
-    static let colophonText = "用爱和 Gemini 打造"
+    static var colophonText: String { VelaAppL10n.string("design.colophon.full") }
     private static let heartRose = Color(red: 0.86, green: 0.33, blue: 0.40)
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
     var body: some View {
-        HStack {
+        let parts = Self.colophonText.components(separatedBy: "Gemini")
+        let prefix = parts.first?.trimmingCharacters(in: .whitespaces) ?? ""
+        let suffix = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+        return HStack {
             Spacer(minLength: 0)
             HStack(spacing: 6) {
                 Image(systemName: "heart.fill")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Self.heartRose)
                 HStack(spacing: 3.5) {
-                    Text("用爱和")
-                        .foregroundStyle(palette.inkSecondary)
+                    if !prefix.isEmpty {
+                        Text(prefix)
+                            .foregroundStyle(palette.inkSecondary)
+                    }
                     Text("Gemini")
                         .fontWeight(.semibold)
                         .foregroundStyle(palette.amber)
-                    Text("打造")
-                        .foregroundStyle(palette.inkSecondary)
+                    if !suffix.isEmpty {
+                        Text(suffix)
+                            .foregroundStyle(palette.inkSecondary)
+                    }
                 }
                 Image(systemName: "sparkles")
                     .font(.system(size: 10, weight: .medium))

@@ -1,5 +1,10 @@
 package app.vela.android.ui
 
+import android.content.Context
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import app.vela.android.R
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -269,6 +274,93 @@ fun virtualRightZoneModeLabel(mode: VirtualRightZoneMode): String = when (mode) 
     VirtualRightZoneMode.SWIPE_LOOK -> "滑屏视角 (Swipe Look)"
 }
 
+fun gamepadEmulationModeLabel(context: Context, mode: GamepadEmulationMode): String = when (mode) {
+    GamepadEmulationMode.AUTO -> context.getString(R.string.gamepad_sheet_emulation_auto_rec)
+    GamepadEmulationMode.XBOX_360 -> "Xbox 360"
+    GamepadEmulationMode.DUALSHOCK_4 -> "PlayStation DS4"
+}
+
+fun gamepadEmulationModeShortLabel(context: Context, mode: GamepadEmulationMode): String = when (mode) {
+    GamepadEmulationMode.AUTO -> context.getString(R.string.gamepad_sheet_emulation_auto)
+    GamepadEmulationMode.XBOX_360 -> "Xbox 360"
+    GamepadEmulationMode.DUALSHOCK_4 -> "DS4"
+}
+
+fun gamepadProfileBadgeLabel(context: Context, profile: GamepadHardwareProfile): String = when (profile) {
+    GamepadHardwareProfile.PLAYSTATION_DUALSENSE -> "PS5 DualSense"
+    GamepadHardwareProfile.PLAYSTATION_DUALSHOCK -> "PS4 DualShock"
+    GamepadHardwareProfile.XBOX -> "Xbox"
+    GamepadHardwareProfile.NINTENDO_SWITCH -> "Switch"
+    GamepadHardwareProfile.GENERIC -> context.getString(R.string.gamepad_sheet_profile_generic)
+}
+
+fun resolveHostDriverStatusUi(
+    context: Context,
+    hostOs: String,
+    driverReady: Boolean?,
+    statusMessage: String?
+): GamepadHostDriverStatusUi {
+    val isWindows = WindowsLockUnlockPolicy.isWindowsHost(hostOs)
+    if (!isWindows) {
+        return GamepadHostDriverStatusUi(
+            badgeText = context.getString(R.string.gamepad_sheet_driver_macos_badge),
+            detailText = context.getString(R.string.gamepad_sheet_driver_macos_detail),
+            tone = GamepadDriverBadgeTone.NEUTRAL
+        )
+    }
+    return when (driverReady) {
+        true -> GamepadHostDriverStatusUi(
+            badgeText = context.getString(R.string.gamepad_sheet_driver_ready_badge),
+            detailText = null,
+            tone = GamepadDriverBadgeTone.READY
+        )
+        false -> {
+            val cleanMsg = statusMessage?.trim().orEmpty()
+            val detail = if (cleanMsg.isNotEmpty()) {
+                context.getString(R.string.gamepad_sheet_driver_missing_detail_msg_format, cleanMsg)
+            } else {
+                context.getString(R.string.gamepad_sheet_driver_missing_detail)
+            }
+            GamepadHostDriverStatusUi(
+                badgeText = context.getString(R.string.gamepad_sheet_driver_missing_badge),
+                detailText = detail,
+                tone = GamepadDriverBadgeTone.WARNING
+            )
+        }
+        null -> GamepadHostDriverStatusUi(
+            badgeText = context.getString(R.string.gamepad_sheet_driver_unknown_badge),
+            detailText = context.getString(R.string.gamepad_sheet_driver_unknown_detail),
+            tone = GamepadDriverBadgeTone.NEUTRAL
+        )
+    }
+}
+
+fun formatGamepadMoreSheetSummary(
+    context: Context,
+    connectedDevices: List<ConnectedGamepadUiItem>,
+    virtualGamepadVisible: Boolean,
+    emulationMode: GamepadEmulationMode
+): String {
+    val modeLabel = gamepadEmulationModeShortLabel(context, emulationMode)
+    return when {
+        connectedDevices.isNotEmpty() && virtualGamepadVisible ->
+            context.getString(R.string.gamepad_sheet_summary_hw_and_virtual_format, connectedDevices.first().name, modeLabel)
+        connectedDevices.size == 1 ->
+            "${connectedDevices.first().name} (${gamepadSlotLabel(connectedDevices.first().slot)}) · $modeLabel"
+        connectedDevices.size > 1 ->
+            context.getString(R.string.gamepad_sheet_summary_multi_hw_format, connectedDevices.size, modeLabel)
+        virtualGamepadVisible ->
+            context.getString(R.string.gamepad_sheet_summary_virtual_only_format, modeLabel)
+        else ->
+            context.getString(R.string.gamepad_sheet_summary_none)
+    }
+}
+
+fun virtualRightZoneModeLabel(context: Context, mode: VirtualRightZoneMode): String = when (mode) {
+    VirtualRightZoneMode.TWIN_STICK -> context.getString(R.string.gamepad_sheet_right_twin_stick)
+    VirtualRightZoneMode.SWIPE_LOOK -> context.getString(R.string.gamepad_sheet_right_swipe_look)
+}
+
 internal fun isDefaultGamepadSettings(
     emulationMode: GamepadEmulationMode,
     stickDeadzone: Float,
@@ -323,6 +415,7 @@ fun GamepadSettingsSheetContent(
     onVirtualGamepadConfigChange: (VirtualGamepadConfig) -> Unit = {}
 ) {
     val composeView = LocalView.current
+    val context = LocalContext.current
     val cleanVpadConfig = remember(virtualGamepadConfig) {
         virtualGamepadConfig.sanitized()
     }
@@ -339,8 +432,9 @@ fun GamepadSettingsSheetContent(
             connectedHardwareCount = connectedDevices.size
         )
     }
-    val driverStatusUi = remember(hostOs, driverReady, statusMessage) {
+    val driverStatusUi = remember(context, hostOs, driverReady, statusMessage) {
         resolveHostDriverStatusUi(
+            context = context,
             hostOs = hostOs,
             driverReady = driverReady,
             statusMessage = statusMessage
@@ -382,17 +476,16 @@ fun GamepadSettingsSheetContent(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "游戏手柄",
+                    text = stringResource(R.string.gamepad_sheet_title),
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
                 )
                 Text(
-                    text = if (visibility.hostSupportsGamepad) {
-                        "蓝牙/USB 手柄与屏幕虚拟手柄即时生效"
-                    } else {
-                        "当前主机不支持虚拟手柄模拟"
-                    },
+                    text = stringResource(
+                        if (visibility.hostSupportsGamepad) R.string.gamepad_sheet_subtitle
+                        else R.string.gamepad_sheet_subtitle_unsupported
+                    ),
                     fontSize = 12.sp,
                     color = VelaColors.TextSecondary
                 )
@@ -410,7 +503,7 @@ fun GamepadSettingsSheetContent(
                         }
                 ) {
                     Text(
-                        text = "恢复默认",
+                        text = stringResource(R.string.gamepad_reset_defaults),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextPrimary,
@@ -449,7 +542,7 @@ fun GamepadSettingsSheetContent(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "连接状态",
+                        text = stringResource(R.string.gamepad_sheet_connection_status),
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.TextPrimary
@@ -524,13 +617,13 @@ fun GamepadSettingsSheetContent(
                             )
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "未检测到蓝牙/USB 手柄",
+                                    text = stringResource(R.string.gamepad_sheet_no_hw_detected),
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = VelaColors.TextSecondary
                                 )
                                 Text(
-                                    text = "支持 PS5 DualSense / DualShock 4 / Xbox / Switch Pro",
+                                    text = stringResource(R.string.gamepad_sheet_hw_supported_list),
                                     fontSize = 11.sp,
                                     color = VelaColors.TextTertiary
                                 )
@@ -540,9 +633,9 @@ fun GamepadSettingsSheetContent(
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             connectedDevices.forEach { item ->
                                 val vibeLabel = when {
-                                    item.hasVibrator -> "双马达震动"
-                                    phoneRumbleFallback -> "手机马达代震"
-                                    else -> "无内置震动"
+                                    item.hasVibrator -> stringResource(R.string.gamepad_sheet_rumble_dual)
+                                    phoneRumbleFallback -> stringResource(R.string.gamepad_sheet_rumble_phone)
+                                    else -> stringResource(R.string.gamepad_sheet_rumble_none)
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -575,7 +668,7 @@ fun GamepadSettingsSheetContent(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = "${gamepadProfileBadgeLabel(item.profile)} · $vibeLabel",
+                                            text = "${gamepadProfileBadgeLabel(context, item.profile)} · $vibeLabel",
                                             fontSize = 11.sp,
                                             color = VelaColors.TextSecondary,
                                             maxLines = 1,
@@ -614,13 +707,13 @@ fun GamepadSettingsSheetContent(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 GamepadSwitchRow(
-                    label = "屏幕虚拟手柄",
+                    label = stringResource(R.string.gamepad_sheet_virtual_toggle),
                     subtitle = if (virtualGamepadVisible && virtualGamepadSlot != null) {
-                        "已开启（槽位 ${gamepadSlotLabel(virtualGamepadSlot)}）· 自动暂停桌面触控手势防误触"
+                        stringResource(R.string.gamepad_sheet_virtual_on_slot_format, gamepadSlotLabel(virtualGamepadSlot))
                     } else if (virtualGamepadVisible) {
-                        "已开启 · 自动暂停桌面触控手势防误触"
+                        stringResource(R.string.gamepad_sheet_virtual_on)
                     } else {
-                        "在屏幕叠加低延迟玻璃虚拟按键，支持滑屏视角与多点并发"
+                        stringResource(R.string.gamepad_sheet_virtual_off)
                     },
                     checked = virtualGamepadVisible,
                     onCheckedChange = { enabled ->
@@ -642,7 +735,7 @@ fun GamepadSettingsSheetContent(
                             }
                     ) {
                         Text(
-                            text = "自定义按键布局",
+                            text = stringResource(R.string.gamepad_sheet_customize_layout),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = VelaColors.AccentCyan,
@@ -669,7 +762,7 @@ fun GamepadSettingsSheetContent(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "虚拟手柄外观与操控",
+                    text = stringResource(R.string.gamepad_sheet_appearance_controls),
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
@@ -707,7 +800,7 @@ fun GamepadSettingsSheetContent(
                                 }
                         ) {
                             Text(
-                                text = virtualRightZoneModeLabel(mode),
+                                text = virtualRightZoneModeLabel(context, mode),
                                 fontSize = 11.5.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                 color = if (selected) VelaColors.AccentCyan else VelaColors.TextSecondary,
@@ -720,7 +813,7 @@ fun GamepadSettingsSheetContent(
                     }
                 }
                 Text(
-                    text = "双摇杆：按住右摇杆持续旋转视角；滑屏视角：在右侧空白区域滑动控制视角。",
+                    text = stringResource(R.string.gamepad_sheet_right_zone_help),
                     fontSize = 11.sp,
                     color = VelaColors.TextSecondary
                 )
@@ -731,7 +824,7 @@ fun GamepadSettingsSheetContent(
                         .background(VelaColors.Divider)
                 )
                 GamepadSliderRow(
-                    label = "按键透明度 / Opacity",
+                    label = stringResource(R.string.gamepad_sheet_opacity),
                     valueText = "${(cleanVpadConfig.opacity * 100f).roundToInt()}%",
                     value = cleanVpadConfig.opacity,
                     valueRange = VirtualGamepadConfig.MIN_OPACITY..VirtualGamepadConfig.MAX_OPACITY,
@@ -744,7 +837,7 @@ fun GamepadSettingsSheetContent(
                     }
                 )
                 GamepadSliderRow(
-                    label = "按键缩放 / Scale",
+                    label = stringResource(R.string.gamepad_sheet_scale),
                     valueText = String.format(Locale.US, "%.2fx", cleanVpadConfig.scale),
                     value = cleanVpadConfig.scale,
                     valueRange = VirtualGamepadConfig.MIN_SCALE..VirtualGamepadConfig.MAX_SCALE,
@@ -757,7 +850,7 @@ fun GamepadSettingsSheetContent(
                     }
                 )
                 GamepadSliderRow(
-                    label = "右摇杆 / 视角灵敏度",
+                    label = stringResource(R.string.gamepad_sheet_look_sensitivity),
                     valueText = String.format(Locale.US, "%.2fx", cleanVpadConfig.lookSensitivity),
                     value = cleanVpadConfig.lookSensitivity,
                     valueRange = VirtualGamepadConfig.MIN_LOOK_SENSITIVITY..VirtualGamepadConfig.MAX_LOOK_SENSITIVITY,
@@ -776,8 +869,8 @@ fun GamepadSettingsSheetContent(
                         .background(VelaColors.Divider)
                 )
                 GamepadSwitchRow(
-                    label = "显示十字键 / D-Pad",
-                    subtitle = "关闭后可为左摇杆释放更大操作空间",
+                    label = stringResource(R.string.gamepad_sheet_show_dpad),
+                    subtitle = stringResource(R.string.gamepad_sheet_show_dpad_sub),
                     checked = cleanVpadConfig.showDpad,
                     onCheckedChange = { enabled ->
                         VelaHaptics.tick(composeView)
@@ -803,7 +896,7 @@ fun GamepadSettingsSheetContent(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "主机模拟模式",
+                    text = stringResource(R.string.gamepad_sheet_host_emulation),
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
@@ -836,7 +929,7 @@ fun GamepadSettingsSheetContent(
                                 }
                         ) {
                             Text(
-                                text = gamepadEmulationModeLabel(mode),
+                                text = gamepadEmulationModeLabel(context, mode),
                                 fontSize = 11.5.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                 color = if (selected) VelaColors.AccentCyan else VelaColors.TextSecondary,
@@ -849,7 +942,7 @@ fun GamepadSettingsSheetContent(
                     }
                 }
                 Text(
-                    text = gamepadEmulationModeCaption(),
+                    text = stringResource(R.string.gamepad_sheet_emulation_caption),
                     fontSize = 11.sp,
                     color = VelaColors.TextSecondary
                 )
@@ -870,15 +963,15 @@ fun GamepadSettingsSheetContent(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "按键与摇杆",
+                    text = stringResource(R.string.gamepad_sheet_buttons_sticks),
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
                 )
                 if (visibility.showHardwareSwapOption) {
                     GamepadSwitchRow(
-                        label = "Switch A/B · X/Y 键位互换",
-                        subtitle = "自动将任天堂手柄物理南/东/西/北键映射为标准 Xbox / PS 确认布局",
+                        label = stringResource(R.string.gamepad_sheet_swap_nintendo),
+                        subtitle = stringResource(R.string.gamepad_sheet_swap_nintendo_sub),
                         checked = swapNintendoButtons,
                         onCheckedChange = { enabled ->
                             VelaHaptics.tick(composeView)
@@ -896,7 +989,7 @@ fun GamepadSettingsSheetContent(
                 }
                 if (visibility.showStickDeadzone) {
                     GamepadSliderRow(
-                        label = "摇杆死区",
+                        label = stringResource(R.string.gamepad_sheet_deadzone),
                         valueText = "${(cleanDeadzone * 100f).roundToInt()}%",
                         value = cleanDeadzone,
                         valueRange = HardwareGamepadConfig.MIN_STICK_DEADZONE..HardwareGamepadConfig.MAX_STICK_DEADZONE,
@@ -922,14 +1015,14 @@ fun GamepadSettingsSheetContent(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "震动反馈",
+                    text = stringResource(R.string.gamepad_sheet_rumble_section),
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
                 )
                 GamepadSwitchRow(
-                    label = "启用震动反馈",
-                    subtitle = "实时响应主机游戏下发的双马达力反馈信号",
+                    label = stringResource(R.string.gamepad_sheet_rumble_enable),
+                    subtitle = stringResource(R.string.gamepad_sheet_rumble_enable_sub),
                     checked = rumbleEnabled,
                     onCheckedChange = { enabled ->
                         VelaHaptics.tick(composeView)
@@ -937,7 +1030,7 @@ fun GamepadSettingsSheetContent(
                     }
                 )
                 GamepadSliderRow(
-                    label = "震动强度",
+                    label = stringResource(R.string.gamepad_sheet_rumble_intensity),
                     valueText = "${(cleanIntensity * 100f).roundToInt()}%",
                     value = cleanIntensity,
                     valueRange = 0f..1f,
@@ -952,8 +1045,8 @@ fun GamepadSettingsSheetContent(
                         .background(VelaColors.Divider)
                 )
                 GamepadSwitchRow(
-                    label = "手机线性马达回退",
-                    subtitle = "屏幕虚拟手柄与无震动蓝牙手柄（如 Switch Pro）使用手机震动",
+                    label = stringResource(R.string.gamepad_sheet_phone_fallback),
+                    subtitle = stringResource(R.string.gamepad_sheet_phone_fallback_sub),
                     checked = phoneRumbleFallback,
                     enabled = rumbleEnabled,
                     onCheckedChange = { enabled ->

@@ -1,5 +1,8 @@
 package app.vela.android.ui
 
+import androidx.compose.ui.res.stringResource
+import app.vela.android.R
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -187,6 +190,7 @@ fun QuickSwitcherOverlay(
                 // Computer-grouped 2D Screen Picker: clean hierarchy (Computer -> Screens) with
                 // zero duplicate status badges or repeated computer prefixes.
                 val groups = groupQuickSwitcherItemsByComputer(items)
+                val closeSwitcherCd = stringResource(R.string.quick_switcher_cd_close)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -196,7 +200,7 @@ fun QuickSwitcherOverlay(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "切换电脑与屏幕",
+                        text = stringResource(R.string.quick_switcher_title),
                         fontSize = if (isPhoneLandscape) 16.sp else 18.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.TextPrimary
@@ -205,7 +209,7 @@ fun QuickSwitcherOverlay(
                         modifier = Modifier
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             .semantics {
-                                contentDescription = "关闭切换面板"
+                                contentDescription = closeSwitcherCd
                                 role = Role.Button
                             }
                             .velaTvFocusable(shape = CircleShape)
@@ -218,7 +222,7 @@ fun QuickSwitcherOverlay(
                             border = BorderStroke(1.dp, VelaColors.HairlineStrong)
                         ) {
                             Text(
-                                text = "关闭",
+                                text = stringResource(R.string.quick_switcher_close),
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = VelaColors.TextPrimary,
@@ -228,6 +232,7 @@ fun QuickSwitcherOverlay(
                     }
                 }
 
+                val activeScreenSuffix = stringResource(R.string.quick_switcher_cd_card_active_suffix)
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -336,7 +341,7 @@ fun QuickSwitcherOverlay(
                                                                 append(group.hostName)
                                                                 append("，")
                                                                 append(cardTitle)
-                                                                if (item.isActive) append("，当前屏幕")
+                                                                if (item.isActive) append(activeScreenSuffix)
                                                             }
                                                             role = Role.Button
                                                         }
@@ -497,7 +502,7 @@ fun QuickSwitcherOverlay(
                         )
                     ) {
                         Text(
-                            text = if (inCancelZone) "松手取消" else "左右滑动预览 · 滑回边缘松手取消 · 松手切换",
+                            text = if (inCancelZone) stringResource(R.string.quick_switcher_hint_cancel) else stringResource(R.string.quick_switcher_hint_swipe),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             color = if (inCancelZone) VelaColors.TextTertiary else VelaColors.AccentCyan,
@@ -598,7 +603,7 @@ private fun QuickSwitcherPreviewCard(
         is QuickSwitcherItem.HostItem -> item.osShortTag
         is QuickSwitcherItem.DisplayItem -> item.displayKindTag
     }
-    val orientationTag = if (isCardPortrait) "竖屏" else "横屏"
+    val orientationTag = if (isCardPortrait) stringResource(R.string.quick_switcher_portrait) else stringResource(R.string.quick_switcher_landscape)
     val topLeftPillText = when {
         interactiveTapMode && item is QuickSwitcherItem.DisplayItem ->
             "${item.displayKindTag} · $orientationTag"
@@ -611,21 +616,21 @@ private fun QuickSwitcherPreviewCard(
         interactiveTapMode -> {
             // Tap mode already displays computer-level status in the group header; keep cards crisp
             // by showing only the active badge when this specific screen is currently displayed.
-            if (item.isActive) "当前" to VelaColors.ConnectedGreen else "" to VelaColors.TextSecondary
+            if (item.isActive) stringResource(R.string.quick_switcher_status_current) to VelaColors.ConnectedGreen else "" to VelaColors.TextSecondary
         }
         item is QuickSwitcherItem.HostItem -> when {
-            item.isActive -> "当前" to VelaColors.ConnectedGreen
-            item.status == HostSlotStatus.WARM_STANDBY -> "待机 · 秒切" to VelaColors.AccentCyan
+            item.isActive -> stringResource(R.string.quick_switcher_status_current) to VelaColors.ConnectedGreen
+            item.status == HostSlotStatus.WARM_STANDBY -> stringResource(R.string.quick_switcher_status_standby_instant) to VelaColors.AccentCyan
             item.status == HostSlotStatus.CONNECTING || item.status == HostSlotStatus.HANDSHAKING ->
-                "连接中" to VelaColors.WarningAmber
-            item.status == HostSlotStatus.RECONNECTING -> "重连中" to VelaColors.WarningAmber
-            item.status == HostSlotStatus.DISCONNECTED -> "已断开" to VelaColors.DestructiveRed
-            else -> "松手连接" to VelaColors.TextSecondary
+                stringResource(R.string.quick_switcher_status_connecting) to VelaColors.WarningAmber
+            item.status == HostSlotStatus.RECONNECTING -> stringResource(R.string.quick_switcher_status_reconnecting) to VelaColors.WarningAmber
+            item.status == HostSlotStatus.DISCONNECTED -> stringResource(R.string.quick_switcher_status_disconnected) to VelaColors.DestructiveRed
+            else -> stringResource(R.string.quick_switcher_status_release_connect) to VelaColors.TextSecondary
         }
         item is QuickSwitcherItem.DisplayItem -> when {
-            item.isActive -> "当前" to VelaColors.ConnectedGreen
-            item.hostStatus == HostSlotStatus.WARM_STANDBY -> "待机秒切" to VelaColors.AccentCyan
-            else -> "可切换" to VelaColors.AccentCyan
+            item.isActive -> stringResource(R.string.quick_switcher_status_current) to VelaColors.ConnectedGreen
+            item.hostStatus == HostSlotStatus.WARM_STANDBY -> stringResource(R.string.quick_switcher_status_standby_short) to VelaColors.AccentCyan
+            else -> stringResource(R.string.quick_switcher_status_switchable) to VelaColors.AccentCyan
         }
         else -> "" to VelaColors.TextSecondary
     }
@@ -770,11 +775,11 @@ private fun ScreenPreviewPlaceholder(
             Text(
                 text = when (item) {
                     is QuickSwitcherItem.HostItem -> when (item.status) {
-                        HostSlotStatus.SAVED -> "松手连接预览"
-                        HostSlotStatus.DISCONNECTED -> "已断开"
-                        else -> "正在加载屏幕预览…"
+                        HostSlotStatus.SAVED -> stringResource(R.string.quick_switcher_preview_release)
+                        HostSlotStatus.DISCONNECTED -> stringResource(R.string.quick_switcher_status_disconnected)
+                        else -> stringResource(R.string.quick_switcher_preview_loading)
                     }
-                    is QuickSwitcherItem.DisplayItem -> "正在加载屏幕预览…"
+                    is QuickSwitcherItem.DisplayItem -> stringResource(R.string.quick_switcher_preview_loading)
                 },
                 fontSize = 10.5.sp,
                 color = VelaColors.TextTertiary,

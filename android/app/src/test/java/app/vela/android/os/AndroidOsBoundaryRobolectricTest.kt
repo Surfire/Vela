@@ -22,6 +22,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
 import app.vela.android.MainActivity
+import app.vela.android.R
 import app.vela.android.SessionActivity
 import app.vela.android.applyCanvasSystemGestureExclusion
 import app.vela.android.computeCanvasSystemGestureExclusionRects
@@ -812,12 +813,12 @@ class AndroidOsBoundaryRobolectricTest {
         assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
         val initialNotification = shadowService.lastForegroundNotification
         assertNotNull(initialNotification)
-        assertEquals("Vela 远程副屏运行中", initialNotification.extras.getString(Notification.EXTRA_TITLE))
-        assertEquals("已连接 Studio Mac", initialNotification.extras.getString(Notification.EXTRA_TEXT))
+        assertEquals(app.getString(R.string.service_notif_title), initialNotification.extras.getString(Notification.EXTRA_TITLE))
+        assertEquals(app.getString(R.string.service_text_connected_format, "Studio Mac"), initialNotification.extras.getString(Notification.EXTRA_TEXT))
         assertTrue((initialNotification.flags and Notification.FLAG_ONGOING_EVENT) != 0)
         assertTrue(
             "Foreground notification must expose disconnect action",
-            initialNotification.actions?.any { it.title?.toString() == "断开" } == true
+            initialNotification.actions?.any { it.title?.toString() == app.getString(R.string.common_disconnect) } == true
         )
 
         // 3. Active-host status notification updates cleanly when switching hosts / standby count.
@@ -836,7 +837,7 @@ class AndroidOsBoundaryRobolectricTest {
         val updatedNotification = shadowService.lastForegroundNotification
         assertNotNull(updatedNotification)
         assertEquals(
-            "已连接 RTX-Windows（+2 台待机）",
+            app.getString(R.string.service_text_connected_standby_format, "RTX-Windows", 2),
             updatedNotification.extras.getString(Notification.EXTRA_TEXT)
         )
 

@@ -240,7 +240,7 @@ final class VelaAutoUpgradeTests: XCTestCase {
         XCTAssertTrue(pendingReady)
         XCTAssertEqual(installBox.count, 0)
         XCTAssertEqual(relaunchedURLs.count, 0)
-        XCTAssertEqual(store.statusMessage, "已发现 v9.9.9，等待空闲后自动更新")
+        XCTAssertEqual(store.statusMessage, VelaCoreL10n.format("updater.status.found_wait_idle_format", "9.9.9"))
 
         // Session ends, but user is still active (<60s idle).
         sessionBox.value = false
@@ -292,7 +292,11 @@ final class VelaAutoUpgradeTests: XCTestCase {
         XCTAssertFalse(store.installableInPlace)
         XCTAssertFalse(store.isPendingIdleInstall)
         XCTAssertTrue(store.autoInstallEnabled)
-        XCTAssertTrue(store.statusMessage?.contains("手动下载") == true, store.statusMessage ?? "")
+        let expectedBuildSuffix = fixture.manifest.build.isEmpty ? "" : " (build \(fixture.manifest.build))"
+        XCTAssertEqual(
+            store.statusMessage,
+            VelaCoreL10n.format("updater.status.manual_download_format", fixture.manifest.version, expectedBuildSuffix)
+        )
     }
 
     @MainActor
@@ -389,7 +393,7 @@ final class VelaAutoUpgradeTests: XCTestCase {
         XCTAssertTrue(settled)
         XCTAssertFalse(store.isPendingIdleInstall)
         XCTAssertEqual(installBox.count, 0)
-        XCTAssertEqual(store.statusMessage, "发现新版本 v7.7.7（应用目录无写权限，请手动更新）")
+        XCTAssertEqual(store.statusMessage, VelaCoreL10n.format("updater.status.found_not_writable_format", "7.7.7"))
 
         // When parent becomes writable while session is active, enabling/waiting sets pending,
         // and toggling autoInstallEnabled OFF cancels pending immediately.

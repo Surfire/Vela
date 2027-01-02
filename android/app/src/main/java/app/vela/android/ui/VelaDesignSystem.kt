@@ -33,6 +33,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.res.stringResource
+import app.vela.android.R
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -878,6 +880,10 @@ fun VelaLoveGeminiColophon(
     borderColor: Color = VelaColors.Hairline,
     brandAccentColor: Color = ColophonAmber
 ) {
+    val colophonFull = stringResource(R.string.common_colophon_full)
+    val colophonParts = colophonFull.split("Gemini", limit = 2)
+    val colophonPrefix = colophonParts.getOrElse(0) { "" }.trim()
+    val colophonSuffix = colophonParts.getOrElse(1) { "" }.trim()
     Row(
         modifier = modifier
             .clip(CircleShape)
@@ -885,7 +891,7 @@ fun VelaLoveGeminiColophon(
             .border(1.dp, borderColor, CircleShape)
             .padding(horizontal = 12.dp, vertical = 6.dp)
             .clearAndSetSemantics {
-                contentDescription = "用爱和 Gemini 打造"
+                contentDescription = colophonFull
             },
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -900,24 +906,28 @@ fun VelaLoveGeminiColophon(
             horizontalArrangement = Arrangement.spacedBy(3.5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "用爱和",
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = textColor
-            )
+            if (colophonPrefix.isNotEmpty()) {
+                Text(
+                    text = colophonPrefix,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = textColor
+                )
+            }
             Text(
                 text = "Gemini",
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = brandAccentColor
             )
-            Text(
-                text = "打造",
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = textColor
-            )
+            if (colophonSuffix.isNotEmpty()) {
+                Text(
+                    text = colophonSuffix,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = textColor
+                )
+            }
         }
         Icon(
             imageVector = VelaIcons.Sparkles,

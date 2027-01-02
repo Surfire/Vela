@@ -1,5 +1,10 @@
 package app.vela.android.ui
 
+import android.content.Context
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import app.vela.android.R
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -237,6 +242,189 @@ internal fun formatGestureTuningSummary(
     return parts.joinToString(" · ")
 }
 
+internal fun gesturePresetTitle(context: Context, preset: GesturePreset): String = when (preset) {
+    GesturePreset.MAC_NATIVE -> context.getString(R.string.gesture_preset_mac_title)
+    GesturePreset.CHORDED_MODIFIER -> context.getString(R.string.gesture_preset_chorded_title)
+    GesturePreset.ONE_HANDED_CAPSULE -> context.getString(R.string.gesture_preset_onehanded_title)
+}
+
+internal fun gesturePresetShortLabel(context: Context, preset: GesturePreset): String = when (preset) {
+    GesturePreset.MAC_NATIVE -> context.getString(R.string.gesture_preset_mac_short)
+    GesturePreset.CHORDED_MODIFIER -> context.getString(R.string.gesture_preset_chorded_short)
+    GesturePreset.ONE_HANDED_CAPSULE -> context.getString(R.string.gesture_preset_onehanded_short)
+}
+
+internal fun gesturePresetSubtitle(context: Context, preset: GesturePreset): String = when (preset) {
+    GesturePreset.MAC_NATIVE -> context.getString(R.string.gesture_preset_mac_tagline)
+    GesturePreset.CHORDED_MODIFIER -> context.getString(R.string.gesture_preset_chorded_tagline)
+    GesturePreset.ONE_HANDED_CAPSULE -> context.getString(R.string.gesture_preset_onehanded_tagline)
+}
+
+internal fun buildGestureCheatSheetItems(
+    context: Context,
+    config: TouchpadTuningConfig,
+    hostOs: String,
+    collapsedHandleEdge: DockHandleEdge = DockHandleEdge.BOTTOM
+): List<GestureCheatSheetItem> {
+    val isWindows = WindowsLockUnlockPolicy.isWindowsHost(hostOs)
+    val missionLabel = if (isWindows) context.getString(R.string.gesture_cheat_mission_win) else context.getString(R.string.gesture_cheat_mission_mac)
+    val exposeLabel = if (isWindows) context.getString(R.string.gesture_cheat_expose_win) else context.getString(R.string.gesture_cheat_expose_mac)
+    val backForwardLabel = if (isWindows) context.getString(R.string.gesture_cheat_back_fwd_win) else context.getString(R.string.gesture_cheat_back_fwd_mac)
+    return buildList {
+        add(
+            GestureCheatSheetItem(
+                gesture = context.getString(R.string.gesture_cheat_tap_g),
+                action = context.getString(R.string.gesture_cheat_tap_a)
+            )
+        )
+        add(
+            GestureCheatSheetItem(
+                gesture = if (config.dragLockEnabled) context.getString(R.string.gesture_cheat_drag_lock_g) else context.getString(R.string.gesture_cheat_drag_g),
+                action = if (config.dragLockEnabled) context.getString(R.string.gesture_cheat_drag_lock_a) else context.getString(R.string.gesture_cheat_drag_a)
+            )
+        )
+        add(
+            GestureCheatSheetItem(
+                gesture = context.getString(R.string.gesture_cheat_scroll_g),
+                action = if (config.naturalScroll) context.getString(R.string.gesture_cheat_scroll_nat_a) else context.getString(R.string.gesture_cheat_scroll_trad_a)
+            )
+        )
+        if (config.twoFingerBackForwardEnabled) {
+            add(
+                GestureCheatSheetItem(
+                    gesture = context.getString(R.string.gesture_cheat_2f_swipe_g),
+                    action = backForwardLabel
+                )
+            )
+        }
+        when (config.preset) {
+            GesturePreset.MAC_NATIVE -> {
+                if (config.threeFingerRole == ThreeFingerRole.THREE_FINGER_DRAG) {
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_3f_drag_g),
+                            action = if (config.dragLockEnabled) context.getString(R.string.gesture_cheat_3f_drag_lock_a) else context.getString(R.string.gesture_cheat_3f_drag_a)
+                        )
+                    )
+                } else {
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_3f_lr_g),
+                            action = context.getString(R.string.gesture_cheat_spaces_a)
+                        )
+                    )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_3f_ud_g),
+                            action = "$missionLabel / $exposeLabel"
+                        )
+                    )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_3f_tap_g),
+                            action = context.getString(R.string.gesture_cheat_middle_click_a)
+                        )
+                    )
+                }
+            }
+            GesturePreset.CHORDED_MODIFIER -> {
+                add(
+                    GestureCheatSheetItem(
+                        gesture = context.getString(R.string.gesture_cheat_anchor_drag_g),
+                        action = context.getString(R.string.gesture_cheat_anchor_drag_a)
+                    )
+                )
+                if (config.chordedSecondaryRole == ChordedSecondaryRole.PRECISION_DRAG) {
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_chorded_move_g),
+                            action = context.getString(R.string.gesture_cheat_chorded_move_a)
+                        )
+                    )
+                } else {
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_chorded_lr_g),
+                            action = context.getString(R.string.gesture_cheat_chorded_lr_a)
+                        )
+                    )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_chorded_ud_g),
+                            action = "$missionLabel / $exposeLabel"
+                        )
+                    )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_chorded_tap_g),
+                            action = context.getString(R.string.gesture_cheat_middle_click_a)
+                        )
+                    )
+                }
+            }
+            GesturePreset.ONE_HANDED_CAPSULE -> {
+                if (collapsedHandleEdge.isHorizontalEdge) {
+                    val edgeName = context.getString(
+                        if (collapsedHandleEdge == DockHandleEdge.TOP) R.string.gesture_edge_top
+                        else R.string.gesture_edge_bottom
+                    )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_capsule_h_lr_g_format, edgeName),
+                            action = context.getString(R.string.gesture_cheat_spaces_a)
+                        )
+                    )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_capsule_h_in_g_format, edgeName),
+                            action = context.getString(R.string.gesture_cheat_capsule_quick_switch_a)
+                        )
+                    )
+                } else {
+                    val sideName = context.getString(
+                        if (collapsedHandleEdge == DockHandleEdge.LEFT) R.string.gesture_edge_left
+                        else R.string.gesture_edge_right
+                    )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_capsule_v_ud_g_format, sideName),
+                            action = context.getString(R.string.gesture_cheat_spaces_a)
+                        )
+                    )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_capsule_v_up_g_format, sideName),
+                            action = context.getString(R.string.gesture_cheat_capsule_quick_switch_a)
+                        )
+                    )
+                }
+                add(
+                    GestureCheatSheetItem(
+                        gesture = context.getString(R.string.gesture_cheat_kb_longpress_g),
+                        action = context.getString(R.string.gesture_cheat_kb_longpress_a)
+                    )
+                )
+            }
+        }
+    }
+}
+
+internal fun formatGestureTuningSummary(
+    context: Context,
+    config: TouchpadTuningConfig,
+    relativeMouseForced: Boolean = false
+): String {
+    val clean = config.sanitized()
+    return buildList {
+        if (relativeMouseForced) add(context.getString(R.string.overlay_adv_relative_mouse))
+        add(context.getString(R.string.gesture_summary_pointer_format, formatSpeedMultiplier(clean.pointerSpeed)))
+        add(context.getString(R.string.gesture_summary_scroll_format, formatSpeedMultiplier(clean.scrollSpeed)))
+        add(if (clean.naturalScroll) context.getString(R.string.gesture_summary_natural_scroll) else context.getString(R.string.gesture_summary_classic_scroll))
+        if (clean.dragLockEnabled) add(context.getString(R.string.gesture_summary_drag_lock))
+        if (clean.twoFingerBackForwardEnabled) add(context.getString(R.string.gesture_summary_2f_back_fwd))
+    }.joinToString(" · ")
+}
+
 private fun formatSpeedMultiplier(speed: Float): String =
     String.format(Locale.US, "%.1fx", speed)
 
@@ -270,6 +458,7 @@ fun GestureSettingsSheetContent(
     collapsedHandleEdge: DockHandleEdge = DockHandleEdge.BOTTOM
 ) {
     val composeView = LocalView.current
+    val context = LocalContext.current
     val smallestWidthDp = LocalConfiguration.current.smallestScreenWidthDp
     val recommendedPreset = remember(smallestWidthDp) {
         GesturePreset.defaultForSmallestWidthDp(smallestWidthDp)
@@ -279,8 +468,8 @@ fun GestureSettingsSheetContent(
     }
     val cleanConfig = remember(config) { config.sanitized() }
     val isWindows = remember(hostOs) { WindowsLockUnlockPolicy.isWindowsHost(hostOs) }
-    val cheatSheetItems = remember(cleanConfig, hostOs, collapsedHandleEdge) {
-        buildGestureCheatSheetItems(cleanConfig, hostOs, collapsedHandleEdge)
+    val cheatSheetItems = remember(context, cleanConfig, hostOs, collapsedHandleEdge) {
+        buildGestureCheatSheetItems(context, cleanConfig, hostOs, collapsedHandleEdge)
     }
     var pendingMacNativeOptIn by remember { mutableStateOf(false) }
     var tuningExpanded by remember { mutableStateOf(false) }
@@ -289,8 +478,8 @@ fun GestureSettingsSheetContent(
         animationSpec = tween(durationMillis = 180),
         label = "gestureTuningChevron"
     )
-    val tuningSummary = remember(cleanConfig) {
-        formatGestureTuningSummary(cleanConfig)
+    val tuningSummary = remember(context, cleanConfig) {
+        formatGestureTuningSummary(context, cleanConfig)
     }
 
     Column(
@@ -309,13 +498,13 @@ fun GestureSettingsSheetContent(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "触控板与手势",
+                    text = stringResource(R.string.overlay_more_touchpad_gestures),
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
                 )
                 Text(
-                    text = "所有调校即时生效，无需断开重连",
+                    text = stringResource(R.string.gesture_sheet_subtitle),
                     fontSize = 12.sp,
                     color = VelaColors.TextSecondary
                 )
@@ -334,7 +523,7 @@ fun GestureSettingsSheetContent(
                         }
                 ) {
                     Text(
-                        text = "恢复默认",
+                        text = stringResource(R.string.gamepad_reset_defaults),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextPrimary,
@@ -409,13 +598,13 @@ fun GestureSettingsSheetContent(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "检测到系统拦截了三指手势",
+                        text = stringResource(R.string.gesture_conflict_title),
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.WarningAmber
                     )
                     Text(
-                        text = "当前系统可能启用了三指截屏或三指分屏。可切换为最多仅需 2 指的「双手修饰锚点」模式以彻底规避冲突。",
+                        text = stringResource(R.string.gesture_conflict_body),
                         fontSize = 12.sp,
                         color = VelaColors.TextSecondary
                     )
@@ -430,7 +619,7 @@ fun GestureSettingsSheetContent(
                             }
                     ) {
                         Text(
-                            text = "切换到双手修饰锚点模式",
+                            text = stringResource(R.string.gesture_conflict_switch_btn),
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = VelaColors.OnAccent,
@@ -503,7 +692,7 @@ fun GestureSettingsSheetContent(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        text = gesturePresetTitle(preset),
+                                        text = gesturePresetTitle(context, preset),
                                         fontSize = 14.sp,
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                         color = VelaColors.TextPrimary
@@ -515,7 +704,7 @@ fun GestureSettingsSheetContent(
                                             border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.42f))
                                         ) {
                                             Text(
-                                                text = "推荐",
+                                                text = stringResource(R.string.gesture_preset_recommended),
                                                 fontSize = 10.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 color = VelaColors.AccentCyan,
@@ -525,7 +714,7 @@ fun GestureSettingsSheetContent(
                                     }
                                 }
                                 Text(
-                                    text = gesturePresetSubtitle(preset),
+                                    text = gesturePresetSubtitle(context, preset),
                                     fontSize = 11.5.sp,
                                     color = VelaColors.TextSecondary
                                 )
@@ -545,7 +734,7 @@ fun GestureSettingsSheetContent(
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "请确认已在手机/平板系统设置中关闭「三指截屏 / 三指分屏」，否则三指手势会被系统拦截。",
+                                        text = stringResource(R.string.gesture_mac_native_opt_in_notice),
                                         fontSize = 11.5.sp,
                                         color = VelaColors.TextSecondary
                                     )
@@ -566,7 +755,7 @@ fun GestureSettingsSheetContent(
                                                 }
                                         ) {
                                             Text(
-                                                text = "暂不开启",
+                                                text = stringResource(R.string.gesture_mac_native_opt_in_cancel),
                                                 fontSize = 11.5.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 color = VelaColors.TextSecondary,
@@ -585,7 +774,7 @@ fun GestureSettingsSheetContent(
                                                 }
                                         ) {
                                             Text(
-                                                text = "已关闭，启用三指",
+                                                text = stringResource(R.string.gesture_mac_native_opt_in_confirm),
                                                 fontSize = 11.5.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = VelaColors.OnAccent,
@@ -612,10 +801,10 @@ fun GestureSettingsSheetContent(
                 ) {
                     Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
                         SessionMoreOptionPillRow(
-                            label = "三指归属",
+                            label = stringResource(R.string.gesture_role_3f_label),
                             options = listOf(
-                                ThreeFingerRole.WORKSPACE_GESTURES to "桌面手势",
-                                ThreeFingerRole.THREE_FINGER_DRAG to "三指拖移"
+                                ThreeFingerRole.WORKSPACE_GESTURES to stringResource(R.string.gesture_role_workspace),
+                                ThreeFingerRole.THREE_FINGER_DRAG to stringResource(R.string.gesture_role_3f_drag)
                             ),
                             selectedKey = cleanConfig.threeFingerRole,
                             onSelect = { role ->
@@ -635,10 +824,10 @@ fun GestureSettingsSheetContent(
                 ) {
                     Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
                         SessionMoreOptionPillRow(
-                            label = "第二指归属",
+                            label = stringResource(R.string.gesture_role_2nd_label),
                             options = listOf(
-                                ChordedSecondaryRole.WORKSPACE_GESTURES to "桌面手势",
-                                ChordedSecondaryRole.PRECISION_DRAG to "精准拖移"
+                                ChordedSecondaryRole.WORKSPACE_GESTURES to stringResource(R.string.gesture_role_workspace),
+                                ChordedSecondaryRole.PRECISION_DRAG to stringResource(R.string.gesture_role_precision_drag)
                             ),
                             selectedKey = cleanConfig.chordedSecondaryRole,
                             onSelect = { role ->
@@ -669,7 +858,7 @@ fun GestureSettingsSheetContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "交互式手势速查卡",
+                        text = stringResource(R.string.gesture_cheatsheet_title),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.TextPrimary
@@ -680,7 +869,7 @@ fun GestureSettingsSheetContent(
                         border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.42f))
                     ) {
                         Text(
-                            text = gesturePresetShortLabel(cleanConfig.preset),
+                            text = gesturePresetShortLabel(context, cleanConfig.preset),
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.AccentCyan,
@@ -738,7 +927,7 @@ fun GestureSettingsSheetContent(
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "手感与速度微调",
+                            text = stringResource(R.string.gesture_tuning_title),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.TextPrimary
@@ -753,7 +942,7 @@ fun GestureSettingsSheetContent(
                     }
                     Icon(
                         imageVector = VelaIcons.ChevronDown,
-                        contentDescription = if (tuningExpanded) "收起微调选项" else "展开微调选项",
+                        contentDescription = if (tuningExpanded) stringResource(R.string.gesture_cd_collapse_tuning) else stringResource(R.string.gesture_cd_expand_tuning),
                         tint = VelaColors.TextSecondary,
                         modifier = Modifier
                             .size(18.dp)
@@ -780,7 +969,7 @@ fun GestureSettingsSheetContent(
                         )
 
                         GestureSpeedSliderRow(
-                            label = "指针灵敏度",
+                            label = stringResource(R.string.gesture_tuning_pointer),
                             value = cleanConfig.pointerSpeed,
                             onValueChange = { next ->
                                 onConfigChange(cleanConfig.copy(pointerSpeed = snapSpeedStep(next)))
@@ -788,7 +977,7 @@ fun GestureSettingsSheetContent(
                         )
 
                         GestureSpeedSliderRow(
-                            label = "滚轮速度",
+                            label = stringResource(R.string.gesture_tuning_scroll),
                             value = cleanConfig.scrollSpeed,
                             onValueChange = { next ->
                                 onConfigChange(cleanConfig.copy(scrollSpeed = snapSpeedStep(next)))
@@ -796,8 +985,8 @@ fun GestureSettingsSheetContent(
                         )
 
                         GestureSwitchRow(
-                            label = "自然滚动",
-                            subtitle = "内容跟随手指方向滚动（与 macOS 一致）",
+                            label = stringResource(R.string.gesture_summary_natural_scroll),
+                            subtitle = stringResource(R.string.gesture_tuning_natural_sub),
                             checked = cleanConfig.naturalScroll,
                             onCheckedChange = { enabled ->
                                 onConfigChange(cleanConfig.copy(naturalScroll = enabled))
@@ -805,8 +994,8 @@ fun GestureSettingsSheetContent(
                         )
 
                         GestureSwitchRow(
-                            label = "滚动惯性",
-                            subtitle = "抬手后按 120Hz 平滑减速滑行",
+                            label = stringResource(R.string.gesture_tuning_inertia),
+                            subtitle = stringResource(R.string.gesture_tuning_inertia_sub),
                             checked = cleanConfig.scrollInertiaEnabled,
                             onCheckedChange = { enabled ->
                                 onConfigChange(cleanConfig.copy(scrollInertiaEnabled = enabled))
@@ -814,8 +1003,8 @@ fun GestureSettingsSheetContent(
                         )
 
                         GestureSwitchRow(
-                            label = "抬手续拖 (Drag Lock)",
-                            subtitle = "拖拽抬手后 250ms 内落指可无缝接续拖拽",
+                            label = stringResource(R.string.gesture_tuning_drag_lock),
+                            subtitle = stringResource(R.string.gesture_tuning_drag_lock_sub),
                             checked = cleanConfig.dragLockEnabled,
                             onCheckedChange = { enabled ->
                                 onConfigChange(cleanConfig.copy(dragLockEnabled = enabled))
@@ -823,8 +1012,8 @@ fun GestureSettingsSheetContent(
                         )
 
                         GestureSwitchRow(
-                            label = "双指快扫前进/后退",
-                            subtitle = if (isWindows) "映射 Alt+← / Alt+→" else "映射 ⌘[ / ⌘]",
+                            label = stringResource(R.string.gesture_tuning_2f_bf),
+                            subtitle = if (isWindows) stringResource(R.string.gesture_tuning_2f_bf_win) else stringResource(R.string.gesture_tuning_2f_bf_mac),
                             checked = cleanConfig.twoFingerBackForwardEnabled,
                             onCheckedChange = { enabled ->
                                 onConfigChange(cleanConfig.copy(twoFingerBackForwardEnabled = enabled))

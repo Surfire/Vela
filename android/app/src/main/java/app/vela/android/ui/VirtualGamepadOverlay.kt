@@ -1,5 +1,7 @@
 package app.vela.android.ui
 
+import app.vela.android.R
+import androidx.compose.ui.res.stringResource
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -317,7 +319,7 @@ fun VirtualGamepadOverlay(
             containerW = containerW,
             containerH = containerH,
             editMode = editMode,
-            editLabel = "左摇杆",
+            editLabel = stringResource(R.string.gamepad_left_stick),
             excludeSystemGesture = true,
             onDragAnchor = { nextAnchor ->
                 latestOnConfigChange(
@@ -367,7 +369,7 @@ fun VirtualGamepadOverlay(
                 containerW = containerW,
                 containerH = containerH,
                 editMode = editMode,
-                editLabel = "十字键",
+                editLabel = stringResource(R.string.gamepad_dpad),
                 excludeSystemGesture = true,
                 onDragAnchor = { nextAnchor ->
                     latestOnConfigChange(
@@ -421,7 +423,7 @@ fun VirtualGamepadOverlay(
                 containerW = containerW,
                 containerH = containerH,
                 editMode = editMode,
-                editLabel = "右摇杆",
+                editLabel = stringResource(R.string.gamepad_right_stick),
                 excludeSystemGesture = true,
                 onDragAnchor = { nextAnchor ->
                     latestOnConfigChange(
@@ -489,7 +491,7 @@ fun VirtualGamepadOverlay(
             containerW = containerW,
             containerH = containerH,
             editMode = editMode,
-            editLabel = "功能键",
+            editLabel = stringResource(R.string.gamepad_face_buttons),
             excludeSystemGesture = true,
             onDragAnchor = { nextAnchor ->
                 latestOnConfigChange(
@@ -531,7 +533,7 @@ fun VirtualGamepadOverlay(
             containerW = containerW,
             containerH = containerH,
             editMode = editMode,
-            editLabel = "左肩键",
+            editLabel = stringResource(R.string.gamepad_left_shoulders),
             excludeSystemGesture = true,
             onDragAnchor = { nextAnchor ->
                 latestOnConfigChange(
@@ -578,7 +580,7 @@ fun VirtualGamepadOverlay(
             containerW = containerW,
             containerH = containerH,
             editMode = editMode,
-            editLabel = "右肩键",
+            editLabel = stringResource(R.string.gamepad_right_shoulders),
             excludeSystemGesture = true,
             onDragAnchor = { nextAnchor ->
                 latestOnConfigChange(
@@ -632,7 +634,7 @@ fun VirtualGamepadOverlay(
             containerW = containerW,
             containerH = containerH,
             editMode = editMode,
-            editLabel = "系统键",
+            editLabel = stringResource(R.string.gamepad_system_buttons),
             excludeSystemGesture = false,
             onDragAnchor = { nextAnchor ->
                 latestOnConfigChange(
@@ -985,12 +987,17 @@ private fun VirtualThumbstickControl(
         Modifier
     }
 
+    val stickCd = if (label == "L") {
+        stringResource(R.string.gamepad_left_stick)
+    } else {
+        stringResource(R.string.gamepad_right_stick)
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .alpha(opacity)
             .then(pointerModifier)
-            .semantics { contentDescription = if (label == "L") "左摇杆" else "右摇杆" },
+            .semantics { contentDescription = stickCd },
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -1138,12 +1145,13 @@ private fun VirtualDpadControl(
         Modifier
     }
 
+    val dpadCd = stringResource(R.string.gamepad_cd_dpad)
     Box(
         modifier = Modifier
             .fillMaxSize()
             .alpha(opacity)
             .then(pointerModifier)
-            .semantics { contentDescription = "方向十字键" },
+            .semantics { contentDescription = dpadCd },
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -1447,7 +1455,7 @@ private fun RightShoulderCluster(
         ) {
             if (showThrottleLockToggle) {
                 ThrottleLockPill(
-                    label = if (throttleLocked) "LOCK" else "定速",
+                    label = if (throttleLocked) "LOCK" else stringResource(R.string.gamepad_throttle_cruise),
                     locked = throttleLocked,
                     editMode = editMode,
                     onToggle = onToggleThrottleLock,
@@ -1754,6 +1762,7 @@ private fun TopGamepadStatusStrip(
     )
     val slotBadge = "手柄 ${gamepadSlotLabel(slotIndex)}"
 
+    val expandBarCd = stringResource(R.string.gamepad_cd_expand_bar)
     if (!stripState.expanded) {
         Box(
             modifier = modifier
@@ -1764,7 +1773,7 @@ private fun TopGamepadStatusStrip(
                     idleDimmed = false
                     interactionSeq++
                 }
-                .semantics { contentDescription = "展开虚拟手柄快捷栏" },
+                .semantics { contentDescription = expandBarCd },
             contentAlignment = Alignment.TopCenter
         ) {
             Surface(
@@ -1826,8 +1835,8 @@ private fun TopGamepadStatusStrip(
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             val primaryLabel = when {
-                editMode -> "完成布局"
-                throttleLocked -> "${glyphStyle.rightTriggerLabel} 锁定"
+                editMode -> stringResource(R.string.gamepad_done_layout)
+                throttleLocked -> stringResource(R.string.gamepad_trigger_locked_format, glyphStyle.rightTriggerLabel)
                 else -> slotBadge
             }
             Box(
@@ -1897,7 +1906,7 @@ private fun TopGamepadStatusStrip(
                     border = BorderStroke(0.75.dp, VelaColors.Hairline)
                 ) {
                     Text(
-                        text = "设置",
+                        text = stringResource(R.string.gamepad_top_settings),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextPrimary,
@@ -1920,7 +1929,7 @@ private fun TopGamepadStatusStrip(
                     border = BorderStroke(0.75.dp, VelaColors.DestructiveRed.copy(alpha = 0.42f))
                 ) {
                     Text(
-                        text = "退出",
+                        text = stringResource(R.string.gamepad_top_exit),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.DestructiveRed,
@@ -1975,12 +1984,12 @@ private fun GamepadEditModeBar(
                 )
 
                 EditModeOptionPill(
-                    label = "双摇杆",
+                    label = stringResource(R.string.gamepad_mode_dual_stick),
                     selected = config.rightZoneMode == VirtualRightZoneMode.TWIN_STICK,
                     onClick = { onConfigChange(config.copy(rightZoneMode = VirtualRightZoneMode.TWIN_STICK)) }
                 )
                 EditModeOptionPill(
-                    label = "滑屏视角",
+                    label = stringResource(R.string.gamepad_mode_touch_look),
                     selected = config.rightZoneMode == VirtualRightZoneMode.SWIPE_LOOK,
                     onClick = { onConfigChange(config.copy(rightZoneMode = VirtualRightZoneMode.SWIPE_LOOK)) }
                 )
@@ -1996,7 +2005,7 @@ private fun GamepadEditModeBar(
                         .clickable { onResetLayout() }
                 ) {
                     Text(
-                        text = "重置默认",
+                        text = stringResource(R.string.gamepad_reset_defaults),
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextPrimary,
@@ -2012,7 +2021,7 @@ private fun GamepadEditModeBar(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 EditModeSliderCell(
-                    label = "缩放",
+                    label = stringResource(R.string.gamepad_scale_label),
                     valueText = String.format(Locale.US, "%.2fx", config.scale),
                     value = config.scale,
                     valueRange = VirtualGamepadConfig.MIN_SCALE..VirtualGamepadConfig.MAX_SCALE,
@@ -2023,7 +2032,7 @@ private fun GamepadEditModeBar(
                     modifier = Modifier.weight(1f)
                 )
                 EditModeSliderCell(
-                    label = "透明度",
+                    label = stringResource(R.string.gamepad_opacity_label),
                     valueText = "${(config.opacity * 100f).roundToInt()}%",
                     value = config.opacity,
                     valueRange = VirtualGamepadConfig.MIN_OPACITY..VirtualGamepadConfig.MAX_OPACITY,

@@ -1,6 +1,7 @@
 package app.vela.android
 
 import android.Manifest
+import androidx.compose.ui.res.stringResource
 import app.vela.android.diagnostics.VelaDiagnosticLog
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -911,6 +912,25 @@ internal fun formatReceivedFileToast(
     }
 }
 
+internal fun formatReceivedFileToast(
+    context: Context,
+    displayName: String,
+    sizeBytes: Long,
+    exportedToPublicDownloads: Boolean,
+    fallbackPath: String
+): String {
+    val sizeLabel = if (sizeBytes > 0L) {
+        " (${VelaFileTransferUtils.formatByteSize(sizeBytes)})"
+    } else {
+        ""
+    }
+    return if (exportedToPublicDownloads) {
+        context.getString(R.string.session_file_received_downloads_format, displayName, sizeLabel)
+    } else {
+        context.getString(R.string.session_file_received_saved_format, displayName, sizeLabel, fallbackPath)
+    }
+}
+
 internal sealed class FileProgressOutcome {
     data class Failed(val error: String) : FileProgressOutcome()
     data class Completed(val outgoing: PendingOutgoingFile?) : FileProgressOutcome()
@@ -1004,7 +1024,11 @@ internal class MultiHostFileTransferRegistry {
         bytesDone: Long,
         totalBytes: Long,
         done: Boolean,
-        error: String
+        error: String,
+        defaultFileLabel: String = "文件",
+        formatProgressBanner: (String, Long) -> String = { label, pct -> "传输中 $label · $pct%" },
+        formatUnconfirmedBanner: (String) -> String = { filename -> "对方保存未确认：$filename" },
+        sizeMismatchError: String = "回执大小不符"
     ): FileProgressOutcome {
         val key = HostTransferKey(hostId, transferId)
         val outgoing = pendingOutgoing[key]?.takeIf { it.accepted }
@@ -1023,20 +1047,23 @@ internal class MultiHostFileTransferRegistry {
             if (bytesDone != outgoing.sizeBytes || totalBytes != outgoing.sizeBytes) {
                 pendingOutgoing.remove(key)
                 bannerByHost.remove(hostId)
-                return FileProgressOutcome.Failed("回执大小不符")
+                return FileProgressOutcome.Failed(sizeMismatchError)
             }
             if (done) {
                 pendingOutgoing.remove(key)
                 bannerByHost.remove(hostId)
                 return FileProgressOutcome.Completed(outgoing)
             }
-            val banner = "对方保存未确认：${outgoing.filename}"
+            val banner = formatUnconfirmedBanner(outgoing.filename)
             bannerByHost[hostId] = banner
             return FileProgressOutcome.InProgress(banner)
         }
         if (totalBytes > 0L) {
             val pct = ((bytesDone * 100L) / totalBytes).coerceIn(0L, 100L)
-            val banner = "传输中 ${outgoing?.filename ?: incoming?.filename} · $pct%"
+            val label = outgoing?.filename
+                ?: incoming?.filename
+                ?: defaultFileLabel
+            val banner = formatProgressBanner(label, pct)
             bannerByHost[hostId] = banner
             return FileProgressOutcome.InProgress(banner)
         }
@@ -1852,7 +1879,7 @@ class SessionActivity : FragmentActivity() {
         unbindDirectAaudioSink()
 
         val pathKind = ConnectionPathClassifier.classify(standby.remoteAddr)
-        val connectedLabel = "已无缝切换 · ${pathKind.label}"
+        val connectedLabel = getString(R.string.session_net_seamless_switched_format, pathKind.label)
         sessionHub.onSlotConnected(
             hostId = hostId,
             remoteAddr = standby.remoteAddr,
@@ -2160,7 +2187,7 @@ class SessionActivity : FragmentActivity() {
     private var rotationImmediateRevealRunnable: Runnable? = null
     private var rotationTransitionActive by mutableStateOf(false)
     private var rotationTransitionPreview by mutableStateOf<ImageBitmap?>(null)
-    private var rotationTransitionLabel by mutableStateOf("正在适配屏幕…")
+    private var rotationTransitionLabel by mutableStateOf("")
     private var rotationTransitionShowHint by mutableStateOf(false)
     private var surfaceResumeCoverBitmap by mutableStateOf<ImageBitmap?>(null)
     private var awaitingSurfaceResumeFrame: Boolean = false
@@ -2171,7 +2198,7 @@ class SessionActivity : FragmentActivity() {
     @Volatile
     private var lastPublishedRemoteInputAtMs: Long = 0L
     private var switchTransitionPreview by mutableStateOf<ImageBitmap?>(null)
-    private var switchTransitionLabel by mutableStateOf("正在切换…")
+    private var switchTransitionLabel by mutableStateOf("")
     private var switchTransitionBlockingInput by mutableStateOf(false)
     private var switchOverlayShowSpinner by mutableStateOf(false)
     private var showTapQuickSwitcher by mutableStateOf(false)
@@ -2442,7 +2469,7 @@ class SessionActivity : FragmentActivity() {
                     if (!intentionalDisconnect && !isDestroyed && !isFinishing &&
                         lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                     ) {
-                        showToast("后台保活配额已到期，返回前台时将自动恢复", 2600L)
+                        showToast(getString(R.string.session_keepalive_quota_expired), 2600L)
                     }
                 }
             }
@@ -2547,7 +2574,7 @@ class SessionActivity : FragmentActivity() {
                 startClientMicCaptureInternal()
             } else {
                 sessionStore.setMicStreamingEnabled(false)
-                showToast("未授予麦克风权限，无法开启手机麦克风传输", 2200L)
+                showToast(getString(R.string.session_mic_perm_denied), 2200L)
             }
             return@registerForActivityResult
         }
@@ -2555,7 +2582,7 @@ class SessionActivity : FragmentActivity() {
             startVoiceRecognitionInternal()
         } else {
             sessionStore.setVoiceCapsuleText("")
-            showToast("未授予麦克风权限，可手动输入预览")
+            showToast(getString(R.string.session_mic_perm_denied_voice))
         }
     }
 
@@ -3053,7 +3080,7 @@ class SessionActivity : FragmentActivity() {
                             "Resume QUIC probe #$probeId timed out; reconnecting active host ${currentSlot.hostId}"
                         )
                         rfbSocketLiveness.markSuspectStale()
-                        sessionStore.onNetworkRoamingReconnect("后台返回", clearError = true)
+                        sessionStore.onNetworkRoamingReconnect(getString(R.string.session_network_foreground_return), clearError = true)
                         initiateConnectForSlot(currentSlot.hostId, isAutoReconnect = true)
                     }
                 }
@@ -3247,7 +3274,7 @@ class SessionActivity : FragmentActivity() {
             }
             SessionBackGuard.Action.WARN_PRESS_BACK_AGAIN -> {
                 lastBackPressMs = nowMs
-                showToast("再按一次返回将断开连接", SessionBackGuard.DOUBLE_BACK_WINDOW_MS)
+                showToast(getString(R.string.session_double_back_disconnect), SessionBackGuard.DOUBLE_BACK_WINDOW_MS)
             }
             SessionBackGuard.Action.DISCONNECT_AND_EXIT -> {
                 lastBackPressMs = 0L
@@ -3429,7 +3456,7 @@ class SessionActivity : FragmentActivity() {
                         val failureText = if (usbOnlyFailure) {
                             UsbAutoSwitchPolicy.formatUsbOnlyFailureMessage(slot.lastError)
                         } else {
-                            "连接失败：请确认电脑已运行 Vela Host (UDP $port)"
+                            getString(R.string.session_connect_failed_udp_format, port)
                         }
                         slot.status = HostSlotStatus.DISCONNECTED
                         slot.reconnectExhausted = true
@@ -3474,7 +3501,7 @@ class SessionActivity : FragmentActivity() {
             slot.lastDisconnectWasSessionHandoff = false
             slot.status = HostSlotStatus.DISCONNECTED
             slot.reconnectExhausted = true
-            slot.statusText = "连接中断，自动重连失败"
+            slot.statusText = getString(R.string.session_reconnect_failed)
             persistHostMetadataAsync(
                 hostId = hostId,
                 lastSessionOutcome = HomeHostHierarchy.OUTCOME_OFFLINE
@@ -3490,12 +3517,12 @@ class SessionActivity : FragmentActivity() {
         slot.reconnectExhausted = false
         slot.statusText = if (handoffMode) {
             if (WindowsLockUnlockPolicy.isWindowsHost(slot.spec.hostOs)) {
-                "正在切换 Windows 桌面会话…"
+                getString(R.string.session_switching_win_desktop)
             } else {
-                "正在切换桌面会话…"
+                getString(R.string.session_switching_desktop)
             }
         } else {
-            "连接中断，正在自动重连 (${slot.reconnectBackoff.attemptCount}/${slot.reconnectBackoff.maxAttempts})…"
+            getString(R.string.session_reconnecting_attempt_format, slot.reconnectBackoff.attemptCount, slot.reconnectBackoff.maxAttempts)
         }
         if (sessionHub.isActive(hostId)) {
             sessionStore.onAutoReconnectScheduled(
@@ -3547,7 +3574,7 @@ class SessionActivity : FragmentActivity() {
         activeSlot.authRejected = false
         activeSlot.lastError = ""
         activeSlot.status = HostSlotStatus.RECONNECTING
-        activeSlot.statusText = "正在重新连接…"
+        activeSlot.statusText = getString(R.string.session_reconnecting_now)
         sessionStore.onManualReconnectStarted()
         initiateConnectForSlot(activeSlot.hostId, isAutoReconnect = false)
     }
@@ -3592,7 +3619,7 @@ class SessionActivity : FragmentActivity() {
                             )
                         ) {
                             lastAutoSwitchedUsbEpoch = epoch
-                            showToast("检测到 USB 有线通道（ADB），正在切换至有线直连", 2400L)
+                            showToast(getString(R.string.session_usb_adb_detected), 2400L)
                             retryManualReconnect(bypassDebounce = true)
                         }
                     }
@@ -3716,9 +3743,9 @@ class SessionActivity : FragmentActivity() {
         sessionStore.setAutoImeLocked(newLocked)
         showToast(
             if (newLocked) {
-                "本次会话已暂停自动弹键盘（短按仍可手动打开）"
+                getString(R.string.dock_toast_auto_ime_paused)
             } else {
-                "已恢复自动弹出键盘"
+                getString(R.string.dock_toast_auto_ime_resumed)
             },
             2000L
         )
@@ -3874,7 +3901,7 @@ class SessionActivity : FragmentActivity() {
             sessionStore.setVirtualGamepadSlot(result.nextVirtualGamepadSlot)
         }
         if (result.virtualGamepadPausedFull) {
-            showToast("4 个实体手柄槽位已满，虚拟手柄已暂停", 2000L)
+            showToast(getString(R.string.session_gamepad_slots_full_paused), 2000L)
         }
     }
 
@@ -4057,7 +4084,7 @@ class SessionActivity : FragmentActivity() {
             }
         }
         syncVideoUltraLowLatencyMode()
-        showToast("已连接手柄：${desc.name}", 1800L)
+        showToast(getString(R.string.session_gamepad_connected_format, desc.name), 1800L)
     }
 
     private fun handleHardwareGamepadRemoved(deviceId: Int) {
@@ -4077,7 +4104,7 @@ class SessionActivity : FragmentActivity() {
                 client.sendGamepadDisconnect(removedSlot)
             }
             if (!removedName.isNullOrBlank()) {
-                showToast("手柄已断开：$removedName", 1600L)
+                showToast(getString(R.string.session_gamepad_disconnected_format, removedName), 1600L)
             }
         }
         if (sessionStore.current.virtualGamepadVisible && activeVirtualGamepadSlot == null) {
@@ -4147,7 +4174,7 @@ class SessionActivity : FragmentActivity() {
                 announcedHostGamepadSlots.add(nextSlot)
             }
         } else {
-            showToast("4 个实体手柄槽位已满，虚拟手柄已暂停", 2000L)
+            showToast(getString(R.string.session_gamepad_slots_full_paused), 2000L)
         }
     }
 
@@ -4214,7 +4241,7 @@ class SessionActivity : FragmentActivity() {
             val occupied = currentHardwareSlotMap().keys
             val slot = resolveVirtualGamepadSlot(occupied)
             if (slot == null) {
-                showToast("4 个手柄槽位均已由实体手柄占用", 2000L)
+                showToast(getString(R.string.session_gamepad_slots_full_occupied), 2000L)
                 sessionStore.setVirtualGamepadVisible(false, assignedSlot = null)
                 activeVirtualGamepadSlot = null
                 return
@@ -4333,7 +4360,7 @@ class SessionActivity : FragmentActivity() {
                 showDpad = VirtualGamepadConfig.DEFAULT.showDpad
             )
         )
-        showToast("已恢复默认手柄设置", 1600L)
+        showToast(getString(R.string.session_gamepad_defaults_restored), 1600L)
     }
 
     private fun dispatchRemoteGestureAction(action: RemoteDesktopGestureAction) {
@@ -4629,7 +4656,7 @@ class SessionActivity : FragmentActivity() {
         }
         val savedHost = VelaHostStore.load(this).hosts.firstOrNull { it.id == targetHostId }
         if (savedHost == null) {
-            showToast("未找到该主机配置", 1600L)
+            showToast(getString(R.string.session_host_config_not_found), 1600L)
             return
         }
         connectAdditionalHost(savedHost)
@@ -4660,9 +4687,9 @@ class SessionActivity : FragmentActivity() {
             outgoingDisplayId.takeIf { it.isNotBlank() }?.let { "display:$outId:$it" } ?: "host:$outId"
         }
         val transitionLabel = if (requestedDisplayId != null && !targetDisplayLabel.isNullOrBlank()) {
-            "正在切换到 ${targetSlot.spec.hostName} · $targetDisplayLabel"
+            getString(R.string.session_switching_to_host_display_format, targetSlot.spec.hostName, targetDisplayLabel)
         } else {
-            "正在切换到 ${targetSlot.spec.hostName}"
+            getString(R.string.session_switching_to_format, targetSlot.spec.hostName)
         }
         val switchToken = armSwitchTransitionPreview(
             targetHostId = targetHostId,
@@ -4784,9 +4811,9 @@ class SessionActivity : FragmentActivity() {
         updateForegroundServiceNotification()
         ensureStandbyKeepaliveLoop()
         val ambientLabel = if (result.switchedDisplayTarget != null && !targetDisplayLabel.isNullOrBlank()) {
-            "正在切换 · ${incoming.spec.hostName} · $targetDisplayLabel"
+            getString(R.string.session_switching_badge_host_display_format, incoming.spec.hostName, targetDisplayLabel)
         } else {
-            "已切换 · ${incoming.spec.hostName}"
+            getString(R.string.session_switched_badge_format, incoming.spec.hostName)
         }
         showAmbientBadge(ambientLabel, if (result.switchedDisplayTarget != null) 1800L else 1200L)
     }
@@ -4797,7 +4824,7 @@ class SessionActivity : FragmentActivity() {
             return
         }
         if (sessionHub.slotCount >= MultiHostSessionHub.MAX_CONCURRENT_HOSTS) {
-            showToast("最多同时连接 ${MultiHostSessionHub.MAX_CONCURRENT_HOSTS} 台主机", 2000L)
+            showToast(getString(R.string.session_max_hosts_format, MultiHostSessionHub.MAX_CONCURRENT_HOSTS), 2000L)
             return
         }
         val outgoingId = sessionHub.activeHostId
@@ -4814,7 +4841,7 @@ class SessionActivity : FragmentActivity() {
             initialAudioEnabled = sessionStore.current.remoteAudioEnabled,
             makeActive = true
         ) ?: run {
-            showToast("最多同时连接 ${MultiHostSessionHub.MAX_CONCURRENT_HOSTS} 台主机", 2000L)
+            showToast(getString(R.string.session_max_hosts_format, MultiHostSessionHub.MAX_CONCURRENT_HOSTS), 2000L)
             return
         }
         armSwitchTransitionPreview(
@@ -4823,7 +4850,7 @@ class SessionActivity : FragmentActivity() {
             kind = SwitchTransitionKind.HOST_SWITCH,
             primaryKey = "host:${savedHost.id}",
             outgoingFallbackKey = outgoingFallbackKey,
-            transitionLabel = "正在切换到 ${savedHost.name}"
+            transitionLabel = getString(R.string.session_switching_to_format, savedHost.name)
         )
         syncActiveHostFieldsFromSlot(newSlot)
         projectSlotToSessionStore(newSlot)
@@ -4833,7 +4860,7 @@ class SessionActivity : FragmentActivity() {
         updateForegroundServiceNotification()
         ensureStandbyKeepaliveLoop()
         initiateConnectForSlot(newSlot.hostId, isAutoReconnect = false)
-        showToast("正在连接 ${savedHost.name}（原主机保持待机）", 1800L)
+        showToast(getString(R.string.session_connecting_host_standby_format, savedHost.name), 1800L)
     }
 
     private fun handleConnectOtherHostAction() {
@@ -4841,14 +4868,14 @@ class SessionActivity : FragmentActivity() {
         val candidates = VelaHostStore.load(this).hosts.filter { it.id !in openIds && it.hasAnyEndpoint }
         when {
             candidates.isEmpty() -> {
-                showToast("暂无其他已保存主机，请返回首页扫码添加", 2200L)
+                showToast(getString(R.string.session_no_other_hosts), 2200L)
             }
             candidates.size == 1 -> {
                 sessionStore.setShowMoreSheet(false)
                 connectAdditionalHost(candidates.first())
             }
             else -> {
-                showToast("请点击下方列表中的其他电脑进行并行连接", 2000L)
+                showToast(getString(R.string.session_tap_other_host_hint), 2000L)
             }
         }
     }
@@ -4914,7 +4941,7 @@ class SessionActivity : FragmentActivity() {
                     kind = SwitchTransitionKind.HOST_SWITCH,
                     primaryKey = targetDisplayKey ?: "host:${nextActive.hostId}",
                     fallbackKey = "host:${nextActive.hostId}",
-                    transitionLabel = "正在切换到 ${nextActive.spec.hostName}"
+                    transitionLabel = getString(R.string.session_switching_to_format, nextActive.spec.hostName)
                 )
             }
             syncActiveHostFieldsFromSlot(nextActive)
@@ -4963,9 +4990,9 @@ class SessionActivity : FragmentActivity() {
                     colorPrimaries = nextActive.negotiatedColorPrimaries
                 )
             }
-            showAmbientBadge("已切换 · ${nextActive.spec.hostName}", 1200L)
+            showAmbientBadge(getString(R.string.session_switched_badge_format, nextActive.spec.hostName), 1200L)
         } else {
-            showToast("已断开 ${result.closedHostName}", 1500L)
+            showToast(getString(R.string.session_disconnected_host_format, result.closedHostName), 1500L)
         }
         refreshHostSummaries()
         updateForegroundServiceNotification()
@@ -5029,7 +5056,7 @@ class SessionActivity : FragmentActivity() {
             awaitingDisplayId = targetId.trim(),
             primaryKey = "display:${active.hostId}:$targetId",
             outgoingFallbackKey = outgoingDisplayKey,
-            transitionLabel = "正在切换到 $targetDisplayLabel"
+            transitionLabel = getString(R.string.session_switching_to_format, targetDisplayLabel)
         )
         val desiredVirtual = currentVirtualOrientationSpec()
         val locked = sessionStore.current.orientationLocked
@@ -5068,7 +5095,7 @@ class SessionActivity : FragmentActivity() {
                 label = label,
                 switchToken = switchToken
             )
-            showAmbientBadge("正在切换 · $label", 1800L)
+            showAmbientBadge(getString(R.string.session_switching_badge_label_format, label), 1800L)
         } else {
             VelaDiagnosticLog.w("Display", "DisplayTargetControl rejected host=${active.hostId} target=$targetId")
             clearSwitchTransitionPreview(expectedToken = switchToken)
@@ -5123,12 +5150,12 @@ class SessionActivity : FragmentActivity() {
 
     private fun showConfirmedOrientationToast(isPortrait: Boolean) {
         orientationLayoutReconciler.recordConfirmedOrientationToast(isPortrait, SystemClock.uptimeMillis())
-        val targetLabel = if (isPortrait) "竖屏" else "横屏"
+        val targetLabel = if (isPortrait) getString(R.string.quick_switcher_portrait) else getString(R.string.quick_switcher_landscape)
         val cur = sessionStore.current
         if (cur.hostSupportsDisplaySwitch && cur.activeDisplayId != "virtual") {
-            showToast("已切换$targetLabel（当前为实体屏，切到虚拟副屏可全屏适配）", 2200L)
+            showToast(getString(R.string.session_switched_orient_physical_format, targetLabel), 2200L)
         } else {
-            showToast("已切换$targetLabel", 1500L)
+            showToast(getString(R.string.session_switched_orient_format, targetLabel), 1500L)
         }
     }
 
@@ -5141,7 +5168,7 @@ class SessionActivity : FragmentActivity() {
             "Orientation",
             "Orientation change blocked by OS/split-screen/keyboard; rolled back to AUTO actualPortrait=$actualPortrait"
         )
-        showToast("当前系统、分屏或键盘模式锁定了方向，请直接旋转平板机身", 2600L)
+        showToast(getString(R.string.session_orientation_locked_by_system), 2600L)
     }
 
     private fun markRemoteInputActivity() {
@@ -5421,7 +5448,7 @@ class SessionActivity : FragmentActivity() {
         awaitingDisplayId: String? = null,
         fallbackKey: String? = null,
         outgoingFallbackKey: String? = null,
-        transitionLabel: String = "正在切换…"
+        transitionLabel: String = ""
     ): Long {
         cancelFirstFrameWatchdog()
         clearRotationTransition()
@@ -5447,7 +5474,7 @@ class SessionActivity : FragmentActivity() {
             ?: fallbackKey?.let { previewThumbnails[it] }
             ?: outgoingFallbackKey?.let { previewThumbnails[it] }
         switchTransitionPreview = preview
-        switchTransitionLabel = transitionLabel.ifBlank { "正在切换…" }
+        switchTransitionLabel = transitionLabel.ifBlank { getString(R.string.session_switching_ellipsis) }
         switchTransitionBlockingInput = true
         // Fast hot-switches (~80–200ms) resolve silently without flashing a dark scrim or spinner;
         // reveal the progress card only if the switch takes longer than SWITCH_SPINNER_DELAY_MS.
@@ -5559,7 +5586,7 @@ class SessionActivity : FragmentActivity() {
             val label = active.displays.firstOrNull { it.id == pendingTarget }?.displayLabel ?: pendingTarget
             armPendingDisplaySwitch(active.hostId, pendingTarget, label, retriedSwitch.token)
         }
-        showToast("正在重新请求画面…", 1400L)
+        showToast(getString(R.string.session_requesting_frame), 1400L)
     }
 
     private fun resolveCachedActivePreview(): ImageBitmap? {
@@ -5640,7 +5667,7 @@ class SessionActivity : FragmentActivity() {
                 if (currentSlot.lastPongAtMs < sentPingAtMs) {
                     VelaDiagnosticLog.w("Session", "Surface resume frame stalled without pong; reconnecting host $hostId")
                     clearSurfaceResumeCover()
-                    sessionStore.onNetworkRoamingReconnect("后台返回", clearError = true)
+                    sessionStore.onNetworkRoamingReconnect(getString(R.string.session_network_foreground_return), clearError = true)
                     initiateConnectForSlot(hostId, isAutoReconnect = true)
                 } else {
                     sessionHub.retryActiveForegroundMediaResume(hostId, generation)
@@ -5719,7 +5746,7 @@ class SessionActivity : FragmentActivity() {
             nowMs = SystemClock.uptimeMillis()
         )
         rotationTransitionPreview = resolveCachedActivePreview()
-        rotationTransitionLabel = if (targetPortrait) "正在适配竖屏…" else "正在适配横屏…"
+        rotationTransitionLabel = if (targetPortrait) getString(R.string.session_adapting_portrait) else getString(R.string.session_adapting_landscape)
         rotationTransitionShowHint = false
         rotationTransitionActive = true
         syncPresenterTransitionActive()
@@ -6053,10 +6080,10 @@ class SessionActivity : FragmentActivity() {
                 )
                 networkEpoch += 1L
                 val label = when {
-                    vpnToggled && !transportChanged -> if (hasVpn) "VPN 已开启" else "VPN 已关闭"
-                    isWifi -> "已切至 Wi-Fi"
-                    isCell -> "已切至移动网络"
-                    else -> "网络切换"
+                    vpnToggled && !transportChanged -> if (hasVpn) getString(R.string.session_net_vpn_on) else getString(R.string.session_net_vpn_off)
+                    isWifi -> getString(R.string.session_net_wifi)
+                    isCell -> getString(R.string.session_net_cellular)
+                    else -> getString(R.string.session_net_changed)
                 }
                 handleNetworkRoamingEvent(
                     label = label,
@@ -6106,9 +6133,9 @@ class SessionActivity : FragmentActivity() {
                 )
                 networkEpoch += 1L
                 val label = when {
-                    vpnToggled && !transportChanged -> if (hasVpn) "VPN 已开启" else "VPN 已关闭"
-                    isWifi -> "已切至 Wi-Fi"
-                    else -> "已切至移动网络"
+                    vpnToggled && !transportChanged -> if (hasVpn) getString(R.string.session_net_vpn_on) else getString(R.string.session_net_vpn_off)
+                    isWifi -> getString(R.string.session_net_wifi)
+                    else -> getString(R.string.session_net_cellular)
                 }
                 handleNetworkRoamingEvent(
                     label = label,
@@ -6199,8 +6226,8 @@ class SessionActivity : FragmentActivity() {
                     // Private LAN socket is immediately dead when Wi-Fi drops; surface honest
                     // feedback at once instead of waiting for QUIC's 20s idle timeout.
                     if (hasRemainingDefault) {
-                        sessionStore.onNetworkRoamingReconnect("Wi-Fi 已断开", clearError = false)
-                        showToast("Wi-Fi 已断开，正在切网重连…", 2000L)
+                        sessionStore.onNetworkRoamingReconnect(getString(R.string.session_net_wifi_lost_label), clearError = false)
+                        showToast(getString(R.string.session_net_wifi_lost_toast), 2000L)
                         val task = Runnable {
                             networkOfflineGraceRunnable = null
                             if (intentionalDisconnect || isDestroyed || isFinishing ||
@@ -6215,8 +6242,8 @@ class SessionActivity : FragmentActivity() {
                         networkOfflineGraceRunnable = task
                         mainHandler.postDelayed(task, NetworkRoamingPolicy.OFFLINE_GRACE_MS)
                     } else {
-                        sessionStore.onNetworkOffline("网络已断开，等待网络恢复…")
-                        showToast("网络已断开，等待网络恢复…", 2400L)
+                        sessionStore.onNetworkOffline(getString(R.string.session_net_offline))
+                        showToast(getString(R.string.session_net_offline), 2400L)
                     }
                 }
                 NetworkLostAction.OFFLINE_AFTER_GRACE -> {
@@ -6237,8 +6264,8 @@ class SessionActivity : FragmentActivity() {
                         }
                         if (liveDefault == null) {
                             cancelRoamingProbe()
-                            sessionStore.onNetworkOffline("网络已断开，等待网络恢复…")
-                            showToast("网络已断开，等待网络恢复…", 2400L)
+                            sessionStore.onNetworkOffline(getString(R.string.session_net_offline))
+                            showToast(getString(R.string.session_net_offline), 2400L)
                         } else if (liveDefault.networkHandle != activeNetworkHandle) {
                             val liveCaps = try {
                                 connectivityManager?.getNetworkCapabilities(liveDefault)
@@ -6253,9 +6280,9 @@ class SessionActivity : FragmentActivity() {
                             activeTransportIsCell = liveCell
                             activeTransportHasVpn = liveVpn
                             val fallbackLabel = when {
-                                liveWifi -> "已切至 Wi-Fi"
-                                liveCell -> "已切至移动网络"
-                                else -> "网络切换"
+                                liveWifi -> getString(R.string.session_net_wifi)
+                                liveCell -> getString(R.string.session_net_cellular)
+                                else -> getString(R.string.session_net_changed)
                             }
                             handleNetworkRoamingEvent(
                                 label = fallbackLabel,
@@ -6429,13 +6456,13 @@ class SessionActivity : FragmentActivity() {
                         activeSlot.reconnectBackoff.onNetworkAvailable()
                         slotReconnectRunnables.remove(activeId)?.let { mainHandler.removeCallbacks(it) }
                         sessionStore.onNetworkRoamingReconnect(label, clearError = true)
-                        showToast("$label，正在重赛候选通路…", 2000L)
+                        showToast(getString(R.string.session_net_reprobe_format, label), 2000L)
                         initiateConnectForSlot(activeId, isAutoReconnect = true)
                     }
                     NetworkRoamingAction.UPGRADE_TO_LAN_RECONNECT -> {
                         cancelRoamingProbe()
                         VelaDiagnosticLog.i("Session", "Roaming $label from $currentPathKind; scheduling Make-Before-Break LAN direct upgrade")
-                        showAmbientBadge("$label · 正在后台切回局域网直连…", 1800L)
+                        showAmbientBadge(getString(R.string.session_net_lan_return_badge_format, label), 1800L)
                         val upgradeTask = Runnable {
                             lanUpgradeDebounceRunnable = null
                             if (intentionalDisconnect || isDestroyed || isFinishing ||
@@ -6459,7 +6486,7 @@ class SessionActivity : FragmentActivity() {
                         cancelRoamingProbe()
                         val epochAtEvent = networkEpoch
                         VelaDiagnosticLog.i("Session", "Roaming $label from P2P_RELAY; scheduling direct IPv6/Tailscale route check (epoch=$epochAtEvent)")
-                        showAmbientBadge("$label · 正在检测低延迟直连…", 1800L)
+                        showAmbientBadge(getString(R.string.session_net_low_latency_check_format, label), 1800L)
                         val directTask = Runnable {
                             directUpgradeDebounceRunnable = null
                             if (intentionalDisconnect || isDestroyed || isFinishing ||
@@ -6498,7 +6525,7 @@ class SessionActivity : FragmentActivity() {
                     }
                     NetworkRoamingAction.REBIND_AND_VERIFY_PONG -> {
                         cancelRoamingProbe()
-                        showAmbientBadge("$label · 正在校验连接…", 2200L)
+                        showAmbientBadge(getString(R.string.session_net_verify_format, label), 2200L)
                         lifecycleScope.launch(Dispatchers.IO) {
                             val activeClient = activeSlot.effectiveNativeClient()
                             val rebound = activeClient?.rebindNetwork(sameInterface = sameInterface) == true
@@ -6571,7 +6598,7 @@ class SessionActivity : FragmentActivity() {
                 activeSlot.reconnectBackoff.onNetworkAvailable()
                 slotReconnectRunnables.remove(activeSlot.hostId)?.let { mainHandler.removeCallbacks(it) }
                 sessionStore.onNetworkRoamingReconnect(label, clearError = true)
-                showToast("$label，正在重赛连接候选…", 1800L)
+                showToast(getString(R.string.session_net_reprobe_candidates_format, label), 1800L)
                 initiateConnectForSlot(activeSlot.hostId, isAutoReconnect = activeSlot.hasConnectedOnce)
             }
         }
@@ -6593,7 +6620,7 @@ class SessionActivity : FragmentActivity() {
                         client.sendVideoQuality("8bit_420")
                         syncNdkVideoConfig(targetHz = 60, colorMode = "8bit_420")
                     }
-                    showToast("设备温度较高，已切换 60Hz / 8-bit 节能模式", 2600L)
+                    showToast(getString(R.string.session_thermal_throttle_toast), 2600L)
                 }
             } else if (status <= PowerManager.THERMAL_STATUS_LIGHT && snap.thermalThrottled) {
                 sessionStore.onThermalThrottleChanged(false)
@@ -6604,7 +6631,7 @@ class SessionActivity : FragmentActivity() {
                     client.sendVideoQuality(snap.videoColorMode)
                     syncNdkVideoConfig(targetHz = targetHz, colorMode = snap.videoColorMode)
                 }
-                showAmbientBadge("温度恢复 · ${targetHz}Hz", 2000L)
+                showAmbientBadge(getString(R.string.session_thermal_recovered_badge_format, targetHz), 2000L)
             }
         }
     }
@@ -6821,14 +6848,14 @@ class SessionActivity : FragmentActivity() {
         val latest = sessionStore.current
         val spec = currentTargetDisplaySpec()
         if (!latest.isConnected) {
-            showToast("已保存虚拟屏分辨率（连接后生效）", 1600L)
+            showToast(getString(R.string.toast_virtual_resolution_saved_on_connect), 1600L)
             return
         }
         val isPhysicalDisplay = latest.hostSupportsDisplaySwitch &&
             latest.activeDisplayId.isNotBlank() &&
             latest.activeDisplayId != "virtual"
         if (isPhysicalDisplay) {
-            showToast("已保存虚拟屏分辨率（切换至虚拟副屏后生效）", 1800L)
+            showToast(getString(R.string.toast_virtual_resolution_saved_on_virtual), 1800L)
             return
         }
         val virtSpec = VirtualDisplayOrientationSpec(
@@ -6862,9 +6889,9 @@ class SessionActivity : FragmentActivity() {
             )
         }
         val toastText = if (mode == VirtualDisplayResolutionMode.AUTO) {
-            "虚拟屏分辨率：自动 (${spec.pixelWidth}×${spec.pixelHeight})"
+            getString(R.string.toast_virtual_resolution_auto, spec.pixelWidth, spec.pixelHeight)
         } else {
-            "虚拟屏分辨率：${spec.pixelWidth}×${spec.pixelHeight} (${spec.scale * 100}%)"
+            getString(R.string.toast_virtual_resolution_fixed, spec.pixelWidth, spec.pixelHeight, spec.scale * 100)
         }
         showToast(toastText, 1600L)
     }
@@ -7011,10 +7038,10 @@ class SessionActivity : FragmentActivity() {
                         nowMs = SystemClock.uptimeMillis()
                     )
                 ) {
-                    showToast(if (spec.isPortrait) "已切换竖屏" else "已切换横屏")
+                    showToast(if (spec.isPortrait) getString(R.string.session_switched_portrait) else getString(R.string.session_switched_landscape))
                 }
             } else {
-                showToast("已适配新屏幕尺寸")
+                showToast(getString(R.string.session_adapted_new_size))
             }
         }
         geometryResizeDebounce = task
@@ -7435,7 +7462,7 @@ class SessionActivity : FragmentActivity() {
                                 if (!intentionalDisconnect && !isDestroyed && !isFinishing &&
                                     sessionStore.current.isConnected
                                 ) {
-                                    showToast("网络波动，正在检测连接…", 2600L)
+                                    showToast(getString(R.string.session_net_jitter_check), 2600L)
                                 }
                             }
                         }
@@ -7454,8 +7481,8 @@ class SessionActivity : FragmentActivity() {
                                     cancelRoamingProbe()
                                     activeSlot.reconnectBackoff.onNetworkAvailable()
                                     slotReconnectRunnables.remove(deadHostId)?.let { mainHandler.removeCallbacks(it) }
-                                    sessionStore.onNetworkRoamingReconnect("网络连接中断", clearError = false)
-                                    showToast("网络已断开，正在自动重连…", 2200L)
+                                    sessionStore.onNetworkRoamingReconnect(getString(R.string.session_net_lost_label), clearError = false)
+                                    showToast(getString(R.string.session_net_lost_reconnecting), 2200L)
                                     initiateConnectForSlot(deadHostId, isAutoReconnect = true)
                                 }
                             }
@@ -7547,8 +7574,8 @@ class SessionActivity : FragmentActivity() {
                                     cancelRoamingProbe()
                                     activeSlot.reconnectBackoff.onNetworkAvailable()
                                     slotReconnectRunnables.remove(upgradeHostId)?.let { mainHandler.removeCallbacks(it) }
-                                    sessionStore.onNetworkRoamingReconnect("发现更低延迟直连", clearError = true)
-                                    showToast("检测到低延迟直连，正在平滑切换…", 2000L)
+                                    sessionStore.onNetworkRoamingReconnect(getString(R.string.session_net_low_latency_found_label), clearError = true)
+                                    showToast(getString(R.string.session_net_low_latency_smooth_switch), 2000L)
                                     initiateConnectForSlot(upgradeHostId, isAutoReconnect = true)
                                 }
                             }
@@ -7595,12 +7622,12 @@ class SessionActivity : FragmentActivity() {
     private fun toggleClientMic(enabled: Boolean) {
         if (!enabled) {
             stopClientMicCapture(notifyHost = sessionStore.current.isConnected)
-            showToast("已关闭手机麦克风传输", 1500L)
+            showToast(getString(R.string.session_mic_stopped_toast), 1500L)
             return
         }
         if (!sessionStore.current.isConnected) {
             sessionStore.setMicStreamingEnabled(false)
-            showToast("尚未连接到电脑", 1600L)
+            showToast(getString(R.string.session_not_connected_toast), 1600L)
             return
         }
         val hasAudioPermission = ContextCompat.checkSelfPermission(
@@ -7657,7 +7684,7 @@ class SessionActivity : FragmentActivity() {
                         onSendMicControl = { targetClient, enabled -> targetClient.sendAudioMicControl(enabled) },
                         onShowActiveBadge = {
                             if (showStandaloneBadge) {
-                                showAmbientBadge("手机麦克风传输中", 2000L)
+                                showAmbientBadge(getString(R.string.overlay_cd_mic_active), 2000L)
                             }
                         },
                         onShowErrorToast = { msg -> showToast(msg, 2400L) }
@@ -7707,7 +7734,7 @@ class SessionActivity : FragmentActivity() {
         videoCursorOverlay?.setRelativeMouseForced(enabled)
         if (showFeedback) {
             showToast(
-                if (enabled) "已开启相对鼠标 (FPS)" else "已恢复自动鼠标模式",
+                if (enabled) getString(R.string.session_relative_mouse_on_toast) else getString(R.string.session_relative_mouse_off_toast),
                 1500L
             )
         }
@@ -8181,7 +8208,7 @@ class SessionActivity : FragmentActivity() {
                         cancelVoiceDraftSession()
                     }
                     VoiceCapsuleCommitAction.BLOCKED_DISCONNECTED -> {
-                        showToast("当前未连接，无法发送语音文字", 1600L)
+                        showToast(getString(R.string.session_voice_not_connected), 1600L)
                     }
                     VoiceCapsuleCommitAction.SEND_TEXT,
                     VoiceCapsuleCommitAction.SEND_TEXT_AND_ENTER -> {
@@ -8197,7 +8224,7 @@ class SessionActivity : FragmentActivity() {
                         cancelVoiceDraftSession()
                     }
                     VoiceCapsuleCommitAction.BLOCKED_DISCONNECTED -> {
-                        showToast("当前未连接，无法发送语音文字", 1600L)
+                        showToast(getString(R.string.session_voice_not_connected), 1600L)
                     }
                     VoiceCapsuleCommitAction.SEND_TEXT -> {
                         markRemoteInputActivity()
@@ -8285,7 +8312,7 @@ class SessionActivity : FragmentActivity() {
                 previewBmp?.let { bmp ->
                     Image(
                         bitmap = bmp,
-                        contentDescription = "正在切换画面预览",
+                        contentDescription = stringResource(R.string.session_cd_switching_preview),
                         contentScale = ContentScale.Fit,
                         alpha = if (switchOverlayShowSpinner) 0.58f else 0.96f,
                         modifier = Modifier.fillMaxSize()
@@ -8323,13 +8350,15 @@ class SessionActivity : FragmentActivity() {
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = "正在切换",
+                                    text = stringResource(R.string.session_switching),
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = VelaColors.TextPrimary
                                 )
                             }
-                            if (switchTransitionLabel.isNotBlank() && switchTransitionLabel != "正在切换" && switchTransitionLabel != "正在切换…") {
+                            val switchingBase = stringResource(R.string.session_switching)
+                            val switchingEllipsis = stringResource(R.string.session_switching_ellipsis)
+                            if (switchTransitionLabel.isNotBlank() && switchTransitionLabel != switchingBase && switchTransitionLabel != switchingEllipsis) {
                                 Text(
                                     text = switchTransitionLabel,
                                     fontSize = 12.sp,
@@ -8337,7 +8366,7 @@ class SessionActivity : FragmentActivity() {
                                 )
                             }
                             Text(
-                                text = "已暂停远程触控，等待新画面就绪",
+                                text = stringResource(R.string.session_switch_touch_paused),
                                 fontSize = 11.sp,
                                 color = VelaColors.TextTertiary
                             )
@@ -8443,7 +8472,7 @@ class SessionActivity : FragmentActivity() {
                                 modifier = Modifier.size(14.dp)
                             )
                             Text(
-                                text = rotationTransitionLabel,
+                                text = rotationTransitionLabel.ifBlank { stringResource(R.string.session_adapting_screen) },
                                 fontSize = 12.sp,
                                 color = VelaColors.TextPrimary
                             )
@@ -8501,13 +8530,13 @@ class SessionActivity : FragmentActivity() {
                             modifier = Modifier.size(22.dp)
                         )
                         Text(
-                            text = "正在等待画面",
+                            text = stringResource(R.string.session_waiting_frame_title),
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = VelaColors.TextPrimary
                         )
                         Text(
-                            text = "${uiState.hostName} 暂未返回新画面，远程输入已锁定以防误触",
+                            text = stringResource(R.string.session_waiting_frame_body_format, uiState.hostName),
                             fontSize = 12.sp,
                             color = VelaColors.TextSecondary,
                             textAlign = TextAlign.Center
@@ -8524,7 +8553,7 @@ class SessionActivity : FragmentActivity() {
                                     .clickable(onClick = { retryWaitingForFrame() })
                             ) {
                                 Text(
-                                    text = "重试",
+                                    text = stringResource(R.string.session_retry),
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = VelaColors.OnAccent,
@@ -8543,7 +8572,7 @@ class SessionActivity : FragmentActivity() {
                                     })
                             ) {
                                 Text(
-                                    text = "返回",
+                                    text = stringResource(R.string.session_back),
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = VelaColors.TextPrimary,
@@ -8639,7 +8668,7 @@ class SessionActivity : FragmentActivity() {
             onRequestKeyframe = {
                 if (sessionStore.current.isConnected) {
                     client.requestKeyframe()
-                    showToast("已请求刷新关键帧", 1400L)
+                    showToast(getString(R.string.session_keyframe_requested), 1400L)
                 }
             },
             onReturnToHome = {
@@ -8666,7 +8695,7 @@ class SessionActivity : FragmentActivity() {
                 try {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("Vela AX", text))
-                    showToast("已复制语义文本", 1400L)
+                    showToast(getString(R.string.session_ax_copied), 1400L)
                 } catch (_: Throwable) {
                 }
             },
@@ -8696,7 +8725,7 @@ class SessionActivity : FragmentActivity() {
             onRequestKeyframe = {
                 if (sessionStore.current.isConnected) {
                     client.requestKeyframe()
-                    showToast("已请求刷新关键帧", 1400L)
+                    showToast(getString(R.string.session_keyframe_requested), 1400L)
                 }
             },
             onRetryReconnect = { retryManualReconnect() }
@@ -8779,7 +8808,7 @@ class SessionActivity : FragmentActivity() {
                 if (next && sessionStore.current.relativeMouseForced) {
                     applyRelativeMouseForced(false, showFeedback = false)
                 }
-                showToast(if (next) "直触模式" else "触控板模式", 1400L)
+                showToast(if (next) getString(R.string.session_mode_direct_toast) else getString(R.string.session_mode_trackpad_toast), 1400L)
             },
             onShowKeyboard = {
                 releaseMousePointerCapture()
@@ -8928,7 +8957,7 @@ class SessionActivity : FragmentActivity() {
                 onRequestKeyframe = {
                     if (sessionStore.current.isConnected) {
                         client.requestKeyframe()
-                        showToast("已请求刷新关键帧", 1400L)
+                        showToast(getString(R.string.session_keyframe_requested), 1400L)
                     }
                 },
                 onRetryReconnect = {
@@ -8947,10 +8976,10 @@ class SessionActivity : FragmentActivity() {
                         )
                     ) {
                         sessionStore.setShowMoreSheet(false)
-                        showToast("已切换为${mode.shortLabel}，正在重连…", 2000L)
+                        showToast(getString(R.string.session_transport_switched_reconnecting_format, mode.shortLabel), 2000L)
                         retryManualReconnect(bypassDebounce = true)
                     } else {
-                        showToast("传输模式：${mode.shortLabel}", 1600L)
+                        showToast(getString(R.string.session_transport_mode_format, mode.shortLabel), 1600L)
                     }
                 },
                 onOpenQuickSwitcher = {
@@ -9002,11 +9031,11 @@ class SessionActivity : FragmentActivity() {
                         client.sendDisplayPlacement(placement)
                     }
                     val label = when (placement) {
-                        "right" -> "右侧拼接"
-                        "left" -> "左侧拼接"
-                        else -> "独立防误入"
+                        "right" -> getString(R.string.overlay_adv_placement_right)
+                        "left" -> getString(R.string.overlay_adv_placement_left)
+                        else -> getString(R.string.overlay_adv_placement_corner)
                     }
-                    showToast("副屏位置：$label", 1400L)
+                    showToast(getString(R.string.session_placement_toast_format, label), 1400L)
                 },
                 onSelectVideoColorMode = { mode ->
                     sessionStore.setVideoColorMode(mode)
@@ -9019,9 +9048,9 @@ class SessionActivity : FragmentActivity() {
                         "10bit_420" -> "10-bit"
                         "444" -> "4:4:4"
                         "8bit_420" -> "8-bit"
-                        else -> "自动"
+                        else -> getString(R.string.overlay_adv_auto)
                     }
-                    showToast("色彩画质：$label", 1400L)
+                    showToast(getString(R.string.session_color_toast_format, label), 1400L)
                 },
                 onSelectVirtualDisplayResolutionMode = { mode ->
                     applyVirtualDisplayResolutionSelection(mode)
@@ -9039,7 +9068,7 @@ class SessionActivity : FragmentActivity() {
                     if (sessionStore.current.isConnected) {
                         sendCurrentClientCapabilities()
                     }
-                    showToast(if (enabled) "已开启本地低延迟光标" else "已关闭本地低延迟光标", 1400L)
+                    showToast(if (enabled) getString(R.string.session_client_cursor_on) else getString(R.string.session_client_cursor_off), 1400L)
                 },
                 onToggleRelativeMouseForced = { enabled ->
                     applyRelativeMouseForced(enabled)
@@ -9048,7 +9077,7 @@ class SessionActivity : FragmentActivity() {
                     sessionStore.setSwapCtrlAndCmd(enabled)
                     VelaAppPrefs.setSwapCtrlCmdEnabled(this@SessionActivity, enabled)
                     showToast(
-                        if (enabled) "已开启 Ctrl ↔ ⌘ 互换" else "已恢复默认键位",
+                        if (enabled) getString(R.string.session_ctrl_cmd_swap_on) else getString(R.string.session_ctrl_cmd_swap_off),
                         1400L
                     )
                 },
@@ -9057,9 +9086,9 @@ class SessionActivity : FragmentActivity() {
                     VelaAppPrefs.setTelemetryHudEnabled(this@SessionActivity, enabled)
                     startTelemetryPingLoopIfNeeded()
                     if (enabled) {
-                        showToast("已开启性能遥测浮层", 1400L)
+                        showToast(getString(R.string.session_telemetry_on_toast), 1400L)
                     } else {
-                        showToast("已关闭性能遥测浮层", 1400L)
+                        showToast(getString(R.string.session_telemetry_off_toast), 1400L)
                     }
                 },
                 onInspectAxCenter = {
@@ -9068,14 +9097,14 @@ class SessionActivity : FragmentActivity() {
                 },
                 onSendFileToHost = {
                     if (!sessionStore.current.isConnected) {
-                        showToast("尚未连接到电脑", 1500L)
+                        showToast(getString(R.string.session_not_connected_toast), 1500L)
                         return@SessionMoreSheetContent
                     }
                     sessionStore.setShowMoreSheet(false)
                     try {
                         openDocumentLauncher.launch(arrayOf("*/*"))
                     } catch (_: Throwable) {
-                        showToast("无法打开文件选择器", 1800L)
+                        showToast(getString(R.string.session_file_picker_failed), 1800L)
                     }
                 },
                 onRotateOrientation = {
@@ -9146,9 +9175,9 @@ class SessionActivity : FragmentActivity() {
                         }
                     }
                     val msg = when {
-                        locked -> "已锁定当前屏幕方向"
-                        wasManual -> "已恢复跟随系统自动旋转"
-                        else -> "已取消方向锁定"
+                        locked -> getString(R.string.session_orient_locked_toast)
+                        wasManual -> getString(R.string.session_orient_auto_toast)
+                        else -> getString(R.string.session_orient_unlocked_toast)
                     }
                     showToast(msg, 1500L)
                 },
@@ -9244,7 +9273,7 @@ class SessionActivity : FragmentActivity() {
                     val updated = customShortcuts + added
                     customShortcuts = updated
                     VelaShortcutPrefs.save(this@SessionActivity, updated)
-                    showToast("已添加快捷键 ${added.label}", 1400L)
+                    showToast(getString(R.string.session_shortcut_added_format, added.label), 1400L)
                 },
                 onMoveUp = { idx ->
                     if (idx in 1 until customShortcuts.size) {
@@ -9275,7 +9304,7 @@ class SessionActivity : FragmentActivity() {
                 },
                 onResetDefaults = {
                     customShortcuts = VelaShortcutPrefs.reset(this@SessionActivity)
-                    showToast("已恢复默认快捷键", 1400L)
+                    showToast(getString(R.string.session_shortcuts_reset_toast), 1400L)
                 },
                 hostOs = uiState.hostOs
             )
@@ -9295,12 +9324,12 @@ class SessionActivity : FragmentActivity() {
                 onSwitchToChordedPreset = {
                     updateTouchpadConfig(uiState.touchpadConfig.copy(preset = GesturePreset.CHORDED_MODIFIER))
                     sessionStore.setThreeFingerRomConflictDetected(false)
-                    showToast("已切换为「双手修饰锚点」模式", 1800L)
+                    showToast(getString(R.string.session_chorded_mode_toast), 1800L)
                 },
                 onResetDefaults = {
                     updateTouchpadConfig(TouchpadTuningConfig.DEFAULT)
                     applyRelativeMouseForced(false, showFeedback = false)
-                    showToast("已恢复默认触控板与手势设置", 1600L)
+                    showToast(getString(R.string.session_gestures_reset_toast), 1600L)
                 },
                 relativeMouseForced = uiState.relativeMouseForced,
                 onToggleRelativeMouseForced = { enabled ->
@@ -9443,7 +9472,7 @@ class SessionActivity : FragmentActivity() {
                 onClearSavedCredential = {
                     VelaCredentialVault.clearCredential(this@SessionActivity, currentVaultHostKey())
                     hasSavedBiometricCredential = false
-                    showToast("已清除已保存的解锁密码", 1600L)
+                    showToast(getString(R.string.session_saved_password_cleared), 1600L)
                 },
                 onRetryTypePassword = { pass ->
                     submitQuicUnlockRequest(rfbSuggestedUsername, pass, autoSubmit = true)
@@ -9484,7 +9513,7 @@ class SessionActivity : FragmentActivity() {
                 onClearSavedCredential = {
                     VelaCredentialVault.clearCredential(this@SessionActivity, currentVaultHostKey())
                     hasSavedBiometricCredential = false
-                    showToast("已清除已保存的解锁密码", 1600L)
+                    showToast(getString(R.string.session_saved_password_cleared), 1600L)
                 },
                 onRetryTypePassword = { pass ->
                     val nowMs = SystemClock.uptimeMillis()
@@ -9631,7 +9660,7 @@ class SessionActivity : FragmentActivity() {
                     Text(
                         text = if (lockDecision.showUnlockBar) {
                             WindowsLockUnlockPolicy.unlockBarLabel(uiState.hostOs, lockDecision.isPreLogon)
-                        } else "等待 Windows 登录界面",
+                        } else stringResource(R.string.session_unlock_waiting_windows_logon),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextSecondary
@@ -9646,7 +9675,7 @@ class SessionActivity : FragmentActivity() {
                                 .clickable { sendWindowsSas() }
                         ) {
                             Text(
-                                text = if (lockDecision.showUnlockBar) "Ctrl+Alt+Del" else "唤醒登录界面 · Ctrl+Alt+Del",
+                                text = if (lockDecision.showUnlockBar) "Ctrl+Alt+Del" else stringResource(R.string.session_unlock_wake_logon_cad),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = VelaColors.TextPrimary,
@@ -9670,7 +9699,7 @@ class SessionActivity : FragmentActivity() {
                                 }
                         ) {
                             Text(
-                                text = if (quicUnlockSubmitting) "解锁中…" else "指纹解锁",
+                                text = if (quicUnlockSubmitting) stringResource(R.string.session_unlocking_ellipsis) else stringResource(R.string.session_biometric_unlock_btn),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = VelaColors.OnAccent,
@@ -9699,7 +9728,7 @@ class SessionActivity : FragmentActivity() {
                             }
                     ) {
                         Text(
-                            text = if (isWindows) "输入密码/PIN" else "输入密码",
+                            text = if (isWindows) stringResource(R.string.session_enter_password_pin) else stringResource(R.string.session_enter_password),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (biometricAvailable && hasSavedBiometricCredential) {
@@ -9755,9 +9784,9 @@ class SessionActivity : FragmentActivity() {
                     ) {
                         Text(
                             text = if (isWindows) {
-                                if (lockDecision.isPreLogon) "Windows 远程登录" else "Windows 密码 / PIN 解锁"
+                                if (lockDecision.isPreLogon) stringResource(R.string.session_win_remote_login) else stringResource(R.string.session_win_unlock_title)
                             } else {
-                                if (lockDecision.isPreLogon) "Mac 远程登录" else "Mac 密码解锁"
+                                if (lockDecision.isPreLogon) stringResource(R.string.session_mac_remote_login) else stringResource(R.string.session_mac_unlock_title)
                             },
                             fontSize = 18.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -9765,9 +9794,9 @@ class SessionActivity : FragmentActivity() {
                         )
                         Text(
                             text = if (lockDecision.useQuicUnlockSession) {
-                                "输入 $connectHostName 的登录凭据，通过加密 QUIC 隧道安全解锁"
+                                stringResource(R.string.session_quic_prelogon_sub_format, connectHostName)
                             } else {
-                                "输入 $connectHostName 的登录密码或 PIN，提交后自动发送回车"
+                                stringResource(R.string.session_quic_lock_sub_format, connectHostName)
                             },
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
@@ -9777,7 +9806,7 @@ class SessionActivity : FragmentActivity() {
                             OutlinedTextField(
                                 value = unlockUsername,
                                 onValueChange = { unlockUsername = it },
-                                label = { Text(if (isWindows) "用户名" else "Mac 用户名", fontSize = 13.sp) },
+                                label = { Text(if (isWindows) stringResource(R.string.session_username_label) else stringResource(R.string.session_mac_username_label), fontSize = 13.sp) },
                                 singleLine = true,
                                 enabled = !quicUnlockSubmitting,
                                 shape = RoundedCornerShape(14.dp),
@@ -9795,7 +9824,7 @@ class SessionActivity : FragmentActivity() {
                         OutlinedTextField(
                             value = winPassword,
                             onValueChange = { winPassword = it },
-                            label = { Text(if (isWindows) "Windows 密码 / PIN" else "Mac 登录密码", fontSize = 13.sp) },
+                            label = { Text(if (isWindows) stringResource(R.string.session_win_password_pin_label) else stringResource(R.string.session_mac_password_label), fontSize = 13.sp) },
                             singleLine = true,
                             enabled = !quicUnlockSubmitting,
                             visualTransformation = PasswordVisualTransformation(),
@@ -9854,9 +9883,9 @@ class SessionActivity : FragmentActivity() {
                                 )
                                 Text(
                                     text = if (hasSavedBiometricCredential) {
-                                        "用指纹 / 面容更新已保存密码/PIN"
+                                        stringResource(R.string.session_update_saved_pin)
                                     } else {
-                                        "用指纹 / 面容记住密码/PIN"
+                                        stringResource(R.string.session_remember_pin)
                                     },
                                     fontSize = 13.sp,
                                     color = VelaColors.TextSecondary
@@ -9898,7 +9927,7 @@ class SessionActivity : FragmentActivity() {
                                 .height(48.dp)
                         ) {
                             Text(
-                                text = if (quicUnlockSubmitting) "正在验证并解锁…" else "提交解锁",
+                                text = if (quicUnlockSubmitting) stringResource(R.string.session_verifying_unlock) else stringResource(R.string.session_submit_unlock),
                                 color = VelaColors.OnAccent,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -9917,11 +9946,11 @@ class SessionActivity : FragmentActivity() {
                                             currentVaultHostKey()
                                         )
                                         hasSavedBiometricCredential = false
-                                        showToast("已清除已保存的解锁凭据", 1600L)
+                                        showToast(getString(R.string.session_saved_credentials_cleared), 1600L)
                                     }
                                 ) {
                                     Text(
-                                        text = "清除已保存凭据",
+                                        text = stringResource(R.string.session_clear_saved_credentials),
                                         color = VelaColors.TextSecondary,
                                         fontSize = 12.sp
                                     )
@@ -9936,7 +9965,7 @@ class SessionActivity : FragmentActivity() {
                                     quicUnlockError = ""
                                 }
                             ) {
-                                Text("取消", color = VelaColors.TextSecondary, fontSize = 13.sp)
+                                Text(stringResource(R.string.common_cancel), color = VelaColors.TextSecondary, fontSize = 13.sp)
                             }
                         }
                     }
@@ -9992,7 +10021,7 @@ class SessionActivity : FragmentActivity() {
                             }
                         }
                         Text(
-                            text = "${WindowsLockUnlockPolicy.hostDisplayLabel(uiState.hostOs)} 已锁屏",
+                            text = stringResource(R.string.session_host_locked_format, WindowsLockUnlockPolicy.hostDisplayLabel(uiState.hostOs)),
                             fontSize = 20.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = VelaColors.TextPrimary,
@@ -10008,7 +10037,7 @@ class SessionActivity : FragmentActivity() {
                         Button(
                             onClick = {
                                 client.requestKeyframe()
-                                showToast("已请求刷新画面", 1400L)
+                                showToast(getString(R.string.session_refresh_requested), 1400L)
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentCyan),
                             shape = RoundedCornerShape(24.dp),
@@ -10017,7 +10046,7 @@ class SessionActivity : FragmentActivity() {
                                 .height(48.dp)
                         ) {
                             Text(
-                                text = "刷新画面",
+                                text = stringResource(R.string.overlay_refresh_frame),
                                 color = VelaColors.OnAccent,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -10029,7 +10058,7 @@ class SessionActivity : FragmentActivity() {
                                 finish()
                             }
                         ) {
-                            Text("断开连接", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                            Text(stringResource(R.string.overlay_more_disconnect), color = VelaColors.DestructiveRed, fontSize = 13.sp)
                         }
                     }
                 }
@@ -10202,7 +10231,7 @@ class SessionActivity : FragmentActivity() {
                 }
                 sessionStore.onVideoStatsUpdated(fps = fps, stillActive = still)
                 if (still && !wasStill && prev.isConnected && prev.hasFirstFrame) {
-                    showAmbientBadge("4:4:4 锐化", 1800L)
+                    showAmbientBadge(getString(R.string.session_sharpen_444_badge), 1800L)
                 }
             },
             onRequestKeyframe = {
@@ -10366,7 +10395,7 @@ class SessionActivity : FragmentActivity() {
                     sessionStore.setThreeFingerRomConflictDetected(true)
                     if (!alreadyDetected) {
                         showToast(
-                            "检测到系统拦截了三指手势，可在「更多 → 触控板与手势」切换为双手修饰锚点模式",
+                            getString(R.string.session_three_finger_conflict_toast),
                             3200L
                         )
                     }
@@ -10771,7 +10800,7 @@ class SessionActivity : FragmentActivity() {
                     (event.metaState and KeyEvent.META_ALT_ON) != 0
                 ) {
                     releaseMousePointerCapture()
-                    showToast("已释放外接鼠标锁定", 1400L)
+                    showToast(getString(R.string.session_mouse_lock_released), 1400L)
                     return true
                 }
 
@@ -10945,7 +10974,7 @@ class SessionActivity : FragmentActivity() {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             voiceDraftGuard.openManualDraft()
             sessionStore.setVoiceCapsuleText("")
-            showToast("当前设备无可用语音识别服务，可手动输入预览", 2200L)
+            showToast(getString(R.string.session_no_speech_service), 2200L)
             return
         }
         val hasAudioPermission = ContextCompat.checkSelfPermission(
@@ -11043,9 +11072,9 @@ class SessionActivity : FragmentActivity() {
             val wasReconnect = slot.hasConnectedOnce || slot.status == HostSlotStatus.RECONNECTING
             val pathKind = ConnectionPathClassifier.classify(remoteAddr)
             val connectedLabel = if (wasReconnect) {
-                "已自动重连 · ${pathKind.label}"
+                getString(R.string.session_auto_reconnected_format, pathKind.label)
             } else {
-                "已连接 · ${pathKind.label}"
+                getString(R.string.session_connected_path_format, pathKind.label)
             }
             sessionHub.onSlotConnected(
                 hostId = hostId,
@@ -11073,7 +11102,7 @@ class SessionActivity : FragmentActivity() {
                 )
                 sessionStore.onTransportConnected(
                     remoteAddr = remoteAddr,
-                    statusText = "正在握手认证…",
+                    statusText = getString(R.string.session_handshaking),
                     preserveFrameForHandoff = preserveHandoffFrame
                 )
                 sessionStore.setPortrait(spec.isPortrait)
@@ -11230,11 +11259,11 @@ class SessionActivity : FragmentActivity() {
                     hadPairingToken = slot.spec.pairingToken.isNotBlank()
                 )
                 isSessionHandoff -> if (WindowsLockUnlockPolicy.isWindowsHost(slot.spec.hostOs)) {
-                    "正在切换 Windows 桌面会话…"
+                    getString(R.string.session_switching_win_desktop)
                 } else {
-                    "正在切换桌面会话…"
+                    getString(R.string.session_switching_desktop)
                 }
-                else -> "连接已断开"
+                else -> getString(R.string.session_disconnected)
             }
             // Snapshot before onSlotDisconnected clears the address. Only this generation's
             // scheduled redial inherits it, never a manual retry or a network change.
@@ -11356,7 +11385,7 @@ class SessionActivity : FragmentActivity() {
             }
             if (slot.status != HostSlotStatus.RECONNECTING) {
                 slot.status = HostSlotStatus.DISCONNECTED
-                slot.statusText = if (usbOnlyMode) displayError else "连接错误: $error"
+                slot.statusText = if (usbOnlyMode) displayError else getString(R.string.session_connect_error_format, error)
             }
             sessionHub.detachSurfaceForSlot(hostId)
             if (isActive) {
@@ -11971,7 +12000,7 @@ class SessionActivity : FragmentActivity() {
                                     kind = SwitchTransitionKind.DISPLAY_SWITCH,
                                     primaryKey = "display:$hostId:${payload.activeDisplayId}",
                                     outgoingFallbackKey = "display:$hostId:$prevActiveDisplayId",
-                                    transitionLabel = "正在切换到 ${resolvedDisplayLabel ?: payload.activeDisplayId}"
+                                    transitionLabel = getString(R.string.session_switching_to_format, resolvedDisplayLabel ?: payload.activeDisplayId)
                                 )
                             }
                         }
@@ -11994,7 +12023,7 @@ class SessionActivity : FragmentActivity() {
                             if (isActive) {
                                 when (switchConfirmation) {
                                     is DisplaySwitchConfirmation.Confirmed -> {
-                                        showAmbientBadge("已切换 · ${switchConfirmation.resolvedLabel}", 1400L)
+                                        showAmbientBadge(getString(R.string.session_switched_badge_format, switchConfirmation.resolvedLabel), 1400L)
                                     }
                                     is DisplaySwitchConfirmation.Fallback -> {
                                         ambientBadgeHideRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -12007,12 +12036,12 @@ class SessionActivity : FragmentActivity() {
                                         )
                                         if (switchConfirmation.isVirtualDisplayFailure) {
                                             showToast(
-                                                "虚拟副屏未能启用，已保持 ${switchConfirmation.resolvedLabel}（请检查电脑端虚拟屏驱动）",
+                                                getString(R.string.session_virtual_unavailable_kept_format, switchConfirmation.resolvedLabel),
                                                 3200L
                                             )
                                         } else {
                                             showToast(
-                                                "目标屏幕不可用，已保持 ${switchConfirmation.resolvedLabel}",
+                                                getString(R.string.session_display_unavailable_kept_format, switchConfirmation.resolvedLabel),
                                                 2600L
                                             )
                                         }
@@ -12112,7 +12141,7 @@ class SessionActivity : FragmentActivity() {
                             ) {
                                 val confirmedLabel = roamingProbeLabel
                                 cancelRoamingProbe()
-                                showAmbientBadge("$confirmedLabel · 已平滑迁移", 2000L)
+                                showAmbientBadge(getString(R.string.session_migrated_badge_format, confirmedLabel), 2000L)
                             }
                             maybeTriggerAutoBiometricUnlock()
                         }
@@ -12124,7 +12153,7 @@ class SessionActivity : FragmentActivity() {
                         if (snapshot.hasContent) {
                             sessionStore.onAxInspectReceived(snapshot)
                         } else {
-                            showToast("当前位置未检测到可读取的语义节点", 1600L)
+                            showToast(getString(R.string.session_ax_none_detected), 1600L)
                         }
                     }
                     root.has("GamepadStatus") -> {
@@ -12163,11 +12192,11 @@ class SessionActivity : FragmentActivity() {
                                     slotClient.sendFileResponse(
                                         transferId = transferId,
                                         accepted = false,
-                                        reason = "文件超过 512 MB 限制"
+                                        reason = getString(R.string.session_file_limit_512mb)
                                     )
                                 }
                                 if (isActive) {
-                                    showToast("已拒绝超大文件：$safeName（上限 512 MB）", 2600L)
+                                    showToast(getString(R.string.session_file_rejected_oversize_format, safeName), 2600L)
                                 }
                             } else if (fileTransferRegistry.shouldAutoAccept(
                                     hostId, generation, VelaAppPrefs.isAutoAcceptFilesEnabled(this@SessionActivity)
@@ -12178,13 +12207,13 @@ class SessionActivity : FragmentActivity() {
                                 val replaced = fileTransferRegistry.setPendingIncomingOffer(hostId, offer)
                                 if (replaced != null && replaced.transferId != transferId) {
                                     lifecycleScope.launch(Dispatchers.IO) {
-                                        slotClient.sendFileResponse(replaced.transferId, accepted = false, reason = "被新文件请求替代")
+                                        slotClient.sendFileResponse(replaced.transferId, accepted = false, reason = getString(R.string.session_file_replaced_reason))
                                     }
                                 }
                                 if (isActive) {
                                     sessionStore.onIncomingFileOffer(offer)
                                 } else {
-                                    showToast("收到来自 ${slot.spec.hostName} 的文件请求：$safeName", 2400L)
+                                    showToast(getString(R.string.session_file_offer_toast_format, slot.spec.hostName, safeName), 2400L)
                                 }
                             }
                         }
@@ -12198,7 +12227,7 @@ class SessionActivity : FragmentActivity() {
                         if (pending != null && !pending.accepted) {
                             if (accepted) {
                                 pending.accepted = true
-                                val banner = "正在发送 ${pending.filename}…"
+                                val banner = getString(R.string.session_file_sending_format, pending.filename)
                                 fileTransferRegistry.setBanner(hostId, banner)
                                 if (isActive) {
                                     sessionStore.setFileTransferBanner(banner)
@@ -12212,7 +12241,7 @@ class SessionActivity : FragmentActivity() {
                                             if (sessionHub.isActive(hostId)) {
                                                 sessionStore.setFileTransferBanner(null)
                                             }
-                                            showToast("发送失败：当前传输内核未就绪", 2400L)
+                                            showToast(getString(R.string.session_file_send_core_not_ready), 2400L)
                                         }
                                     }
                                 }
@@ -12222,7 +12251,7 @@ class SessionActivity : FragmentActivity() {
                                     sessionStore.setFileTransferBanner(null)
                                 }
                                 showToast(
-                                    if (reason.isNotBlank()) "电脑拒绝接收：$reason" else "电脑已拒绝接收 ${pending.filename}",
+                                    if (reason.isNotBlank()) getString(R.string.session_file_host_rejected_reason_format, reason) else getString(R.string.session_file_host_rejected_format, pending.filename),
                                     2400L
                                 )
                             }
@@ -12241,20 +12270,28 @@ class SessionActivity : FragmentActivity() {
                             bytesDone = bytesDone,
                             totalBytes = totalBytes,
                             done = done,
-                            error = error
+                            error = error,
+                            defaultFileLabel = getString(R.string.session_file_default_label),
+                            formatProgressBanner = { label, pct ->
+                                getString(R.string.session_file_transferring_format, label, pct)
+                            },
+                            formatUnconfirmedBanner = { filename ->
+                                getString(R.string.session_file_save_unconfirmed_format, filename)
+                            },
+                            sizeMismatchError = getString(R.string.session_file_receipt_size_mismatch)
                         )) {
                             is FileProgressOutcome.Failed -> {
                                 if (isActive) {
                                     sessionStore.setFileTransferBanner(null)
                                 }
-                                showToast("文件传输失败：${outcome.error}", 2800L)
+                                showToast(getString(R.string.session_file_transfer_failed_format, outcome.error), 2800L)
                             }
                             is FileProgressOutcome.Completed -> {
                                 if (isActive) {
                                     sessionStore.setFileTransferBanner(null)
                                 }
                                 if (outcome.outgoing != null) {
-                                    showToast("对方已保存：${outcome.outgoing.filename}", 2200L)
+                                    showToast(getString(R.string.session_file_peer_saved_format, outcome.outgoing.filename), 2200L)
                                 }
                             }
                             is FileProgressOutcome.InProgress -> {
@@ -12356,7 +12393,7 @@ class SessionActivity : FragmentActivity() {
                                     kind = SwitchTransitionKind.DISPLAY_SWITCH,
                                     primaryKey = currentDisplayKey,
                                     outgoingFallbackKey = "host:$hostId",
-                                    transitionLabel = "正在切换屏幕…"
+                                    transitionLabel = getString(R.string.session_switching_display)
                                 )
                                 pendingSwitchVideoSize = dc.width to dc.height
                                 pendingSwitchVideoScale = nextScale
@@ -12670,7 +12707,7 @@ class SessionActivity : FragmentActivity() {
                             quicUnlockError = ""
                             windowsUnlockError = ""
                             showWindowsPasswordDialog = false
-                            showToast(resp.message.ifBlank { "已提交解锁，正在进入桌面…" }, 1800L)
+                            showToast(resp.message.ifBlank { getString(R.string.session_unlock_submitted_entering) }, 1800L)
                         } else {
                             slot.clearUnlockHandoff()
                             val err = WindowsLockUnlockPolicy.formatUnlockErrorMessage(resp.errorCode, resp.message)
@@ -12921,7 +12958,7 @@ class SessionActivity : FragmentActivity() {
             pendingUnlockRetryChars = null
             if (retryChars == null) return@Runnable
             if (gen == rfbSessionGeneration && isMacLocked && rfbConnected && showRfbUnlockUi && !isFinishing && !isDestroyed) {
-                showToast("正在重试输入锁屏密码…", 1800L)
+                showToast(getString(R.string.session_unlock_retrying_password), 1800L)
                 lifecycleScope.launch(Dispatchers.IO) {
                     try {
                         rfbPaused = false
@@ -13025,7 +13062,7 @@ class SessionActivity : FragmentActivity() {
         val cipher = VelaCredentialVault.createDecryptCipher(this, hostKey)
         if (cipher == null) {
             hasSavedBiometricCredential = false
-            rfbError = "生物识别密钥已失效，请重新输入密码"
+            rfbError = getString(R.string.session_bio_key_invalidated)
             return
         }
 
@@ -13041,7 +13078,7 @@ class SessionActivity : FragmentActivity() {
                     biometricPromptInFlight = false
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
-                        rfbError = "生物识别校验失败，请手动输入密码"
+                        rfbError = getString(R.string.session_bio_verify_failed)
                         return
                     }
                     val decryptedChars = VelaCredentialVault.decryptPassword(
@@ -13052,7 +13089,7 @@ class SessionActivity : FragmentActivity() {
                     if (decryptedChars == null || decryptedChars.isEmpty()) {
                         VelaCredentialVault.wipeChars(decryptedChars)
                         hasSavedBiometricCredential = false
-                        rfbError = "已保存密码解密失败，请重新输入"
+                        rfbError = getString(R.string.session_bio_decrypt_password_failed)
                         return
                     }
                     val canDeliver = BiometricUnlockGate.canDeliverUnlockedCredential(
@@ -13074,7 +13111,7 @@ class SessionActivity : FragmentActivity() {
                             }
                         if (user.isBlank()) {
                             VelaCredentialVault.wipeChars(chars)
-                            rfbError = "请先填写 Mac 用户名"
+                            rfbError = getString(R.string.session_mac_username_required)
                             return@deliverOrWipe
                         }
                         val nowMs = SystemClock.uptimeMillis()
@@ -13089,7 +13126,7 @@ class SessionActivity : FragmentActivity() {
                             val retryCopy = chars.copyOf()
                             rfbPaused = false
                             rfbSocketLiveness.onReuseUnlockStarted(gen, nowMs)
-                            showToast("正在填入密码解锁…", 1600L)
+                            showToast(getString(R.string.session_filling_password_unlock), 1600L)
                             lifecycleScope.launch(Dispatchers.IO) {
                                 try {
                                     rfbClient.setPaused(false)
@@ -13119,17 +13156,17 @@ class SessionActivity : FragmentActivity() {
                         errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
                         errorCode != BiometricPrompt.ERROR_CANCELED
                     ) {
-                        rfbError = "生物识别失败：$errString"
+                        rfbError = getString(R.string.session_bio_failed_format, errString)
                     }
                 }
             }
         )
 
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("解锁 $connectHostName")
-            .setSubtitle("验证指纹或面容以自动填入 Mac 登录密码")
+            .setTitle(getString(R.string.session_bio_prompt_unlock_title_format, connectHostName))
+            .setSubtitle(getString(R.string.session_bio_prompt_mac_sub))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("手动输入密码")
+            .setNegativeButtonText(getString(R.string.session_bio_negative_manual_password))
             .build()
 
         activeBiometricPrompt = prompt
@@ -13138,7 +13175,7 @@ class SessionActivity : FragmentActivity() {
         } catch (t: Throwable) {
             activeBiometricPrompt = null
             biometricPromptInFlight = false
-            rfbError = "无法启动生物识别：${t.message.orEmpty()}"
+            rfbError = getString(R.string.session_bio_start_failed_format, t.message.orEmpty())
         }
     }
 
@@ -13156,7 +13193,7 @@ class SessionActivity : FragmentActivity() {
             VelaCredentialVault.createEncryptCipher(hostKey)
         } catch (t: Throwable) {
             VelaCredentialVault.wipeChars(passChars)
-            rfbError = "无法初始化安全密钥：${t.message.orEmpty()}"
+            rfbError = getString(R.string.session_bio_init_key_failed_format, t.message.orEmpty())
             return
         }
 
@@ -13173,7 +13210,7 @@ class SessionActivity : FragmentActivity() {
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
                         VelaCredentialVault.wipeChars(passChars)
-                        rfbError = "生物识别加密失败，请重试"
+                        rfbError = getString(R.string.session_bio_encrypt_failed)
                         return
                     }
                     val canDeliver = BiometricUnlockGate.canDeliverUnlockedCredential(
@@ -13201,7 +13238,7 @@ class SessionActivity : FragmentActivity() {
                         hasSavedBiometricCredential = true
                     } catch (t: Throwable) {
                         VelaCredentialVault.wipeChars(passChars)
-                        rfbError = "保存加密凭据失败：${t.message.orEmpty()}"
+                        rfbError = getString(R.string.session_bio_save_failed_format, t.message.orEmpty())
                         return
                     }
                     startRfbUnlockWithChars(username, passChars, autoType)
@@ -13215,19 +13252,19 @@ class SessionActivity : FragmentActivity() {
                         errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
                         errorCode == BiometricPrompt.ERROR_CANCELED
                     ) {
-                        showToast("已取消保存密码，可取消勾选后直接解锁", 2000L)
+                        showToast(getString(R.string.session_bio_save_cancelled_unlock), 2000L)
                     } else {
-                        rfbError = "生物识别验证失败：$errString"
+                        rfbError = getString(R.string.session_bio_auth_failed_format, errString)
                     }
                 }
             }
         )
 
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("记住 $connectHostName 解锁密码")
-            .setSubtitle("密码仅通过系统硬件密钥加密保存，永不存明文")
+            .setTitle(getString(R.string.session_bio_remember_title_format, connectHostName))
+            .setSubtitle(getString(R.string.session_bio_remember_password_sub))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("取消")
+            .setNegativeButtonText(getString(R.string.common_cancel))
             .build()
 
         activeBiometricPrompt = prompt
@@ -13237,7 +13274,7 @@ class SessionActivity : FragmentActivity() {
             activeBiometricPrompt = null
             biometricPromptInFlight = false
             VelaCredentialVault.wipeChars(passChars)
-            rfbError = "无法启动生物识别：${t.message.orEmpty()}"
+            rfbError = getString(R.string.session_bio_start_failed_format, t.message.orEmpty())
         }
     }
 
@@ -13259,7 +13296,7 @@ class SessionActivity : FragmentActivity() {
         }
         if (rfbCandidates.isEmpty()) {
             VelaCredentialVault.wipeChars(passwordChars)
-            rfbError = "未配置主机地址"
+            rfbError = getString(R.string.session_host_addr_not_configured)
             return
         }
         // Persist username only for this host (NEVER persist plaintext password!)
@@ -13356,11 +13393,11 @@ class SessionActivity : FragmentActivity() {
                         if (shouldFallback && isMacLocked && showRfbUnlockUi && !isFinishing && !isDestroyed) {
                             if (fallbackChars != null && fallbackChars.isNotEmpty() && rfbSuggestedUsername.isNotBlank()) {
                                 rfbError = ""
-                                showToast("正在重建锁屏连接并重试解锁…", 1800L)
+                                showToast(getString(R.string.session_rfb_rebuilding), 1800L)
                                 startRfbUnlockWithChars(rfbSuggestedUsername, fallbackChars, autoType = true)
                             } else {
                                 VelaCredentialVault.wipeChars(fallbackChars)
-                                rfbError = "旧锁屏连接已断开，请重新验证解锁"
+                                rfbError = getString(R.string.session_rfb_disconnected)
                                 biometricAutoUnlock.onLockEntered(currentVaultHostKey())
                                 maybeTriggerAutoBiometricUnlock()
                             }
@@ -13388,11 +13425,11 @@ class SessionActivity : FragmentActivity() {
                         if (shouldFallback && isMacLocked && showRfbUnlockUi && !isFinishing && !isDestroyed) {
                             if (fallbackChars != null && fallbackChars.isNotEmpty() && rfbSuggestedUsername.isNotBlank()) {
                                 rfbError = ""
-                                showToast("正在重建锁屏连接并重试解锁…", 1800L)
+                                showToast(getString(R.string.session_rfb_rebuilding), 1800L)
                                 startRfbUnlockWithChars(rfbSuggestedUsername, fallbackChars, autoType = true)
                             } else {
                                 VelaCredentialVault.wipeChars(fallbackChars)
-                                rfbError = "旧锁屏连接已断开，请重新验证解锁"
+                                rfbError = getString(R.string.session_rfb_disconnected)
                                 biometricAutoUnlock.onLockEntered(currentVaultHostKey())
                                 maybeTriggerAutoBiometricUnlock()
                             }
@@ -13420,7 +13457,7 @@ class SessionActivity : FragmentActivity() {
                     rfbPaused = false
                     rfbSocketLiveness.onRfbDisconnected()
                     if (rfbError.isBlank()) {
-                        rfbError = "无法连接到 Mac 屏幕共享 (:5900)"
+                        rfbError = getString(R.string.session_rfb_connect_failed)
                     }
                 }
             }
@@ -13509,7 +13546,7 @@ class SessionActivity : FragmentActivity() {
         targetSlot.onUnlockSubmission(sent, SystemClock.elapsedRealtime())
         if (!sent) {
             quicUnlockSubmitting = false
-            val err = "发送加密解锁请求失败，请检查连接后重试"
+            val err = getString(R.string.session_quic_unlock_send_failed)
             quicUnlockError = err
             windowsUnlockError = err
             showToast(err, 2200L)
@@ -13519,7 +13556,7 @@ class SessionActivity : FragmentActivity() {
         val timeoutTask = Runnable {
             if (activeUnlockRequestId == reqId && quicUnlockSubmitting) {
                 quicUnlockSubmitting = false
-                val err = "远程解锁响应超时，请重试"
+                val err = getString(R.string.session_quic_unlock_timeout)
                 quicUnlockError = err
                 windowsUnlockError = err
                 showToast(err, 2200L)
@@ -13527,7 +13564,7 @@ class SessionActivity : FragmentActivity() {
         }
         quicUnlockTimeoutRunnable = timeoutTask
         mainHandler.postDelayed(timeoutTask, 12_000L)
-        showToast("正在通过加密通道解锁 ${WindowsLockUnlockPolicy.hostDisplayLabel(sessionStore.current.hostOs)}…", 1800L)
+        showToast(getString(R.string.session_quic_unlocking_host_format, WindowsLockUnlockPolicy.hostDisplayLabel(sessionStore.current.hostOs)), 1800L)
     }
 
     private fun triggerQuicBiometricDecryptUnlock() {
@@ -13539,7 +13576,7 @@ class SessionActivity : FragmentActivity() {
         val cipher = VelaCredentialVault.createDecryptCipher(this, hostKey)
         if (cipher == null) {
             hasSavedBiometricCredential = false
-            val err = "生物识别密钥已失效，请重新输入密码"
+            val err = getString(R.string.session_bio_key_invalidated)
             quicUnlockError = err
             windowsUnlockError = err
             return
@@ -13557,7 +13594,7 @@ class SessionActivity : FragmentActivity() {
                     if (!finishUnlockPrompt(prompt, target)) return
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
-                        quicUnlockError = "生物识别校验失败，请手动输入密码"
+                        quicUnlockError = getString(R.string.session_bio_verify_failed)
                         windowsUnlockError = quicUnlockError
                         return
                     }
@@ -13569,7 +13606,7 @@ class SessionActivity : FragmentActivity() {
                     if (decryptedChars == null || decryptedChars.isEmpty()) {
                         VelaCredentialVault.wipeChars(decryptedChars)
                         hasSavedBiometricCredential = false
-                        quicUnlockError = "已保存凭据解密失败，请重新输入"
+                        quicUnlockError = getString(R.string.session_bio_decrypt_cred_failed)
                         windowsUnlockError = quicUnlockError
                         return
                     }
@@ -13603,7 +13640,7 @@ class SessionActivity : FragmentActivity() {
                         errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
                         errorCode != BiometricPrompt.ERROR_CANCELED
                     ) {
-                        quicUnlockError = "生物识别失败：$errString"
+                        quicUnlockError = getString(R.string.session_bio_failed_format, errString)
                         windowsUnlockError = quicUnlockError
                         showToast(quicUnlockError, 2000L)
                     }
@@ -13612,10 +13649,10 @@ class SessionActivity : FragmentActivity() {
         )
         val hostLabel = WindowsLockUnlockPolicy.hostDisplayLabel(sessionStore.current.hostOs)
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("解锁 $connectHostName")
-            .setSubtitle("验证指纹或面容以通过加密 QUIC 通道解锁 $hostLabel")
+            .setTitle(getString(R.string.session_bio_prompt_unlock_title_format, connectHostName))
+            .setSubtitle(getString(R.string.session_bio_prompt_quic_sub_format, hostLabel))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("手动输入")
+            .setNegativeButtonText(getString(R.string.session_bio_negative_manual))
             .build()
         activeBiometricPrompt = prompt
         try {
@@ -13623,7 +13660,7 @@ class SessionActivity : FragmentActivity() {
         } catch (t: Throwable) {
             activeBiometricPrompt = null
             biometricPromptInFlight = false
-            quicUnlockError = "无法启动生物识别：${t.message.orEmpty()}"
+            quicUnlockError = getString(R.string.session_bio_start_failed_format, t.message.orEmpty())
             windowsUnlockError = quicUnlockError
         }
     }
@@ -13643,7 +13680,7 @@ class SessionActivity : FragmentActivity() {
             VelaCredentialVault.createEncryptCipher(hostKey)
         } catch (t: Throwable) {
             VelaCredentialVault.wipeChars(passChars)
-            quicUnlockError = "无法初始化安全密钥：${t.message.orEmpty()}"
+            quicUnlockError = getString(R.string.session_bio_init_key_failed_format, t.message.orEmpty())
             windowsUnlockError = quicUnlockError
             return
         }
@@ -13664,7 +13701,7 @@ class SessionActivity : FragmentActivity() {
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
                         VelaCredentialVault.wipeChars(passChars)
-                        quicUnlockError = "生物识别加密失败，请重试"
+                        quicUnlockError = getString(R.string.session_bio_encrypt_failed)
                         windowsUnlockError = quicUnlockError
                         return
                     }
@@ -13693,7 +13730,7 @@ class SessionActivity : FragmentActivity() {
                         hasSavedBiometricCredential = true
                     } catch (t: Throwable) {
                         VelaCredentialVault.wipeChars(passChars)
-                        quicUnlockError = "保存加密凭据失败：${t.message.orEmpty()}"
+                        quicUnlockError = getString(R.string.session_bio_save_failed_format, t.message.orEmpty())
                         windowsUnlockError = quicUnlockError
                         return
                     }
@@ -13714,19 +13751,19 @@ class SessionActivity : FragmentActivity() {
                         errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
                         errorCode == BiometricPrompt.ERROR_CANCELED
                     ) {
-                        showToast("已取消保存凭据，可取消勾选后直接提交", 2000L)
+                        showToast(getString(R.string.session_bio_save_cancelled_submit), 2000L)
                     } else {
-                        quicUnlockError = "生物识别验证失败：$errString"
+                        quicUnlockError = getString(R.string.session_bio_auth_failed_format, errString)
                         windowsUnlockError = quicUnlockError
                     }
                 }
             }
         )
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("记住 $connectHostName 解锁密码")
-            .setSubtitle("凭据仅通过系统硬件密钥加密保存，永不存明文")
+            .setTitle(getString(R.string.session_bio_remember_title_format, connectHostName))
+            .setSubtitle(getString(R.string.session_bio_remember_cred_sub))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("取消")
+            .setNegativeButtonText(getString(R.string.common_cancel))
             .build()
         activeBiometricPrompt = prompt
         try {
@@ -13735,7 +13772,7 @@ class SessionActivity : FragmentActivity() {
             activeBiometricPrompt = null
             biometricPromptInFlight = false
             VelaCredentialVault.wipeChars(passChars)
-            quicUnlockError = "无法启动生物识别：${t.message.orEmpty()}"
+            quicUnlockError = getString(R.string.session_bio_start_failed_format, t.message.orEmpty())
             windowsUnlockError = quicUnlockError
         }
     }
@@ -13746,7 +13783,7 @@ class SessionActivity : FragmentActivity() {
             macKeycode = WindowsLockUnlockPolicy.SAS_MAC_KEYCODE,
             modifiers = WindowsLockUnlockPolicy.SAS_MODIFIERS
         )
-        showToast("已发送 Ctrl+Alt+Del", 1500L)
+        showToast(getString(R.string.session_sent_ctrl_alt_del), 1500L)
     }
 
     private fun copyRfbFrameIntoPooledBitmap(
@@ -13850,7 +13887,7 @@ class SessionActivity : FragmentActivity() {
             null
         }
         sendWindowsUnlockPasswordCharsNow(passwordChars, targetHostId, targetSlot)
-        showToast("正在唤醒并解锁 Windows…", 1800L)
+        showToast(getString(R.string.session_waking_unlocking_win), 1800L)
         if (retryCopy != null) {
             scheduleWindowsUnlockRetryWatchdog(retryCopy, targetHostId, targetSlot)
         }
@@ -13931,7 +13968,7 @@ class SessionActivity : FragmentActivity() {
                 decision.canSendSas
             ) {
                 sendWindowsUnlockPasswordCharsNow(retryChars, targetHostId, targetSlot)
-                showToast("正在重试解锁 Windows…", 1800L)
+                showToast(getString(R.string.session_retrying_unlock_win), 1800L)
             } else {
                 VelaCredentialVault.wipeChars(retryChars)
             }
@@ -13949,7 +13986,7 @@ class SessionActivity : FragmentActivity() {
         val cipher = VelaCredentialVault.createDecryptCipher(this, hostKey)
         if (cipher == null) {
             hasSavedBiometricCredential = false
-            windowsUnlockError = "生物识别密钥已失效，请重新输入密码/PIN"
+            windowsUnlockError = getString(R.string.session_bio_key_invalidated_pin)
             showWindowsPasswordDialog = true
             return
         }
@@ -13966,7 +14003,7 @@ class SessionActivity : FragmentActivity() {
                     if (!finishUnlockPrompt(prompt, target)) return
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
-                        windowsUnlockError = "生物识别校验失败，请手动输入密码/PIN"
+                        windowsUnlockError = getString(R.string.session_bio_verify_failed_pin)
                         showWindowsPasswordDialog = true
                         return
                     }
@@ -13978,7 +14015,7 @@ class SessionActivity : FragmentActivity() {
                     if (decryptedChars == null || decryptedChars.isEmpty()) {
                         VelaCredentialVault.wipeChars(decryptedChars)
                         hasSavedBiometricCredential = false
-                        windowsUnlockError = "已保存凭据解密失败，请重新输入"
+                        windowsUnlockError = getString(R.string.session_bio_decrypt_cred_failed)
                         showWindowsPasswordDialog = true
                         return
                     }
@@ -14003,18 +14040,18 @@ class SessionActivity : FragmentActivity() {
                         errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
                         errorCode != BiometricPrompt.ERROR_CANCELED
                     ) {
-                        windowsUnlockError = "生物识别失败：$errString"
-                        showToast("生物识别失败：$errString", 2000L)
+                        windowsUnlockError = getString(R.string.session_bio_failed_format, errString)
+                        showToast(getString(R.string.session_bio_failed_format, errString), 2000L)
                     }
                 }
             }
         )
 
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("解锁 $connectHostName")
-            .setSubtitle("验证指纹或面容以自动填入 Windows 密码/PIN")
+            .setTitle(getString(R.string.session_bio_prompt_unlock_title_format, connectHostName))
+            .setSubtitle(getString(R.string.session_bio_prompt_win_sub))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("手动输入")
+            .setNegativeButtonText(getString(R.string.session_bio_negative_manual))
             .build()
 
         activeBiometricPrompt = prompt
@@ -14023,7 +14060,7 @@ class SessionActivity : FragmentActivity() {
         } catch (t: Throwable) {
             activeBiometricPrompt = null
             biometricPromptInFlight = false
-            windowsUnlockError = "无法启动生物识别：${t.message.orEmpty()}"
+            windowsUnlockError = getString(R.string.session_bio_start_failed_format, t.message.orEmpty())
             showWindowsPasswordDialog = true
         }
     }
@@ -14039,7 +14076,7 @@ class SessionActivity : FragmentActivity() {
             VelaCredentialVault.createEncryptCipher(hostKey)
         } catch (t: Throwable) {
             VelaCredentialVault.wipeChars(passChars)
-            windowsUnlockError = "无法初始化安全密钥：${t.message.orEmpty()}"
+            windowsUnlockError = getString(R.string.session_bio_init_key_failed_format, t.message.orEmpty())
             return
         }
 
@@ -14059,7 +14096,7 @@ class SessionActivity : FragmentActivity() {
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
                         VelaCredentialVault.wipeChars(passChars)
-                        windowsUnlockError = "生物识别加密失败，请重试"
+                        windowsUnlockError = getString(R.string.session_bio_encrypt_failed)
                         return
                     }
                     val canDeliver = BiometricUnlockGate.canDeliverUnlockedCredential(
@@ -14087,7 +14124,7 @@ class SessionActivity : FragmentActivity() {
                         hasSavedBiometricCredential = true
                     } catch (t: Throwable) {
                         VelaCredentialVault.wipeChars(passChars)
-                        windowsUnlockError = "保存加密凭据失败：${t.message.orEmpty()}"
+                        windowsUnlockError = getString(R.string.session_bio_save_failed_format, t.message.orEmpty())
                         return
                     }
                     showWindowsPasswordDialog = false
@@ -14101,19 +14138,19 @@ class SessionActivity : FragmentActivity() {
                         errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
                         errorCode == BiometricPrompt.ERROR_CANCELED
                     ) {
-                        showToast("已取消保存凭据，可取消勾选后直接提交", 2000L)
+                        showToast(getString(R.string.session_bio_save_cancelled_submit), 2000L)
                     } else {
-                        windowsUnlockError = "生物识别验证失败：$errString"
+                        windowsUnlockError = getString(R.string.session_bio_auth_failed_format, errString)
                     }
                 }
             }
         )
 
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("记住 $connectHostName 解锁密码/PIN")
-            .setSubtitle("凭据仅通过系统硬件密钥加密保存，永不存明文")
+            .setTitle(getString(R.string.session_bio_remember_pin_title_format, connectHostName))
+            .setSubtitle(getString(R.string.session_bio_remember_cred_sub))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButtonText("取消")
+            .setNegativeButtonText(getString(R.string.common_cancel))
             .build()
 
         activeBiometricPrompt = prompt
@@ -14123,7 +14160,7 @@ class SessionActivity : FragmentActivity() {
             activeBiometricPrompt = null
             biometricPromptInFlight = false
             VelaCredentialVault.wipeChars(passChars)
-            windowsUnlockError = "无法启动生物识别：${t.message.orEmpty()}"
+            windowsUnlockError = getString(R.string.session_bio_start_failed_format, t.message.orEmpty())
         }
     }
 
@@ -14408,13 +14445,13 @@ class SessionActivity : FragmentActivity() {
         } else {
             client.sendAudioControl(nextEnabled && !sessionHub.isActivityInBackground)
         }
-        showToast(if (nextEnabled) "声音已开启" else "已静音", 1400L)
+        showToast(if (nextEnabled) getString(R.string.session_sound_enabled_toast) else getString(R.string.overlay_more_muted), 1400L)
     }
 
     private fun clearInterruptedFileTransfers(hostId: String) {
         if (fileTransferRegistry.cleanupHost(hostId)) {
             if (sessionHub.isActive(hostId)) sessionStore.setFileTransferBanner(null)
-            showToast("连接中断，文件保存未确认", 2800L)
+            showToast(getString(R.string.session_file_disconnected_unconfirmed), 2800L)
         }
     }
 
@@ -14458,18 +14495,18 @@ class SessionActivity : FragmentActivity() {
         val activeSlot = sessionHub.activeSlot
         val targetClient = activeSlot?.effectiveNativeClient()
         if (activeSlot == null || targetClient == null || !activeSlot.isConnected || !sessionStore.current.isConnected) {
-            showToast("尚未连接到电脑", 1600L)
+            showToast(getString(R.string.session_not_connected_toast), 1600L)
             return
         }
         val targetHostId = activeSlot.hostId
         val targetGeneration = activeSlot.connectGeneration
         val (filename, reportedSize) = resolvePickedFileMeta(uri)
         if (reportedSize > MAX_INCOMING_FILE_BYTES) {
-            showToast("文件超过 512 MB 限制，无法发送", 2600L)
+            showToast(getString(R.string.session_file_limit_cannot_send), 2600L)
             return
         }
         val transferId = nextTransferId.incrementAndGet()
-        val preparingBanner = "正在准备 $filename…"
+        val preparingBanner = getString(R.string.session_file_preparing_format, filename)
         fileTransferRegistry.setBanner(targetHostId, preparingBanner)
         sessionStore.setFileTransferBanner(preparingBanner)
         lifecycleScope.launch(Dispatchers.IO) {
@@ -14480,7 +14517,7 @@ class SessionActivity : FragmentActivity() {
                     FileOutputStream(tempFile).use { output ->
                         copyAndHashWithCap(input, output, MAX_INCOMING_FILE_BYTES)
                     }
-                } ?: throw IllegalStateException("无法读取所选文件")
+                } ?: throw IllegalStateException(getString(R.string.session_file_unreadable))
 
                 if (sizeBytes <= 0L) {
                     tempFile.delete()
@@ -14489,7 +14526,7 @@ class SessionActivity : FragmentActivity() {
                         if (sessionHub.isActive(targetHostId)) {
                             sessionStore.setFileTransferBanner(null)
                         }
-                        showToast("文件为空，未发送", 2000L)
+                        showToast(getString(R.string.session_file_empty_not_sent), 2000L)
                     }
                     return@launch
                 }
@@ -14502,7 +14539,7 @@ class SessionActivity : FragmentActivity() {
                         if (sessionHub.isActive(targetHostId)) {
                             sessionStore.setFileTransferBanner(null)
                         }
-                        showToast("连接已断开，未发送文件", 2000L)
+                        showToast(getString(R.string.session_file_disconnected_not_sent), 2000L)
                     }
                     return@launch
                 }
@@ -14520,7 +14557,7 @@ class SessionActivity : FragmentActivity() {
                 withContext(Dispatchers.Main) {
                     if (offered) {
                         if (fileTransferRegistry.getOutgoing(targetHostId, transferId)?.accepted != false) return@withContext
-                        val waitingBanner = "等待电脑接收 $filename (${VelaFileTransferUtils.formatByteSize(sizeBytes)})…"
+                        val waitingBanner = getString(R.string.session_file_waiting_host_format, filename, VelaFileTransferUtils.formatByteSize(sizeBytes))
                         fileTransferRegistry.setBanner(targetHostId, waitingBanner)
                         if (sessionHub.isActive(targetHostId)) {
                             sessionStore.setFileTransferBanner(waitingBanner)
@@ -14531,7 +14568,7 @@ class SessionActivity : FragmentActivity() {
                         if (sessionHub.isActive(targetHostId)) {
                             sessionStore.setFileTransferBanner(null)
                         }
-                        showToast("发送文件请求失败", 2000L)
+                        showToast(getString(R.string.session_file_offer_send_failed), 2000L)
                     }
                 }
             } catch (limitErr: FileSizeLimitExceededException) {
@@ -14541,7 +14578,7 @@ class SessionActivity : FragmentActivity() {
                     if (sessionHub.isActive(targetHostId)) {
                         sessionStore.setFileTransferBanner(null)
                     }
-                    showToast(limitErr.message ?: "文件超过 512 MB 限制，无法发送", 2600L)
+                    showToast(limitErr.message ?: getString(R.string.session_file_limit_cannot_send), 2600L)
                 }
             } catch (t: Throwable) {
                 tempFile.delete()
@@ -14550,7 +14587,7 @@ class SessionActivity : FragmentActivity() {
                     if (sessionHub.isActive(targetHostId)) {
                         sessionStore.setFileTransferBanner(null)
                     }
-                    showToast("读取文件失败：${t.message.orEmpty()}", 2400L)
+                    showToast(getString(R.string.session_file_read_failed_format, t.message.orEmpty()), 2400L)
                 }
             }
         }
@@ -14576,10 +14613,14 @@ class SessionActivity : FragmentActivity() {
             sessionStore.clearIncomingFileOffer(offer.transferId)
             lifecycleScope.launch(Dispatchers.IO) {
                 if (isCurrentSlotGeneration(hostId, generation)) {
-                    targetClient.sendFileResponse(offer.transferId, accepted = false, reason = "用户已拒绝")
+                    targetClient.sendFileResponse(
+                        offer.transferId,
+                        accepted = false,
+                        reason = getString(R.string.session_file_rejected_by_user)
+                    )
                 }
             }
-            showToast("已拒绝接收 ${offer.filename}", 1600L)
+            showToast(getString(R.string.session_file_declined_toast_format, offer.filename), 1600L)
         }
     }
 
@@ -14608,7 +14649,7 @@ class SessionActivity : FragmentActivity() {
                     ) return@withContext
                     fileTransferRegistry.setBanner(hostId, null)
                     if (sessionHub.isActive(hostId)) sessionStore.setFileTransferBanner(null)
-                    showToast("无法接收文件，请检查连接或下载目录", 2400L)
+                    showToast(getString(R.string.session_file_receive_unavailable), 2400L)
                 }
             }
         }
@@ -14617,11 +14658,11 @@ class SessionActivity : FragmentActivity() {
         } else {
             ""
         }
-        val banner = "正在接收 ${offer.filename}$sizeLabel…"
+        val banner = getString(R.string.session_file_receiving_format, offer.filename, sizeLabel)
         fileTransferRegistry.setBanner(hostId, banner)
         if (sessionHub.isActive(hostId)) {
             sessionStore.setFileTransferBanner(banner)
-            showToast("开始接收文件：${offer.filename}", 1800L)
+            showToast(getString(R.string.session_file_receiving_toast_format, offer.filename), 1800L)
         }
     }
 
@@ -14905,7 +14946,7 @@ class SessionActivity : FragmentActivity() {
                 if (sessionHub.isActive(hostId)) {
                     sessionStore.setFileTransferBanner(null)
                 }
-                showToast("接收文件校验失败，已自动丢弃", 3000L)
+                showToast(getString(R.string.session_file_checksum_failed), 3000L)
             }
             android.util.Log.w("Vela", "SHA-256 mismatch on incoming file #$transferId; discarded")
             return
@@ -14927,6 +14968,7 @@ class SessionActivity : FragmentActivity() {
                 }
                 showToast(
                     formatReceivedFileToast(
+                        context = this@SessionActivity,
                         displayName = displayName,
                         sizeBytes = sizeBytes,
                         exportedToPublicDownloads = exported,

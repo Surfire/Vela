@@ -1,5 +1,7 @@
 package app.vela.android.ui
 
+import app.vela.android.R
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -184,19 +186,22 @@ fun VelaShortcutEditorSheetContent(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "自定义快捷键",
+                    text = stringResource(R.string.shortcut_editor_title),
                     fontSize = 19.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
                 )
                 Text(
-                    text = if (isWindows) "Windows 键帽（Ctrl / Alt / Shift）" else "macOS 键帽（⌘ / ⌃ / ⌥ / ⇧）",
+                    text = stringResource(
+                        if (isWindows) R.string.shortcut_editor_keycaps_windows
+                        else R.string.shortcut_editor_keycaps_macos
+                    ),
                     fontSize = 11.5.sp,
                     color = VelaColors.TextSecondary
                 )
             }
             TextButton(onClick = onResetDefaults) {
-                Text("恢复默认", color = VelaColors.AccentBlue, fontSize = 13.sp)
+                Text(stringResource(R.string.shortcut_editor_reset), color = VelaColors.AccentBlue, fontSize = 13.sp)
             }
         }
 
@@ -217,11 +222,11 @@ fun VelaShortcutEditorSheetContent(
                     singleLine = true,
                     placeholder = {
                         Text(
-                            text = if (isWindows) {
-                                "自定义名称（留空自动生成：$autoLabel，如 切换窗口）"
-                            } else {
-                                "自定义名称（留空自动生成：$autoLabel，如 聚焦搜索）"
-                            },
+                            text = stringResource(
+                                if (isWindows) R.string.shortcut_editor_name_placeholder_windows_format
+                                else R.string.shortcut_editor_name_placeholder_format,
+                                autoLabel
+                            ),
                             fontSize = 12.sp,
                             color = VelaColors.TextTertiary,
                             maxLines = 1,
@@ -297,7 +302,7 @@ fun VelaShortcutEditorSheetContent(
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                     ) {
-                        Text("添加", color = VelaColors.OnAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.common_add), color = VelaColors.OnAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
 
@@ -338,7 +343,7 @@ fun VelaShortcutEditorSheetContent(
 
         // Current Shortcuts List (reorder up/down + delete)
         Text(
-            text = "当前快捷键（${shortcuts.size}）",
+            text = stringResource(R.string.shortcut_editor_current_count_format, shortcuts.size),
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             color = VelaColors.TextSecondary
@@ -404,7 +409,7 @@ fun VelaShortcutEditorSheetContent(
                             ) {
                                 Icon(
                                     imageVector = VelaIcons.CloseX,
-                                    contentDescription = "删除",
+                                    contentDescription = stringResource(R.string.common_delete),
                                     tint = VelaColors.DestructiveRed,
                                     modifier = Modifier.size(13.dp)
                                 )

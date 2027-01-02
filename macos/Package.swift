@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "VelaHost",
+    defaultLocalization: "en",
     platforms: [
         .macOS(.v15)
     ],
@@ -29,6 +30,9 @@ let package = Package(
             name: "VelaHostCore",
             dependencies: ["CVelaCore"],
             path: "Sources/VelaHostCore",
+            resources: [
+                .process("Resources")
+            ],
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("VideoToolbox"),
@@ -55,6 +59,9 @@ let package = Package(
             name: "VelaHostApp",
             dependencies: ["VelaHostCore"],
             path: "Sources/VelaHostApp",
+            resources: [
+                .process("Resources")
+            ],
             linkerSettings: [
                 .linkedFramework("AVFoundation")
             ]

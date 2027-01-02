@@ -17,6 +17,17 @@ final class MacOSUiUxRedesignTests: XCTestCase {
         )
     }
 
+    private func loadHostAppZhStrings() throws -> [String: String] {
+        let path = macosRoot
+            .appendingPathComponent("Sources/VelaHostApp/Resources/zh-Hans.lproj/Localizable.strings")
+            .path
+        guard let table = NSDictionary(contentsOfFile: path) as? [String: String] else {
+            XCTFail("Failed to parse VelaHostApp zh-Hans.lproj/Localizable.strings")
+            return [:]
+        }
+        return table
+    }
+
     func testMenuBarPopoverLeanThreeLayerContextualRecoveryAndExtensionHook() throws {
         let src = try readHostAppFile("VelaMenuBarApp.swift")
 
@@ -39,11 +50,16 @@ final class MacOSUiUxRedesignTests: XCTestCase {
         XCTAssertFalse(src.contains("isPro"))
         XCTAssertFalse(src.contains("VelaLive"))
 
-        // 4. Lean footer ("设置…" / "退出") and standardized terminology.
-        XCTAssertTrue(src.contains("Text(\"其他电脑…\")"))
-        XCTAssertTrue(src.contains("Text(\"复制配对信息\")"))
-        XCTAssertTrue(src.contains("Text(\"刷新一次性验证码\")"))
-        XCTAssertTrue(src.contains("title: \"此电脑 · 配对信息\""))
+        // 4. Lean footer ("设置…" / "退出") and standardized terminology (localized via VelaAppL10n).
+        let zh = try loadHostAppZhStrings()
+        XCTAssertTrue(src.contains("VelaAppL10n.string(\"menubar.actions.connect_other\")"))
+        XCTAssertTrue(src.contains("VelaAppL10n.string(\"settings.pairing.copy_code\")"))
+        XCTAssertTrue(src.contains("VelaAppL10n.string(\"settings.pairing.refresh_code\")"))
+        XCTAssertTrue(src.contains("title: VelaAppL10n.string(\"menubar.pairing.card_title\")"))
+        XCTAssertEqual(zh["menubar.actions.connect_other"], "其他电脑…")
+        XCTAssertEqual(zh["settings.pairing.copy_code"], "复制配对信息")
+        XCTAssertEqual(zh["settings.pairing.refresh_code"], "刷新一次性验证码")
+        XCTAssertEqual(zh["menubar.pairing.card_title"], "此电脑 · 配对信息")
         XCTAssertFalse(src.contains("连接其他电脑…"))
         XCTAssertFalse(src.contains("复制配对码"))
         XCTAssertFalse(src.contains("刷新配对码"))
@@ -73,12 +89,16 @@ final class MacOSUiUxRedesignTests: XCTestCase {
 
         // General tab must NOT host a duplicate Software Update panel.
         XCTAssertFalse(generalBlock.contains("title: \"软件更新\""))
+        XCTAssertFalse(generalBlock.contains("settings.updates.card_title"))
         XCTAssertFalse(generalBlock.contains("VelaUpdateStore"))
         XCTAssertFalse(generalBlock.contains("checkForUpdates("))
 
         // About & Updates tab is the sole owner of Software Updates + AGPL-3.0-or-later + Colophon.
-        XCTAssertTrue(src.contains("case .about: return \"关于与更新\""))
-        XCTAssertTrue(aboutBlock.contains("title: \"软件更新\""))
+        let zh = try loadHostAppZhStrings()
+        XCTAssertTrue(src.contains("case .about: return VelaAppL10n.string(\"settings.tab.about.title\")"))
+        XCTAssertEqual(zh["settings.tab.about.title"], "关于与更新")
+        XCTAssertTrue(aboutBlock.contains("title: VelaAppL10n.string(\"settings.updates.card_title\")"))
+        XCTAssertEqual(zh["settings.updates.card_title"], "软件更新")
         XCTAssertTrue(aboutBlock.contains("VelaSegmentedPicker"))
         XCTAssertTrue(aboutBlock.contains("checkForUpdates(userInitiated: true)"))
         XCTAssertTrue(aboutBlock.contains("updateStore.switchDownloadSource()"))
@@ -97,10 +117,14 @@ final class MacOSUiUxRedesignTests: XCTestCase {
         XCTAssertFalse(src.contains("width: 660, height: 516"))
 
         // 4. Unified terminology in Network & Pairing tab.
-        XCTAssertTrue(networkBlock.contains("此电脑与网络发现"))
-        XCTAssertTrue(networkBlock.contains("此电脑名称"))
-        XCTAssertTrue(networkBlock.contains("复制配对信息"))
-        XCTAssertTrue(networkBlock.contains("刷新一次性验证码"))
+        XCTAssertTrue(networkBlock.contains("VelaAppL10n.string(\"settings.network.discovery_card_title\")"))
+        XCTAssertTrue(networkBlock.contains("VelaAppL10n.string(\"settings.network.host_name\")"))
+        XCTAssertTrue(networkBlock.contains("VelaAppL10n.string(\"settings.pairing.copy_code\")"))
+        XCTAssertTrue(networkBlock.contains("VelaAppL10n.string(\"settings.pairing.refresh_code\")"))
+        XCTAssertEqual(zh["settings.network.discovery_card_title"], "此电脑与网络发现")
+        XCTAssertEqual(zh["settings.network.host_name"], "此电脑名称")
+        XCTAssertEqual(zh["settings.pairing.copy_code"], "复制配对信息")
+        XCTAssertEqual(zh["settings.pairing.refresh_code"], "刷新一次性验证码")
         XCTAssertFalse(src.contains("复制配对码"))
         XCTAssertFalse(src.contains("刷新配对码"))
         XCTAssertFalse(src.contains("宿主机"))
@@ -128,12 +152,17 @@ final class MacOSUiUxRedesignTests: XCTestCase {
             return
         }
         let hudBody = String(viewerSrc[hudStart.lowerBound ..< hudEnd.lowerBound])
+        let zh = try loadHostAppZhStrings()
         XCTAssertTrue(hudBody.contains("plan.isInline(.clipboard)"))
         XCTAssertTrue(hudBody.contains("model.toggleClipboardSync()"))
         XCTAssertTrue(hudBody.contains("plan.isInline(.rawMouse)"))
         XCTAssertTrue(hudBody.contains("model.toggleRawMouseMode()"))
-        XCTAssertTrue(hudBody.contains("⌃⌥G"))
-        XCTAssertTrue(hudBody.contains("⌥Esc"))
+        XCTAssertTrue(hudBody.contains("VelaAppL10n.string(\"viewer.toolbar.raw_mouse_off\")"))
+        XCTAssertTrue(hudBody.contains("VelaAppL10n.string(\"viewer.toolbar.raw_mouse_on\")"))
+        XCTAssertTrue((zh["viewer.toolbar.raw_mouse_off"] ?? "").contains("⌃⌥G"))
+        XCTAssertTrue((zh["viewer.toolbar.raw_mouse_off"] ?? "").contains("⌥Esc"))
+        XCTAssertTrue((zh["viewer.toolbar.raw_mouse_on"] ?? "").contains("⌃⌥G"))
+        XCTAssertTrue((zh["viewer.toolbar.raw_mouse_on"] ?? "").contains("⌥Esc"))
         XCTAssertTrue(hudBody.contains("viewerMoreMenu(compact: true, plan: plan)"))
         XCTAssertTrue(hudBody.contains(".environment(\\.colorScheme, .dark)"))
 
@@ -171,9 +200,12 @@ final class MacOSUiUxRedesignTests: XCTestCase {
         XCTAssertTrue(pipelineSrc.contains("isRawMouseToggleChord"))
 
         // 4. Standardized terminology & zero Pro leakage.
-        XCTAssertTrue(viewerSrc.contains("粘贴配对信息并连接"))
-        XCTAssertTrue(viewerSrc.contains("一次性验证码（首次配对必填，已配对可留空）"))
-        XCTAssertTrue(viewerSrc.contains("win.title = \"Vela · 其他电脑\""))
+        XCTAssertTrue(viewerSrc.contains("VelaAppL10n.string(\"viewer.home.paste_and_connect\")"))
+        XCTAssertTrue(viewerSrc.contains("VelaAppL10n.string(\"viewer.form.pairing_label\")"))
+        XCTAssertTrue(viewerSrc.contains("win.title = VelaAppL10n.string(\"viewer.window.title\")"))
+        XCTAssertEqual(zh["viewer.home.paste_and_connect"], "粘贴配对信息并连接")
+        XCTAssertEqual(zh["viewer.form.pairing_label"], "一次性验证码（首次配对必填，已配对可留空）")
+        XCTAssertEqual(zh["viewer.window.title"], "Vela · 其他电脑")
         XCTAssertFalse(viewerSrc.contains("粘贴配对码"))
         XCTAssertFalse(viewerSrc.contains("复制配对码"))
         XCTAssertFalse(viewerSrc.contains("isPro"))
