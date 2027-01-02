@@ -56,7 +56,7 @@
     if (kind === "generic_idd") {
       return zh ? "虚拟显示器驱动" : "Virtual Display Driver";
     }
-    return zh ? "虚拟副屏驱动：未安装（可选）" : "Virtual Driver: Not Installed (Optional)";
+    return zh ? "虚拟副屏驱动：未安装 · 可选" : "Virtual Driver: Not Installed · Optional";
   }
 
   function setRefreshDisplayUi(checking, zh) {
@@ -137,8 +137,8 @@
           dispDriver.className = "badge amber";
         } else {
           dispDriver.textContent = zh
-            ? "虚拟副屏驱动：未安装（可选）"
-            : "Virtual Driver: Not Installed (Optional)";
+            ? "虚拟副屏驱动：未安装 · 可选"
+            : "Virtual Driver: Not Installed · Optional";
           dispDriver.className = "badge subtle";
           dispDriver.hidden = st === "missing";
         }
@@ -171,13 +171,13 @@
           ? "正在后台只读检测虚拟副屏驱动与显示器拓扑，请稍候…"
           : "Running read-only background check for virtual display drivers and topology…";
       } else if (st === "active") {
-        stateLabel = zh ? "已在线（几何就绪）" : "Active (Geometry Ready)";
+        stateLabel = zh ? "已在线 · 几何就绪" : "Active · Geometry Ready";
         stateClass = "badge green";
         hintText = zh
           ? `虚拟副屏已在线且通过几何就绪检查（${driverLabel}）。此状态仅代表监视器拓扑就绪，不代表已捕获首帧或当前会话已使用虚拟屏。`
           : `Virtual display is online and passed geometry readiness (${driverLabel}). This indicates monitor topology readiness only — not that a first frame was captured or bound to the active session.`;
       } else if (st === "installed") {
-        stateLabel = zh ? "已安装（未启用）" : "Installed (Detached)";
+        stateLabel = zh ? "已安装 · 未启用" : "Installed · Detached";
         stateClass = "badge green";
         if (reason === "driver_hidden_by_rdp") {
           hintText = zh
@@ -204,7 +204,7 @@
             : "Primary display mirroring works now; connect a client to attach the isolated canvas.";
         }
       } else if (st === "missing") {
-        stateLabel = zh ? "未安装（可选）" : "Missing (Optional)";
+        stateLabel = zh ? "未安装 · 可选" : "Missing · Optional";
         stateClass = "badge subtle";
         hintText = zh
           ? "未检测到虚拟副屏驱动。你仍可直接镜像并完整控制主显示器（无需安装驱动）。"
@@ -312,14 +312,31 @@
       return;
     }
 
-    // Legacy snapshot fallback (when `vdd_health` is absent).
+    // Legacy snapshot fallback (when `vdd_health` is absent): keep `#vdd-health-state` in sync with top readiness card.
     vddCheckInFlight = false;
     setRefreshDisplayUi(false, zh);
     const rawDriverLabel = s.vdd_driver || "None (Mirror Mode)";
     const hasDriver = rawDriverLabel !== "None (Mirror Mode)";
     const driverLabel = humanizeDriverLabel(rawDriverLabel, zh);
+    const isVirtualOnline = (s && s.serving_display_mode === "virtual")
+      || !!(s && s.display && s.display.has_virtual_display);
+    if (card) {
+      card.setAttribute("data-vdd-state", isVirtualOnline ? "active" : (hasDriver ? "installed" : "missing"));
+    }
+    if (healthBadge) {
+      if (isVirtualOnline) {
+        healthBadge.className = "badge green";
+        healthBadge.textContent = zh ? "已在线" : "Active";
+      } else if (hasDriver) {
+        healthBadge.className = "badge green";
+        healthBadge.textContent = zh ? "已安装 · 未启用" : "Installed · Detached";
+      } else {
+        healthBadge.className = "badge subtle";
+        healthBadge.textContent = zh ? "未安装 · 可选" : "Not Installed · Optional";
+      }
+    }
     if (dispDriver) {
-      dispDriver.hidden = false;
+      dispDriver.hidden = !hasDriver;
       dispDriver.textContent = driverLabel;
       dispDriver.className = hasDriver ? "badge green" : "badge subtle";
     }
@@ -370,19 +387,39 @@
   }
 
   function formatHostOsBadge(os) {
-    const low = (os || "").toLowerCase();
-    if (low === "windows") return "Windows";
-    if (low === "macos") return "macOS";
-    return "PC";
+    const low = String(os || "").trim().toLowerCase();
+    if (low === "windows" || low === "win" || low === "win32") return "Windows";
+    if (low === "macos" || low === "mac" || low === "darwin" || low === "osx") return "macOS";
+    return "";
   }
 
-  function formatSavedSubtitle(h) {
+  function formatHostEndpoint(lanIp, tsIp, ip, address, port) {
+    const p = port || 47890;
+    const directIp = String(lanIp || tsIp || ip || "").trim();
+    if (directIp) {
+      return directIp.includes(":") && !directIp.startsWith("[") ? directIp : `${directIp}:${p}`;
+    }
+    const rawAddr = String(address || "").trim();
+    if (rawAddr) {
+      return rawAddr.includes(":") ? rawAddr : `${rawAddr}:${p}`;
+    }
+    return "";
+  }
+
+  function formatSavedSubtitle(h, zh) {
     const parts = [];
-    if (h.lan_ip) parts.push(`${h.lan_ip}:${h.port || 47890}`);
-    else if (h.tailscale_ip) parts.push(`${h.tailscale_ip}:${h.port || 47890}`);
+    const ep = formatHostEndpoint(h.lan_ip, h.tailscale_ip, h.ip, h.address, h.port);
+    if (ep) parts.push(ep);
     if (h.p2p_endpoint_id) parts.push("P2P");
-    if (h.fingerprint) parts.push(h.fingerprint.slice(0, 8));
-    return parts.join(" · ") || "--";
+    if (h.fingerprint) parts.push(String(h.fingerprint).slice(0, 8));
+    if (parts.length > 0) return parts.join(" · ");
+    return zh ? "已保存配对信息" : "Saved pairing info";
+  }
+
+  function formatDiscoveredSubtitle(d, zh) {
+    const ep = formatHostEndpoint(d.lan_ip, d.tailscale_ip, d.ip || d.host, d.address, d.port);
+    if (ep) return ep;
+    return zh ? "局域网自动发现 · 地址解析中" : "LAN discovered · Resolving address";
   }
 
   function markHydrated() {
@@ -418,12 +455,24 @@
 
   function humanizeDriverLabel(raw, zh) {
     if (!raw || raw === "None (Mirror Mode)") {
-      return zh ? "虚拟副屏驱动：未安装（可选）" : "Virtual Driver: Not Installed (Optional)";
+      return zh ? "虚拟副屏驱动：未安装 · 可选" : "Virtual Driver: Not Installed · Optional";
     }
-    if (raw === "Indirect Display (IddCx)") {
+    const cleaned = String(raw)
+      .replace(/\s*\((?:Installed|Active|Detached|Ready|未启用|已安装)\)\s*$/i, "")
+      .trim();
+    if (!cleaned || cleaned === "None (Mirror Mode)") {
+      return zh ? "虚拟副屏驱动：未安装 · 可选" : "Virtual Driver: Not Installed · Optional";
+    }
+    if (cleaned === "Indirect Display (IddCx)") {
       return zh ? "虚拟显示器驱动" : "Virtual Display Driver";
     }
-    return raw;
+    if (/^MTT Virtual Display Driver$/i.test(cleaned)) {
+      return "MTT VDD";
+    }
+    if (/^Parsec Virtual Display/i.test(cleaned)) {
+      return "Parsec VDD";
+    }
+    return cleaned;
   }
 
   function disarmRevoke(zh) {
@@ -439,8 +488,14 @@
     }
   }
 
+  function normalizeLanguageCode(lang) {
+    const trimmed = String(lang || "").trim();
+    if (/^en\b/i.test(trimmed)) return "en";
+    return "zh-Hans";
+  }
+
   function isZh() {
-    return !currentState || !currentState.config || currentState.config.language !== "en";
+    return normalizeLanguageCode(currentState?.config?.language) !== "en";
   }
 
   function syncViewerManualTitle(zh) {
@@ -627,7 +682,12 @@
     },
   };
 
-  function describeServiceHealth(service) {
+  function describeServiceHealth(service, fallbackServiceModeActive) {
+    if (!service || !service.state) {
+      return fallbackServiceModeActive
+        ? SERVICE_HEALTH["service-ready"]
+        : SERVICE_HEALTH["desktop-mode"];
+    }
     if (service?.state === "stopped") {
       if (service.reason === "service_paused") return SERVICE_HEALTH.paused;
       if (service.reason === "service_stopping") return SERVICE_HEALTH.stopping;
@@ -645,13 +705,15 @@
     const usbHint = document.getElementById("usb-health-hint");
     const btnAdbGuide = document.getElementById("btn-adb-guide");
     const h = (s && typeof s.health === "object" && s.health) ? s.health : null;
-    if (!h) {
-      return;
-    }
-    const svc = h.service || {};
-    const usb = h.usb || {};
-    const svcState = String(svc.state || "unknown");
-    const usbState = String(usb.state || "no-device");
+    const svc = (h && h.service) ? h.service : {};
+    const usb = (h && h.usb) ? h.usb : {};
+    const svcState = String(
+      svc.state || (s && s.service_mode_active ? "service-ready" : "desktop-mode")
+    );
+    const inferredUsb = (s && s.session && s.session.connected && s.session.via_usb_bridge)
+      ? "wired-streaming"
+      : "no-device";
+    const usbState = String(usb.state || inferredUsb);
     if (card) {
       card.setAttribute("data-service-state", svcState);
       card.setAttribute("data-usb-state", usbState);
@@ -939,7 +1001,7 @@
         if (btnTaskVdd) btnTaskVdd.hidden = true;
       } else if ((vddState === "installed" || (!vh && hasLegacyDriver)) && !vddDegraded) {
         vddBadge.className = "badge green";
-        vddBadge.textContent = zh ? "可用（按需启用）" : "Available (On-Demand)";
+        vddBadge.textContent = zh ? "可用 · 按需启用" : "Available · On-Demand";
         vddDesc.textContent = zh
           ? `已安装 ${driverLabel}（当前服务主显示器，未启用虚拟屏；设备连接后按偏好自动挂载）。`
           : `${driverLabel} installed (currently detached while serving Primary Display; attaches on connect).`;
@@ -1006,7 +1068,7 @@
     if (usbBadge && usbDesc) {
       if (usbState === "wired-streaming") {
         usbBadge.className = "badge green";
-        usbBadge.textContent = zh ? "已连接（传输中）" : "Connected (Streaming)";
+        usbBadge.textContent = zh ? "已连接 · 传输中" : "Connected · Streaming";
         usbDesc.textContent = zh
           ? "正通过已核验的 USB-C 有线低延迟通道传输。"
           : "Streaming over verified low-latency USB-C wired transport.";
@@ -1155,47 +1217,56 @@
 
     if (!isConnected || !session) {
       if (row) row.hidden = true;
-      if (elPath) elPath.textContent = "—";
-      if (elMode) elMode.textContent = "—";
-      if (elLoss) elLoss.textContent = "—";
-      if (elBitrate) elBitrate.textContent = "—";
-      if (elRes) elRes.textContent = "—";
-      if (elAdapt) elAdapt.textContent = "—";
+      for (const el of [elPath, elMode, elLoss, elBitrate, elRes, elAdapt]) {
+        if (el) {
+          el.textContent = "—";
+          el.hidden = true;
+        }
+      }
       return;
     }
 
-    if (row) row.hidden = false;
-    if (elPath) elPath.textContent = formatPathKind(session.path_kind, zh);
-    if (elMode) elMode.textContent = formatTransportMode(session.transport_mode, zh);
-    if (elLoss) {
-      const lp = session.loss_permille;
-      elLoss.textContent = (typeof lp === "number" && Number.isFinite(lp) && lp >= 0)
-        ? (zh ? `丢包 ${(lp / 10).toFixed(1)}%` : `Loss ${(lp / 10).toFixed(1)}%`)
-        : "—";
-    }
-    if (elBitrate) {
-      const actual = formatKbpsMbps(session.actual_send_kbps);
-      const target = (typeof session.bitrate_kbps === "number" && session.bitrate_kbps > 0)
-        ? formatKbpsMbps(session.bitrate_kbps)
-        : null;
-      if (actual && target) {
-        elBitrate.textContent = `${actual} / ${target}`;
-      } else if (actual) {
-        elBitrate.textContent = actual;
-      } else if (target) {
-        elBitrate.textContent = target;
-      } else {
-        elBitrate.textContent = "—";
+    const pathVal = formatPathKind(session.path_kind, zh);
+    const modeVal = formatTransportMode(session.transport_mode, zh);
+    const lp = session.loss_permille;
+    const lossVal = (typeof lp === "number" && Number.isFinite(lp) && lp >= 0)
+      ? (zh ? `丢包 ${(lp / 10).toFixed(1)}%` : `Loss ${(lp / 10).toFixed(1)}%`)
+      : "—";
+
+    const actual = formatKbpsMbps(session.actual_send_kbps);
+    const target = (typeof session.bitrate_kbps === "number" && session.bitrate_kbps > 0)
+      ? formatKbpsMbps(session.bitrate_kbps)
+      : null;
+    let bitrateVal = "—";
+    if (actual && target) bitrateVal = `${actual} / ${target}`;
+    else if (actual) bitrateVal = actual;
+    else if (target) bitrateVal = target;
+
+    const w = session.encode_width;
+    const h = session.encode_height;
+    const resVal = (typeof w === "number" && w > 0 && typeof h === "number" && h > 0)
+      ? `${w}×${h}`
+      : "—";
+    const adaptVal = formatAdaptationReason(session.adaptation_reason, zh);
+
+    const pairs = [
+      [elPath, pathVal],
+      [elMode, modeVal],
+      [elLoss, lossVal],
+      [elBitrate, bitrateVal],
+      [elRes, resVal],
+      [elAdapt, adaptVal],
+    ];
+    let hasAnyMetric = false;
+    for (const [el, val] of pairs) {
+      if (el) {
+        el.textContent = val;
+        const present = val !== "—";
+        el.hidden = !present;
+        if (present) hasAnyMetric = true;
       }
     }
-    if (elRes) {
-      const w = session.encode_width;
-      const h = session.encode_height;
-      elRes.textContent = (typeof w === "number" && w > 0 && typeof h === "number" && h > 0)
-        ? `${w}×${h}`
-        : "—";
-    }
-    if (elAdapt) elAdapt.textContent = formatAdaptationReason(session.adaptation_reason, zh);
+    if (row) row.hidden = !hasAnyMetric;
   }
 
   function renderState(s) {
@@ -1214,7 +1285,7 @@
     if (hostBadge) hostBadge.textContent = s.host_name || "Windows PC";
 
     const service = s.health?.service;
-    const serviceRow = describeServiceHealth(service);
+    const serviceRow = describeServiceHealth(service, !!s.service_mode_active);
     const isConnected = !!s.session?.connected;
     const pairingBlocked = !isConnected && service?.identity_trusted !== true && serviceRow.blocksPairing === true;
     const canRepairService = pairingBlocked && serviceRow.canRepair === true
@@ -1476,8 +1547,8 @@
       if (s.service_mode_active) {
         svcPill.className = "service-meta active";
         svcPill.textContent = zh
-          ? "后台服务模式 · 支持锁屏与 UAC 解锁"
-          : "Background Service · Lock & UAC Ready";
+          ? "后台服务 · 支持锁屏与 UAC"
+          : "Background Service · Lock & UAC";
       } else {
         svcPill.className = "service-meta";
         if (pairingBlocked) {
@@ -1506,7 +1577,7 @@
       vigemBadge.className = vigemInstalled ? "badge green" : "badge subtle";
       vigemBadge.textContent = vigemInstalled
         ? (zh ? "已就绪" : "Installed")
-        : (zh ? "未安装（可选）" : "Not Installed (Optional)");
+        : (zh ? "未安装 · 可选" : "Not Installed · Optional");
     }
     if (vigemActiveRow) {
       vigemActiveRow.hidden = activeGamepads.length === 0;
@@ -1561,8 +1632,8 @@
       syncChecked("opt-p2p", !!s.config.p2p_enabled);
       syncValue("opt-relay", s.config.custom_relay_url || "");
       syncValue("opt-port", String(s.config.port || 47890));
-      syncValue("opt-lang", s.config.language || "zh-Hans");
-      syncValue("opt-channel", s.config.update_channel || "stable");
+      syncValue("opt-lang", normalizeLanguageCode(s.config.language));
+      syncValue("opt-channel", s.config.update_channel === "prerelease" ? "prerelease" : "stable");
       syncSettingsDisclosureBadges(s, zh);
     }
 
@@ -1609,9 +1680,7 @@
         const nameEl = document.createElement("span");
         nameEl.className = "viewer-host-name";
         nameEl.textContent = slot.name || "Remote PC";
-        const osBadge = document.createElement("span");
-        osBadge.className = "badge subtle";
-        osBadge.textContent = formatHostOsBadge(slot.host_os);
+        const osLabel = formatHostOsBadge(slot.host_os);
         const stateBadge = document.createElement("span");
         if (slot.is_disconnected) {
           stateBadge.className = "badge amber";
@@ -1634,7 +1703,14 @@
           stateBadge.className = "badge subtle";
           stateBadge.textContent = zh ? "后台温备" : "Standby";
         }
-        titleRow.append(nameEl, osBadge, stateBadge);
+        if (osLabel) {
+          const osBadge = document.createElement("span");
+          osBadge.className = "badge subtle";
+          osBadge.textContent = osLabel;
+          titleRow.append(nameEl, osBadge, stateBadge);
+        } else {
+          titleRow.append(nameEl, stateBadge);
+        }
 
         const sub = document.createElement("div");
         sub.className = "viewer-host-sub";
@@ -1704,13 +1780,18 @@
         const nameEl = document.createElement("span");
         nameEl.className = "viewer-host-name";
         nameEl.textContent = host.name || "Remote PC";
-        const osEl = document.createElement("span");
-        osEl.className = "badge subtle";
-        osEl.textContent = formatHostOsBadge(host.host_os);
-        titleRow.append(nameEl, osEl);
+        const osLabel = formatHostOsBadge(host.host_os);
+        if (osLabel) {
+          const osEl = document.createElement("span");
+          osEl.className = "badge subtle";
+          osEl.textContent = osLabel;
+          titleRow.append(nameEl, osEl);
+        } else {
+          titleRow.append(nameEl);
+        }
         const subEl = document.createElement("div");
         subEl.className = "viewer-host-sub";
-        subEl.textContent = formatSavedSubtitle(host);
+        subEl.textContent = formatSavedSubtitle(host, zh);
         info.append(titleRow, subEl);
         top.appendChild(info);
 
@@ -1728,6 +1809,7 @@
           const addrs = [];
           if (host.lan_ip) addrs.push(`${host.lan_ip}:${host.port || 47890}`);
           if (host.tailscale_ip) addrs.push(`${host.tailscale_ip}:${host.port || 47890}`);
+          if (!addrs.length && host.address) addrs.push(String(host.address).trim());
           document.getElementById("v-addr").value = addrs.join(", ");
           document.getElementById("v-token").value = host.pairing_token || "";
           document.getElementById("v-p2p").value = host.p2p_endpoint_id || "";
@@ -1779,14 +1861,19 @@
         titleRow.className = "viewer-host-title-row";
         const nameEl = document.createElement("span");
         nameEl.className = "viewer-host-name";
-        nameEl.textContent = d.name || d.lan_ip;
-        const osEl = document.createElement("span");
-        osEl.className = "badge subtle";
-        osEl.textContent = formatHostOsBadge(d.host_os);
-        titleRow.append(nameEl, osEl);
+        nameEl.textContent = d.name || d.lan_ip || d.ip || d.address || "Vela Computer";
+        const osLabel = formatHostOsBadge(d.host_os);
+        if (osLabel) {
+          const osEl = document.createElement("span");
+          osEl.className = "badge subtle";
+          osEl.textContent = osLabel;
+          titleRow.append(nameEl, osEl);
+        } else {
+          titleRow.append(nameEl);
+        }
         const subEl = document.createElement("div");
         subEl.className = "viewer-host-sub";
-        subEl.textContent = `${d.lan_ip || d.tailscale_ip}:${d.port || 47890}`;
+        subEl.textContent = formatDiscoveredSubtitle(d, zh);
         left.append(titleRow, subEl);
 
         const btnConn = document.createElement("button");
@@ -1796,9 +1883,9 @@
         btnConn.addEventListener("click", () => {
           postToHost({
             type: "viewer_connect_discovered",
-            name: d.name || d.lan_ip || "Remote PC",
+            name: d.name || d.lan_ip || d.ip || "Remote PC",
             host_os: d.host_os || "unknown",
-            lan_ip: d.lan_ip || "",
+            lan_ip: d.lan_ip || d.ip || "",
             tailscale_ip: d.tailscale_ip || "",
             port: d.port || 47890,
             fingerprint: d.fingerprint || "",
@@ -1828,6 +1915,9 @@
         lastUpdateOutcome.manifest.portable_url
         && String(lastUpdateOutcome.manifest.portable_url).trim()
       );
+    }
+    if (!lastUpdateOutcome && String(currentState.update_available_version || "").trim()) {
+      return true;
     }
     return false;
   }
@@ -1971,7 +2061,7 @@
           : `Downloading and verifying Vela v${targetVer}${targetBuild} in background…`;
       } else if (phase === "ready_pending_idle") {
         statusEl.textContent = zh
-          ? `新版本 Vela v${targetVer}${targetBuild} 已校验就绪，将在无远程连接且主机空闲满 60 秒后自动免 UAC 升级。`
+          ? `新版本 Vela v${targetVer}${targetBuild} 已校验就绪，将在无远程连接且此电脑空闲满 60 秒后自动免 UAC 升级。`
           : `Vela v${targetVer}${targetBuild} is verified and ready; will upgrade silently without UAC after 60s idle with zero active sessions.`;
         if (btnInstall && s.silent_update_supported) {
           btnInstall.hidden = false;
@@ -2011,9 +2101,30 @@
     }
     if (lastUpdateOutcome) {
       applyUpdateOutcomeToDom(lastUpdateOutcome, zh);
-    } else {
-      syncInstallUpdateButtonCopy(zh);
+      return;
     }
+    const availVer = String((s && s.update_available_version) || "").trim();
+    if (availVer && statusEl) {
+      const silent = canUseSilentUpdateForCurrentOutcome();
+      statusEl.className = "update-status is-ok";
+      statusEl.textContent = silent
+        ? (zh
+          ? `发现新版本 Vela v${availVer}（支持后台免 UAC 无感升级 · Ed25519 + SHA-256）`
+          : `Vela v${availVer} is available (Zero-UAC silent upgrade ready · Ed25519 + SHA-256)`)
+        : (zh
+          ? `发现新版本 Vela v${availVer}（Ed25519 + SHA-256 签名校验就绪）`
+          : `Vela v${availVer} is available (Ed25519 + SHA-256 ready)`);
+      if (btnInstall) {
+        btnInstall.hidden = false;
+        btnInstall.disabled = false;
+      }
+      syncInstallUpdateButtonCopy(zh);
+      return;
+    }
+    if (btnInstall) {
+      btnInstall.hidden = true;
+    }
+    syncInstallUpdateButtonCopy(zh);
   }
 
   function validateRelayUrl(raw) {

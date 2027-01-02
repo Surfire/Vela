@@ -1062,7 +1062,7 @@ check("Weak-network telemetry renders honest em-dash placeholders and live metri
     },
   }));
   assert.equal(rttBadge.textContent, "—", "unmeasured RTT must render '—', never '1 ms'");
-  assert.equal(telRow.hidden, false);
+  assert.equal(telRow.hidden, true, "telemetry row hides until at least one real metric arrives");
   assert.equal(telPath.textContent, "—");
   assert.equal(telMode.textContent, "—");
   assert.equal(telLoss.textContent, "—");
@@ -1852,12 +1852,12 @@ check("4-row Task Readiness Summary translates driver/service/USB diagnostics in
       checked_generation: 2,
     },
   }));
-  assert.equal(vddBadge.textContent, "可用（按需启用）");
+  assert.equal(vddBadge.textContent, "可用 · 按需启用");
   assert.match(vddDesc.textContent, /当前服务主显示器，未启用虚拟屏/);
   assert.equal(btnTaskVdd.hidden, true);
   assert.equal(gpBadge.textContent, "使用中 (1)");
   assert.equal(btnTaskGp.hidden, true);
-  assert.equal(usbBadge.textContent, "已连接（传输中）");
+  assert.equal(usbBadge.textContent, "已连接 · 传输中");
 
   // Active session actually serving virtual display transitions to "正在使用" / "In Use".
   ui.emitFromHost(makeSnapshot({
@@ -1968,6 +1968,68 @@ check("Settings separates General vs Network & Security with clean extension hoo
   assert.equal(ui.byId.get("btn-copy-qr").textContent, "Copy Pairing Info");
   assert.equal(ui.byId.get("btn-viewer-paste-connect").textContent, "Paste & Connect");
   assert.equal(ui.byId.get("network-advanced-meta").textContent, "UDP :47890");
+});
+
+// 17. Single update truth (`update_available_version`), drawer badge parity without sub-objects,
+//     robust OS/language/mDNS normalization, and stripped English `(Installed)` suffixes.
+check("background update_available_version renders About install CTA, drawers resolve without health sub-objects, and Viewer/Settings normalize edge inputs", () => {
+  const ui = createUiHarness();
+
+  // 1. Background `update_available_version` without prior `update_result` surfaces Install CTA as primary!
+  ui.emitFromHost(makeSnapshot({
+    version: "0.9.0",
+    build: "68",
+    silent_update_supported: true,
+    update_available_version: "0.9.1",
+    service_mode_active: true,
+    vdd_driver: "MTT Virtual Display Driver (Installed)",
+    config: { language: "zh-CN" }, // variant zh-CN must normalize to zh-Hans without blanking <select>
+    saved_hosts: [
+      { id: "h1", name: "MacBook-Pro-M4", host_os: "mac", tailscale_ip: "100.64.0.18", port: 47890 },
+      { id: "h2", name: "Dev-Workstation", host_os: "unknown" },
+    ],
+    discovered_hosts: [
+      { name: "Mac-Mini-M4", host_os: "darwin", port: 47890 }, // missing lan_ip & tailscale_ip
+    ],
+  }));
+
+  // `#opt-lang` normalized to "zh-Hans" (never empty).
+  assert.equal(ui.byId.get("opt-lang").value, "zh-Hans");
+  assert.equal(ui.byId.get("service-mode-pill").textContent, "后台服务 · 支持锁屏与 UAC");
+
+  // About tab shows v0.9.1 banner + primary Install CTA straight from `update_available_version`.
+  const btnInstall = ui.byId.get("btn-install-update");
+  const btnCheck = ui.byId.get("btn-check-updates");
+  const updateStatus = ui.byId.get("update-status");
+  assert.equal(btnInstall.hidden, false);
+  assert.equal(btnInstall.className, "btn primary");
+  assert.equal(btnCheck.className, "btn secondary");
+  assert.match(updateStatus.textContent, /0\.9\.1/);
+
+  // Drivers drawers resolve from snapshot truth even when `vdd_health` and `health` are omitted,
+  // and Row 2 strips English `(Installed)`.
+  assert.equal(ui.byId.get("vdd-health-state").textContent, "已安装 · 未启用");
+  assert.equal(ui.byId.get("service-health-badge").textContent, "后台服务就绪");
+  assert.doesNotMatch(ui.byId.get("task-vdd-desc").textContent, /\(Installed\)/i);
+  assert.match(ui.byId.get("task-vdd-desc").textContent, /MTT VDD/);
+
+  // Discovered host with missing IPs never renders `undefined:47890`, and `mac`/`darwin` normalize to `macOS`
+  // while `unknown` omits a misleading `PC` badge.
+  const mdnsRow = ui.byId.get("viewer-mdns-list").children[0];
+  const mdnsLeft = mdnsRow.children[0];
+  const mdnsTitleRow = mdnsLeft.children[0];
+  const mdnsSub = mdnsLeft.children[1];
+  assert.doesNotMatch(mdnsSub.textContent, /undefined/);
+  assert.match(mdnsSub.textContent, /地址解析中/);
+  assert.equal(mdnsTitleRow.children[1].textContent, "macOS");
+
+  const savedCards = ui.byId.get("viewer-saved-grid").children;
+  const macTitleRow = savedCards[0].children[0].children[0].children[0];
+  assert.equal(macTitleRow.children[1].textContent, "macOS");
+  const unknownTitleRow = savedCards[1].children[0].children[0].children[0];
+  assert.equal(unknownTitleRow.children.length, 1, "unknown host_os must omit OS badge instead of showing PC");
+  const unknownSub = savedCards[1].children[0].children[0].children[1];
+  assert.doesNotMatch(unknownSub.textContent, /^--$/);
 });
 
 console.log(`[vela] Windows UI IPC contract passed (${assertionsRun} contract suites verified).`);

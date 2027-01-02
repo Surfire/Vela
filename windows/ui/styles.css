@@ -61,7 +61,9 @@
     --hairline: rgba(255, 255, 255, 0.085);
   }
   .btn.danger {
-    border-color: rgba(255, 122, 122, 0.28);
+    background: rgba(255, 122, 122, 0.14);
+    color: #ffa3a3;
+    border-color: rgba(255, 150, 150, 0.36);
   }
   .nav-item.active .nav-update-badge {
     background: rgba(255, 255, 255, 0.22);
@@ -868,27 +870,33 @@ details[open] > .disclosure-summary .disclosure-chevron {
   width: 36px;
   height: 20px;
   border-radius: 999px;
-  background: var(--well-bg);
-  border: 1px solid var(--well-border);
+  background: #857e77;
+  border: 1.5px solid #6b655f;
   position: relative;
   cursor: pointer;
   flex: 0 0 auto;
-  transition: background 0.16s ease;
+  transition: background 0.16s ease, border-color 0.16s ease;
 }
 .switch::after {
   content: "";
   position: absolute;
-  top: 2px;
-  left: 2px;
+  top: 1.5px;
+  left: 1.5px;
   width: 14px;
   height: 14px;
   border-radius: 50%;
   background: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.26);
   transition: transform 0.16s ease;
 }
 .switch:checked { background: var(--cta-bg); border-color: transparent; }
 .switch:checked::after { transform: translateX(16px); }
+@media (prefers-color-scheme: dark) {
+  .switch:not(:checked) {
+    background: #555560;
+    border-color: #8e8e9c;
+  }
+}
 
 .field-row { display: flex; flex-direction: column; gap: 5px; }
 .field-row.split {
@@ -926,7 +934,21 @@ details[open] > .disclosure-summary .disclosure-chevron {
   font-size: 12.5px;
   line-height: 1.3;
 }
-select.text-input { height: 36px; }
+select.text-input {
+  height: 36px;
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.5L6 8L9.5 4.5' stroke='%2357534e' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  background-size: 12px 12px;
+}
+@media (prefers-color-scheme: dark) {
+  select.text-input {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.5L6 8L9.5 4.5' stroke='%23a9a9b4' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  }
+}
 .text-input::placeholder {
   color: var(--text-muted);
   opacity: 0.92;
