@@ -32,9 +32,9 @@ pub const PACER_UNCONSTRAINED_HIGH_KBPS: u32 = 18_000;
 pub const PACER_MIN_BITRATE_KBPS: u32 = 800;
 /// Hard floor for pacing rate in bps (`800_000 bps`).
 pub const PACER_MIN_PACING_RATE_BPS: u64 = 800_000;
-/// Maximum share of wire pacing budget allocated to urgent NACK retransmits (`35%`), preventing
-/// congestion retransmit storms from multiplying total wire send rate.
-pub const PACER_RETRANSMIT_MAX_SHARE: f64 = 0.35;
+/// Maximum share of wire pacing budget allocated to urgent NACK retransmits (`20%`), aligned
+/// strictly with `rate_control`'s `20%` RTX budget reserve so retransmits can never multiply wire rate.
+pub const PACER_RETRANSMIT_MAX_SHARE: f64 = 0.20;
 
 /// Smooth, monotonic pacing headroom multiplier:
 /// - `<= 10 Mbps`: `1.08x` (constrained WAN/5G/policer safety)
@@ -387,6 +387,55 @@ impl FramePacer {
         self.queued_disposable_shards = self.queued_disposable_shards.saturating_sub(removed_disp);
         self.sync_in_progress_normal_frame();
         before.saturating_sub(self.normal_queue.len() + self.urgent_queue.len())
+    }
+
+    /// Purges obsolete prior-GOP NACK retransmissions (`gop_id < min_gop_id`) from `urgent_queue`
+    /// and raises `min_retransmit_gop_id` WITHOUT aborting any draining prior-GOP normal tail.
+    pub fn purge_obsolete_retransmits(&mut self, min_gop_id: u32) -> usize {
+        self.min_retransmit_gop_id = Some(
+            self.min_retransmit_gop_id
+                .map_or(min_gop_id, |cur| cur.max(min_gop_id)),
+        );
+        let before = self.urgent_queue.len();
+        self.urgent_queue
+            .retain(|entry| entry.shard.header.gop_id >= min_gop_id);
+        before.saturating_sub(self.urgent_queue.len())
+    }
+
+    /// Pushes a backpressured (unadmitted) datagram back onto the head of its original queue
+    /// and refunds its wire bytes to the token bucket(s) so local QUIC backpressure never drops
+    /// shards or distorts pacing rate.
+    pub fn requeue_front(&mut self, item: PacedItem, now: Instant) {
+        let wire_bytes = Self::shard_wire_bytes(&item.shard);
+        let needed = wire_bytes as f64;
+        self.tokens_bytes = (self.tokens_bytes + needed).min(self.max_burst_bytes());
+        if item.is_retransmit {
+            self.retransmit_tokens_bytes =
+                (self.retransmit_tokens_bytes + needed).min(PACER_RETRANSMIT_MAX_BURST_BYTES);
+            if self
+                .min_retransmit_gop_id
+                .is_none_or(|min_gop| item.shard.header.gop_id >= min_gop)
+            {
+                self.urgent_queue.push_front(QueuedUrgentShard {
+                    shard: item.shard,
+                    wire_bytes,
+                });
+            }
+        } else if self
+            .latest_gop_id
+            .is_none_or(|latest| item.shard.header.gop_id >= latest)
+        {
+            self.queued_normal_bytes = self.queued_normal_bytes.saturating_add(wire_bytes);
+            if item.shard.header.is_disposable() {
+                self.queued_disposable_shards = self.queued_disposable_shards.saturating_add(1);
+            }
+            self.normal_queue.push_front(QueuedNormalShard {
+                shard: item.shard,
+                wire_bytes,
+                release_at: now,
+            });
+            self.sync_in_progress_normal_frame();
+        }
     }
 
     pub fn reset_on_roam(&mut self, now: Instant) {

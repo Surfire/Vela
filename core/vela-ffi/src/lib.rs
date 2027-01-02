@@ -1256,6 +1256,13 @@ pub unsafe extern "C" fn vela_server_start_ex(
                                         prev_mode = active_mode;
                                     }
                                     let action = abr_sess.on_stream_abr_sample(sample, false);
+                                    // Clear our own watch notification if `on_stream_abr_sample`
+                                    // just published this exact action, avoiding a redundant
+                                    // deduplicated wakeup on `abr_rx.changed()`.
+                                    let current_watch = *abr_rx.borrow();
+                                    if current_watch == action {
+                                        let _ = abr_rx.borrow_and_update();
+                                    }
                                     let cur_path = abr_sess.remote_label();
                                     let path_changed = cur_path != last_path;
                                     if path_changed {

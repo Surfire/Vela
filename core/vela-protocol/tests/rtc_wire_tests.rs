@@ -65,8 +65,12 @@ fn datagram_kind_discriminants_exact_and_fail_closed() {
         DatagramKind::try_from(0x1C).unwrap(),
         DatagramKind::InputAck
     );
+    assert_eq!(
+        DatagramKind::try_from(0x1D).unwrap(),
+        DatagramKind::RtcProbePad
+    );
     for b in 0u8..=255 {
-        if !matches!(b, 0x15..=0x1C) {
+        if !matches!(b, 0x15..=0x1D) {
             assert!(matches!(
                 DatagramKind::try_from(b),
                 Err(ProtocolError::UnknownDatagramKind(v)) if v == b
@@ -360,6 +364,7 @@ fn video_feedback_0x18_roundtrip_max_894b_and_loss_quantization() {
         loss_rate_q16: 0,
         twcc_samples: Vec::new(),
         nack_entries: Vec::new(),
+        rx_counters_v2: None,
     };
     assert_eq!(empty.wire_len(), 30);
     assert!(!empty.is_pli());
@@ -397,6 +402,7 @@ fn video_feedback_0x18_roundtrip_max_894b_and_loss_quantization() {
         loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(0.03),
         twcc_samples,
         nack_entries,
+        rx_counters_v2: None,
     };
     assert!(full.is_pli());
     assert_eq!(full.wire_len(), 894);
@@ -439,6 +445,7 @@ fn video_feedback_0x18_rejects_overflow_truncation_garbage_and_wrong_kind() {
             base_shard_idx: 0,
             missing_bitmap: 0b101,
         }],
+        rx_counters_v2: None,
     };
 
     // 49 TWCC rejected on encode.
@@ -552,11 +559,19 @@ fn control_message_discriminant_59_postcard_and_legacy_json() {
     assert_eq!(wire_dis[4], 59);
     assert_eq!(decode_control(&wire_dis[4..]).unwrap(), caps_disabled);
 
-    // Legacy JSON omitting `adaptive_enabled` must default to `true`.
+    // Legacy JSON omitting `adaptive_enabled` must default to `true` (v1 wire payload).
     let legacy_json =
         r#"{"RtcMediaCapabilities":{"version":1,"max_datagram_bytes":1080,"fec_schemes":3}}"#;
     let from_legacy: ControlMessage = serde_json::from_str(legacy_json).unwrap();
-    assert_eq!(from_legacy, caps_default);
+    assert_eq!(
+        from_legacy,
+        ControlMessage::RtcMediaCapabilities {
+            version: vela_protocol::RTC_PROTOCOL_VERSION_V1,
+            max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+            fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+            adaptive_enabled: true,
+        }
+    );
 
     let canonical_json = serde_json::to_string(&caps_default).unwrap();
     let reparsed: ControlMessage = serde_json::from_str(&canonical_json).unwrap();
@@ -565,33 +580,69 @@ fn control_message_discriminant_59_postcard_and_legacy_json() {
 
 #[test]
 fn uni_stream_0x09_rtc_capabilities_header_roundtrip_and_truncation() {
-    use vela_protocol::{RtcCapabilitiesHeader, UniStreamKind};
+    use vela_protocol::{
+        RTC_CAPS_FLAG_PROBE_PAD, RTC_CAPS_FLAG_RX_COUNTERS, RTC_FEC_CAP_PROBE_PAD,
+        RTC_FEC_CAP_RX_COUNTERS, RTC_PROTOCOL_VERSION_V1, RTC_PROTOCOL_VERSION_V2,
+        RtcCapabilitiesHeader, UniStreamKind,
+    };
 
     assert_eq!(
         UniStreamKind::try_from(0x09).unwrap(),
         UniStreamKind::RtcCapabilities
     );
 
-    let caps_on = RtcCapabilitiesHeader {
-        version: RTC_PROTOCOL_VERSION,
+    // Legacy v1 header (wire byte 5 = 0x01) decodes with zero v2 feature flags.
+    let caps_v1 = RtcCapabilitiesHeader {
+        version: RTC_PROTOCOL_VERSION_V1,
         max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
         fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
         adaptive_enabled: true,
+        feature_flags: 0,
     };
     let mut wire = BytesMut::new();
-    caps_on.encode(&mut wire);
+    caps_v1.encode(&mut wire);
     assert_eq!(wire.len(), 1 + RtcCapabilitiesHeader::WIRE_LEN);
     assert_eq!(wire[0], UniStreamKind::RtcCapabilities as u8);
+    assert_eq!(wire[6], 0x01);
+    let dec_v1 = RtcCapabilitiesHeader::decode_body(&wire[1..]).unwrap();
+    assert_eq!(dec_v1, caps_v1);
+    assert!(!dec_v1.supports_rx_counters());
+    assert!(!dec_v1.supports_probe_pad());
     assert_eq!(
-        RtcCapabilitiesHeader::decode_body(&wire[1..]).unwrap(),
-        caps_on
-    );
-    assert_eq!(
-        caps_on.into_control_message(),
+        caps_v1.into_control_message(),
         ControlMessage::RtcMediaCapabilities {
-            version: RTC_PROTOCOL_VERSION,
+            version: RTC_PROTOCOL_VERSION_V1,
             max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
             fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+            adaptive_enabled: true,
+        }
+    );
+
+    // v2 header preserves exact 6-byte layout while carrying explicit RX_COUNTERS + PROBE_PAD bits.
+    let caps_v2 = RtcCapabilitiesHeader {
+        version: RTC_PROTOCOL_VERSION_V2,
+        max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+        fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+        adaptive_enabled: true,
+        feature_flags: RTC_CAPS_FLAG_RX_COUNTERS | RTC_CAPS_FLAG_PROBE_PAD,
+    };
+    let mut wire_v2 = BytesMut::new();
+    caps_v2.encode(&mut wire_v2);
+    assert_eq!(wire_v2.len(), 1 + RtcCapabilitiesHeader::WIRE_LEN);
+    assert_eq!(wire_v2[6], 0x07);
+    let dec_v2 = RtcCapabilitiesHeader::decode_body(&wire_v2[1..]).unwrap();
+    assert_eq!(dec_v2, caps_v2);
+    assert!(dec_v2.supports_rx_counters());
+    assert!(dec_v2.supports_probe_pad());
+    assert_eq!(
+        caps_v2.into_control_message(),
+        ControlMessage::RtcMediaCapabilities {
+            version: RTC_PROTOCOL_VERSION_V2,
+            max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+            fec_schemes: RTC_FEC_XOR
+                | RTC_FEC_RS_GF256
+                | RTC_FEC_CAP_RX_COUNTERS
+                | RTC_FEC_CAP_PROBE_PAD,
             adaptive_enabled: true,
         }
     );
@@ -601,6 +652,7 @@ fn uni_stream_0x09_rtc_capabilities_header_roundtrip_and_truncation() {
         max_datagram_bytes: 1024,
         fec_schemes: RTC_FEC_XOR,
         adaptive_enabled: false,
+        feature_flags: 0,
     };
     let mut wire_off = BytesMut::new();
     caps_off.encode(&mut wire_off);
@@ -619,6 +671,152 @@ fn uni_stream_0x09_rtc_capabilities_header_roundtrip_and_truncation() {
             }) if actual == len
         ));
     }
+}
+
+#[test]
+fn video_feedback_v2_trailer_910b_max_strict_expected_rem_and_u32_wraparound() {
+    use vela_protocol::{RTC_FEEDBACK_FLAG_RX_COUNTERS_V2, RtcFeedbackRxCountersV2};
+
+    let twcc_samples: Vec<TwccArrivalSample> = (0..RTC_MAX_FEEDBACK_TWCC_SAMPLES as u32)
+        .map(|i| TwccArrivalSample {
+            transport_seq: u32::MAX.wrapping_sub(10).wrapping_add(i),
+            send_ts_us: u32::MAX.wrapping_sub(5_000).wrapping_add(i * 200),
+            recv_ts_us: u32::MAX.wrapping_sub(2_000).wrapping_add(i * 210),
+        })
+        .collect();
+    let nack_entries: Vec<ShardNackEntry> = (0..RTC_MAX_FEEDBACK_NACK_ENTRIES as u32)
+        .map(|i| ShardNackEntry {
+            gop_id: 3,
+            frame_id: 100 + i,
+            block_idx: 0,
+            base_shard_idx: 0,
+            missing_bitmap: 1u64 << (i % 63),
+        })
+        .collect();
+    let counters = RtcFeedbackRxCountersV2 {
+        rx_total_wire_bytes: u32::MAX - 512,
+        rx_now_us: u32::MAX - 10_000,
+        rx_settled_received: u32::MAX - 3,
+        rx_settled_lost: 42,
+    };
+
+    // Max v2 payload: 30 + 48*12 + 16*18 + 16 = 910 B <= 1080 B.
+    let fb_v2 = VideoFeedbackDatagram {
+        flags: RTC_FEEDBACK_FLAG_PLI | RTC_FEEDBACK_FLAG_RX_COUNTERS_V2,
+        feedback_seq: 99,
+        echo_send_ts_us: 123_456,
+        hold_time_us: 321,
+        highest_decoded_gop_id: 3,
+        highest_decoded_frame_id: 99,
+        pli_gop_id: 3,
+        loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(0.015),
+        twcc_samples,
+        nack_entries,
+        rx_counters_v2: Some(counters),
+    };
+    assert_eq!(fb_v2.wire_len(), 910);
+    assert!(fb_v2.wire_len() <= RTC_MAX_DATAGRAM_BYTES);
+    let mut wire = BytesMut::new();
+    fb_v2.encode(&mut wire).unwrap();
+    assert_eq!(wire.len(), 910);
+    assert_eq!(VideoFeedbackDatagram::decode(&wire).unwrap(), fb_v2);
+
+    // Flag 0x02 set without trailer -> encode rejects fail-closed.
+    let bad_flag = VideoFeedbackDatagram {
+        flags: RTC_FEEDBACK_FLAG_RX_COUNTERS_V2,
+        rx_counters_v2: None,
+        ..Default::default()
+    };
+    let mut tmp = BytesMut::new();
+    assert!(bad_flag.encode(&mut tmp).is_err());
+
+    // Strict expected_rem checks on decode:
+    // 1. Truncated trailer (15 B instead of 16 B) rejected.
+    assert!(VideoFeedbackDatagram::decode(&wire[..wire.len() - 1]).is_err());
+    // 2. Trailing extra byte (17 B instead of 16 B) rejected.
+    let mut extra = wire.to_vec();
+    extra.push(0xAA);
+    assert!(VideoFeedbackDatagram::decode(&extra).is_err());
+    // 3. Flag 0x02 cleared on wire while 16-byte trailer still present -> rejected!
+    let mut cleared_flag = wire.to_vec();
+    cleared_flag[1] &= !RTC_FEEDBACK_FLAG_RX_COUNTERS_V2;
+    assert!(VideoFeedbackDatagram::decode(&cleared_flag).is_err());
+    // 4. Flag 0x02 set on wire with no 16-byte trailer -> rejected!
+    let mut stripped_trailer = wire[..wire.len() - RtcFeedbackRxCountersV2::WIRE_LEN].to_vec();
+    assert!((stripped_trailer[1] & RTC_FEEDBACK_FLAG_RX_COUNTERS_V2) != 0);
+    assert!(VideoFeedbackDatagram::decode(&stripped_trailer).is_err());
+    // 5. Clearing flag 0x02 on the stripped payload yields a valid legacy v1 feedback!
+    stripped_trailer[1] &= !RTC_FEEDBACK_FLAG_RX_COUNTERS_V2;
+    let decoded_v1 = VideoFeedbackDatagram::decode(&stripped_trailer).unwrap();
+    assert_eq!(decoded_v1.rx_counters_v2, None);
+    assert!(!decoded_v1.has_rx_counters_v2());
+}
+
+#[test]
+fn rtc_probe_pad_0x1d_roundtrip_bounds_and_zero_pad() {
+    use vela_protocol::RtcProbePadDatagram;
+
+    assert_eq!(
+        DatagramKind::try_from(0x1D).unwrap(),
+        DatagramKind::RtcProbePad
+    );
+
+    // Minimum size (13 B, 0 pad bytes).
+    let min_pad = RtcProbePadDatagram {
+        transport_seq: 1,
+        send_ts_us: 42_000,
+        probe_id: 7,
+        flags: 0x0003,
+        pad_len: 0,
+    };
+    let mut min_wire = BytesMut::new();
+    min_pad.encode(&mut min_wire).unwrap();
+    assert_eq!(min_wire.len(), RtcProbePadDatagram::HEADER_LEN);
+    assert_eq!(min_wire[0], 0x1D);
+    assert_eq!(RtcProbePadDatagram::decode(&min_wire).unwrap(), min_pad);
+
+    // Maximum size (1080 B = 13 B header + 1067 B zero-filled pad).
+    let max_pad = RtcProbePadDatagram {
+        transport_seq: u32::MAX,
+        send_ts_us: 999_999,
+        probe_id: 0xBEEF,
+        flags: 0x0001,
+        pad_len: RtcProbePadDatagram::MAX_PAD_LEN as u16,
+    };
+    assert_eq!(max_pad.wire_len(), RTC_MAX_DATAGRAM_BYTES);
+    let mut max_wire = BytesMut::new();
+    max_pad.encode(&mut max_wire).unwrap();
+    assert_eq!(max_wire.len(), RTC_MAX_DATAGRAM_BYTES);
+    assert!(
+        max_wire[RtcProbePadDatagram::HEADER_LEN..]
+            .iter()
+            .all(|&b| b == 0),
+        "probe pad payload bytes must be zero-filled"
+    );
+    assert_eq!(RtcProbePadDatagram::decode(&max_wire).unwrap(), max_pad);
+
+    // Exceeding 1080 B fails closed on both encode and decode.
+    let too_big = RtcProbePadDatagram {
+        pad_len: (RtcProbePadDatagram::MAX_PAD_LEN + 1) as u16,
+        ..max_pad
+    };
+    let mut tmp = BytesMut::new();
+    assert!(too_big.encode(&mut tmp).is_err());
+    let mut raw_big = vec![0u8; RTC_MAX_DATAGRAM_BYTES + 1];
+    raw_big[0] = DatagramKind::RtcProbePad as u8;
+    assert!(RtcProbePadDatagram::decode(&raw_big).is_err());
+
+    // Truncated < 13 B fails closed.
+    for len in 0..RtcProbePadDatagram::HEADER_LEN {
+        assert!(matches!(
+            RtcProbePadDatagram::decode(&min_wire[..len]),
+            Err(ProtocolError::TruncatedHeader { expected: 13, actual }) if actual == len
+        ));
+    }
+    // Wrong kind fails closed.
+    let mut wrong_kind = min_wire.to_vec();
+    wrong_kind[0] = DatagramKind::VideoShard as u8;
+    assert!(RtcProbePadDatagram::decode(&wrong_kind).is_err());
 }
 
 #[test]

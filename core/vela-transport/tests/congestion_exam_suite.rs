@@ -618,12 +618,14 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
         cfg.routing_policy,
         t0,
     );
-    sender.set_peer_capabilities(
-        RTC_PROTOCOL_VERSION,
-        RTC_MAX_DATAGRAM_BYTES as u16,
-        RTC_FEC_XOR | RTC_FEC_RS_GF256,
-        true,
-    );
+    sender.set_peer_capabilities_header(vela_protocol::RtcCapabilitiesHeader {
+        version: RTC_PROTOCOL_VERSION,
+        max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+        fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+        adaptive_enabled: true,
+        feature_flags: vela_protocol::RTC_CAPS_FLAG_RX_COUNTERS
+            | vela_protocol::RTC_CAPS_FLAG_PROBE_PAD,
+    });
     if cfg.audio_kbps > 0 {
         sender.set_audio_bitrate_kbps(cfg.audio_kbps);
     }
@@ -644,6 +646,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
     }
 
     let mut receiver = RtcReceiverEngine::new(t0);
+    receiver.set_emit_rx_counters_v2(true);
     let mut playout = AdaptivePlayoutPacer::new(u32::from(cfg.max_fps));
     let mut audio_ring = AudioRingSim::new();
     let mut legacy_ladder =

@@ -131,6 +131,7 @@ async fn run_contention_workload(split_and_offload: bool, window: Duration) -> C
                 pli_gop_id: 0,
                 twcc_samples: Vec::new(),
                 nack_entries: Vec::new(),
+                rx_counters_v2: None,
             };
             seq = seq.wrapping_add(1);
             let lock_start = Instant::now();

@@ -18,11 +18,15 @@
 //! a portable scalar fallback — 100% byte-identical across all architectures and v0.8.x peers.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use thiserror::Error;
-use vela_protocol::RTC_MAX_BLOCK_TOTAL_SHARDS;
+use vela_protocol::{
+    RTC_MAX_BLOCK_DATA_SHARDS, RTC_MAX_BLOCK_TOTAL_SHARDS, RTC_MAX_SHARD_PAYLOAD_BYTES,
+};
 
 /// Primitive polynomial `x^8 + x^4 + x^3 + x^2 + 1` (`0x11D`) for `GF(2^8)`.
 const GF_PRIM_POLY: u16 = 0x11D;
@@ -565,6 +569,119 @@ fn binomial_recovery_prob(k: usize, r: usize, p: f64) -> f64 {
         }
     }
     sum
+}
+
+/// Deterministic expected FEC block length `k_bar = clamp(ceil((B_media / fps) / (8 * 1050)), 2, 48)`
+/// for smooth FEC overhead budgeting without per-frame `k` quantization jitter.
+pub fn expected_fec_block_shards_k(media_kbps: u32, fps: u8) -> u8 {
+    let media_bps = f64::from(media_kbps.max(800)) * 1000.0;
+    let fps_f = f64::from(fps.max(15));
+    let k = (media_bps / (8.0 * fps_f * (RTC_MAX_SHARD_PAYLOAD_BYTES as f64))).ceil();
+    k.clamp(2.0, f64::from(RTC_MAX_BLOCK_DATA_SHARDS)) as u8
+}
+
+/// Rolling 500ms FEC parity byte-budget tracker enforcing total baseline+burst parity compliance
+/// while preserving small-block 0-RTT recovery floors (`K <= 6` and keyframes).
+#[derive(Debug, Default)]
+pub struct RollingFecByteBudget {
+    window: VecDeque<(Instant, u64, u64)>,
+    window_data_bytes: u64,
+    window_parity_bytes: u64,
+}
+
+impl RollingFecByteBudget {
+    const WINDOW: Duration = Duration::from_millis(500);
+
+    pub fn clear(&mut self) {
+        self.window.clear();
+        self.window_data_bytes = 0;
+        self.window_parity_bytes = 0;
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(ts, data_b, parity_b)) = self.window.front() {
+            if now.saturating_duration_since(ts) > Self::WINDOW {
+                self.window.pop_front();
+                self.window_data_bytes = self.window_data_bytes.saturating_sub(data_b);
+                self.window_parity_bytes = self.window_parity_bytes.saturating_sub(parity_b);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn record_frame(&mut self, now: Instant, data_bytes: u64, parity_bytes: u64) {
+        self.prune(now);
+        if data_bytes == 0 && parity_bytes == 0 {
+            return;
+        }
+        self.window.push_back((now, data_bytes, parity_bytes));
+        self.window_data_bytes = self.window_data_bytes.saturating_add(data_bytes);
+        self.window_parity_bytes = self.window_parity_bytes.saturating_add(parity_bytes);
+    }
+
+    pub fn rolling_ratio(&mut self, now: Instant) -> f64 {
+        self.prune(now);
+        if self.window_data_bytes == 0 {
+            0.0
+        } else {
+            self.window_parity_bytes as f64 / self.window_data_bytes as f64
+        }
+    }
+
+    /// Computes an effective per-frame `max_fec_ratio` tightened when rolling baseline+burst
+    /// parity bytes already exceed `base_cap`, while preserving a floor so small blocks and
+    /// correlated bursts (e.g. E07) never drop below minimum 0-RTT protection.
+    pub fn effective_ratio_cap(
+        &mut self,
+        now: Instant,
+        base_cap: Option<f64>,
+        is_small_or_keyframe: bool,
+    ) -> Option<f64> {
+        let cap = base_cap?.clamp(0.0, 1.0);
+        self.prune(now);
+        if self.window_data_bytes < 16_384 {
+            return Some(cap);
+        }
+        let allowed_parity = (self.window_data_bytes as f64) * cap;
+        let used_parity = self.window_parity_bytes as f64;
+        if used_parity <= allowed_parity {
+            Some(cap)
+        } else {
+            let overshoot = (used_parity - allowed_parity) / (self.window_data_bytes as f64);
+            let floor = if is_small_or_keyframe {
+                cap * 0.80
+            } else {
+                cap * 0.65
+            };
+            Some((cap - overshoot).max(floor))
+        }
+    }
+}
+
+/// Applies a rolling total baseline+burst parity cap (`total_ratio_cap`) to `proposed_r`
+/// while preserving a small-block protection floor (`K <= 6` and keyframes keep `>= 2` when
+/// `proposed_r >= 2`, larger blocks keep `>= 1` when `proposed_r >= 1`).
+pub fn cap_total_parity_shards(
+    data_shards_k: u8,
+    proposed_r: u8,
+    total_ratio_cap: Option<f64>,
+    is_keyframe: bool,
+) -> u8 {
+    if proposed_r == 0 {
+        return 0;
+    }
+    let Some(cap) = total_ratio_cap.filter(|c| c.is_finite()) else {
+        return proposed_r;
+    };
+    let k = usize::from(data_shards_k);
+    let max_by_ratio = ((k as f64) * cap.clamp(0.0, 1.0)).floor() as usize;
+    let small_block_floor = if is_keyframe || k <= 12 {
+        usize::from(proposed_r).min(3)
+    } else {
+        1
+    };
+    usize::from(proposed_r).min(max_by_ratio.max(small_block_floor)) as u8
 }
 
 /// Computes adaptive parity shard count `R` given source shard count `K`, observed loss rate,

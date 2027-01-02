@@ -1627,6 +1627,8 @@ mod tests {
             shards_enqueued: 2400,
             parity_shards_enqueued: 120,
             datagrams_sent: 2400,
+            admitted_datagrams: 2400,
+            backpressured_sends: 0,
             retransmits_sent: 10,
             feedback_received: 20,
             pli_received: 0,

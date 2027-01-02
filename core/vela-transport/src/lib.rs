@@ -44,9 +44,10 @@ use vela_protocol::{
     InputBundleGamepadState, InputBundlePointerState, InputEdgePayload, InputEvent,
     MEDIA_CAP_AUDIO_DATAGRAM_V1, MEDIA_CAP_INPUT_BUNDLE_V1, POINTER_DELTA_FLAG_CUMULATIVE,
     PROTOCOL_EXTENSION_VERSION_V3, PROTOCOL_EXTENSION_VERSION_V4, PROTOCOL_EXTENSION_VERSION_V5,
-    PointerDeltaCumTracker, RTC_FEC_RS_GF256, RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES,
-    RTC_PROTOCOL_VERSION, RtcCapabilitiesHeader, StillFrameHeader, UniStreamKind, VideoFrameHeader,
-    decode_gamepad_gen, encode_control, encode_gamepad_gen, unpack_gamepad_triggers,
+    PointerDeltaCumTracker, RTC_CAPS_FLAG_PROBE_PAD, RTC_CAPS_FLAG_RX_COUNTERS, RTC_FEC_RS_GF256,
+    RTC_FEC_XOR, RTC_MAX_DATAGRAM_BYTES, RTC_PROTOCOL_VERSION, RtcCapabilitiesHeader,
+    StillFrameHeader, UniStreamKind, VideoFrameHeader, decode_gamepad_gen, encode_control,
+    encode_gamepad_gen, unpack_gamepad_triggers,
 };
 
 pub use abr::{
@@ -811,6 +812,7 @@ impl VelaSession {
             max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
             fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
             adaptive_enabled: true,
+            feature_flags: RTC_CAPS_FLAG_RX_COUNTERS | RTC_CAPS_FLAG_PROBE_PAD,
         }
     }
 
@@ -874,6 +876,10 @@ impl VelaSession {
             let abr_seq = self.abr_action_watch.reserve_seq();
             (active_rtc, capable, abr_seq, sender.current_abr_action())
         };
+        self.rtc_receiver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_peer_capabilities(version, fec_schemes, adaptive_enabled);
         self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
         self.rtc_peer_capable.store(capable, Ordering::Release);
         self.abr_action_watch.publish(abr_seq, abr_action);
@@ -3929,6 +3935,7 @@ mod tests {
                 loss_rate_q16: vela_protocol::VideoFeedbackDatagram::quantize_loss_rate(0.25),
                 twcc_samples: Vec::new(),
                 nack_entries: Vec::new(),
+                rx_counters_v2: None,
             };
             let mut wire = BytesMut::new();
             fb.encode(&mut wire).unwrap();

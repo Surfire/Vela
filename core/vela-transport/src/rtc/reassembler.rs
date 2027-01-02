@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use vela_protocol::{
-    ProtocolError, RTC_FEEDBACK_FLAG_PLI, RTC_MAX_DATAGRAM_BYTES, RTC_MAX_FEEDBACK_NACK_ENTRIES,
-    RTC_MAX_FEEDBACK_TWCC_SAMPLES, ShardNackEntry, TwccArrivalSample, VideoFeedbackDatagram,
+    ProtocolError, RTC_FEEDBACK_FLAG_PLI, RTC_FEEDBACK_FLAG_RX_COUNTERS_V2, RTC_MAX_DATAGRAM_BYTES,
+    RTC_MAX_FEEDBACK_NACK_ENTRIES, RTC_MAX_FEEDBACK_TWCC_SAMPLES, RtcFeedbackRxCountersV2,
+    RtcProbePadDatagram, ShardNackEntry, TwccArrivalSample, VideoFeedbackDatagram,
     VideoFrameHeader, VideoShardHeader,
 };
 
@@ -106,6 +107,11 @@ pub struct ReassemblerStats {
 struct LossTracker {
     initialized: bool,
     highest_ext_seq: u64,
+    /// Highest extended sequence number for which every `seq <= settled_cursor` has been
+    /// finalized exactly once into either `settled_received` or `settled_lost`.
+    settled_cursor: u64,
+    settled_received: u32,
+    settled_lost: u32,
     pending_missing: BTreeMap<u64, Instant>,
     window: VecDeque<(Instant, bool)>,
     lost_in_window: usize,
@@ -121,6 +127,9 @@ impl LossTracker {
     fn reset(&mut self) {
         self.initialized = false;
         self.highest_ext_seq = 0;
+        self.settled_cursor = 0;
+        // Preserve cumulative wrapping `settled_received` & `settled_lost` monotonically across
+        // roams; the sender resets its baseline snapshot on roam/path change.
         self.pending_missing.clear();
         self.window.clear();
         self.lost_in_window = 0;
@@ -131,17 +140,63 @@ impl LossTracker {
         self.burst_sum = 0;
     }
 
-    #[cfg(test)]
-    fn on_packet(&mut self, transport_seq: u32, now: Instant) {
-        self.on_packet_with_grace(transport_seq, now, LOSS_REORDER_GRACE_TIME);
+    fn settled_counters(&self) -> (u32, u32) {
+        (self.settled_received, self.settled_lost)
     }
 
-    fn on_packet_with_grace(&mut self, transport_seq: u32, now: Instant, reorder_grace: Duration) {
+    /// Finalizes `lost_seq` (strictly the smallest pending gap) and every received packet in
+    /// `(self.settled_cursor, lost_seq)` in exact sequence order.
+    fn settle_lost_seq(&mut self, lost_seq: u64) {
+        if lost_seq > self.settled_cursor {
+            let rcvd_before = lost_seq
+                .saturating_sub(1)
+                .saturating_sub(self.settled_cursor);
+            self.settled_received = self.settled_received.wrapping_add(rcvd_before as u32);
+            self.settled_lost = self.settled_lost.wrapping_add(1);
+            self.settled_cursor = lost_seq;
+        }
+    }
+
+    /// Advances `settled_cursor` up to just before the oldest remaining pending gap (or up to
+    /// `highest_ext_seq` when no gaps remain), crediting every contiguous received packet once.
+    fn advance_settled_watermark(&mut self) {
+        if !self.initialized {
+            return;
+        }
+        let next_limit = self
+            .pending_missing
+            .first_key_value()
+            .map_or(self.highest_ext_seq, |(&oldest_missing, _)| {
+                oldest_missing.saturating_sub(1)
+            });
+        if next_limit > self.settled_cursor {
+            let delta = next_limit - self.settled_cursor;
+            self.settled_received = self.settled_received.wrapping_add(delta as u32);
+            self.settled_cursor = next_limit;
+        }
+    }
+
+    #[cfg(test)]
+    fn on_packet(&mut self, transport_seq: u32, now: Instant) {
+        let _ = self.on_packet_with_grace(transport_seq, now, LOSS_REORDER_GRACE_TIME);
+    }
+
+    /// Records a packet arrival (`0x17` shard or `0x1D` probe pad). Returns `true` iff this
+    /// `transport_seq` was not a duplicate/post-expiry arrival (used to keep cumulative wire bytes
+    /// immune to network packet duplication).
+    fn on_packet_with_grace(
+        &mut self,
+        transport_seq: u32,
+        now: Instant,
+        reorder_grace: Duration,
+    ) -> bool {
         if !self.initialized {
             self.initialized = true;
             self.highest_ext_seq = u64::from(transport_seq);
+            self.settled_cursor = self.highest_ext_seq;
+            self.settled_received = self.settled_received.wrapping_add(1);
             self.push_outcome(now, false);
-            return;
+            return true;
         }
 
         let delta = transport_seq.wrapping_sub(self.highest_ext_seq as u32) as i32;
@@ -150,14 +205,16 @@ impl LossTracker {
             self.pending_missing.clear();
             self.flush_active_burst();
             self.highest_ext_seq = self.highest_ext_seq.saturating_add(delta as u64);
+            self.settled_cursor = self.highest_ext_seq;
+            self.settled_received = self.settled_received.wrapping_add(1);
             self.push_outcome(now, false);
-            return;
+            return true;
         }
         if delta < -LOSS_MAX_SEQ_JUMP {
-            return;
+            return false;
         }
 
-        if delta > 0 {
+        let is_unique = if delta > 0 {
             let new_ext = self.highest_ext_seq.saturating_add(delta as u64);
             let gap_start = self.highest_ext_seq.saturating_add(1);
             for missing_seq in gap_start..new_ext {
@@ -165,12 +222,14 @@ impl LossTracker {
                     && let Some((evicted_seq, _)) = self.pending_missing.pop_first()
                 {
                     self.record_lost_seq(evicted_seq, now);
+                    self.settle_lost_seq(evicted_seq);
                     self.push_outcome(now, true);
                 }
                 self.pending_missing.insert(missing_seq, now);
             }
             self.highest_ext_seq = new_ext;
             self.push_outcome(now, false);
+            true
         } else {
             let back = (-delta) as u64;
             if let Some(ext_seq) = self.highest_ext_seq.checked_sub(back)
@@ -178,10 +237,14 @@ impl LossTracker {
             {
                 // Arrived out-of-order within the reorder grace window: NOT lost!
                 self.push_outcome(now, false);
+                true
+            } else {
+                false
             }
-        }
+        };
 
         self.flush_aged_with_grace(now, reorder_grace);
+        is_unique
     }
 
     #[cfg(test)]
@@ -196,12 +259,14 @@ impl LossTracker {
             if now.saturating_duration_since(gap_at) >= reorder_grace {
                 if let Some((lost_seq, _)) = self.pending_missing.pop_first() {
                     self.record_lost_seq(lost_seq, now);
+                    self.settle_lost_seq(lost_seq);
                     self.push_outcome(now, true);
                 }
             } else {
                 break;
             }
         }
+        self.advance_settled_watermark();
         self.prune_window(now);
     }
 
@@ -428,6 +493,9 @@ pub struct FrameReassembler {
     pli_retry: Option<PliRetryState>,
     recent_nack_piggyback: Vec<PiggybackNack>,
     feedback_commit_gen: u64,
+    emit_rx_counters_v2: bool,
+    rx_total_wire_bytes: u32,
+    probe_pads_received: u64,
     stats: ReassemblerStats,
 }
 
@@ -465,8 +533,31 @@ impl FrameReassembler {
             pli_retry: None,
             recent_nack_piggyback: Vec::new(),
             feedback_commit_gen: 0,
+            emit_rx_counters_v2: false,
+            rx_total_wire_bytes: 0,
+            probe_pads_received: 0,
             stats: ReassemblerStats::default(),
         }
+    }
+
+    pub fn set_emit_rx_counters_v2(&mut self, enabled: bool) {
+        self.emit_rx_counters_v2 = enabled;
+    }
+
+    pub fn emit_rx_counters_v2(&self) -> bool {
+        self.emit_rx_counters_v2
+    }
+
+    pub fn rx_total_wire_bytes(&self) -> u32 {
+        self.rx_total_wire_bytes
+    }
+
+    pub fn settled_counters(&self) -> (u32, u32) {
+        self.loss_tracker.settled_counters()
+    }
+
+    pub fn probe_pads_received(&self) -> u64 {
+        self.probe_pads_received
     }
 
     /// Computes exponential backoff interval before the next PLI retry after `attempts_sent`
@@ -596,8 +687,13 @@ impl FrameReassembler {
         self.stats.total_shards_received = self.stats.total_shards_received.saturating_add(1);
         self.update_jitter(header.send_ts_us, recv_ts_us, now);
         let reorder_grace = self.loss_reorder_grace();
-        self.loss_tracker
-            .on_packet_with_grace(header.transport_seq, now, reorder_grace);
+        if self
+            .loss_tracker
+            .on_packet_with_grace(header.transport_seq, now, reorder_grace)
+        {
+            let wire_len = VideoShardHeader::WIRE_LEN + payload.len();
+            self.rx_total_wire_bytes = self.rx_total_wire_bytes.wrapping_add(wire_len as u32);
+        }
         self.observed_loss_rate = self.loss_tracker.loss_rate();
 
         if self.twcc_buf.len() >= RTC_MAX_FEEDBACK_TWCC_SAMPLES {
@@ -816,10 +912,47 @@ impl FrameReassembler {
         }))
     }
 
+    /// Processes a disposable `0x1D RtcProbePadDatagram`: counts its wire bytes, TWCC arrival
+    /// timing, and settled receipt/loss, and NEVER feeds it to frame reassembly, NACK, or PLI.
+    pub fn on_probe_pad(&mut self, pad: RtcProbePadDatagram, now: Instant, recv_ts_us: u32) {
+        self.probe_pads_received = self.probe_pads_received.saturating_add(1);
+        self.update_jitter(pad.send_ts_us, recv_ts_us, now);
+        let reorder_grace = self.loss_reorder_grace();
+        if self
+            .loss_tracker
+            .on_packet_with_grace(pad.transport_seq, now, reorder_grace)
+        {
+            self.rx_total_wire_bytes = self.rx_total_wire_bytes.wrapping_add(pad.wire_len() as u32);
+        }
+        self.observed_loss_rate = self.loss_tracker.loss_rate();
+        if self.twcc_buf.len() >= RTC_MAX_FEEDBACK_TWCC_SAMPLES {
+            self.twcc_buf.pop_front();
+        }
+        self.twcc_buf.push_back(TwccArrivalSample {
+            transport_seq: pad.transport_seq,
+            send_ts_us: pad.send_ts_us,
+            recv_ts_us,
+        });
+        self.twcc_push_seq = self.twcc_push_seq.wrapping_add(1);
+        self.last_echo_send_ts_us = pad.send_ts_us;
+        self.last_echo_recv_at = Some(now);
+    }
+
     /// Prepares a `0x18` feedback datagram without consuming NACK attempt counters, PLI retry
     /// state, or TWCC samples until [`Self::commit_feedback`] is called after `send_datagram`
     /// succeeds locally.
     pub fn prepare_feedback(&mut self, now: Instant, rtt: Duration) -> Option<PreparedFeedback> {
+        self.prepare_feedback_at(now, rtt, 0)
+    }
+
+    /// Like [`Self::prepare_feedback`], stamping receiver monotonic microsecond clock `rx_now_us`
+    /// into the v2 settled cumulative trailer when `emit_rx_counters_v2` is negotiated.
+    pub fn prepare_feedback_at(
+        &mut self,
+        now: Instant,
+        rtt: Duration,
+        rx_now_us: u32,
+    ) -> Option<PreparedFeedback> {
         let reorder_grace = self.loss_reorder_grace();
         self.loss_tracker.flush_aged_with_grace(now, reorder_grace);
         self.observed_loss_rate = self.loss_tracker.loss_rate();
@@ -868,6 +1001,12 @@ impl FrameReassembler {
             flags |= RTC_FEEDBACK_FLAG_PLI;
             pli_gop_id = pli_gop;
         }
+        let v2_trailer_len = if self.emit_rx_counters_v2 {
+            flags |= RTC_FEEDBACK_FLAG_RX_COUNTERS_V2;
+            RtcFeedbackRxCountersV2::WIRE_LEN
+        } else {
+            0
+        };
 
         let next_feedback_seq = self.feedback_seq.wrapping_add(1);
         let twcc_samples: Vec<TwccArrivalSample> = self.twcc_buf.iter().copied().collect();
@@ -884,8 +1023,9 @@ impl FrameReassembler {
             (fresh_nack_entries.len() + self.recent_nack_piggyback.len())
                 .min(RTC_MAX_FEEDBACK_NACK_ENTRIES),
         );
-        let mut wire_len =
-            VideoFeedbackDatagram::FIXED_HEADER_LEN + twcc_count * TwccArrivalSample::WIRE_LEN;
+        let mut wire_len = VideoFeedbackDatagram::FIXED_HEADER_LEN
+            + twcc_count * TwccArrivalSample::WIRE_LEN
+            + v2_trailer_len;
         for entry in &fresh_nack_entries {
             if nack_entries.len() >= RTC_MAX_FEEDBACK_NACK_ENTRIES
                 || wire_len + ShardNackEntry::WIRE_LEN > RTC_MAX_DATAGRAM_BYTES
@@ -922,6 +1062,18 @@ impl FrameReassembler {
         let (highest_decoded_gop_id, highest_decoded_frame_id) =
             self.cumulative_decoded_watermark();
 
+        let rx_counters_v2 = if self.emit_rx_counters_v2 {
+            let (rx_settled_received, rx_settled_lost) = self.loss_tracker.settled_counters();
+            Some(RtcFeedbackRxCountersV2 {
+                rx_total_wire_bytes: self.rx_total_wire_bytes,
+                rx_now_us,
+                rx_settled_received,
+                rx_settled_lost,
+            })
+        } else {
+            None
+        };
+
         let datagram = VideoFeedbackDatagram {
             flags,
             feedback_seq: next_feedback_seq,
@@ -933,6 +1085,7 @@ impl FrameReassembler {
             loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(self.observed_loss_rate),
             twcc_samples,
             nack_entries,
+            rx_counters_v2,
         };
         debug_assert!(datagram.wire_len() <= RTC_MAX_DATAGRAM_BYTES);
 

@@ -316,6 +316,7 @@ fn bench_twcc_on_feedback_for_epoch(
         loss_rate_q16: 0,
         twcc_samples: samples,
         nack_entries: Vec::new(),
+        rx_counters_v2: None,
     };
 
     // Keep feedback timestamps tightly advancing (+10us/iter) so all 4096 entries remain in-TTL.
