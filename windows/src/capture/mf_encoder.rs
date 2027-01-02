@@ -3080,6 +3080,11 @@ pub(crate) mod win32 {
                 {
                     self.last_vbv_mean_bps
                         .store(cur_mean, std::sync::atomic::Ordering::Release);
+                } else {
+                    // Force `should_update_mf_vbv_buffer_size(0, next)` to retry `BufferSize` on
+                    // the next `set_bitrate_kbps` call even when bitrate moves by < 25%.
+                    self.last_vbv_mean_bps
+                        .store(0, std::sync::atomic::Ordering::Release);
                 }
                 tracing::info!(
                     "[vela-win-capture] Live MFT roam update: wan={}->{} gop={:?} gop_eff={:?} fps={} max_qp={}({}) gir={}({}) vbv={}KiB",
