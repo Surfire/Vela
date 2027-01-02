@@ -121,7 +121,7 @@ class SessionMoreSheetPolicyTest {
             ),
             hostOs = "windows"
         )
-        assertTrue(oneHanded.any { it.gesture.contains("悬浮胶囊") && it.action.contains("任务视图") })
+        assertTrue(oneHanded.any { it.gesture.contains("悬浮胶囊") && it.action.contains("快速切换") })
         assertFalse(oneHanded.any { it.gesture.contains("双指横向快扫") })
         assertEquals("Mac 原生多指", gesturePresetTitle(GesturePreset.MAC_NATIVE))
         assertEquals("双手修饰锚点", gesturePresetTitle(GesturePreset.CHORDED_MODIFIER))

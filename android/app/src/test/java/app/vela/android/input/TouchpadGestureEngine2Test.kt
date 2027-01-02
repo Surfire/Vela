@@ -186,7 +186,17 @@ class TouchpadGestureEngine2Test {
         assertEquals("chorded_modifier", GesturePreset.CHORDED_MODIFIER.prefKey)
         assertEquals("one_handed_capsule", GesturePreset.ONE_HANDED_CAPSULE.prefKey)
         assertEquals(GesturePreset.CHORDED_MODIFIER, GesturePreset.fromPrefKey("chorded_modifier"))
-        assertEquals(GesturePreset.MAC_NATIVE, GesturePreset.fromPrefKey("unknown"))
+        assertEquals(GesturePreset.ONE_HANDED_CAPSULE, GesturePreset.fromPrefKey("unknown"))
+        assertEquals(GesturePreset.ONE_HANDED_CAPSULE, TouchpadTuningConfig.DEFAULT.preset)
+
+        // Form-factor safe defaults: phones (<600dp) -> ONE_HANDED_CAPSULE, tablets (>=600dp) -> CHORDED_MODIFIER
+        assertEquals(GesturePreset.ONE_HANDED_CAPSULE, GesturePreset.defaultForSmallestWidthDp(360))
+        assertEquals(GesturePreset.ONE_HANDED_CAPSULE, GesturePreset.defaultForSmallestWidthDp(412))
+        assertEquals(GesturePreset.ONE_HANDED_CAPSULE, GesturePreset.defaultForSmallestWidthDp(599))
+        assertEquals(GesturePreset.CHORDED_MODIFIER, GesturePreset.defaultForSmallestWidthDp(600))
+        assertEquals(GesturePreset.CHORDED_MODIFIER, GesturePreset.defaultForSmallestWidthDp(840))
+        assertEquals(GesturePreset.ONE_HANDED_CAPSULE, TouchpadTuningConfig.defaultForSmallestWidthDp(390).preset)
+        assertEquals(GesturePreset.CHORDED_MODIFIER, TouchpadTuningConfig.defaultForSmallestWidthDp(720).preset)
 
         assertEquals("workspace", ThreeFingerRole.WORKSPACE_GESTURES.prefKey)
         assertEquals("drag", ThreeFingerRole.THREE_FINGER_DRAG.prefKey)
@@ -1042,6 +1052,7 @@ class TouchpadGestureEngine2Test {
             onHapticFeedback = { legacyHaptics += 1 },
             density = 2f,
             onSwitchSpace = { switchedSpaces.add(it) },
+            config = TouchpadTuningConfig(preset = GesturePreset.MAC_NATIVE),
             scheduler = scheduler
         )
 
