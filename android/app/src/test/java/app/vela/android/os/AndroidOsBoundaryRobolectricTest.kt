@@ -1344,6 +1344,19 @@ class AndroidOsBoundaryRobolectricTest {
     }
 
     @Test
+    @Config(sdk = [Build.VERSION_CODES.P])
+    fun sessionActivityInstantiatesWithoutApi29ClassVerificationErrorsOnAndroid9() {
+        val clazz = SessionActivity::class.java
+        val declaredFieldTypeNames = clazz.declaredFields.map { it.type.name }
+        assertFalse(
+            "SessionActivity must never declare an API 29+ PowerManager.OnThermalStatusChangedListener field directly (causes NoClassDefFoundError on Android 9 TV boxes)",
+            declaredFieldTypeNames.any { it.contains("OnThermalStatusChangedListener") }
+        )
+        val instance = clazz.getDeclaredConstructor().newInstance()
+        assertNotNull(instance)
+    }
+
+    @Test
     fun manifestDeclaresApi28MinSdkNonBreakingTvFeaturesAndLeanbackBanner() {
         assertEquals(Build.VERSION_CODES.P, app.applicationInfo.minSdkVersion)
 

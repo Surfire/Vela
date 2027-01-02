@@ -5,6 +5,29 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2027-01-02
+
+> **Vela v0.9.0 正式版：全端（Android / Android TV / macOS / Windows）UI 与交互架构深度重构、一等 Android TV 与 32 位 Android（`armeabi-v7a`）原生支持、低延迟局域网/Wi-Fi 拥塞控制与播放稳定性全面升级，并包含 Android 9 TV 实机验证修复**
+
+### Fixed
+
+- **Android 9（API 28）实机建连闪退与 TV 焦点体验修复**
+  - 将 API 29 才引入的 `PowerManager.OnThermalStatusChangedListener` 隔离到 `@RequiresApi(Build.VERSION_CODES.Q)` 的 `ThermalStatusApi29` 辅助对象，根治 Android 9 手机与电视盒子（如 S905X3）打开 `SessionActivity` 时抛 `NoClassDefFoundError` 闪退的问题，并补充 API 28 Robolectric 实例化回归测试。
+  - 修复 Android TV 冷启动未切换至 `InputMode.Keyboard` 且青色主操作按钮焦点环对比度不足的问题，冷启动首帧即以高对比白色外环高亮主按钮，遥控器按一次确认键即可直连；同时修复 TV 附近局域网卡片硬编码「需要扫码配对」角标与 IP 副标题截断问题。
+
+### Highlights (v0.9.0 正式版核心汇总)
+
+- **全端 UI 与交互重构（Android / macOS / Windows）**：Android 真宽度预算底部 Dock + 单真相源两级控制中心 + 贴合键盘单行快捷键栏（双向黏滞 `Ctrl`/`Alt`）+ 安全防误触三指预设；macOS 精简三层菜单栏与统一 Viewer 浮动 HUD；Windows 任务导向健康清单与统一跨端术语。
+- **一等 Android TV & 32 位 Android（`armeabi-v7a`）支持**：Leanback 横幅与启动入口、10 英尺防过扫布局与遥控器/手柄焦点导航、免摄像头 mDNS 验证码配对、零遮挡 TV 串流与无冲突 `VelaTvSessionControlOverlay`，以及 `arm64-v8a` + `armeabi-v7a` 双 APK 与 ABI 安全自动更新。
+- **低延迟高帧率串流与多端稳定性**：低 RTT LAN/Wi-Fi BDP 对齐 `cwnd` 封顶 + `4 MiB` UDP 缓冲 + IDR/P 帧微突发铺平、反锯齿 ABR 天花板记忆、Windows 硬件 MFT 缓存与可选崩溃自愈虚拟主屏、双端固定游戏分辨率与自定义 `W×H` 锁定、Android OLED SDR 色彩对齐与方向稳定防抖。
+
+### Highlights (English)
+
+- **Android 9 (API 28) TV Crash & Focus Hotfix**: Isolates API 29 `PowerManager.OnThermalStatusChangedListener` inside an `@RequiresApi(Build.VERSION_CODES.Q)` helper (fixing `NoClassDefFoundError` when opening `SessionActivity` on Android 9 TV boxes, covered by a new API 28 Robolectric regression test), switches TV launch to `InputMode.Keyboard` with a high-contrast white focus ring on the primary CTA for 1-press OK launch, and fixes the camera-free nearby-host badge label & IP subtitle truncation on TV.
+- **v0.9.0 General Availability**: Ships the complete cross-platform UI/UX redesign (Android, macOS, Windows), first-class Android TV & 32-bit `armeabi-v7a` dual-APK support with ABI-safe updates, low-RTT LAN/Wi-Fi congestion control & host MFT/MMCSS streaming upgrades, fixed/custom virtual display gaming resolutions, and Android SDR color fidelity.
+
+---
+
 ## [0.9.0-rc.11] - 2027-01-02
 
 > **Vela v0.9.0-rc.11 候选版：全端（Android / macOS / Windows）UI 与交互架构深度重构、一等 Android TV（Leanback 横幅 / 遥控器与手柄 D-pad 焦点导航 / 免摄像头局域网配对 / 零冲突 TV 控制栏）支持、低延迟局域网/Wi-Fi 串流抗抖动与编码性能全面升级，并首次原生支持 32 位 Android（`armeabi-v7a`）双 APK 发布与 ABI 安全自动更新**
