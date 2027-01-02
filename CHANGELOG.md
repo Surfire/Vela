@@ -5,6 +5,37 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1-rc.1] - 2027-01-02
+
+> **Vela v0.9.1-rc.1 候选版：全链路 HDR10 完全体（HEVC Prefix SEI 137/144 + Windows 虚拟屏崩溃安全 Auto-HDR + 非 HDR 端实时白电平 Reinhard-Jodie GPU Tone Mapping + macOS Apple EDR + Android CTA-861.3）、macOS 屏幕录制重启死循环修复（#158），以及 Android TV Amlogic 低延迟解码与 2.4G 遥控器呼出菜单实机修复**
+
+### Added
+
+- **全链路 HDR10 完全体（Windows Host + macOS Desktop Viewer + Android OLED）**
+  - **Windows Host HEVC Prefix SEI 137/144 静态元数据**：HDR10 IDR 关键帧自动注入合规 ITU-T H.265 Prefix SEI（`NAL 39`，Mastering Display Colour Volume 24B + MaxCLL/MaxFALL 4B，严格 RBSP `0x00 0x00 0x03` 转义，实时读取 `DXGI_OUTPUT_DESC1` 并在虚拟屏缺省时回退 Display P3 1000/0.005 nits）；SDR 与 P 帧零字节开销。
+  - **Windows 虚拟屏（MTT VDD）崩溃安全 Auto-HDR**：写盘 `DisplayLease` 先于 Win32 CCD `SET_ADVANCED_COLOR_STATE` 变更，仅对虚拟显示器在 HEVC + 10-bit + HDR10 PQ 客户端连接时自动开启 HDR，断开、切换至非 HDR 客户端/SDR/4:4:4 或崩溃重启恢复时自动还原原状，绝不修改物理显示器。
+  - **非 HDR 屏幕自动 Tone Mapping**：`effective_video_color_mode` 改为按 `client_supports_hdr_pq` 门控并将 `color_profile` 纳入 `ActiveCaptureSignature`（修复 10-bit SDR 屏幕误收 PQ 发灰及中途切换 HDR↔SDR 漏重启采集问题）；HLSL `scrgb_tonemap_srgb` 升级为按 Windows 实时 `GET_SDR_WHITE_LEVEL` 归一化的保亮度 Reinhard-Jodie 映射。
+  - **macOS Desktop Viewer Apple EDR**：启用 `AVSampleBufferDisplayLayer.wantsExtendedDynamicRangeContent = true`、解析 HEVC Prefix SEI 137/144 并附加至 `CMVideoFormatDescription`（含完整缓存键防串用）、窗口在 EDR↔SDR 显示器间拖动时自动重协商，并在工具栏与全屏 HUD 显示克制 `HDR10` 徽标。
+  - **Android & NDK CTA-861.3 静态元数据**：在 Rust NDK（`AMediaFormat_setBuffer`）与 Java `MediaFormat.KEY_HDR_STATIC_INFO` 解析并写入标准 25 字节 Type 1 `hdr-static-info`（严格仅在 ST.2084 PQ 流启用，SDR 严禁写入以保护 OLED 色彩），完善 API 28–36 HDR10 探测并补充遥测/控制中心 `HDR10` 徽标。
+
+### Fixed
+
+- **macOS 屏幕录制「需重启 Vela」死循环与重启可靠性修复（[#158](https://github.com/Surfire/Vela/issues/158)）**
+  - 抽离启动基线锚定的纯状态机 `VelaMacPermissionState`，修复 `VelaMenuBarViewModel.init` 在采样 `initialScreenRecordingGranted` 前先调 `refreshStatus() -> pollPermissionsOnce()` 导致已授权机器每次重启都被锁死在「需重启 Vela」的问题。
+  - 修复点击「前往开启屏幕录制」后未实际授权即谎称「已授权需重启」与卡片标题矛盾问题，并提供诚实的次级重启兜底入口；停止核心权限已 2/2 就绪时的无意义 1 秒后台轮询。
+  - 加固 `VelaUpdater.relaunchBundle(at:)`（等待旧 PID 退出 + 250ms LaunchServices 缓冲 + `/usr/bin/open -n` 拉起新实例 + 失败日志反馈 + 1.5s 退出兜底），并在诊断导出头新增 `Permissions: screenRecording=... accessibility=...`。
+- **Android TV 盒子实机解码延迟与 2.4G 遥控器控制栏修复**
+  - 为 Amlogic 硬件解码器开启 `vendor.low-latency.enable = 1`（实机 S905X3 `dec_p95` 从 26–43ms 降至 21.3ms）。
+  - 放行 `KeyCharacterMap.ALPHA` 类型 2.4G 飞鼠遥控器（如 `0c45:8101`）的菜单键/返回键/长按 Esc 呼出 `VelaTvSessionControlOverlay`，确保遥控器可稳定唤出控制栏与断开连接。
+
+### Highlights (English)
+
+- **Complete End-to-End HDR10 Pipeline**: Injects ITU-T H.265 Prefix SEI 137/144 metadata on Windows HDR10 IDRs, adds crash-safe write-before-mutate `DisplayLease` Auto-HDR for Windows virtual displays (MTT VDD), upgrades non-HDR client negotiation & luminance-preserving Reinhard-Jodie GPU tone mapping using live Windows `GET_SDR_WHITE_LEVEL`, enables Apple EDR + SEI 137/144 `CMVideoFormatDescription` on macOS Desktop Viewer, and wires CTA-861.3 25-byte `hdr-static-info` strictly on ST.2084 PQ streams on Android NDK/Java.
+- **macOS Screen Recording Relaunch Loop Fix (#158)**: Anchors `VelaMacPermissionState` to the launch-time `CGPreflightScreenCaptureAccess()` baseline before initial polling, hardens `VelaUpdater.relaunchBundle` (`/usr/bin/open -n` after PID exit + settle + exit failsafe), and adds live permission status to macOS diagnostics.
+- **Android TV Real-Hardware Polish**: Enables Amlogic `vendor.low-latency.enable = 1` and fixes 2.4G TV remote (`KeyCharacterMap.ALPHA`) Menu/Back/long-press-Esc session control overlay invocation.
+
+---
+
 ## [0.9.0] - 2027-01-02
 
 > **Vela v0.9.0 正式版：全端（Android / Android TV / macOS / Windows）UI 与交互架构深度重构、一等 Android TV 与 32 位 Android（`armeabi-v7a`）原生支持、低延迟局域网/Wi-Fi 拥塞控制与播放稳定性全面升级，并包含 Android 9 TV 实机验证修复**
