@@ -233,6 +233,52 @@ pub struct ConnectionStatsSnapshot {
     pub sent_bytes: u64,
 }
 
+/// Linearizable, lock-order-safe `watch` publisher for authoritative `AbrAction` updates.
+///
+/// Callers reserve a monotonic sequence while holding `rtc_sender` and publish *after*
+/// releasing `rtc_sender`, preventing ABBA deadlocks against `watch::Receiver::borrow()`
+/// while ensuring out-of-order releases never overwrite a newer action with a stale one.
+pub(crate) struct AbrActionWatch {
+    tx: tokio::sync::watch::Sender<AbrAction>,
+    next_seq: AtomicU64,
+    published_seq: AtomicU64,
+}
+
+impl AbrActionWatch {
+    pub(crate) fn new(initial: AbrAction) -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(initial);
+        Self {
+            tx,
+            next_seq: AtomicU64::new(0),
+            published_seq: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reserve_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn publish(&self, seq: u64, action: AbrAction) {
+        self.tx.send_if_modified(|cur| {
+            if seq < self.published_seq.load(Ordering::Acquire) {
+                return false;
+            }
+            self.published_seq.store(seq, Ordering::Release);
+            if *cur != action {
+                *cur = action;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<AbrAction> {
+        self.tx.subscribe()
+    }
+}
+
 pub struct VelaSession {
     pub(crate) conn: QuicConn,
     peer_auth_id: Option<String>,
@@ -292,6 +338,7 @@ pub struct VelaSession {
     rtc_estimated_jitter_us: Arc<AtomicU64>,
     rtc_quic_loss_state: std::sync::Mutex<(u64, u64, f64, Instant)>,
     path_epoch: Arc<AtomicU64>,
+    abr_action_watch: Arc<AbrActionWatch>,
     last_path_identity: std::sync::Mutex<(PathIdentity, PathSwitchHysteresis)>,
     pending_stream_roam_idr: Arc<AtomicBool>,
     demux_task: tokio::task::AbortHandle,
@@ -362,12 +409,12 @@ impl VelaSession {
             rtc_epoch,
         )));
         let rtc_active_mode = Arc::new(AtomicBool::new(false));
-        let rtc_pacer_rate_bps = Arc::new(AtomicU64::new(
-            rtc_sender
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pacer_rate_bps(),
-        ));
+        let (initial_pacer_bps, initial_abr_action) = {
+            let sender = rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            (sender.pacer_rate_bps(), sender.current_abr_action())
+        };
+        let rtc_pacer_rate_bps = Arc::new(AtomicU64::new(initial_pacer_bps));
+        let abr_action_watch = Arc::new(AbrActionWatch::new(initial_abr_action));
         let rtc_receiver = Arc::new(std::sync::Mutex::new(rtc::RtcReceiverEngine::new(
             rtc_epoch,
         )));
@@ -410,6 +457,7 @@ impl VelaSession {
             rtc_last_shard_elapsed_ms: rtc_last_shard_elapsed_ms.clone(),
             rtc_estimated_jitter_us: rtc_estimated_jitter_us.clone(),
             path_epoch: path_epoch.clone(),
+            abr_action_watch: abr_action_watch.clone(),
         });
 
         Self {
@@ -482,6 +530,7 @@ impl VelaSession {
             rtc_estimated_jitter_us,
             rtc_quic_loss_state: std::sync::Mutex::new((0, 0, 0.0, Instant::now())),
             path_epoch,
+            abr_action_watch,
             last_path_identity: std::sync::Mutex::new((
                 initial_path_identity,
                 PathSwitchHysteresis::default(),
@@ -647,11 +696,17 @@ impl VelaSession {
             .last_path_identity
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = (identity, PathSwitchHysteresis::default());
-        let pacing_bps = {
+        let (pacing_bps, abr_seq, abr_action) = {
             let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
             sender.seed_cold_start(kbps, fps, now);
-            sender.pacer_rate_bps()
+            let abr_seq = self.abr_action_watch.reserve_seq();
+            (
+                sender.pacer_rate_bps(),
+                abr_seq,
+                sender.current_abr_action(),
+            )
         };
+        self.abr_action_watch.publish(abr_seq, abr_action);
         self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
         self.stream_pacing_target_kbps
             .store(kbps, Ordering::Relaxed);
@@ -672,7 +727,7 @@ impl VelaSession {
             .last_path_identity
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = (new_identity, PathSwitchHysteresis::default());
-        let (reset, active_rtc, pacing_bps) = {
+        let (reset, active_rtc, pacing_bps, abr_seq, abr_action) = {
             let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
             let reset = sender.on_path_changed(
                 new_epoch,
@@ -680,12 +735,16 @@ impl VelaSession {
                 policy.initial_fps,
                 now,
             );
+            let abr_seq = self.abr_action_watch.reserve_seq();
             (
                 reset,
                 sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
                 sender.pacer_rate_bps(),
+                abr_seq,
+                sender.current_abr_action(),
             )
         };
+        self.abr_action_watch.publish(abr_seq, abr_action);
         self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
         self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
         self.stream_pacing_target_kbps
@@ -799,16 +858,25 @@ impl VelaSession {
         fec_schemes: u8,
         adaptive_enabled: bool,
     ) {
-        let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-        sender.set_peer_capabilities(version, max_datagram_bytes, fec_schemes, adaptive_enabled);
-        let active_rtc = sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc;
-        if sender.take_pending_stream_exit_idr() {
-            self.pending_stream_roam_idr.store(true, Ordering::Release);
-        }
-        let capable = sender.router().is_peer_rtc_capable();
-        drop(sender);
+        let (active_rtc, capable, abr_seq, abr_action) = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            sender.set_peer_capabilities(
+                version,
+                max_datagram_bytes,
+                fec_schemes,
+                adaptive_enabled,
+            );
+            let active_rtc = sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc;
+            if sender.take_pending_stream_exit_idr() {
+                self.pending_stream_roam_idr.store(true, Ordering::Release);
+            }
+            let capable = sender.router().is_peer_rtc_capable();
+            let abr_seq = self.abr_action_watch.reserve_seq();
+            (active_rtc, capable, abr_seq, sender.current_abr_action())
+        };
         self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
         self.rtc_peer_capable.store(capable, Ordering::Release);
+        self.abr_action_watch.publish(abr_seq, abr_action);
     }
 
     /// Returns `true` once the remote peer has advertised compatible `vela-rtc` capabilities
@@ -820,33 +888,45 @@ impl VelaSession {
     /// Overrides the `vela-rtc` path routing policy (`Auto`, `AutoPreferRtcOnWan`, `ForceStream`,
     /// `ForceRtcIfNegotiated`).
     pub fn set_rtc_routing_policy(&self, policy: rtc::RtcRoutingPolicy) {
-        let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-        sender.set_routing_policy(policy);
-        let active_rtc = sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc;
-        if sender.take_pending_stream_exit_idr() {
-            self.pending_stream_roam_idr.store(true, Ordering::Release);
-        }
-        drop(sender);
+        let (active_rtc, abr_seq, abr_action) = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            sender.set_routing_policy(policy);
+            let active_rtc = sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc;
+            if sender.take_pending_stream_exit_idr() {
+                self.pending_stream_roam_idr.store(true, Ordering::Release);
+            }
+            let abr_seq = self.abr_action_watch.reserve_seq();
+            (active_rtc, abr_seq, sender.current_abr_action())
+        };
         self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
+        self.abr_action_watch.publish(abr_seq, abr_action);
     }
 
     /// Updates the unified maximum bitrate & frame-rate caps across BOTH `StreamPerFrame` and
     /// `VelaRtc` (preserving any active `ultra_low_rtt_floor_kbps` boost) and returns the
     /// effective `(max_kbps, max_fps)`.
     pub fn set_abr_caps(&self, max_kbps: u32, max_fps: u8) -> (u32, u8) {
-        self.rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_target_caps(max_kbps, max_fps)
+        let (caps, abr_seq, abr_action) = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            let caps = sender.set_target_caps(max_kbps, max_fps);
+            let abr_seq = self.abr_action_watch.reserve_seq();
+            (caps, abr_seq, sender.current_abr_action())
+        };
+        self.abr_action_watch.publish(abr_seq, abr_action);
+        caps
     }
 
     /// Sets or clears the unified ultra-low-RTT / USB-C bitrate ceiling floor (e.g. `45_000` kbps)
     /// across both `StreamPerFrame` and `VelaRtc`, returning the effective `(max_kbps, max_fps)`.
     pub fn set_abr_ultra_low_rtt_floor_kbps(&self, floor_kbps: u32) -> (u32, u8) {
-        self.rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_ultra_low_rtt_floor_kbps(floor_kbps)
+        let (caps, abr_seq, abr_action) = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            let caps = sender.set_ultra_low_rtt_floor_kbps(floor_kbps);
+            let abr_seq = self.abr_action_watch.reserve_seq();
+            (caps, abr_seq, sender.current_abr_action())
+        };
+        self.abr_action_watch.publish(abr_seq, abr_action);
+        caps
     }
 
     /// Returns the unified `(max_kbps, max_fps)` caps currently active on this session.
@@ -863,10 +943,13 @@ impl VelaSession {
     pub fn set_audio_bitrate_kbps(&self, kbps: u32) {
         self.audio_bitrate_kbps_cached
             .store(kbps, Ordering::Relaxed);
-        self.rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_audio_bitrate_kbps(kbps);
+        let (abr_seq, abr_action) = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            sender.set_audio_bitrate_kbps(kbps);
+            let abr_seq = self.abr_action_watch.reserve_seq();
+            (abr_seq, sender.current_abr_action())
+        };
+        self.abr_action_watch.publish(abr_seq, abr_action);
     }
 
     /// Lock-free check indicating whether host audio is currently active (either configured with
@@ -908,11 +991,13 @@ impl VelaSession {
         if ref_stalled && self.pending_stream_roam_idr.load(Ordering::Acquire) {
             return self.current_abr_action();
         }
-        let action = self
-            .rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_stream_sample(Instant::now(), sample, ref_stalled);
+        let (abr_seq, action) = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            let action = sender.on_stream_sample(Instant::now(), sample, ref_stalled);
+            let abr_seq = self.abr_action_watch.reserve_seq();
+            (abr_seq, action)
+        };
+        self.abr_action_watch.publish(abr_seq, action);
         self.stream_pacing_target_kbps
             .store(action.target_bitrate_kbps, Ordering::Relaxed);
         self.stream_pacing_target_fps
@@ -930,11 +1015,14 @@ impl VelaSession {
         if ref_stalled && self.pending_stream_roam_idr.load(Ordering::Acquire) {
             return self.current_abr_action();
         }
-        let action = self
-            .rtc_sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_stream_sample_for_epoch(epoch, Instant::now(), sample, ref_stalled);
+        let (abr_seq, action) = {
+            let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
+            let action =
+                sender.on_stream_sample_for_epoch(epoch, Instant::now(), sample, ref_stalled);
+            let abr_seq = self.abr_action_watch.reserve_seq();
+            (abr_seq, action)
+        };
+        self.abr_action_watch.publish(abr_seq, action);
         self.stream_pacing_target_kbps
             .store(action.target_bitrate_kbps, Ordering::Relaxed);
         self.stream_pacing_target_fps
@@ -950,13 +1038,26 @@ impl VelaSession {
             .current_abr_action()
     }
 
+    /// Subscribes to event-driven `AbrAction` updates delivered immediately (0ms poll lag)
+    /// whenever `0x18` feedback, `StreamPerFrame` ABR ticks, mode switches, cap updates, or
+    /// path/seed transitions change the authoritative target bitrate or FPS.
+    pub fn subscribe_abr_action(&self) -> tokio::sync::watch::Receiver<AbrAction> {
+        self.abr_action_watch.subscribe()
+    }
+
     /// Explicitly seeds the unified rate controller and pacer to `(kbps, fps)` immediately.
     pub fn seed_abr_rate(&self, kbps: u32, fps: u8) {
-        let pacing_bps = {
+        let (pacing_bps, abr_seq, abr_action) = {
             let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
             sender.seed_rate(kbps, fps, Instant::now());
-            sender.pacer_rate_bps()
+            let abr_seq = self.abr_action_watch.reserve_seq();
+            (
+                sender.pacer_rate_bps(),
+                abr_seq,
+                sender.current_abr_action(),
+            )
         };
+        self.abr_action_watch.publish(abr_seq, abr_action);
         self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
         self.stream_pacing_target_kbps
             .store(kbps, Ordering::Relaxed);
@@ -1084,7 +1185,7 @@ impl VelaSession {
                 max_fps,
             },
         );
-        let (active_rtc, pacing_bps) = {
+        let (active_rtc, pacing_bps, abr_seq, abr_action) = {
             let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
             sender.on_path_changed(
                 new_epoch,
@@ -1092,11 +1193,15 @@ impl VelaSession {
                 policy.initial_fps,
                 now,
             );
+            let abr_seq = self.abr_action_watch.reserve_seq();
             (
                 sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
                 sender.pacer_rate_bps(),
+                abr_seq,
+                sender.current_abr_action(),
             )
         };
+        self.abr_action_watch.publish(abr_seq, abr_action);
         self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
         self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
         self.rtc_receiver
@@ -1312,7 +1417,7 @@ impl VelaSession {
             // Phase 1 (brief lock): evaluate mode & snapshot FEC/ULP encode parameters.
             // Do not let unmeasured synthetic `QUIC_INITIAL_RTT` (50ms default before first ACK)
             // trigger `AutoPreferRtcOnWan` frame-#1 WAN cold-start into `VelaRtc` on direct LAN.
-            let (step, active_rtc, pacing_bps, exited_rtc_needs_idr) = {
+            let (step, active_rtc, pacing_bps, exited_rtc_needs_idr, abr_seq, abr_action) = {
                 let mut sender = self.rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                 let prev_mode = sender.video_transport_mode();
                 let mode = if should_defer_wan_cold_start_on_unmeasured_rtt(
@@ -1335,6 +1440,8 @@ impl VelaSession {
                     sender.arm_handoff_idr();
                 }
                 let bps = sender.pacer_rate_bps();
+                let abr_seq = self.abr_action_watch.reserve_seq();
+                let abr_action = sender.current_abr_action();
                 let step = if active {
                     match sender.prepare_frame_snapshot(&header, payload.len(), now) {
                         rtc::FramePrepareDecision::Skip { needs_idr } => {
@@ -1362,8 +1469,9 @@ impl VelaSession {
                 } else {
                     RtcSnapshotStep::UseStream
                 };
-                (step, active, bps, exited_needs_idr)
+                (step, active, bps, exited_needs_idr, abr_seq, abr_action)
             };
+            self.abr_action_watch.publish(abr_seq, abr_action);
             self.rtc_active_mode.store(active_rtc, Ordering::Relaxed);
             self.rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
             if exited_rtc_needs_idr {
@@ -3747,5 +3855,118 @@ mod tests {
         assert!(p_g2_idr > p_g1_idr);
         assert!(p_g2_idr > p_g2_p1);
         assert!(p_g2_p1 > p_g1_idr);
+    }
+
+    #[tokio::test]
+    async fn subscribe_abr_action_pushes_immediately_on_0x18_feedback_without_poll_lag() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let server = VelaServer::bind((Ipv4Addr::LOCALHOST, 0).into(), None).unwrap();
+            let addr = server.local_addr().unwrap();
+            let fp = server.fingerprint_hex();
+            let connect = async {
+                let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                    .await
+                    .unwrap();
+                client
+                    .send_control(&ControlMessage::Ping { ts_us: 1 })
+                    .await
+                    .unwrap();
+                client
+            };
+            let (sender, client) = tokio::join!(server.accept(), connect);
+            let sender = sender.unwrap();
+            let _ = sender.recv_control().await.unwrap();
+
+            // Put sender into active VelaRtc mode so `0x18 VideoFeedbackDatagram` drives GCC ABR.
+            sender.set_peer_rtc_capabilities(
+                RTC_PROTOCOL_VERSION,
+                RTC_MAX_DATAGRAM_BYTES as u16,
+                RTC_FEC_XOR | RTC_FEC_RS_GF256,
+                true,
+            );
+            sender.set_rtc_routing_policy(rtc::RtcRoutingPolicy::ForceRtcIfNegotiated);
+            sender.seed_abr_rate(18_000, 60);
+            let idr = VideoFrameHeader {
+                gop_id: 1,
+                frame_id: 0,
+                pts_us: 0,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                flags: VIDEO_FLAG_KEYFRAME,
+            };
+            let _ = sender
+                .send_video_frame(idr, Bytes::from(vec![0x5Au8; 4_096]))
+                .await
+                .unwrap();
+            assert_eq!(sender.video_transport_mode(), rtc::VideoTransportMode::VelaRtc);
+
+            // Subscribe AFTER entering VelaRtc and verify initial snapshot matches authoritative state.
+            let mut abr_rx = sender.subscribe_abr_action();
+            let initial = *abr_rx.borrow();
+            assert_eq!(initial, sender.current_abr_action());
+
+            // 1. Seed transition wakes subscriber immediately (0ms).
+            sender.seed_abr_rate(16_000, 60);
+            tokio::time::timeout(Duration::from_millis(50), abr_rx.changed())
+                .await
+                .expect("seed_abr_rate must notify subscriber immediately")
+                .expect("watch channel must stay open");
+            let seeded = *abr_rx.borrow_and_update();
+            assert_eq!(seeded, sender.current_abr_action());
+            assert_ne!(seeded, initial);
+
+            // 2. Real wire `0x18` feedback datagram with severe loss wakes subscriber immediately
+            //    (well under the legacy 250ms poll interval) with GCC's reduced bitrate action.
+            let fb = vela_protocol::VideoFeedbackDatagram {
+                flags: 0,
+                feedback_seq: 1,
+                echo_send_ts_us: 10_000,
+                hold_time_us: 0,
+                highest_decoded_gop_id: 1,
+                highest_decoded_frame_id: 0,
+                pli_gop_id: 0,
+                loss_rate_q16: vela_protocol::VideoFeedbackDatagram::quantize_loss_rate(0.25),
+                twcc_samples: Vec::new(),
+                nack_entries: Vec::new(),
+            };
+            let mut wire = BytesMut::new();
+            fb.encode(&mut wire).unwrap();
+
+            let sent_at = Instant::now();
+            client.conn.send_datagram(wire.freeze()).unwrap();
+            tokio::time::timeout(Duration::from_millis(120), abr_rx.changed())
+                .await
+                .expect("0x18 feedback must push AbrAction immediately without 250ms poll lag")
+                .expect("watch channel must stay open");
+            let elapsed = sent_at.elapsed();
+            let after_fb = *abr_rx.borrow_and_update();
+            assert!(
+                after_fb.target_bitrate_kbps < seeded.target_bitrate_kbps,
+                "25% loss 0x18 feedback must cut target bitrate: before={seeded:?} after={after_fb:?}"
+            );
+            assert_eq!(after_fb, sender.current_abr_action());
+            assert!(
+                elapsed < Duration::from_millis(120),
+                "0x18 ABR push latency {elapsed:?} exceeded immediate bound"
+            );
+
+            // 3. Re-applying an identical action must NOT spuriously wake the subscriber.
+            let cur = sender.current_abr_action();
+            sender.set_audio_bitrate_kbps(sender.audio_bitrate_kbps());
+            assert_eq!(sender.current_abr_action(), cur);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), abr_rx.changed())
+                    .await
+                    .is_err(),
+                "unchanged AbrAction must not spuriously trigger send_if_modified"
+            );
+
+            client.close();
+            sender.close();
+            server.close();
+        })
+        .await
+        .expect("event-driven ABR subscription test must complete cleanly");
     }
 }

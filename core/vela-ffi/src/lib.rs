@@ -1111,116 +1111,179 @@ pub unsafe extern "C" fn vela_server_start_ex(
                         let mut prev_stats = abr_sess.connection_abr_stats_snapshot();
                         let mut prev_tick_at = std::time::Instant::now();
                         let mut prev_mode = abr_sess.video_transport_mode();
-                        loop {
-                            tick.tick().await;
-                            let now = std::time::Instant::now();
-                            let elapsed = now.saturating_duration_since(prev_tick_at);
-                            let rtt = abr_sess.rtt();
-                            let cur_stats = abr_sess.connection_abr_stats_snapshot();
-                            let actual_send_kbps = if elapsed >= Duration::from_millis(100) {
-                                let sent_bytes_delta =
-                                    cur_stats.sent_bytes.saturating_sub(prev_stats.sent_bytes);
-                                let kbps = ((sent_bytes_delta as f64 * 8.0)
-                                    / (elapsed.as_secs_f64() * 1000.0))
-                                    .round()
-                                    .clamp(0.0, u32::MAX as f64)
-                                    as u32;
-                                Some(kbps)
-                            } else {
-                                None
-                            };
-                            let sample = TransportStatsSample {
-                                rtt,
-                                lost_packets_delta: cur_stats
-                                    .lost_packets
-                                    .saturating_sub(prev_stats.lost_packets),
-                                sent_packets_delta: cur_stats
-                                    .sent_packets
-                                    .saturating_sub(prev_stats.sent_packets),
-                                congestion_events_delta: cur_stats
-                                    .congestion_events
-                                    .saturating_sub(prev_stats.congestion_events),
-                                cwnd_bytes: cur_stats.cwnd_bytes,
-                                actual_send_kbps,
-                            };
-                            prev_stats = cur_stats;
-                            prev_tick_at = now;
-
-                            if !ultra_low_rtt_boosted
-                                && (remote_is_usb || rtt < Duration::from_micros(2_500))
-                            {
-                                ultra_low_rtt_boosted = true;
-                                let _ = abr_sess.set_abr_ultra_low_rtt_floor_kbps(45_000);
-                            }
-
-                            let active_mode = abr_sess.video_transport_mode();
-                            let mode_changed = active_mode != prev_mode;
-                            if mode_changed {
-                                prev_mode = active_mode;
-                            }
-                            let action = abr_sess.on_stream_abr_sample(sample, false);
-                            let cur_path = abr_sess.remote_label();
-                            let path_changed = cur_path != last_path;
-                            if path_changed {
-                                last_path = cur_path.clone();
-                            }
+                        let mut abr_rx = abr_sess.subscribe_abr_action();
+                        let emit_abr_update = |action: AbrAction,
+                                               active_mode: VideoTransportMode,
+                                               mode_changed: bool,
+                                               cur_path: &str,
+                                               rtt: Duration,
+                                               cwnd_bytes: u64,
+                                               actual_send_kbps: Option<u32>,
+                                               sample: TransportStatsSample| {
                             let mode_str = match active_mode {
                                 VideoTransportMode::VelaRtc => "rtc",
                                 VideoTransportMode::StreamPerFrame => "stream",
                             };
-                            let action_changed = {
-                                let mut prev =
-                                    abr_last.lock().unwrap_or_else(|e| e.into_inner());
-                                if *prev != Some(action) {
-                                    *prev = Some(action);
-                                    true
-                                } else {
-                                    false
-                                }
+                            let json = if active_mode == VideoTransportMode::VelaRtc
+                                || mode_changed
+                            {
+                                let tele = abr_sess.rtc_sender_telemetry();
+                                format!(
+                                    "{{\"target_bitrate_kbps\":{},\"wire_budget_kbps\":{},\"audio_bitrate_kbps\":{},\"enc_gain_ewma\":{:.2},\"target_fps\":{},\"rtt_ms\":{:.1},\"cwnd_bytes\":{},\"actual_send_kbps\":{},\"lost_delta\":{},\"sent_delta\":{},\"cong_delta\":{},\"path\":\"{}\",\"mode\":\"{}\",\"rtc_loss_pct\":{:.2},\"rtc_acked_kbps\":{},\"rtc_fec_pct\":{},\"rtc_rtx\":{},\"rtc_pli\":{},\"rtc_locked\":{}}}",
+                                    action.target_bitrate_kbps,
+                                    tele.wire_budget_kbps,
+                                    abr_sess.audio_bitrate_kbps(),
+                                    tele.enc_gain_ewma,
+                                    action.target_fps,
+                                    rtt.as_secs_f64() * 1000.0,
+                                    cwnd_bytes,
+                                    actual_send_kbps.unwrap_or(0),
+                                    sample.lost_packets_delta,
+                                    sample.sent_packets_delta,
+                                    sample.congestion_events_delta,
+                                    cur_path,
+                                    mode_str,
+                                    tele.recent_feedback_loss_rate * 100.0,
+                                    tele.acked_receive_kbps.unwrap_or(0),
+                                    tele.fec_overhead_pct,
+                                    tele.retransmits_sent,
+                                    tele.pli_received,
+                                    tele.stream_locked
+                                )
+                            } else {
+                                format!(
+                                    "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1},\"cwnd_bytes\":{},\"actual_send_kbps\":{},\"lost_delta\":{},\"sent_delta\":{},\"cong_delta\":{},\"path\":\"{}\",\"mode\":\"{}\"}}",
+                                    action.target_bitrate_kbps,
+                                    action.target_fps,
+                                    rtt.as_secs_f64() * 1000.0,
+                                    cwnd_bytes,
+                                    actual_send_kbps.unwrap_or(0),
+                                    sample.lost_packets_delta,
+                                    sample.sent_packets_delta,
+                                    sample.congestion_events_delta,
+                                    cur_path,
+                                    mode_str
+                                )
                             };
-                            if action_changed || path_changed || mode_changed {
-                                let json = if active_mode == VideoTransportMode::VelaRtc
-                                    || mode_changed
-                                {
-                                    let tele = abr_sess.rtc_sender_telemetry();
-                                    format!(
-                                        "{{\"target_bitrate_kbps\":{},\"wire_budget_kbps\":{},\"audio_bitrate_kbps\":{},\"enc_gain_ewma\":{:.2},\"target_fps\":{},\"rtt_ms\":{:.1},\"cwnd_bytes\":{},\"actual_send_kbps\":{},\"lost_delta\":{},\"sent_delta\":{},\"cong_delta\":{},\"path\":\"{}\",\"mode\":\"{}\",\"rtc_loss_pct\":{:.2},\"rtc_acked_kbps\":{},\"rtc_fec_pct\":{},\"rtc_rtx\":{},\"rtc_pli\":{},\"rtc_locked\":{}}}",
-                                        action.target_bitrate_kbps,
-                                        tele.wire_budget_kbps,
-                                        abr_sess.audio_bitrate_kbps(),
-                                        tele.enc_gain_ewma,
-                                        action.target_fps,
-                                        rtt.as_secs_f64() * 1000.0,
-                                        cur_stats.cwnd_bytes,
-                                        actual_send_kbps.unwrap_or(0),
-                                        sample.lost_packets_delta,
-                                        sample.sent_packets_delta,
-                                        sample.congestion_events_delta,
-                                        cur_path,
-                                        mode_str,
-                                        tele.recent_feedback_loss_rate * 100.0,
-                                        tele.acked_receive_kbps.unwrap_or(0),
-                                        tele.fec_overhead_pct,
-                                        tele.retransmits_sent,
-                                        tele.pli_received,
-                                        tele.stream_locked
-                                    )
-                                } else {
-                                    format!(
-                                        "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1},\"cwnd_bytes\":{},\"actual_send_kbps\":{},\"lost_delta\":{},\"sent_delta\":{},\"cong_delta\":{},\"path\":\"{}\",\"mode\":\"{}\"}}",
-                                        action.target_bitrate_kbps,
-                                        action.target_fps,
-                                        rtt.as_secs_f64() * 1000.0,
-                                        cur_stats.cwnd_bytes,
-                                        actual_send_kbps.unwrap_or(0),
-                                        sample.lost_packets_delta,
-                                        sample.sent_packets_delta,
-                                        sample.congestion_events_delta,
-                                        cur_path,
-                                        mode_str
-                                    )
-                                };
-                                abr_cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
+                            abr_cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
+                        };
+                        loop {
+                            tokio::select! {
+                                changed = abr_rx.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                    let action = *abr_rx.borrow_and_update();
+                                    let rtt = abr_sess.rtt();
+                                    let cur_stats = abr_sess.connection_abr_stats_snapshot();
+                                    let active_mode = abr_sess.video_transport_mode();
+                                    let mode_changed = active_mode != prev_mode;
+                                    if mode_changed {
+                                        prev_mode = active_mode;
+                                    }
+                                    let cur_path = abr_sess.remote_label();
+                                    let path_changed = cur_path != last_path;
+                                    if path_changed {
+                                        last_path = cur_path.clone();
+                                    }
+                                    let action_changed = {
+                                        let mut prev =
+                                            abr_last.lock().unwrap_or_else(|e| e.into_inner());
+                                        if *prev != Some(action) {
+                                            *prev = Some(action);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if action_changed || path_changed || mode_changed {
+                                        emit_abr_update(
+                                            action,
+                                            active_mode,
+                                            mode_changed,
+                                            &cur_path,
+                                            rtt,
+                                            cur_stats.cwnd_bytes,
+                                            None,
+                                            TransportStatsSample::default(),
+                                        );
+                                    }
+                                }
+                                _ = tick.tick() => {
+                                    let now = std::time::Instant::now();
+                                    let elapsed = now.saturating_duration_since(prev_tick_at);
+                                    let rtt = abr_sess.rtt();
+                                    let cur_stats = abr_sess.connection_abr_stats_snapshot();
+                                    let actual_send_kbps = if elapsed >= Duration::from_millis(100) {
+                                        let sent_bytes_delta =
+                                            cur_stats.sent_bytes.saturating_sub(prev_stats.sent_bytes);
+                                        let kbps = ((sent_bytes_delta as f64 * 8.0)
+                                            / (elapsed.as_secs_f64() * 1000.0))
+                                            .round()
+                                            .clamp(0.0, u32::MAX as f64)
+                                            as u32;
+                                        Some(kbps)
+                                    } else {
+                                        None
+                                    };
+                                    let sample = TransportStatsSample {
+                                        rtt,
+                                        lost_packets_delta: cur_stats
+                                            .lost_packets
+                                            .saturating_sub(prev_stats.lost_packets),
+                                        sent_packets_delta: cur_stats
+                                            .sent_packets
+                                            .saturating_sub(prev_stats.sent_packets),
+                                        congestion_events_delta: cur_stats
+                                            .congestion_events
+                                            .saturating_sub(prev_stats.congestion_events),
+                                        cwnd_bytes: cur_stats.cwnd_bytes,
+                                        actual_send_kbps,
+                                    };
+                                    prev_stats = cur_stats;
+                                    prev_tick_at = now;
+
+                                    if !ultra_low_rtt_boosted
+                                        && (remote_is_usb || rtt < Duration::from_micros(2_500))
+                                    {
+                                        ultra_low_rtt_boosted = true;
+                                        let _ = abr_sess.set_abr_ultra_low_rtt_floor_kbps(45_000);
+                                    }
+
+                                    let active_mode = abr_sess.video_transport_mode();
+                                    let mode_changed = active_mode != prev_mode;
+                                    if mode_changed {
+                                        prev_mode = active_mode;
+                                    }
+                                    let action = abr_sess.on_stream_abr_sample(sample, false);
+                                    let cur_path = abr_sess.remote_label();
+                                    let path_changed = cur_path != last_path;
+                                    if path_changed {
+                                        last_path = cur_path.clone();
+                                    }
+                                    let action_changed = {
+                                        let mut prev =
+                                            abr_last.lock().unwrap_or_else(|e| e.into_inner());
+                                        if *prev != Some(action) {
+                                            *prev = Some(action);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if action_changed || path_changed || mode_changed {
+                                        emit_abr_update(
+                                            action,
+                                            active_mode,
+                                            mode_changed,
+                                            &cur_path,
+                                            rtt,
+                                            cur_stats.cwnd_bytes,
+                                            actual_send_kbps,
+                                            sample,
+                                        );
+                                    }
+                                }
                             }
                         }
                     });
