@@ -111,6 +111,12 @@ def job_passed_steps(
         job_data = api_fn(f"repos/{repo}/actions/jobs/{job_id}", token)
         if not isinstance(job_data, dict):
             continue
+        if job_data.get("status") not in (None, "completed"):
+            continue
+        if job_data.get("conclusion") not in (None, "success"):
+            continue
+        if job_data.get("head_sha") not in (None, sha):
+            continue
         step_status = {
             step.get("name"): (step.get("status"), step.get("conclusion"))
             for step in job_data.get("steps", [])
@@ -119,6 +125,65 @@ def job_passed_steps(
         if all(step_status.get(req) == ("completed", "success") for req in required_steps):
             return job_id
     return None
+
+
+def check_job_passed_step_sets(
+    repo: str,
+    candidate_shas: list[str],
+    local_tree: str,
+    job_name: str,
+    required_step_sets: list[list[str]],
+    token: str,
+    *,
+    allow_local_macos_attestation: bool = False,
+    api_fn=gh_api_json,
+) -> tuple[bool, str]:
+    """Check whether `job_name` passed any required step-set on any candidate SHA for `local_tree`."""
+    if not candidate_shas:
+        return False, f"No candidate commits for tree {local_tree[:12]}."
+
+    for cand in candidate_shas:
+        for step_set in required_step_sets:
+            try:
+                job_id = job_passed_steps(
+                    repo,
+                    cand,
+                    job_name,
+                    step_set,
+                    token,
+                    api_fn=api_fn,
+                )
+                if job_id is not None:
+                    return True, f"{job_name} (job {job_id}, commit {cand[:12]}, tree {local_tree[:12]})"
+            except Exception as exc:
+                print(
+                    f"Warning: check lookup failed for job '{job_name}' on {cand[:12]}: {exc}",
+                    file=sys.stderr,
+                )
+
+    if allow_local_macos_attestation and job_name == "verify-macos":
+        for cand in candidate_shas:
+            attested, attest_reason = check_local_macos_attestation(
+                repo,
+                cand,
+                local_tree,
+                token,
+                api_fn=api_fn,
+            )
+            if attested:
+                return (
+                    True,
+                    f"{job_name} (local attestation {LOCAL_MACOS_CONTEXT}, commit {cand[:12]}, tree {local_tree[:12]})",
+                )
+            print(
+                f"Info: local macOS attestation not accepted on {cand[:12]}: {attest_reason}",
+                file=sys.stderr,
+            )
+
+    return (
+        False,
+        f"No verified CI job '{job_name}' with required steps {required_step_sets} found for tree {local_tree[:12]}.",
+    )
 
 
 def resolve_local_tree(repo_root: Path, sha: str) -> str:

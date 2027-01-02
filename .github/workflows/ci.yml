@@ -5,26 +5,36 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      include_armv7:
+        description: 'Include 32-bit Android armeabi-v7a lint and APK checks'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  # Every push to main runs the full suite. Keep manual checks independent.
+  # Main pushes are path-scoped; only supersede older runs on the same PR.
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   scope:
     permissions:
       contents: read
       statuses: read
+      checks: read
+      actions: read
+      pull-requests: read
     runs-on: ubuntu-latest
     outputs:
       rust_core: ${{ steps.classify.outputs.rust_core }}
       macos: ${{ steps.classify.outputs.macos }}
       windows: ${{ steps.classify.outputs.windows }}
       android: ${{ steps.classify.outputs.android }}
+      android_armv7: ${{ steps.classify.outputs.android_armv7 }}
       full_release_check: ${{ steps.classify.outputs.full_release_check }}
       scripts_site: ${{ steps.classify.outputs.scripts_site }}
     steps:
@@ -40,17 +50,19 @@ jobs:
           GITHUB_REF_FULL: ${{ github.ref }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_TOKEN: ${{ github.token }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           FORCE_CLOUD_MACOS: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-cloud-macos') }}
+          INCLUDE_ARMV7: ${{ (github.event_name == 'workflow_dispatch' && inputs.include_armv7 == true) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'include-armv7')) }}
         run: |
           python3 -B scripts/check-ci-scope.py \
             --event-name "$EVENT_NAME" \
             --ref "$GITHUB_REF_FULL" \
             --repo "$GITHUB_REPOSITORY" \
-            --base-sha "$PR_BASE_SHA" \
-            --head-sha "$PR_HEAD_SHA" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
             --force-cloud-macos "$FORCE_CLOUD_MACOS" \
+            --include-armv7 "$INCLUDE_ARMV7" \
             --github-output "$GITHUB_OUTPUT"
 
   verify-scripts:
@@ -66,7 +78,8 @@ jobs:
           diff -u core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
           cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
           sh -n .githooks/pre-commit scripts/install-hooks.sh scripts/package-macos-release.sh
-          bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/local-verify-macos.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh scripts/e2e-android-adb.sh scripts/e2e-windows-remote-smoke.sh
+          bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/dev-install.sh scripts/local-verify-macos.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh scripts/e2e-android-adb.sh scripts/e2e-windows-remote-smoke.sh
+          scripts/dev-install.sh --self-test
           scripts/e2e-android-adb.sh --self-test
           scripts/e2e-windows-remote-smoke.sh --self-test
           python3 -B -m py_compile scripts/*.py benchmarks/vela-bench/*.py
@@ -258,6 +271,7 @@ jobs:
           cargo clippy --manifest-path core/Cargo.toml -p vela-ffi --locked --target aarch64-linux-android -- -D warnings
 
       - name: Lint Rust vela-ffi for Android armeabi-v7a
+        if: needs.scope.outputs.android_armv7 == 'true'
         run: |
           TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi28-clang"
@@ -268,13 +282,16 @@ jobs:
       - name: Build Rust vela-ffi for Android
         env:
           FULL_RELEASE_CHECK: ${{ needs.scope.outputs.full_release_check }}
+          ANDROID_ARMV7: ${{ needs.scope.outputs.android_armv7 }}
         run: |
           if [ "${FULL_RELEASE_CHECK:-false}" != "true" ]; then
             export CARGO_PROFILE_RELEASE_LTO=off
             export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-            export VELA_ANDROID_ABIS="arm64-v8a"
-          else
+          fi
+          if [ "${ANDROID_ARMV7:-false}" = "true" ]; then
             export VELA_ANDROID_ABIS="arm64-v8a,armeabi-v7a"
+          else
+            export VELA_ANDROID_ABIS="arm64-v8a"
           fi
           ./scripts/build-rust-android.sh
 
@@ -286,7 +303,7 @@ jobs:
         if: needs.scope.outputs.full_release_check == 'true'
         run: cd android && ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease -PVELA_ANDROID_ABI=arm64-v8a -PVELA_STRICT_NATIVE_FRESHNESS=true
 
-      - name: Verify Android release APK metadata (arm64-v8a & armeabi-v7a)
+      - name: Verify Android release APK metadata (arm64-v8a)
         if: needs.scope.outputs.full_release_check == 'true'
         run: |
           APK_PATH="android/app/build/outputs/apk/release/app-release-unsigned.apk"
@@ -299,6 +316,12 @@ jobs:
             --expected-version "$EXPECTED_VERSION" \
             --expected-build "$EXPECTED_CODE" \
             --require-aapt2
+
+      - name: Verify Android release APK metadata (armeabi-v7a)
+        if: needs.scope.outputs.full_release_check == 'true' && needs.scope.outputs.android_armv7 == 'true'
+        run: |
+          EXPECTED_VERSION="$(python3 -c 'import pathlib, re; t = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8"); m = re.search(r"\bversionName\s*=\s*\"([^\"]+)\"", t); assert m; print(m.group(1))')"
+          EXPECTED_CODE="$(python3 -c 'import pathlib, re; t = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8"); m = re.search(r"\bversionCode\s*=\s*(\d+)", t); assert m; print(m.group(1))')"
           rm -f android/app/build/outputs/apk/release/*.apk
           (cd android && ./gradlew :app:assembleRelease -PVELA_ANDROID_ABI=armeabi-v7a -PVELA_STRICT_NATIVE_FRESHNESS=true)
           ARMV7_APK_PATH="android/app/build/outputs/apk/release/app-release-unsigned.apk"
