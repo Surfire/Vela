@@ -106,6 +106,316 @@ pub fn is_annexb_keyframe(codec: VideoCodec, data: &[u8]) -> bool {
     false
 }
 
+/// ITU-T H.265 / SMPTE ST 2086 + CTA-861.3 static HDR10 mastering display and content light level
+/// metadata injected into HEVC Prefix SEI (`NAL unit type 39`) before keyframe IDR slices.
+///
+/// Field units match ITU-T H.265 Annex D.2.28 & D.2.35 verbatim:
+/// - Chromaticity coordinates (`*_x`, `*_y`): units of `0.00002` (`[0, 50_000]`).
+/// - Mastering display luminances: units of `0.0001 cd/m²` (e.g. `1000 nits = 10_000_000`).
+/// - Content light levels (`max_cll`, `max_fall`): whole `cd/m²` (nits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hdr10MasteringMetadata {
+    pub green_x: u16,
+    pub green_y: u16,
+    pub blue_x: u16,
+    pub blue_y: u16,
+    pub red_x: u16,
+    pub red_y: u16,
+    pub white_x: u16,
+    pub white_y: u16,
+    pub max_luminance: u32,
+    pub min_luminance: u32,
+    pub max_cll: u16,
+    pub max_fall: u16,
+}
+
+impl Hdr10MasteringMetadata {
+    /// Standard Display P3 (D65 white point) mastering display at `1000 / 0.005 nits` with
+    /// `MaxCLL = 1000`, `MaxFALL = 400` — used when a virtual display driver omits EDID primaries.
+    pub const DISPLAY_P3_1000_NITS: Self = Self {
+        green_x: 13_250,           // 0.265
+        green_y: 34_500,           // 0.690
+        blue_x: 7_500,             // 0.150
+        blue_y: 3_000,             // 0.060
+        red_x: 34_000,             // 0.680
+        red_y: 16_000,             // 0.320
+        white_x: 15_635,           // 0.3127 (D65)
+        white_y: 16_450,           // 0.3290 (D65)
+        max_luminance: 10_000_000, // 1000.0 nits
+        min_luminance: 50,         // 0.005 nits
+        max_cll: 1000,
+        max_fall: 400,
+    };
+
+    /// Converts live `DXGI_OUTPUT_DESC1` primaries and luminance fields into validated SMPTE ST
+    /// 2086 and CTA-861.3 metadata, falling back cleanly to [`Self::DISPLAY_P3_1000_NITS`] for any
+    /// omitted or degenerate fields (common on IddCx virtual display drivers).
+    pub fn from_dxgi_desc1_fields(
+        red_primary: [f32; 2],
+        green_primary: [f32; 2],
+        blue_primary: [f32; 2],
+        white_point: [f32; 2],
+        min_luminance: f32,
+        max_luminance: f32,
+        max_full_frame_luminance: f32,
+    ) -> Self {
+        let valid_xy = |p: [f32; 2]| -> bool {
+            p[0].is_finite()
+                && p[1].is_finite()
+                && (0.01..=0.95).contains(&p[0])
+                && (0.01..=0.95).contains(&p[1])
+                && (p[0] + p[1]) <= 1.0
+        };
+        let to_50k = |v: f32| -> u16 { (v * 50_000.0).round().clamp(0.0, 50_000.0) as u16 };
+
+        // Reject degenerate or collapsed chromaticity triangles (e.g. all-zero VDD EDID blocks).
+        let tri_area2 = ((red_primary[0] - blue_primary[0]) * (green_primary[1] - blue_primary[1])
+            - (green_primary[0] - blue_primary[0]) * (red_primary[1] - blue_primary[1]))
+            .abs();
+        let primaries_ok = valid_xy(red_primary)
+            && valid_xy(green_primary)
+            && valid_xy(blue_primary)
+            && valid_xy(white_point)
+            && tri_area2.is_finite()
+            && tri_area2 > 0.02;
+
+        let mut out = Self::DISPLAY_P3_1000_NITS;
+        if primaries_ok {
+            out.green_x = to_50k(green_primary[0]);
+            out.green_y = to_50k(green_primary[1]);
+            out.blue_x = to_50k(blue_primary[0]);
+            out.blue_y = to_50k(blue_primary[1]);
+            out.red_x = to_50k(red_primary[0]);
+            out.red_y = to_50k(red_primary[1]);
+            out.white_x = to_50k(white_point[0]);
+            out.white_y = to_50k(white_point[1]);
+        }
+
+        let max_nits = if max_luminance.is_finite() && (100.0..=10_000.0).contains(&max_luminance) {
+            max_luminance
+        } else {
+            1000.0
+        };
+        out.max_luminance = (max_nits * 10_000.0).round().clamp(1.0, 100_000_000.0) as u32;
+        out.max_cll = max_nits.round().clamp(100.0, 10_000.0) as u16;
+
+        if min_luminance.is_finite() && min_luminance > 0.0 && min_luminance < max_nits {
+            out.min_luminance = (min_luminance * 10_000.0)
+                .round()
+                .clamp(1.0, out.max_luminance.saturating_sub(1) as f32)
+                as u32;
+        }
+        if max_full_frame_luminance.is_finite()
+            && (50.0..=10_000.0).contains(&max_full_frame_luminance)
+        {
+            out.max_fall =
+                (max_full_frame_luminance.round().clamp(50.0, 10_000.0) as u16).min(out.max_cll);
+        } else {
+            out.max_fall = 400u16.min(out.max_cll);
+        }
+        out
+    }
+}
+
+impl Default for Hdr10MasteringMetadata {
+    fn default() -> Self {
+        Self::DISPLAY_P3_1000_NITS
+    }
+}
+
+/// Applies ITU-T H.265 §7.4.1 RBSP -> EBSP emulation-prevention escaping (`0x00 0x00 {00..=03}` ->
+/// `0x00 0x00 0x03 {00..=03}`).
+pub fn rbsp_to_ebsp(rbsp: &[u8]) -> Vec<u8> {
+    let mut ebsp = Vec::with_capacity(rbsp.len() + 4);
+    let mut zeros = 0u8;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 0x03 {
+            ebsp.push(0x03);
+            zeros = 0;
+        }
+        ebsp.push(b);
+        if b == 0x00 {
+            zeros = zeros.saturating_add(1);
+        } else {
+            zeros = 0;
+        }
+    }
+    ebsp
+}
+
+/// Reverses ITU-T H.265 §7.4.1 emulation-prevention bytes (`0x00 0x00 0x03 {00..=03}` ->
+/// `0x00 0x00 {00..=03}`) to recover raw RBSP bytes.
+pub fn ebsp_to_rbsp(ebsp: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(ebsp.len());
+    let mut zeros = 0u8;
+    for &b in ebsp {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(b);
+        if b == 0x00 {
+            zeros = zeros.saturating_add(1);
+        } else {
+            zeros = 0;
+        }
+    }
+    rbsp
+}
+
+/// Builds a complete Annex-B ITU-T H.265 Prefix SEI NAL unit (`NAL unit type 39`, header
+/// `0x4E 0x01`, RBSP emulation-prevention escaped, `0x80` trailing stop bit) carrying:
+/// - `payloadType = 137` (Mastering Display Colour Volume, 24 bytes, G/B/R primary order)
+/// - `payloadType = 144` (Content Light Level Info, 4 bytes)
+pub fn build_hevc_hdr10_prefix_sei_nal(metadata: &Hdr10MasteringMetadata) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(33);
+    // SEI #1: Mastering Display Colour Volume (payloadType = 137, payloadSize = 24)
+    rbsp.push(137);
+    rbsp.push(24);
+    rbsp.extend_from_slice(&metadata.green_x.to_be_bytes());
+    rbsp.extend_from_slice(&metadata.green_y.to_be_bytes());
+    rbsp.extend_from_slice(&metadata.blue_x.to_be_bytes());
+    rbsp.extend_from_slice(&metadata.blue_y.to_be_bytes());
+    rbsp.extend_from_slice(&metadata.red_x.to_be_bytes());
+    rbsp.extend_from_slice(&metadata.red_y.to_be_bytes());
+    rbsp.extend_from_slice(&metadata.white_x.to_be_bytes());
+    rbsp.extend_from_slice(&metadata.white_y.to_be_bytes());
+    rbsp.extend_from_slice(&metadata.max_luminance.to_be_bytes());
+    rbsp.extend_from_slice(&metadata.min_luminance.to_be_bytes());
+
+    // SEI #2: Content Light Level Info (payloadType = 144, payloadSize = 4)
+    rbsp.push(144);
+    rbsp.push(4);
+    rbsp.extend_from_slice(&metadata.max_cll.to_be_bytes());
+    rbsp.extend_from_slice(&metadata.max_fall.to_be_bytes());
+
+    // rbsp_trailing_bits(): stop bit 1 followed by 7 zero alignment bits.
+    rbsp.push(0x80);
+
+    let ebsp = rbsp_to_ebsp(&rbsp);
+    let mut nal = Vec::with_capacity(6 + ebsp.len());
+    nal.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x4E, 0x01]);
+    nal.extend_from_slice(&ebsp);
+    nal
+}
+
+/// Iterates Annex-B NAL units yielding `(start_code_offset, nal_header_offset, nal_end_offset)`.
+fn scan_annexb_nals(data: &[u8]) -> Vec<(usize, usize, usize)> {
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i + 3 <= data.len() {
+        if i + 4 <= data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            starts.push((i, i + 4));
+            i += 4;
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push((i, i + 3));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut nals = Vec::with_capacity(starts.len());
+    for idx in 0..starts.len() {
+        let (sc_off, hdr_off) = starts[idx];
+        let end_off = starts
+            .get(idx + 1)
+            .map_or(data.len(), |&(next_sc, _)| next_sc);
+        if hdr_off < end_off {
+            nals.push((sc_off, hdr_off, end_off));
+        }
+    }
+    nals
+}
+
+/// Returns `true` if `annexb` already contains an HEVC Prefix SEI (`nal_unit_type == 39`) with
+/// the given SEI `target_payload_type` (e.g. `137` for Mastering Display Colour Volume).
+pub fn hevc_annexb_has_sei_payload_type(annexb: &[u8], target_payload_type: u32) -> bool {
+    for &(_sc_off, hdr_off, end_off) in &scan_annexb_nals(annexb) {
+        if end_off.saturating_sub(hdr_off) < 3 {
+            continue;
+        }
+        let nal_type = (annexb[hdr_off] >> 1) & 0x3F;
+        if nal_type != 39 {
+            continue;
+        }
+        let rbsp = ebsp_to_rbsp(&annexb[hdr_off + 2..end_off]);
+        let mut pos = 0usize;
+        while pos < rbsp.len() {
+            // Stop at rbsp_trailing_bits (0x80) or trailing zero padding.
+            if rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0) {
+                break;
+            }
+            let mut payload_type = 0u32;
+            while pos < rbsp.len() && rbsp[pos] == 0xFF {
+                payload_type = payload_type.saturating_add(255);
+                pos += 1;
+            }
+            if pos >= rbsp.len() {
+                break;
+            }
+            payload_type = payload_type.saturating_add(u32::from(rbsp[pos]));
+            pos += 1;
+
+            let mut payload_size = 0usize;
+            while pos < rbsp.len() && rbsp[pos] == 0xFF {
+                payload_size = payload_size.saturating_add(255);
+                pos += 1;
+            }
+            if pos >= rbsp.len() {
+                break;
+            }
+            payload_size = payload_size.saturating_add(usize::from(rbsp[pos]));
+            pos += 1;
+
+            if payload_type == target_payload_type && pos.saturating_add(payload_size) <= rbsp.len()
+            {
+                return true;
+            }
+            pos = pos.saturating_add(payload_size);
+        }
+    }
+    false
+}
+
+/// Injects an HEVC HDR10 static metadata Prefix SEI NAL unit (`137` MDCV + `144` CLL) strictly
+/// when `codec == VideoCodec::Hevc && profile.is_hdr_pq() && is_keyframe`, immediately after
+/// parameter sets (`VPS`/`SPS`/`PPS`) and before the first VCL slice (IDR).
+///
+/// Zero-cost no-op on SDR profiles, H.264, P-frames, or bitstreams that already carry SEI `137`.
+pub fn inject_hevc_hdr10_sei_if_needed(
+    codec: VideoCodec,
+    profile: CaptureColorProfile,
+    is_keyframe: bool,
+    annexb: Bytes,
+    metadata: &Hdr10MasteringMetadata,
+) -> Bytes {
+    if codec != VideoCodec::Hevc || !profile.is_hdr_pq() || !is_keyframe {
+        return annexb;
+    }
+    if hevc_annexb_has_sei_payload_type(&annexb, 137) {
+        return annexb;
+    }
+    let nals = scan_annexb_nals(&annexb);
+    let Some((insert_pos, _, _)) = nals.into_iter().find(|&(_, hdr_off, _)| {
+        let nal_type = (annexb[hdr_off] >> 1) & 0x3F;
+        nal_type <= 31
+    }) else {
+        return annexb;
+    };
+
+    let sei_nal = build_hevc_hdr10_prefix_sei_nal(metadata);
+    let mut out = Vec::with_capacity(annexb.len() + sei_nal.len());
+    out.extend_from_slice(&annexb[..insert_pos]);
+    out.extend_from_slice(&sei_nal);
+    out.extend_from_slice(&annexb[insert_pos..]);
+    Bytes::from(out)
+}
+
 /// Builds a `VideoFrameHeader` while tracking GOP epoch transitions cleanly.
 pub fn make_video_header(
     gop_id: &mut u32,
@@ -4843,5 +5153,161 @@ mod tests {
         assert_eq!(out_tdr, "enum:nvenc-hevc-activate-v2");
         assert_eq!(outcome_tdr, MftCacheOutcome::InvalidatedFallback);
         assert_eq!(fallback_enums, 1);
+    }
+
+    #[test]
+    fn hdr10_prefix_sei_builder_encodes_valid_mdcv_cll_header_and_emulation_prevention() {
+        // Verify RBSP -> EBSP emulation prevention on tricky 0x00 0x00 {00..=03} runs.
+        let tricky = [
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x03, 0x80,
+        ];
+        let ebsp = rbsp_to_ebsp(&tricky);
+        // Must never contain raw Annex-B start codes (00 00 00 or 00 00 01).
+        for win in ebsp.windows(3) {
+            assert_ne!(win, [0x00, 0x00, 0x00], "EBSP leaked 00 00 00: {ebsp:02x?}");
+            assert_ne!(win, [0x00, 0x00, 0x01], "EBSP leaked 00 00 01: {ebsp:02x?}");
+            assert_ne!(win, [0x00, 0x00, 0x02], "EBSP leaked 00 00 02: {ebsp:02x?}");
+        }
+        assert_eq!(ebsp_to_rbsp(&ebsp), tricky);
+
+        // Default Display P3 1000/0.005 nits metadata (min_luminance = 50 = 0x00000032 exercises
+        // 0x00 0x00 0x00 -> 0x00 0x00 0x03 0x00 emulation prevention inside MDCV!).
+        let meta = Hdr10MasteringMetadata::default();
+        let nal = build_hevc_hdr10_prefix_sei_nal(&meta);
+        assert_eq!(&nal[0..4], &[0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(&nal[4..6], &[0x4E, 0x01]); // NAL unit type 39 (PREFIX_SEI_NUT), temporal_id_plus1=1
+        assert_eq!((nal[4] >> 1) & 0x3F, 39);
+        // EBSP payload after header must contain no start-code emulation.
+        for win in nal[6..].windows(3) {
+            assert_ne!(win, [0x00, 0x00, 0x00]);
+            assert_ne!(win, [0x00, 0x00, 0x01]);
+        }
+
+        // Unescape EBSP and verify exact SEI message payloads (137 = 24B, 144 = 4B, 0x80 stop bit).
+        let rbsp = ebsp_to_rbsp(&nal[6..]);
+        assert_eq!(rbsp.len(), 2 + 24 + 2 + 4 + 1);
+        assert_eq!(rbsp[0], 137);
+        assert_eq!(rbsp[1], 24);
+        assert_eq!(u16::from_be_bytes([rbsp[2], rbsp[3]]), 13_250); // Green X (0.265)
+        assert_eq!(u16::from_be_bytes([rbsp[4], rbsp[5]]), 34_500); // Green Y (0.690)
+        assert_eq!(u16::from_be_bytes([rbsp[6], rbsp[7]]), 7_500); // Blue X (0.150)
+        assert_eq!(u16::from_be_bytes([rbsp[8], rbsp[9]]), 3_000); // Blue Y (0.060)
+        assert_eq!(u16::from_be_bytes([rbsp[10], rbsp[11]]), 34_000); // Red X (0.680)
+        assert_eq!(u16::from_be_bytes([rbsp[12], rbsp[13]]), 16_000); // Red Y (0.320)
+        assert_eq!(u16::from_be_bytes([rbsp[14], rbsp[15]]), 15_635); // White X (D65)
+        assert_eq!(u16::from_be_bytes([rbsp[16], rbsp[17]]), 16_450); // White Y (D65)
+        assert_eq!(
+            u32::from_be_bytes([rbsp[18], rbsp[19], rbsp[20], rbsp[21]]),
+            10_000_000
+        ); // 1000 nits
+        assert_eq!(
+            u32::from_be_bytes([rbsp[22], rbsp[23], rbsp[24], rbsp[25]]),
+            50
+        ); // 0.005 nits
+        assert_eq!(rbsp[26], 144);
+        assert_eq!(rbsp[27], 4);
+        assert_eq!(u16::from_be_bytes([rbsp[28], rbsp[29]]), 1000); // MaxCLL
+        assert_eq!(u16::from_be_bytes([rbsp[30], rbsp[31]]), 400); // MaxFALL
+        assert_eq!(rbsp[32], 0x80); // rbsp_trailing_bits
+
+        // DXGI_OUTPUT_DESC1 fallback when VDD omits primaries vs live BT.2020 monitor primaries.
+        let vdd_omitted = Hdr10MasteringMetadata::from_dxgi_desc1_fields(
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!(vdd_omitted, Hdr10MasteringMetadata::DISPLAY_P3_1000_NITS);
+
+        let oled = Hdr10MasteringMetadata::from_dxgi_desc1_fields(
+            [0.708, 0.292],
+            [0.170, 0.797],
+            [0.131, 0.046],
+            [0.3127, 0.3290],
+            0.0005,
+            1400.0,
+            600.0,
+        );
+        assert_eq!(oled.red_x, 35_400);
+        assert_eq!(oled.green_y, 39_850);
+        assert_eq!(oled.max_luminance, 14_000_000);
+        assert_eq!(oled.min_luminance, 5);
+        assert_eq!(oled.max_cll, 1400);
+        assert_eq!(oled.max_fall, 600);
+    }
+
+    #[test]
+    fn hdr10_sei_injection_places_prefix_sei_before_idr_is_idempotent_and_zero_cost_on_sdr_or_p() {
+        let meta = Hdr10MasteringMetadata::default();
+        let vps = [0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAA]; // nal_type = 32
+        let sps = [0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0xBB]; // nal_type = 33
+        let pps = [0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xCC]; // nal_type = 34
+        let idr = [0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xDD, 0xEE]; // nal_type = 19 (IDR_W_RADL)
+
+        let mut keyframe = Vec::new();
+        keyframe.extend_from_slice(&vps);
+        keyframe.extend_from_slice(&sps);
+        keyframe.extend_from_slice(&pps);
+        keyframe.extend_from_slice(&idr);
+        let kf_bytes = Bytes::from(keyframe.clone());
+
+        // 1. SDR or P-frame or H.264 -> untouched (exact same Bytes pointer / len, zero injection).
+        let sdr_out = inject_hevc_hdr10_sei_if_needed(
+            VideoCodec::Hevc,
+            CaptureColorProfile::Sdr8Bit420Bt709,
+            true,
+            kf_bytes.clone(),
+            &meta,
+        );
+        assert_eq!(sdr_out, kf_bytes);
+
+        let p_out = inject_hevc_hdr10_sei_if_needed(
+            VideoCodec::Hevc,
+            CaptureColorProfile::Hdr10Bit420PqBt2020,
+            false,
+            kf_bytes.clone(),
+            &meta,
+        );
+        assert_eq!(p_out, kf_bytes);
+
+        let h264_out = inject_hevc_hdr10_sei_if_needed(
+            VideoCodec::H264,
+            CaptureColorProfile::Hdr10Bit420PqBt2020,
+            true,
+            kf_bytes.clone(),
+            &meta,
+        );
+        assert_eq!(h264_out, kf_bytes);
+
+        // 2. HDR10 PQ HEVC keyframe -> injects Prefix SEI right after VPS/SPS/PPS and BEFORE IDR.
+        let injected = inject_hevc_hdr10_sei_if_needed(
+            VideoCodec::Hevc,
+            CaptureColorProfile::Hdr10Bit420PqBt2020,
+            true,
+            kf_bytes.clone(),
+            &meta,
+        );
+        assert!(injected.len() > kf_bytes.len());
+        assert!(hevc_annexb_has_sei_payload_type(&injected, 137));
+        assert!(hevc_annexb_has_sei_payload_type(&injected, 144));
+
+        let nal_types: Vec<u8> = scan_annexb_nals(&injected)
+            .into_iter()
+            .map(|(_, hdr, _)| (injected[hdr] >> 1) & 0x3F)
+            .collect();
+        assert_eq!(nal_types, vec![32, 33, 34, 39, 19]);
+
+        // 3. Idempotency: calling again on a stream that already carries SEI 137 is a strict no-op.
+        let second = inject_hevc_hdr10_sei_if_needed(
+            VideoCodec::Hevc,
+            CaptureColorProfile::Hdr10Bit420PqBt2020,
+            true,
+            injected.clone(),
+            &meta,
+        );
+        assert_eq!(second, injected);
     }
 }

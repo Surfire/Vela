@@ -26,19 +26,28 @@ data class VelaHardwareCapabilities(
     val supportsHdr10: Boolean = false,
     val supportsHlg: Boolean = false
 ) {
-    /** Canonical `ClientCapabilities.color_primaries` string aligned with `core/vela-protocol`. */
+    /**
+     * Canonical `ClientCapabilities.color_primaries` string aligned with `core/vela-protocol`.
+     * Advertises `"bt2020"` strictly when `supportsHdr10 && supportsHevc10Bit` so non-HDR10
+     * Android screens / projectors advertise `"display_p3"` or `"bt709"` and receive host-side
+     * GPU tone-mapped SDR automatically.
+     */
     val preferredColorPrimaries: String
         get() = when {
-            (supportsHdr10 || supportsHlg) && supportsHevc10Bit -> "bt2020"
+            supportsHdr10 && supportsHevc10Bit -> "bt2020"
             supportsWideColorGamut -> "display_p3"
             else -> "bt709"
         }
 
-    /** Canonical `ClientCapabilities.color_transfer` string aligned with `core/vela-protocol`. */
+    /**
+     * Canonical `ClientCapabilities.color_transfer` string aligned with `core/vela-protocol`.
+     * Advertises `"pq"` strictly when `supportsHdr10 && supportsHevc10Bit` (`"srgb"` on wide-gamut
+     * SDR displays, `"bt709"` on standard SDR displays / projectors).
+     */
     val preferredColorTransfer: String
         get() = when {
             supportsHdr10 && supportsHevc10Bit -> "pq"
-            supportsHlg && supportsHevc10Bit -> "hlg"
+            supportsWideColorGamut -> "srgb"
             else -> "bt709"
         }
 
@@ -46,6 +55,12 @@ data class VelaHardwareCapabilities(
         // Android / vendor HEVC Main 4:4:4 profile constant (API 33+ / MediaCodecInfo.CodecProfileLevel)
         const val HEVC_PROFILE_MAIN_444 = 0x10000
         const val HEVC_PROFILE_MAIN_444_10 = 0x20000
+
+        // Exact integer values matching Display.HdrCapabilities.HDR_TYPE_* across API 28-36
+        const val HDR_TYPE_DOLBY_VISION = 1
+        const val HDR_TYPE_HDR10 = 2
+        const val HDR_TYPE_HLG = 3
+        const val HDR_TYPE_HDR10_PLUS = 4
 
         fun probe(context: Context): VelaHardwareCapabilities {
             val display = resolveDisplay(context)
@@ -212,13 +227,23 @@ data class VelaHardwareCapabilities(
                         wideGamut = true
                     }
                 }
-                val hdrTypes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val modeHdrTypes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     display?.mode?.supportedHdrTypes
                 } else {
-                    @Suppress("DEPRECATION")
-                    display?.hdrCapabilities?.supportedHdrTypes
+                    null
                 }
-                if (hdrTypes != null) {
+                @Suppress("DEPRECATION")
+                val legacyHdrTypes = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || modeHdrTypes == null) {
+                    display?.hdrCapabilities?.supportedHdrTypes
+                } else {
+                    null
+                }
+                val hdrTypes = resolveDisplayHdrTypes(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    modeSupportedHdrTypes = modeHdrTypes,
+                    legacyHdrCapabilitiesTypes = legacyHdrTypes
+                )
+                if (hdrTypes.isNotEmpty()) {
                     val (hasHdr10, hasHlg) = detectHdrTypes(hdrTypes)
                     hdr10 = hasHdr10
                     hlg = hasHlg
@@ -228,14 +253,31 @@ data class VelaHardwareCapabilities(
             return Triple(wideGamut, hdr10, hlg)
         }
 
+        /**
+         * Resolves active display HDR type IDs cleanly across API 28-36:
+         * - API 34+ (`UPSIDE_DOWN_CAKE`..`36`): prefers `Display.Mode.supportedHdrTypes`, falling
+         *   back to `Display.hdrCapabilities` only if `display.mode` is unavailable (`null`).
+         * - API 28-33: uses `Display.hdrCapabilities.supportedHdrTypes`.
+         */
+        internal fun resolveDisplayHdrTypes(
+            sdkInt: Int,
+            modeSupportedHdrTypes: IntArray?,
+            legacyHdrCapabilitiesTypes: IntArray?
+        ): IntArray =
+            if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                modeSupportedHdrTypes ?: legacyHdrCapabilitiesTypes ?: IntArray(0)
+            } else {
+                legacyHdrCapabilitiesTypes ?: IntArray(0)
+            }
+
         internal fun detectHdrTypes(hdrTypes: IntArray): Pair<Boolean, Boolean> {
             var hasHdr10 = false
             var hasHlg = false
             for (t in hdrTypes) {
                 when (t) {
-                    Display.HdrCapabilities.HDR_TYPE_HDR10,
-                    Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS -> hasHdr10 = true
-                    Display.HdrCapabilities.HDR_TYPE_HLG -> hasHlg = true
+                    HDR_TYPE_HDR10,
+                    HDR_TYPE_HDR10_PLUS -> hasHdr10 = true
+                    HDR_TYPE_HLG -> hasHlg = true
                 }
             }
             return hasHdr10 to hasHlg

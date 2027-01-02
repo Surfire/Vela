@@ -459,10 +459,11 @@ pub(crate) mod win32 {
         DxgiDirtyRectAccumulator, dxgi_acquire_wait_ms, dxgi_should_bootstrap_initial_frame,
         dxgi_should_process_frame, resolve_target_monitor_from_list,
     };
-    use crate::capture::gpu_yuv::resolve_dxgi_capture_rotation;
     use crate::capture::gpu_yuv::win32::{
         GpuRotationBlitter, create_d3d11_device, create_d3d11_device_for_adapter,
     };
+    use crate::capture::gpu_yuv::{DEFAULT_SDR_WHITE_NITS, resolve_dxgi_capture_rotation};
+    use crate::capture::mf_encoder::Hdr10MasteringMetadata;
     use crate::display::{enumerate_monitors, target_hmonitor, target_hmonitor_for_device};
     use anyhow::{Context, Result, anyhow};
     use windows::Graphics::Capture::{
@@ -564,10 +565,17 @@ pub(crate) mod win32 {
     }
 
     /// Probes via `IDXGIOutput6::GetDesc1` whether `hmonitor` is actively outputting Windows HDR
-    /// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
-    pub(crate) fn detect_monitor_hdr_mode(hmonitor: HMONITOR) -> bool {
+    /// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) along with its SMPTE ST 2086 mastering
+    /// metadata and live CCD SDR white level in nits.
+    pub(crate) fn detect_monitor_hdr_info(
+        hmonitor: HMONITOR,
+    ) -> (bool, Hdr10MasteringMetadata, f32) {
         let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
-            return false;
+            return (
+                false,
+                Hdr10MasteringMetadata::default(),
+                DEFAULT_SDR_WHITE_NITS,
+            );
         };
         let mut adapter_idx = 0u32;
         while let Ok(adapter1) = unsafe { factory.EnumAdapters1(adapter_idx) } {
@@ -581,15 +589,42 @@ pub(crate) mod win32 {
                 if desc.Monitor != hmonitor {
                     continue;
                 }
+                let dev_len = desc
+                    .DeviceName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.DeviceName.len());
+                let dev_name = String::from_utf16_lossy(&desc.DeviceName[..dev_len]);
+                let sdr_white_nits = crate::display::vdd::query_monitor_sdr_white_nits(&dev_name);
                 if let Ok(output6) = output.cast::<IDXGIOutput6>()
                     && let Ok(desc1) = unsafe { output6.GetDesc1() }
                 {
-                    return desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                    let is_hdr = desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                    let meta = Hdr10MasteringMetadata::from_dxgi_desc1_fields(
+                        desc1.RedPrimary,
+                        desc1.GreenPrimary,
+                        desc1.BluePrimary,
+                        desc1.WhitePoint,
+                        desc1.MinLuminance,
+                        desc1.MaxLuminance,
+                        desc1.MaxFullFrameLuminance,
+                    );
+                    return (is_hdr, meta, sdr_white_nits);
                 }
-                return false;
+                return (false, Hdr10MasteringMetadata::default(), sdr_white_nits);
             }
         }
-        false
+        (
+            false,
+            Hdr10MasteringMetadata::default(),
+            DEFAULT_SDR_WHITE_NITS,
+        )
+    }
+
+    /// Probes via `IDXGIOutput6::GetDesc1` whether `hmonitor` is actively outputting Windows HDR
+    /// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+    pub(crate) fn detect_monitor_hdr_mode(hmonitor: HMONITOR) -> bool {
+        detect_monitor_hdr_info(hmonitor).0
     }
 
     /// Queries DXGI Desktop Duplication dirty & move rectangles into reusable scratch vectors.
@@ -1294,6 +1329,8 @@ pub(crate) mod win32 {
         pub(crate) mon_h: u16,
         pub(crate) is_fp16: bool,
         pub(crate) desktop_is_hdr: bool,
+        pub(crate) hdr_metadata: Hdr10MasteringMetadata,
+        pub(crate) sdr_white_nits: f32,
     }
 
     fn open_wgc_source(
@@ -1301,6 +1338,8 @@ pub(crate) mod win32 {
         hide_cursor: bool,
         want_fp16: bool,
         desktop_is_hdr: bool,
+        hdr_metadata: Hdr10MasteringMetadata,
+        sdr_white_nits: f32,
     ) -> Result<OpenedCaptureSource> {
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             anyhow::bail!("Windows.Graphics.Capture is not supported on this host");
@@ -1366,6 +1405,8 @@ pub(crate) mod win32 {
             mon_h,
             is_fp16,
             desktop_is_hdr,
+            hdr_metadata,
+            sdr_white_nits,
         })
     }
 
@@ -1392,11 +1433,32 @@ pub(crate) mod win32 {
                 if desc.Monitor != hmonitor {
                     continue;
                 }
-                let desktop_is_hdr = output
+                let dev_len = desc
+                    .DeviceName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.DeviceName.len());
+                let dev_name = String::from_utf16_lossy(&desc.DeviceName[..dev_len]);
+                let sdr_white_nits = crate::display::vdd::query_monitor_sdr_white_nits(&dev_name);
+                let (desktop_is_hdr, hdr_metadata) = output
                     .cast::<IDXGIOutput6>()
                     .ok()
                     .and_then(|o6| unsafe { o6.GetDesc1() }.ok())
-                    .is_some_and(|d1| d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                    .map(|d1| {
+                        (
+                            d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                            Hdr10MasteringMetadata::from_dxgi_desc1_fields(
+                                d1.RedPrimary,
+                                d1.GreenPrimary,
+                                d1.BluePrimary,
+                                d1.WhitePoint,
+                                d1.MinLuminance,
+                                d1.MaxLuminance,
+                                d1.MaxFullFrameLuminance,
+                            ),
+                        )
+                    })
+                    .unwrap_or((false, Hdr10MasteringMetadata::default()));
                 let adapter: IDXGIAdapter = adapter1.cast()?;
                 let (device, context, _) = create_d3d11_device_for_adapter(Some(&adapter))?;
 
@@ -1479,6 +1541,8 @@ pub(crate) mod win32 {
                     mon_h,
                     is_fp16,
                     desktop_is_hdr,
+                    hdr_metadata,
+                    sdr_white_nits,
                 });
             }
         }
@@ -1542,6 +1606,8 @@ pub(crate) mod win32 {
             mon_h,
             is_fp16: false,
             desktop_is_hdr: false,
+            hdr_metadata: Hdr10MasteringMetadata::default(),
+            sdr_white_nits: DEFAULT_SDR_WHITE_NITS,
         })
     }
 
@@ -1553,7 +1619,7 @@ pub(crate) mod win32 {
         hide_cursor: bool,
         want_fp16: bool,
     ) -> Result<OpenedCaptureSource> {
-        let desktop_is_hdr = detect_monitor_hdr_mode(hmonitor);
+        let (desktop_is_hdr, hdr_metadata, sdr_white_nits) = detect_monitor_hdr_info(hmonitor);
         if is_system {
             match open_dxgi_duplication_for_monitor(hmonitor, hide_cursor, want_fp16) {
                 Ok(opened) => {
@@ -1571,14 +1637,20 @@ pub(crate) mod win32 {
                     tracing::warn!(
                         "[vela-win-capture] DXGI Desktop Duplication unavailable under SYSTEM ({dupl_err:#}); trying WGC / GDI->NVENC fallback"
                     );
-                    open_wgc_source(hmonitor, hide_cursor, want_fp16, desktop_is_hdr).or_else(
-                        |wgc_err| {
-                            tracing::warn!(
-                                "[vela-win-capture] WGC also unavailable under SYSTEM ({wgc_err:#}); engaging GDI->NVENC fallback"
-                            );
-                            open_gdi_source(hmonitor)
-                        },
+                    open_wgc_source(
+                        hmonitor,
+                        hide_cursor,
+                        want_fp16,
+                        desktop_is_hdr,
+                        hdr_metadata,
+                        sdr_white_nits,
                     )
+                    .or_else(|wgc_err| {
+                        tracing::warn!(
+                            "[vela-win-capture] WGC also unavailable under SYSTEM ({wgc_err:#}); engaging GDI->NVENC fallback"
+                        );
+                        open_gdi_source(hmonitor)
+                    })
                 }
             }
         } else {
@@ -1598,13 +1670,19 @@ pub(crate) mod win32 {
                     tracing::warn!(
                         "[vela-win-capture] DXGI Desktop Duplication unavailable ({dxgi_err:#}); trying Windows.Graphics.Capture"
                     );
-                    open_wgc_source(hmonitor, hide_cursor, want_fp16, desktop_is_hdr).map_err(
-                        |wgc_err| {
-                            anyhow!(
-                                "DXGI Desktop Duplication failed ({dxgi_err:#}); WGC start failed ({wgc_err:#})"
-                            )
-                        },
+                    open_wgc_source(
+                        hmonitor,
+                        hide_cursor,
+                        want_fp16,
+                        desktop_is_hdr,
+                        hdr_metadata,
+                        sdr_white_nits,
                     )
+                    .map_err(|wgc_err| {
+                        anyhow!(
+                            "DXGI Desktop Duplication failed ({dxgi_err:#}); WGC start failed ({wgc_err:#})"
+                        )
+                    })
                 }
             }
         }

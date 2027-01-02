@@ -132,6 +132,86 @@ class VelaAppPrefsTest {
         )
         assertTrue(tenBitAnd444)
         assertTrue(has444)
+
+        // HDR type detection & API 28-36 display HDR source resolution
+        assertEquals(
+            false to false,
+            VelaHardwareCapabilities.detectHdrTypes(intArrayOf(VelaHardwareCapabilities.HDR_TYPE_DOLBY_VISION))
+        )
+        assertEquals(
+            true to false,
+            VelaHardwareCapabilities.detectHdrTypes(intArrayOf(VelaHardwareCapabilities.HDR_TYPE_HDR10))
+        )
+        assertEquals(
+            true to true,
+            VelaHardwareCapabilities.detectHdrTypes(
+                intArrayOf(VelaHardwareCapabilities.HDR_TYPE_HDR10_PLUS, VelaHardwareCapabilities.HDR_TYPE_HLG)
+            )
+        )
+        // API 28-33 reads Display.hdrCapabilities
+        org.junit.Assert.assertArrayEquals(
+            intArrayOf(VelaHardwareCapabilities.HDR_TYPE_HDR10),
+            VelaHardwareCapabilities.resolveDisplayHdrTypes(
+                sdkInt = 33,
+                modeSupportedHdrTypes = null,
+                legacyHdrCapabilitiesTypes = intArrayOf(VelaHardwareCapabilities.HDR_TYPE_HDR10)
+            )
+        )
+        // API 34-36 prefers Display.Mode.supportedHdrTypes (respecting empty array when HDR is disabled)
+        org.junit.Assert.assertArrayEquals(
+            intArrayOf(VelaHardwareCapabilities.HDR_TYPE_HDR10, VelaHardwareCapabilities.HDR_TYPE_HLG),
+            VelaHardwareCapabilities.resolveDisplayHdrTypes(
+                sdkInt = 36,
+                modeSupportedHdrTypes = intArrayOf(
+                    VelaHardwareCapabilities.HDR_TYPE_HDR10,
+                    VelaHardwareCapabilities.HDR_TYPE_HLG
+                ),
+                legacyHdrCapabilitiesTypes = intArrayOf(VelaHardwareCapabilities.HDR_TYPE_HDR10)
+            )
+        )
+        org.junit.Assert.assertArrayEquals(
+            IntArray(0),
+            VelaHardwareCapabilities.resolveDisplayHdrTypes(
+                sdkInt = 35,
+                modeSupportedHdrTypes = IntArray(0),
+                legacyHdrCapabilitiesTypes = intArrayOf(VelaHardwareCapabilities.HDR_TYPE_HDR10)
+            )
+        )
+
+        // ClientCapabilities color advertisement: bt2020 + pq ONLY when supportsHdr10 && supportsHevc10Bit
+        val hdr10Capable = VelaHardwareCapabilities(
+            maxRefreshHz = 120,
+            supportsHevc10Bit = true,
+            supportsHevc444 = false,
+            supportsStylus = false,
+            supportsWideColorGamut = true,
+            supportsHdr10 = true
+        )
+        assertEquals("bt2020", hdr10Capable.preferredColorPrimaries)
+        assertEquals("pq", hdr10Capable.preferredColorTransfer)
+
+        // HDR10 panel WITHOUT 10-bit HEVC decoder -> never advertises bt2020/pq
+        val hdrPanel8BitOnly = hdr10Capable.copy(supportsHevc10Bit = false)
+        assertEquals("display_p3", hdrPanel8BitOnly.preferredColorPrimaries)
+        assertEquals("srgb", hdrPanel8BitOnly.preferredColorTransfer)
+
+        // 2017 JmGO projector / non-HDR Android TV with 10-bit HEVC -> advertises bt709 SDR
+        val nonHdrProjector = VelaHardwareCapabilities(
+            maxRefreshHz = 60,
+            supportsHevc10Bit = true,
+            supportsHevc444 = false,
+            supportsStylus = false,
+            supportsWideColorGamut = false,
+            supportsHdr10 = false,
+            supportsHlg = false
+        )
+        assertEquals("bt709", nonHdrProjector.preferredColorPrimaries)
+        assertEquals("bt709", nonHdrProjector.preferredColorTransfer)
+
+        // HLG-only non-HDR10 display -> stays SDR (never advertises bt2020/pq)
+        val hlgOnlyTv = nonHdrProjector.copy(supportsHlg = true)
+        assertEquals("bt709", hlgOnlyTv.preferredColorPrimaries)
+        assertEquals("bt709", hlgOnlyTv.preferredColorTransfer)
     }
 
     @Test

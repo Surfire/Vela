@@ -96,7 +96,8 @@ enum VelaViewerToolbarLayoutPolicy {
         hasDisplayTarget: Bool,
         supportsDisplayMode: Bool,
         hasTelemetry: Bool,
-        hasGamepadPill: Bool
+        hasGamepadPill: Bool,
+        hasHdrBadge: Bool = false
     ) -> VelaViewerToolbarLayoutPlan {
         let baseChrome: CGFloat = compact ? 148 : 156
         let perTabWidth: CGFloat = compact ? 116 : 128
@@ -105,8 +106,9 @@ enum VelaViewerToolbarLayoutPolicy {
         let displayTargetWidth: CGFloat = hasDisplayTarget ? (compact ? 88 : 104) : 0
         let primaryActionsWidth: CGFloat = compact ? 234 : 182 // Audio + Fullscreen + More + Disconnect
         let gamepadWidth: CGFloat = hasGamepadPill ? 104 : 0
+        let hdrBadgeWidth: CGFloat = hasHdrBadge ? (compact ? 54 : 60) : 0
 
-        var remaining = availableWidth - (baseChrome + tabsWidth + displayTargetWidth + primaryActionsWidth + gamepadWidth)
+        var remaining = availableWidth - (baseChrome + tabsWidth + displayTargetWidth + primaryActionsWidth + gamepadWidth + hdrBadgeWidth)
 
         let candidates: [(action: VelaViewerSecondaryAction, cost: CGFloat)] = [
             (.clipboard, compact ? 34 : 36),
@@ -219,6 +221,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @Published var unlockForm = VelaViewerUnlockFormState()
     @Published var activeColorPrimaries: String?
     @Published var activeColorTransfer: String?
+    @Published var isHdrPqActive: Bool = false
+    @Published var screenSupportsEdr: Bool = false
 
     // Display target, display mode, audio & clipboard controls
     @Published var activeHostDisplays: [VelaHostDisplayInfo] = []
@@ -280,6 +284,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     private var slotRoutes: [String: SlotRouteHandle] = [:]
     private var slotScreenLockInfo: [String: (locked: Bool, screenSharingAvailable: Bool, suggestedUsername: String)] = [:]
     private var slotColorMetadata: [String: (primaries: String?, transfer: String?)] = [:]
+    private var slotLastAdvertisedEdr: [String: Bool] = [:]
+    private var edrState = VelaViewerEdrState()
     private var slotGamepadStatus: [String: (driverReady: Bool, warningMessage: String?)] = [:]
     private var slotFileTransfers: [String: SlotFileTransferState] = [:]
     private var nextFileTransferId: UInt64 = 1 << 40
@@ -540,7 +546,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             self?.canvasView.presentSdrPixelBuffer(pixelBuffer, clearingStillOverlay: true)
         }
         videoPipeline.onHdrModeChanged = { [weak self] enabled in
-            self?.canvasView.setHdrMode(enabled)
+            guard let self else { return }
+            self.canvasView.setHdrMode(enabled)
+            self.edrState.updateTenBitStreamActive(enabled)
+            self.canvasView.setExtendedDynamicRangeEnabled(self.edrState.shouldEnableLayerEdr)
         }
         videoPipeline.onStillImageReady = { [weak self] cgImage in
             guard let self else { return }
@@ -810,6 +819,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
         slotScreenLockInfo.removeValue(forKey: slotId)
         slotColorMetadata.removeValue(forKey: slotId)
+        slotLastAdvertisedEdr.removeValue(forKey: slotId)
         slotFileTransfers.removeValue(forKey: slotId)
         lastLoggedViewerVideoKeyBySlot.removeValue(forKey: slotId)
         if let bridge = bridges.removeValue(forKey: slotId) {
@@ -963,9 +973,13 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
         let localHostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let clientId = "macos-\(localHostName)"
-        let supportsEdr = (activeScreen()?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
-        let advertisedColorPrimaries = "display_p3"
-        let advertisedColorTransfer = supportsEdr ? "pq" : "srgb"
+        let maxEdr = activeScreen()?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
+        _ = edrState.updateScreenEdr(maxPotentialEdrComponentValue: maxEdr)
+        screenSupportsEdr = edrState.screenSupportsEdr
+        canvasView.setExtendedDynamicRangeEnabled(edrState.shouldEnableLayerEdr)
+        let advertisedColorPrimaries = edrState.advertisedColorPrimaries
+        let advertisedColorTransfer = edrState.advertisedColorTransfer
+        slotLastAdvertisedEdr[slotId] = edrState.screenSupportsEdr
         lastLoggedViewerVideoKeyBySlot.removeValue(forKey: slotId)
         lastLoggedViewerStatsAtBySlot.removeValue(forKey: slotId)
         VelaDiagnosticLog.log(
@@ -1209,6 +1223,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
         slotScreenLockInfo.removeValue(forKey: slotId)
         slotColorMetadata.removeValue(forKey: slotId)
+        slotLastAdvertisedEdr.removeValue(forKey: slotId)
         slotFileTransfers.removeValue(forKey: slotId)
         lastLoggedViewerVideoKeyBySlot.removeValue(forKey: slotId)
         slotGamepadStatus.removeValue(forKey: slotId)
@@ -1250,6 +1265,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotRoutes.removeAll()
         slotScreenLockInfo.removeAll()
         slotColorMetadata.removeAll()
+        slotLastAdvertisedEdr.removeAll()
         slotGamepadStatus.removeAll()
         slotFileTransfers.removeAll()
         isDragHoveringFiles = false
@@ -1295,6 +1311,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             primaries: slotColorMetadata[incomingId]?.primaries,
             transfer: slotColorMetadata[incomingId]?.transfer
         )
+        reconcileActiveSlotScreenEdrIfNeeded()
         applyLocalAudioPlayerState()
         syncGamepadsToActiveHost()
         if sessionPool.shouldApplyAdaptiveResize(for: incomingId) {
@@ -1317,6 +1334,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 primaries: slotColorMetadata[nextId]?.primaries,
                 transfer: slotColorMetadata[nextId]?.transfer
             )
+            reconcileActiveSlotScreenEdrIfNeeded()
         } else {
             applyDisplayColorMetadata(primaries: nil, transfer: nil)
         }
@@ -1373,6 +1391,91 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         // 10-bit wide-gamut stream or slot switch never hides `hdrDisplayLayer` and black-screens.
         activeColorPrimaries = primaries
         activeColorTransfer = transfer
+        videoPipeline.updateColorMetadata(primaries: primaries, transfer: transfer)
+        edrState.updateColorMetadata(primaries: primaries, transfer: transfer)
+        let nextHdrPq = edrState.isHdrPqActive
+        if isHdrPqActive != nextHdrPq {
+            isHdrPqActive = nextHdrPq
+        }
+        canvasView.setExtendedDynamicRangeEnabled(edrState.shouldEnableLayerEdr)
+    }
+
+    /// Re-evaluates the current `NSScreen`'s Apple EDR capability (`maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0`)
+    /// when the viewer window is dragged between an EDR MacBook Pro display and an SDR external monitor
+    /// (or when Reference Mode / display parameters change), updating `hdrDisplayLayer` EDR mode and
+    /// re-advertising `ClientCapabilities` + `VideoQualityControl` to the active connected host cleanly.
+    func handleWindowScreenDidChange() {
+        let maxEdr = activeScreen()?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
+        let decision = edrState.updateScreenEdr(maxPotentialEdrComponentValue: maxEdr)
+        if screenSupportsEdr != edrState.screenSupportsEdr {
+            screenSupportsEdr = edrState.screenSupportsEdr
+        }
+        if isHdrPqActive != edrState.isHdrPqActive {
+            isHdrPqActive = edrState.isHdrPqActive
+        }
+        canvasView.setExtendedDynamicRangeEnabled(decision.shouldEnableLayerEdr)
+        if decision.shouldReadvertiseCapabilities {
+            sendUpdatedScreenEdrCapabilitiesToActiveSlot(
+                colorPrimaries: decision.advertisedColorPrimaries,
+                colorTransfer: decision.advertisedColorTransfer,
+                recommendedColorMode: decision.recommendedVideoQualityColorMode
+            )
+        } else {
+            reconcileActiveSlotScreenEdrIfNeeded()
+        }
+    }
+
+    private func reconcileActiveSlotScreenEdrIfNeeded() {
+        guard let slotId = activeHostId,
+              isConnected,
+              let lastAdvertised = slotLastAdvertisedEdr[slotId],
+              lastAdvertised != edrState.screenSupportsEdr else {
+            return
+        }
+        let colorMode = edrState.screenSupportsEdr ? "auto" : "8bit_420"
+        sendUpdatedScreenEdrCapabilitiesToActiveSlot(
+            colorPrimaries: edrState.advertisedColorPrimaries,
+            colorTransfer: edrState.advertisedColorTransfer,
+            recommendedColorMode: colorMode
+        )
+    }
+
+    private func sendUpdatedScreenEdrCapabilitiesToActiveSlot(
+        colorPrimaries: String,
+        colorTransfer: String,
+        recommendedColorMode: String?
+    ) {
+        guard let slotId = activeHostId,
+              isConnected,
+              let bridge = bridges[slotId],
+              bridge.isConnected else {
+            return
+        }
+        let targetHz = effectiveTargetRefreshHz()
+        if let caps = ProtocolCodec.clientCapabilities(
+            maxRefreshHz: targetHz,
+            formFactor: "desktop",
+            displayPlacement: "right",
+            supportsHevc10Bit: true,
+            supportsHevc444: false,
+            supportsClientCursor: true,
+            supportsStylus: false,
+            supportsClientMic: false,
+            colorPrimaries: colorPrimaries,
+            colorTransfer: colorTransfer
+        ) {
+            _ = bridge.sendControlJSON(caps)
+        }
+        if let colorMode = recommendedColorMode,
+           let qualityMsg = ProtocolCodec.videoQualityControl(colorMode: colorMode) {
+            _ = bridge.sendControlJSON(qualityMsg)
+        }
+        slotLastAdvertisedEdr[slotId] = edrState.screenSupportsEdr
+        let hostName = sessionPool.slot(for: slotId)?.hostName ?? slotId
+        VelaDiagnosticLog.log(
+            "viewer",
+            "Screen EDR updated host=\(hostName) supportsEdr=\(edrState.screenSupportsEdr) primaries=\(colorPrimaries) transfer=\(colorTransfer) colorMode=\(recommendedColorMode ?? "unchanged")"
+        )
     }
 
     private func syncPublishedFromPool() {
@@ -1412,6 +1515,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             let colorInfo = slotColorMetadata[active.id]
             activeColorPrimaries = colorInfo?.primaries
             activeColorTransfer = colorInfo?.transfer
+            edrState.updateConnection(isConnected: active.isConnected)
+            edrState.updateColorMetadata(primaries: colorInfo?.primaries, transfer: colorInfo?.transfer)
+            if isHdrPqActive != edrState.isHdrPqActive {
+                isHdrPqActive = edrState.isHdrPqActive
+            }
+            canvasView.setExtendedDynamicRangeEnabled(edrState.shouldEnableLayerEdr)
             activeHostDisplays = active.displays
             activeDisplayTargetId = active.activeDisplayId
             activeHostVirtualSupported = active.virtualSupported
@@ -1448,6 +1557,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             unlockForm = VelaViewerUnlockFormState()
             activeColorPrimaries = nil
             activeColorTransfer = nil
+            edrState.updateConnection(isConnected: false)
+            edrState.updateColorMetadata(primaries: nil, transfer: nil)
+            if isHdrPqActive {
+                isHdrPqActive = false
+            }
+            canvasView.setExtendedDynamicRangeEnabled(edrState.shouldEnableLayerEdr)
             activeHostDisplays = []
             activeDisplayTargetId = "primary"
             activeHostVirtualSupported = false
@@ -3223,7 +3338,8 @@ struct VelaDesktopViewerView: View {
             hasDisplayTarget: model.activeSlotSupportsDisplayTarget && !model.activeHostDisplays.isEmpty,
             supportsDisplayMode: !model.activeSlotSupportsDisplayTarget || model.activeDisplayTargetId == "virtual",
             hasTelemetry: !telemetrySummaryText.isEmpty,
-            hasGamepadPill: model.gamepadSummary.hasAnyActivity
+            hasGamepadPill: model.gamepadSummary.hasAnyActivity,
+            hasHdrBadge: model.isHdrPqActive
         )
     }
 
@@ -3651,6 +3767,10 @@ struct VelaDesktopViewerView: View {
                 VelaStatusPill(text: telemetrySummaryText, tone: .accent)
             }
 
+            if model.isHdrPqActive {
+                hdrBadgePill(compact: false)
+            }
+
             if model.gamepadSummary.hasAnyActivity {
                 gamepadToolbarPill(compact: false)
             }
@@ -3875,6 +3995,10 @@ struct VelaDesktopViewerView: View {
                     .foregroundStyle(Color(hex: 0x7AF0FA))
             }
 
+            if model.isHdrPqActive {
+                hdrBadgePill(compact: true)
+            }
+
             if model.gamepadSummary.hasAnyActivity {
                 gamepadToolbarPill(compact: true)
             }
@@ -4034,6 +4158,31 @@ struct VelaDesktopViewerView: View {
         }
         .buttonStyle(.plain)
         .help(helpText)
+    }
+
+    private func hdrBadgePill(compact: Bool) -> some View {
+        HStack(spacing: 3.5) {
+            Image(systemName: "sun.max.fill")
+                .font(.system(size: compact ? 8.5 : 9, weight: .semibold))
+            Text("HDR10")
+                .font(.system(size: compact ? 9.5 : 10, weight: .bold, design: .monospaced))
+                .tracking(0.4)
+        }
+        .foregroundStyle(palette.amber)
+        .padding(.horizontal, compact ? 6.5 : 7.5)
+        .padding(.vertical, compact ? 2.5 : 3)
+        .background(palette.amberSoft, in: Capsule(style: .continuous))
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(palette.amber.opacity(compact ? 0.34 : 0.28), lineWidth: 0.75)
+        )
+        .help(
+            model.screenSupportsEdr
+                ? "HDR10 PQ (BT.2020) · Apple EDR 扩展动态范围已启用"
+                : "HDR10 PQ (BT.2020) · 当前外接显示器为 SDR，正在自动色调映射"
+        )
+        .accessibilityLabel("HDR10")
+        .accessibilityIdentifier("vela.viewer.hdr10Badge")
     }
 
     private func connectedHostTabStrip(compact: Bool) -> some View {
@@ -5320,6 +5469,7 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
     private var didInstallMenuBar = false
     private var appResignActiveObserver: NSObjectProtocol?
     private var appBecomeActiveObserver: NSObjectProtocol?
+    private var screenParamsObserver: NSObjectProtocol?
 
     private override init() {
         super.init()
@@ -5377,6 +5527,7 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
         NSApplication.shared.activate(ignoringOtherApps: true)
         self.window = win
         vm.setViewerWindowVisible(true)
+        vm.handleWindowScreenDidChange()
         installAppResignActiveObserver()
     }
 
@@ -5402,6 +5553,15 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
                 }
             }
         }
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.viewModel?.handleWindowScreenDidChange()
+            }
+        }
     }
 
     private func removeAppResignActiveObserver() {
@@ -5412,6 +5572,10 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
         if let obs = appBecomeActiveObserver {
             NotificationCenter.default.removeObserver(obs)
             appBecomeActiveObserver = nil
+        }
+        if let obs = screenParamsObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenParamsObserver = nil
         }
     }
 
@@ -5444,6 +5608,14 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
 
     func windowDidEndLiveResize(_ notification: Notification) {
         viewModel?.requestAdaptiveResizeDebounced()
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        viewModel?.handleWindowScreenDidChange()
+    }
+
+    func windowDidChangeScreenProfile(_ notification: Notification) {
+        viewModel?.handleWindowScreenDidChange()
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
