@@ -127,4 +127,44 @@ class SessionMoreSheetPolicyTest {
         assertEquals("双手修饰锚点", gesturePresetTitle(GesturePreset.CHORDED_MODIFIER))
         assertEquals("单手胶囊快扫", gesturePresetTitle(GesturePreset.ONE_HANDED_CAPSULE))
     }
+
+    @Test
+    fun controlCenterPolicyGatesGamepadRelativeMouseOverflowAndSheetSwipeDismiss() {
+        assertTrue(shouldShowGamepadQuickTile("windows"))
+        assertFalse(shouldShowGamepadQuickTile("macos"))
+
+        assertTrue(isRelativeMouseControlEnabled(directTouchMode = false))
+        assertFalse(isRelativeMouseControlEnabled(directTouchMode = true))
+
+        // Explicit overflow slots override width fallback; zero overlap with primary slots
+        val explicit = listOf(DockActionSlot.VOICE, DockActionSlot.SHORTCUT_STRIP)
+        assertEquals(
+            explicit,
+            resolveControlCenterOverflowSlots(explicit, availableWidthDp = 600f, hasMultipleSwitcherTargets = true)
+        )
+        val fallbackSpec = DockBarLayoutPolicy.resolve(availableWidthDp = 360f, hasMultipleSwitcherTargets = true)
+        val fallbackOverflow = resolveControlCenterOverflowSlots(null, availableWidthDp = 360f, hasMultipleSwitcherTargets = true)
+        assertEquals(fallbackSpec.overflowSlots, fallbackOverflow)
+        assertTrue(fallbackOverflow.none { it in fallbackSpec.primarySlots })
+
+        // Control Center Level 1 navigation summaries stay concise and accurate
+        val state = SessionUiState(
+            hostName = "Studio Mac",
+            activeDisplayId = "virtual",
+            preferredRefreshHz = 0,
+            videoColorMode = "auto",
+            remoteAudioEnabled = true,
+            directTouchMode = false,
+            relativeMouseForced = true
+        )
+        assertTrue(formatComputersAndDisplaysSummary(state).contains("Studio Mac"))
+        assertTrue(formatDisplayAndAudioSummary(state, 120).contains("声音开"))
+        assertTrue(formatInputAndGesturesSummary(state).contains("相对鼠标"))
+        assertTrue(formatConnectionAndDiagnosticsSummary(state).contains("保活正常"))
+
+        // Swipe-down dismiss threshold
+        assertFalse(shouldDismissSheetOnDragEnd(dragOffsetPx = 40f, velocityPxPerSec = 100f, dismissDistancePx = 120f, dismissVelocityPxPerSec = 1000f))
+        assertTrue(shouldDismissSheetOnDragEnd(dragOffsetPx = 130f, velocityPxPerSec = 0f, dismissDistancePx = 120f, dismissVelocityPxPerSec = 1000f))
+        assertTrue(shouldDismissSheetOnDragEnd(dragOffsetPx = 20f, velocityPxPerSec = 1200f, dismissDistancePx = 120f, dismissVelocityPxPerSec = 1000f))
+    }
 }

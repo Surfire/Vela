@@ -434,6 +434,8 @@ data class SessionUiState(
     val negotiatedColorTransfer: String? = null,
     val showWindowsSheet: Boolean = false,
     val showMoreSheet: Boolean = false,
+    val controlCenterSubPage: ControlCenterSubPage = ControlCenterSubPage.ROOT,
+    val controlCenterReturnPage: ControlCenterSubPage? = null,
     val showShortcutEditorSheet: Boolean = false,
     val voiceCapsuleText: String? = null,
     val isListeningVoice: Boolean = false,

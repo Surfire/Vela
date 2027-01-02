@@ -449,4 +449,49 @@ class GamepadWiringAndSettingsTest {
             )
         )
     }
+
+    @Test
+    fun gamepadSettingsVisibilityCollapsesOnMacosAndDisclosesProgressivelyOnWindows() {
+        val macVis = resolveGamepadSettingsVisibility(
+            hostOs = "macos",
+            virtualGamepadVisible = true,
+            connectedHardwareCount = 1
+        )
+        assertFalse(macVis.hostSupportsGamepad)
+        assertFalse(macVis.showVirtualTuning)
+        assertFalse(macVis.showHardwareSwapOption)
+        assertFalse(macVis.showStickDeadzone)
+        assertFalse(macVis.showEmulationAndRumble)
+
+        val winIdle = resolveGamepadSettingsVisibility(
+            hostOs = "windows",
+            virtualGamepadVisible = false,
+            connectedHardwareCount = 0
+        )
+        assertTrue(winIdle.hostSupportsGamepad)
+        assertFalse(winIdle.showVirtualTuning)
+        assertFalse(winIdle.showHardwareSwapOption)
+        assertFalse(winIdle.showStickDeadzone)
+        assertFalse(winIdle.showEmulationAndRumble)
+
+        val winVirtualOnly = resolveGamepadSettingsVisibility(
+            hostOs = "windows",
+            virtualGamepadVisible = true,
+            connectedHardwareCount = 0
+        )
+        assertTrue(winVirtualOnly.showVirtualTuning)
+        assertFalse(winVirtualOnly.showHardwareSwapOption)
+        assertTrue(winVirtualOnly.showStickDeadzone)
+        assertTrue(winVirtualOnly.showEmulationAndRumble)
+
+        val winHardwareOnly = resolveGamepadSettingsVisibility(
+            hostOs = "windows",
+            virtualGamepadVisible = false,
+            connectedHardwareCount = 1
+        )
+        assertFalse(winHardwareOnly.showVirtualTuning)
+        assertTrue(winHardwareOnly.showHardwareSwapOption)
+        assertTrue(winHardwareOnly.showStickDeadzone)
+        assertTrue(winHardwareOnly.showEmulationAndRumble)
+    }
 }

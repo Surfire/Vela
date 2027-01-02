@@ -15,6 +15,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +25,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -41,6 +45,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
@@ -54,6 +60,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -61,14 +68,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -82,15 +96,18 @@ import app.vela.android.prefs.CustomVirtualDisplayResolution
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VirtualDisplayResolutionMode
 import app.vela.android.session.AxInspectSnapshot
+import app.vela.android.session.ControlCenterSubPage
 import app.vela.android.session.HostSlotStatus
 import app.vela.android.session.LockScreenDecision
 import app.vela.android.session.LockScreenMode
 import app.vela.android.session.PendingIncomingFileOffer
 import app.vela.android.session.SessionHostSummary
 import app.vela.android.session.SessionOrientationMode
+import app.vela.android.session.SessionOverlayStack
 import app.vela.android.session.SessionStreamHealthClassifier
 import app.vela.android.session.SessionUiState
 import app.vela.android.session.StreamHealthKind
+import app.vela.android.session.TopOverlaySlotKind
 import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.UsbTransportMode
@@ -419,41 +436,68 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
         onRetryReconnect = onRetryManualReconnect
     )
 
+    // Unified L3/Top Transient Card Slot (mutually exclusive priority: File Offer > Focus Borrow > AX Card)
+    val topStatusInsetInt = resolveSessionTopStatusInsetDp(
+        showWindowsUnlockBar = allowLockOverlay && (
+            lockDecision.showUnlockBar ||
+                lockDecision.showSecurePromptPill ||
+                lockDecision.showTransitioningPill
+            ),
+        virtualGamepadVisible = uiState.virtualGamepadVisible
+    )
+    val hasTopBannerVisible = bannerText != null ||
+        (uiState.isConnected && uiState.ambientBadgeText != null && !effectiveRfbUnlockUi)
+    val topTransientCardPadding = SessionOverlayStack.resolveTopTransientCardOffsetDp(
+        topStatusInsetDp = topStatusInsetInt,
+        hasTopBannerVisible = hasTopBannerVisible
+    ).dp
+    val activeTopSlot = SessionOverlayStack.resolveActiveTopOverlaySlot(
+        hasIncomingFileOffer = uiState.pendingIncomingFileOffer != null,
+        hasFocusNotice = uiState.focusNotice != null,
+        hasAxInspect = uiState.axInspectSnapshot != null
+    )
+
     // Focus-Borrow Notice (when Mac physical HID is active <1.5s)
-    uiState.focusNotice?.let { notice ->
-        Surface(
-            color = VelaColors.GlassPillHigh,
-            shape = RoundedCornerShape(18.dp),
-            border = BorderStroke(1.dp, VelaColors.HairlineStrong),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 48.dp, start = 16.dp, end = 16.dp)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+    if (activeTopSlot == TopOverlaySlotKind.FOCUS_BORROW_NOTICE) {
+        uiState.focusNotice?.let { notice ->
+            Surface(
+                color = VelaColors.GlassPillHigh,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = topTransientCardPadding, start = 16.dp, end = 16.dp)
+                    .widthIn(max = 460.dp)
             ) {
-                Text(notice.reason, fontSize = 13.sp, color = VelaColors.TextPrimary, modifier = Modifier.weight(1f))
-                if (notice.xNorm >= 0f && notice.yNorm >= 0f) {
-                    TextButton(onClick = { onConfirmFocusBorrow(notice.xNorm, notice.yNorm) }) {
-                        Text("借用焦点", color = VelaColors.AccentCyan)
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(notice.reason, fontSize = 13.sp, color = VelaColors.TextPrimary, modifier = Modifier.weight(1f))
+                    if (notice.xNorm >= 0f && notice.yNorm >= 0f) {
+                        TextButton(onClick = { onConfirmFocusBorrow(notice.xNorm, notice.yNorm) }) {
+                            Text("借用焦点", color = VelaColors.AccentCyan)
+                        }
                     }
-                }
-                TextButton(onClick = onDismissFocusBorrow) {
-                    Text(if (notice.xNorm >= 0f) "取消" else "知道了", color = VelaColors.TextSecondary)
+                    TextButton(onClick = onDismissFocusBorrow) {
+                        Text(if (notice.xNorm >= 0f) "取消" else "知道了", color = VelaColors.TextSecondary)
+                    }
                 }
             }
         }
     }
 
     // AX Semantic Inspect floating card (closes AxInspectResponse protocol loop)
-    uiState.axInspectSnapshot?.let { snapshot ->
-        SessionAxInspectCard(
-            snapshot = snapshot,
-            onCopyText = onCopyAxText,
-            onDismiss = onDismissAxInspect
-        )
+    if (activeTopSlot == TopOverlaySlotKind.AX_INSPECT_CARD) {
+        uiState.axInspectSnapshot?.let { snapshot ->
+            SessionAxInspectCard(
+                snapshot = snapshot,
+                topPadding = topTransientCardPadding,
+                onCopyText = onCopyAxText,
+                onDismiss = onDismissAxInspect
+            )
+        }
     }
 }
 
@@ -636,6 +680,7 @@ fun BoxScope.SessionTelemetryHudOverlay(
 @Composable
 private fun BoxScope.SessionAxInspectCard(
     snapshot: AxInspectSnapshot,
+    topPadding: Dp = 56.dp,
     onCopyText: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -648,7 +693,7 @@ private fun BoxScope.SessionAxInspectCard(
         border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.4f)),
         modifier = Modifier
             .align(Alignment.TopCenter)
-            .padding(top = 56.dp, start = 16.dp, end = 16.dp)
+            .padding(top = topPadding, start = 16.dp, end = 16.dp)
             .widthIn(max = 460.dp)
             .fillMaxWidth()
     ) {
@@ -752,7 +797,8 @@ private fun BoxScope.SessionAxInspectCard(
 }
 
 /**
- * Incoming FileOffer confirmation bar enforcing user consent and 512 MiB quota.
+ * Incoming FileOffer confirmation bar enforcing user consent and 512 MiB quota:
+ * clean 2-button `[拒绝]` / `[接收]` layout + explicit session-scoped auto-accept checkbox.
  */
 @Composable
 fun BoxScope.SessionIncomingFileOfferOverlay(
@@ -760,9 +806,11 @@ fun BoxScope.SessionIncomingFileOfferOverlay(
     offer: PendingIncomingFileOffer?,
     onReject: (PendingIncomingFileOffer) -> Unit,
     onAcceptAndAutoAcceptSession: (PendingIncomingFileOffer) -> Unit,
-    onAccept: (PendingIncomingFileOffer) -> Unit
+    onAccept: (PendingIncomingFileOffer) -> Unit,
+    topPadding: Dp = 54.dp
 ) {
     if (offer == null) return
+    var autoAcceptThisConnection by remember(offer.transferId) { mutableStateOf(false) }
     val sizeLabel = if (offer.sizeBytes > 0L) {
         VelaFileTransferUtils.formatByteSize(offer.sizeBytes)
     } else {
@@ -774,13 +822,13 @@ fun BoxScope.SessionIncomingFileOfferOverlay(
         border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
         modifier = Modifier
             .align(Alignment.TopCenter)
-            .padding(top = 52.dp, start = 16.dp, end = 16.dp)
+            .padding(top = topPadding, start = 16.dp, end = 16.dp)
             .widthIn(max = 460.dp)
             .fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -809,34 +857,61 @@ fun BoxScope.SessionIncomingFileOfferOverlay(
                 }
             }
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { autoAcceptThisConnection = !autoAcceptThisConnection }
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Checkbox(
+                    checked = autoAcceptThisConnection,
+                    onCheckedChange = { autoAcceptThisConnection = it },
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = VelaColors.AccentCyan,
+                        uncheckedColor = VelaColors.HairlineStrong,
+                        checkmarkColor = VelaColors.OnAccent
+                    )
+                )
+                Text(
+                    text = "本次与这台电脑连接期间自动接收",
+                    fontSize = 12.sp,
+                    color = VelaColors.TextSecondary
+                )
+            }
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 OutlinedButton(
                     onClick = { onReject(offer) },
                     border = BorderStroke(1.dp, VelaColors.HairlineStrong),
                     shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.height(34.dp)
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
                 ) {
-                    Text("拒绝", fontSize = 12.sp, color = VelaColors.TextSecondary)
+                    Text("拒绝", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = VelaColors.TextPrimary)
                 }
-                TextButton(
-                    onClick = { onAcceptAndAutoAcceptSession(offer) },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Text("本次自动接收", fontSize = 12.sp, color = VelaColors.TextSecondary)
-                }
-                Spacer(Modifier.weight(1f))
                 Button(
-                    onClick = { onAccept(offer) },
+                    onClick = {
+                        if (autoAcceptThisConnection) {
+                            onAcceptAndAutoAcceptSession(offer)
+                        } else {
+                            onAccept(offer)
+                        }
+                    },
                     colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentCyan),
                     shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    modifier = Modifier.height(34.dp)
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
                 ) {
-                    Text("接收", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.OnAccent)
+                    Text("接收", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.OnAccent)
                 }
             }
         }
@@ -962,19 +1037,105 @@ internal fun formatMoreSheetAdvancedSummary(
     }.joinToString(" · ")
 }
 
+internal fun shouldShowGamepadQuickTile(hostOs: String): Boolean =
+    WindowsLockUnlockPolicy.isWindowsHost(hostOs)
+
+internal fun isRelativeMouseControlEnabled(directTouchMode: Boolean): Boolean =
+    !directTouchMode
+
+internal fun resolveControlCenterOverflowSlots(
+    explicitOverflowSlots: List<DockActionSlot>?,
+    availableWidthDp: Float,
+    hasMultipleSwitcherTargets: Boolean
+): List<DockActionSlot> = explicitOverflowSlots
+    ?: DockBarLayoutPolicy.resolve(
+        availableWidthDp = availableWidthDp,
+        hasMultipleSwitcherTargets = hasMultipleSwitcherTargets
+    ).overflowSlots
+
+internal fun formatActiveDisplaySummaryLabel(uiState: SessionUiState): String {
+    val activeOpt = uiState.hostDisplays.firstOrNull { it.id == uiState.activeDisplayId }
+    if (activeOpt != null) return activeOpt.displayLabel
+    return when {
+        uiState.activeDisplayId.equals("primary", ignoreCase = true) -> "主屏"
+        uiState.activeDisplayId.equals("virtual", ignoreCase = true) || uiState.activeDisplayId.isBlank() -> "虚拟副屏"
+        else -> uiState.activeDisplayId
+    }
+}
+
+internal fun formatComputersAndDisplaysSummary(uiState: SessionUiState): String {
+    val activeDisplay = formatActiveDisplaySummaryLabel(uiState)
+    val openCount = uiState.connectedHosts.count { it.status != HostSlotStatus.SAVED }
+    return buildList {
+        add(uiState.hostName.ifBlank { "我的电脑" })
+        add(activeDisplay)
+        if (openCount > 1) add("$openCount 台在线")
+    }.joinToString(" · ")
+}
+
+internal fun formatDisplayAndAudioSummary(
+    uiState: SessionUiState,
+    maxPanelRefreshHz: Int
+): String {
+    val hzLabel = if (uiState.preferredRefreshHz == 60) "60Hz" else "自动 ${maxPanelRefreshHz}Hz"
+    val colorLabel = when (uiState.videoColorMode) {
+        "10bit_420" -> "10-bit"
+        "444" -> "4:4:4"
+        "8bit_420" -> "8-bit"
+        else -> "自动画质"
+    }
+    val audioLabel = if (uiState.remoteAudioEnabled) "声音开" else "已静音"
+    return "$hzLabel · $colorLabel · $audioLabel"
+}
+
+internal fun formatInputAndGesturesSummary(uiState: SessionUiState): String {
+    val pointerLabel = if (uiState.directTouchMode) "直触" else "触控板"
+    val gestureLabel = gesturePresetTitle(uiState.touchpadConfig.preset)
+    return buildList {
+        add(pointerLabel)
+        if (!uiState.directTouchMode) add(gestureLabel)
+        if (uiState.relativeMouseForced && !uiState.directTouchMode) add("相对鼠标")
+        if (uiState.virtualGamepadVisible) add("虚拟手柄开")
+    }.joinToString(" · ")
+}
+
+internal fun formatConnectionAndDiagnosticsSummary(uiState: SessionUiState): String {
+    val keepaliveLabel = if (uiState.keepaliveHealth.isOptimal) "保活正常" else "保活待优化"
+    return buildList {
+        add(uiState.usbTransportMode.shortLabel)
+        add(keepaliveLabel)
+        if (uiState.telemetryHudEnabled) add("遥测开")
+    }.joinToString(" · ")
+}
+
 /**
- * Clean, zero-scroll-by-default More Sheet with progressive disclosure:
- * - Primary layer: compact connection status header, multi-host switcher (when >1 host),
- *   display target pills, 1-row Control Center quick-action tiles, and disconnect action.
- * - Collapsible "高级设置" accordion (collapsed by default with live summary): refresh rate,
- *   video color mode, virtual display placement (only in virtual mode), client cursor,
- *   Ctrl↔⌘ swap, telemetry HUD, and macOS AX focus inspector.
+ * Pure JVM-testable swipe-down dismiss threshold for [ImmersiveOledSheet].
+ */
+internal fun shouldDismissSheetOnDragEnd(
+    dragOffsetPx: Float,
+    velocityPxPerSec: Float,
+    dismissDistancePx: Float,
+    dismissVelocityPxPerSec: Float
+): Boolean = dragOffsetPx >= dismissDistancePx || velocityPxPerSec >= dismissVelocityPxPerSec
+
+/**
+ * 2-Level Task-Oriented Session Control Center (replaces the 10-section monolithic More Sheet):
+ * - Level 1 ([ControlCenterSubPage.ROOT]): compact connection status header (inline recovery ONLY
+ *   when unhealthy), 1 crisp 4-tile Quick Action row, dynamic Dock-overflow row (zero duplication),
+ *   4 clean navigation rows (`电脑与屏幕`, `显示与声音`, `输入与手势`, `连接与诊断`), and Disconnect.
+ * - Level 2: dedicated in-sheet task sub-pages with back header and BackGuard stack support.
  */
 @Composable
 fun SessionMoreSheetContent(
     uiState: SessionUiState,
     windowsList: List<MacWindowItem>,
     maxPanelRefreshHz: Int,
+    activeSubPage: ControlCenterSubPage = uiState.controlCenterSubPage,
+    onNavigateSubPage: (ControlCenterSubPage) -> Unit = {},
+    dockOverflowSlots: List<DockActionSlot>? = null,
+    onToggleDirectTouch: () -> Unit = {},
+    onOpenShortcutEditor: () -> Unit = {},
+    extraOverflowActionSlot: (@Composable RowScope.() -> Unit)? = null,
     onRequestKeyframe: () -> Unit = {},
     onRetryReconnect: () -> Unit = {},
     onSelectUsbTransportMode: (UsbTransportMode) -> Unit = {},
@@ -1013,7 +1174,14 @@ fun SessionMoreSheetContent(
     val showMultiHostCard = shouldShowMultiHostSwitcherCard(uiState.connectedHosts)
     val showDisplayPlacement = shouldShowDisplayPlacementInMoreSheet(uiState)
     val hasSwitcherTargets = buildQuickSwitcherItems(uiState).size > 1
-    val isNarrowScreen = LocalConfiguration.current.screenWidthDp < 380
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp.toFloat()
+    val effectiveOverflowSlots = remember(dockOverflowSlots, screenWidthDp, hasSwitcherTargets) {
+        resolveControlCenterOverflowSlots(
+            explicitOverflowSlots = dockOverflowSlots,
+            availableWidthDp = screenWidthDp,
+            hasMultipleSwitcherTargets = hasSwitcherTargets
+        )
+    }
     val resolvedTargetHz = VelaAppPrefs.resolveTargetRefreshHz(uiState.preferredRefreshHz, maxPanelRefreshHz).let {
         if (uiState.thermalThrottled) minOf(it, 60) else it
     }
@@ -1049,30 +1217,22 @@ fun SessionMoreSheetContent(
         hasReceivedFpsSample = uiState.hasReceivedFpsSample,
         disconnectedStatusText = uiState.statusText
     )
-    val primaryStatusLine = streamHealth.moreStatusLine
     val statusDotColor = when {
         !uiState.isConnected -> VelaColors.DestructiveRed
         streamHealth.kind == StreamHealthKind.STALLED -> VelaColors.DestructiveRed
         streamHealth.kind == StreamHealthKind.LOW_FPS -> VelaColors.WarningAmber
         else -> VelaColors.ConnectedGreen
     }
-    var advancedExpanded by remember { mutableStateOf(false) }
-    val chevronRotation by animateFloatAsState(
-        targetValue = if (advancedExpanded) 180f else 0f,
-        animationSpec = tween(durationMillis = 180),
-        label = "moreAdvancedChevron"
-    )
-    val advancedSummary = remember(
-        uiState.preferredRefreshHz,
-        uiState.videoColorMode,
-        uiState.virtualDisplayResolutionMode,
-        uiState.customVirtualDisplayResolution,
-        uiState.relativeMouseForced,
-        uiState.telemetryHudEnabled,
-        uiState.clientCursorEnabled,
-        maxPanelRefreshHz
-    ) {
-        formatMoreSheetAdvancedSummary(uiState, maxPanelRefreshHz)
+    val isUnhealthy = !uiState.isConnected || streamHealth.needsRecoveryAction
+    val isWindowsHost = WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)
+    val showGamepadTile = shouldShowGamepadQuickTile(uiState.hostOs)
+    val isManualRotation = uiState.orientationMode == SessionOrientationMode.FORCE_PORTRAIT ||
+        uiState.orientationMode == SessionOrientationMode.FORCE_LANDSCAPE
+    val orientationLockLabel = when (uiState.orientationMode) {
+        SessionOrientationMode.AUTO -> "锁方向"
+        SessionOrientationMode.LOCKED -> "已锁方向"
+        SessionOrientationMode.FORCE_PORTRAIT,
+        SessionOrientationMode.FORCE_LANDSCAPE -> "跟随系统"
     }
 
     Column(
@@ -1083,661 +1243,447 @@ fun SessionMoreSheetContent(
             .padding(bottom = 22.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 1. Compact connection status card (+ honest low-FPS recovery actions & 1-tap switcher trigger)
-        Surface(
-            color = VelaColors.CardSurface,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(
-                1.dp,
-                if (streamHealth.needsRecoveryAction) VelaColors.WarningAmber.copy(alpha = 0.45f) else VelaColors.Hairline
-            ),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+        if (activeSubPage != ControlCenterSubPage.ROOT) {
+            ControlCenterSubPageHeader(
+                title = activeSubPage.title,
+                onBack = { onNavigateSubPage(ControlCenterSubPage.ROOT) }
+            )
+        }
+
+        when (activeSubPage) {
+            ControlCenterSubPage.ROOT -> {
+                // 1. Compact Connection Status Header (inline recovery actions ONLY when unhealthy)
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isUnhealthy) VelaColors.WarningAmber.copy(alpha = 0.45f) else VelaColors.Hairline
+                    ),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.5.dp)
-                            .background(statusDotColor, CircleShape)
-                    )
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = primaryStatusLine,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = VelaColors.TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            if (uiState.isConnected) {
-                                val badgeColor = if (pathKind.isDirect) VelaColors.ConnectedGreen else VelaColors.WarningAmber
-                                Surface(
-                                    color = badgeColor.copy(alpha = 0.14f),
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = BorderStroke(0.75.dp, badgeColor.copy(alpha = 0.36f))
-                                ) {
-                                    Text(
-                                        text = pathKind.label,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = badgeColor,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-                        }
-                        Text(
-                            text = "${uiState.hostName} · ${if (uiState.isPortrait) "竖屏" else "横屏"}",
-                            fontSize = 12.sp,
-                            color = VelaColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (hasSwitcherTargets) {
-                        Surface(
-                            color = VelaColors.AccentCyan.copy(alpha = 0.15f),
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.42f)),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(onClick = onOpenQuickSwitcher)
-                        ) {
-                            Text(
-                                text = "切换屏幕",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = VelaColors.AccentCyan,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
-                            )
-                        }
-                    } else if (!showMultiHostCard) {
-                        Surface(
-                            color = VelaColors.AccentCyan.copy(alpha = 0.15f),
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.42f)),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(onClick = onConnectOtherHost)
-                        ) {
-                            Text(
-                                text = "+ 多主机",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = VelaColors.AccentCyan,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    UsbTransportMode.entries.forEach { mode ->
-                        val selected = uiState.usbTransportMode == mode
-                        Surface(
-                            color = if (selected) {
-                                VelaColors.AccentCyan.copy(alpha = 0.22f)
-                            } else {
-                                VelaColors.OledBlack.copy(alpha = 0.45f)
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(
-                                1.dp,
-                                if (selected) VelaColors.AccentCyan.copy(alpha = 0.65f) else VelaColors.Hairline
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onSelectUsbTransportMode(mode) }
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 6.dp, vertical = 7.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
+                                    .size(8.5.dp)
+                                    .background(statusDotColor, CircleShape)
+                            )
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = uiState.hostName.ifBlank { "我的电脑" },
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = VelaColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (uiState.isConnected) {
+                                        val badgeColor = if (pathKind.isDirect) VelaColors.ConnectedGreen else VelaColors.WarningAmber
+                                        Surface(
+                                            color = badgeColor.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(8.dp),
+                                            border = BorderStroke(0.75.dp, badgeColor.copy(alpha = 0.36f))
+                                        ) {
+                                            Text(
+                                                text = pathKind.label,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = badgeColor,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
-                                    text = mode.shortLabel,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (selected) VelaColors.TextPrimary else VelaColors.TextSecondary,
+                                    text = "${formatActiveDisplaySummaryLabel(uiState)} · ${streamHealth.moreStatusLine}",
+                                    fontSize = 12.sp,
+                                    color = VelaColors.TextSecondary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
+
+                        if (isUnhealthy) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = streamHealth.recoveryHint ?: if (!uiState.isConnected) "连接已中断" else "当前画面帧率异常",
+                                    fontSize = 11.5.sp,
+                                    color = VelaColors.WarningAmber,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (uiState.isConnected) {
+                                    Box(
+                                        modifier = Modifier
+                                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                            .clickable(onClick = onRequestKeyframe),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Surface(
+                                            color = VelaColors.AccentCyan.copy(alpha = 0.18f),
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
+                                        ) {
+                                            Text(
+                                                text = "刷新画面",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = VelaColors.AccentCyan,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .clickable(onClick = onRetryReconnect),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Surface(
+                                        color = VelaColors.ElevatedSurface,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, VelaColors.HairlineStrong)
+                                    ) {
+                                        Text(
+                                            text = "重连",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = VelaColors.TextPrimary,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
-                if (streamHealth.needsRecoveryAction) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = streamHealth.recoveryHint ?: "当前画面帧率异常",
-                            fontSize = 11.5.sp,
-                            color = VelaColors.WarningAmber,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
+                // 2. Crisp 4-Tile Quick Action Row (`声音` / `转屏` / `发文件` / `手柄`[Windows] or `锁方向`[macOS])
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SessionQuickActionTile(
+                        icon = if (uiState.remoteAudioEnabled) VelaIcons.VolumeOn else VelaIcons.VolumeOff,
+                        label = if (uiState.remoteAudioEnabled) "声音开" else "已静音",
+                        active = uiState.remoteAudioEnabled,
+                        onClick = onToggleRemoteAudio,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SessionQuickActionTile(
+                        icon = VelaIcons.RotateScreen,
+                        label = if (uiState.isPortrait) "转横屏" else "转竖屏",
+                        active = isManualRotation,
+                        onClick = onRotateOrientation,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SessionQuickActionTile(
+                        icon = VelaIcons.UploadFile,
+                        label = "发文件",
+                        active = false,
+                        enabled = uiState.isConnected,
+                        onClick = onSendFileToHost,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (showGamepadTile) {
+                        SessionQuickActionTile(
+                            icon = GamepadVectorIcon,
+                            label = if (uiState.virtualGamepadVisible) "关闭手柄" else "手柄",
+                            active = uiState.virtualGamepadVisible,
+                            onClick = { onToggleVirtualGamepad(!uiState.virtualGamepadVisible) },
                             modifier = Modifier.weight(1f)
                         )
-                        Box(
+                    } else {
+                        SessionQuickActionTile(
+                            icon = VelaIcons.Lock,
+                            label = orientationLockLabel,
+                            active = uiState.orientationMode != SessionOrientationMode.AUTO,
+                            onClick = onToggleOrientationLock,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                // 3. Dynamic Overflow Row driven strictly by Dock overflowSlots (+ pulled-window return)
+                val renderedOverflowSlots = effectiveOverflowSlots.filter { slot ->
+                    slot == DockActionSlot.VOICE ||
+                        slot == DockActionSlot.SCREEN_SWITCHER ||
+                        slot == DockActionSlot.WINDOWS_OVERVIEW ||
+                        slot == DockActionSlot.SHORTCUT_STRIP ||
+                        slot.name == "EXTRA_PRIMARY"
+                }
+                val hasExtraOverflow = renderedOverflowSlots.any { it.name == "EXTRA_PRIMARY" } && extraOverflowActionSlot != null
+                val regularOverflow = renderedOverflowSlots.filter { it.name != "EXTRA_PRIMARY" }
+                if (regularOverflow.isNotEmpty() || hasExtraOverflow || hasPulledWindows) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        regularOverflow.forEach { slot ->
+                            when (slot) {
+                                DockActionSlot.VOICE -> SessionQuickActionTile(
+                                    icon = VelaIcons.Waveform,
+                                    label = if (uiState.isListeningVoice) "停止听写" else "语音听写",
+                                    active = uiState.isListeningVoice,
+                                    onClick = onToggleVoice,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                DockActionSlot.SCREEN_SWITCHER -> SessionQuickActionTile(
+                                    icon = VelaIcons.MacMonitor,
+                                    label = "切换屏幕",
+                                    active = false,
+                                    onClick = onOpenQuickSwitcher,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                DockActionSlot.WINDOWS_OVERVIEW -> SessionQuickActionTile(
+                                    icon = VelaIcons.WindowStack,
+                                    label = "窗口全览",
+                                    active = false,
+                                    onClick = onOpenWindowsOverview,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                DockActionSlot.SHORTCUT_STRIP -> SessionQuickActionTile(
+                                    icon = VelaIcons.CommandKey,
+                                    label = if (uiState.showShortcutStrip) "收起快捷键" else "快捷键栏",
+                                    active = uiState.showShortcutStrip,
+                                    onClick = onToggleShortcutStrip,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                else -> Unit
+                            }
+                        }
+                        if (hasExtraOverflow) {
+                            extraOverflowActionSlot?.invoke(this)
+                        }
+                        if (hasPulledWindows) {
+                            SessionQuickActionTile(
+                                icon = VelaIcons.ReturnWindows,
+                                label = "窗口归位",
+                                active = false,
+                                onClick = onReturnAllWindows,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+
+                // 4. Four Clean Task-Oriented Navigation Rows
+                val showRomConflictPill = uiState.threeFingerRomConflictDetected &&
+                    uiState.touchpadConfig.preset == GesturePreset.MAC_NATIVE
+                val keepaliveNeedsAttention = !uiState.keepaliveHealth.isOptimal
+
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        ControlCenterNavRow(
+                            icon = VelaIcons.MacMonitor,
+                            title = ControlCenterSubPage.COMPUTERS_AND_DISPLAYS.title,
+                            summary = formatComputersAndDisplaysSummary(uiState),
+                            onClick = { onNavigateSubPage(ControlCenterSubPage.COMPUTERS_AND_DISPLAYS) }
+                        )
+                        ControlCenterDivider()
+                        ControlCenterNavRow(
+                            icon = VelaIcons.VolumeOn,
+                            title = ControlCenterSubPage.DISPLAY_AND_AUDIO.title,
+                            summary = formatDisplayAndAudioSummary(uiState, maxPanelRefreshHz),
+                            onClick = { onNavigateSubPage(ControlCenterSubPage.DISPLAY_AND_AUDIO) }
+                        )
+                        ControlCenterDivider()
+                        ControlCenterNavRow(
+                            icon = VelaIcons.PointerArrow,
+                            title = ControlCenterSubPage.INPUT_AND_GESTURES.title,
+                            summary = formatInputAndGesturesSummary(uiState),
+                            warningBadge = if (showRomConflictPill) "三指冲突" else null,
+                            onClick = { onNavigateSubPage(ControlCenterSubPage.INPUT_AND_GESTURES) }
+                        )
+                        ControlCenterDivider()
+                        ControlCenterNavRow(
+                            icon = VelaIcons.WifiSignal,
+                            title = ControlCenterSubPage.CONNECTION_AND_DIAGNOSTICS.title,
+                            summary = formatConnectionAndDiagnosticsSummary(uiState),
+                            warningBadge = if (keepaliveNeedsAttention) "保活待修" else null,
+                            onClick = { onNavigateSubPage(ControlCenterSubPage.CONNECTION_AND_DIAGNOSTICS) }
+                        )
+                    }
+                }
+
+                // 5. Clean Disconnect Row
+                SessionSheetActionRow(
+                    icon = VelaIcons.CloseX,
+                    title = if (uiState.standbyHostCount > 0) "断开当前电脑" else "断开连接",
+                    subtitle = if (uiState.standbyHostCount > 0) "其余 ${uiState.standbyHostCount} 台待机电脑保持连接" else null,
+                    tint = VelaColors.DestructiveRed,
+                    onClick = onDisconnect
+                )
+            }
+
+            ControlCenterSubPage.COMPUTERS_AND_DISPLAYS -> {
+                if (showMultiHostCard) {
+                    SessionMultiHostSwitcherCard(
+                        hosts = uiState.connectedHosts,
+                        onSelectHost = onSwitchHost,
+                        onSelectHostDisplay = onSelectHostDisplay,
+                        onDisconnectHost = onDisconnectHost,
+                        onConnectOtherHost = onConnectOtherHost
+                    )
+                } else {
+                    Surface(
+                        color = VelaColors.CardSurface,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
                             modifier = Modifier
-                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                .clickable(onClick = onRequestKeyframe),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = uiState.hostName.ifBlank { "当前电脑" },
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.TextPrimary
+                                )
+                                Text(
+                                    text = "已连接 · 可并行添加其他电脑秒切",
+                                    fontSize = 11.5.sp,
+                                    color = VelaColors.TextSecondary
+                                )
+                            }
                             Surface(
-                                color = VelaColors.AccentCyan.copy(alpha = 0.18f),
+                                color = VelaColors.AccentCyan.copy(alpha = 0.16f),
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
+                                border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(onClick = onConnectOtherHost)
                             ) {
                                 Text(
-                                    text = "刷新画面",
+                                    text = "+ 连接其他电脑",
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = VelaColors.AccentCyan,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
-                            }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                .clickable(onClick = onRetryReconnect),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Surface(
-                                color = VelaColors.ElevatedSurface,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, VelaColors.HairlineStrong)
-                            ) {
-                                Text(
-                                    text = "重连",
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = VelaColors.TextPrimary,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                                 )
                             }
                         }
                     }
                 }
-            }
-        }
 
-        // 2. Multi-host switcher (shown only when >1 saved/connected hosts exist)
-        if (showMultiHostCard) {
-            SessionMultiHostSwitcherCard(
-                hosts = uiState.connectedHosts,
-                onSelectHost = onSwitchHost,
-                onSelectHostDisplay = onSelectHostDisplay,
-                onDisconnectHost = onDisconnectHost,
-                onConnectOtherHost = onConnectOtherHost
-            )
-        }
-
-        // 3. Display target switcher (Virtual / Physical Primary / Secondary)
-        if (uiState.hostSupportsDisplaySwitch && uiState.hostDisplays.isNotEmpty()) {
-            Surface(
-                color = VelaColors.CardSurface,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, VelaColors.Hairline),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SessionMoreOptionPillRow(
-                        label = "显示目标",
-                        options = uiState.hostDisplays.map { it.id to it.displayLabel },
-                        selectedKey = uiState.activeDisplayId,
-                        onSelect = onSelectDisplayTarget
-                    )
-                    if (!uiState.hostVirtualDisplaySupported && uiState.hostDisplays.none { it.isVirtual }) {
-                        Text(
-                            text = "虚拟副屏不可用：请在主机安装虚拟屏驱动（如 MTT VDD / SudoVDA）",
-                            color = VelaColors.TextTertiary,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-            }
-        }
-
-        // 4. Control-Center Quick Action Tiles (high-frequency daily controls in 1 crisp 4-tile row)
-        val isManualRotation = uiState.orientationMode == SessionOrientationMode.FORCE_PORTRAIT ||
-            uiState.orientationMode == SessionOrientationMode.FORCE_LANDSCAPE
-        val orientationLockLabel = when (uiState.orientationMode) {
-            SessionOrientationMode.AUTO -> "锁定方向"
-            SessionOrientationMode.LOCKED -> "已锁方向"
-            SessionOrientationMode.FORCE_PORTRAIT,
-            SessionOrientationMode.FORCE_LANDSCAPE -> "跟随系统"
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            SessionQuickActionTile(
-                icon = if (uiState.remoteAudioEnabled) VelaIcons.VolumeOn else VelaIcons.VolumeOff,
-                label = if (uiState.remoteAudioEnabled) "声音开" else "已静音",
-                active = uiState.remoteAudioEnabled,
-                onClick = onToggleRemoteAudio,
-                modifier = Modifier.weight(1f)
-            )
-            SessionQuickActionTile(
-                icon = VelaIcons.RotateScreen,
-                label = if (uiState.isPortrait) "转横屏" else "转竖屏",
-                active = isManualRotation,
-                onClick = onRotateOrientation,
-                modifier = Modifier.weight(1f)
-            )
-            SessionQuickActionTile(
-                icon = VelaIcons.Lock,
-                label = orientationLockLabel,
-                active = uiState.orientationMode != SessionOrientationMode.AUTO,
-                onClick = onToggleOrientationLock,
-                modifier = Modifier.weight(1f)
-            )
-            SessionQuickActionTile(
-                icon = VelaIcons.UploadFile,
-                label = "发文件",
-                active = false,
-                enabled = uiState.isConnected,
-                onClick = onSendFileToHost,
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        // Narrow-screen / compact-dock / pulled-windows overflow row
-        if (isNarrowScreen || hasSwitcherTargets || hasPulledWindows) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (isNarrowScreen) {
-                    SessionQuickActionTile(
-                        icon = VelaIcons.Waveform,
-                        label = if (uiState.isListeningVoice) "停止语音" else "语音输入",
-                        active = uiState.isListeningVoice,
-                        onClick = onToggleVoice,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (hasSwitcherTargets) {
-                        SessionQuickActionTile(
-                            icon = VelaIcons.MacMonitor,
-                            label = "切换屏幕",
-                            active = false,
-                            onClick = onOpenQuickSwitcher,
-                            modifier = Modifier.weight(1f)
-                        )
-                    } else {
-                        SessionQuickActionTile(
-                            icon = VelaIcons.WindowStack,
-                            label = "窗口全览",
-                            active = false,
-                            onClick = onOpenWindowsOverview,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-                if (hasPulledWindows) {
-                    SessionQuickActionTile(
-                        icon = VelaIcons.ReturnWindows,
-                        label = "窗口归位",
-                        active = false,
-                        onClick = onReturnAllWindows,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                if (isNarrowScreen || hasSwitcherTargets) {
-                    SessionQuickActionTile(
-                        icon = VelaIcons.CommandKey,
-                        label = if (uiState.showShortcutStrip) "收起快捷键" else "快捷键栏",
-                        active = uiState.showShortcutStrip,
-                        onClick = onToggleShortcutStrip,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-        }
-
-        // 4b. Trackpad & Gestures 2.0 entry card
-        val showRomConflictPill = uiState.threeFingerRomConflictDetected &&
-            uiState.touchpadConfig.preset == GesturePreset.MAC_NATIVE
-        Surface(
-            color = VelaColors.CardSurface,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(
-                1.dp,
-                if (showRomConflictPill) VelaColors.WarningAmber.copy(alpha = 0.45f) else VelaColors.Hairline
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .clickable(onClick = onOpenGestureSettings)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(
-                    imageVector = VelaIcons.PointerArrow,
-                    contentDescription = null,
-                    tint = VelaColors.AccentCyan,
-                    modifier = Modifier.size(18.dp)
-                )
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "触控板与手势",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = VelaColors.TextPrimary
-                        )
-                        if (showRomConflictPill) {
-                            Surface(
-                                color = VelaColors.WarningAmber.copy(alpha = 0.16f),
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(0.75.dp, VelaColors.WarningAmber.copy(alpha = 0.45f))
-                            ) {
-                                Text(
-                                    text = "三指冲突",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = VelaColors.WarningAmber,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-                    Text(
-                        text = gesturePresetTitle(uiState.touchpadConfig.preset),
-                        fontSize = 11.5.sp,
-                        color = VelaColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Icon(
-                    imageVector = VelaIcons.ChevronRight,
-                    contentDescription = "打开触控板与手势设置",
-                    tint = VelaColors.TextSecondary,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
-
-        // 4c. Gamepad & Virtual Controller entry card + 1-tap virtual pad toggle
-        val gamepadSummary = remember(
-            uiState.connectedHardwareGamepads,
-            uiState.virtualGamepadVisible,
-            uiState.gamepadEmulationMode
-        ) {
-            formatGamepadMoreSheetSummary(
-                connectedDevices = uiState.connectedHardwareGamepads,
-                virtualGamepadVisible = uiState.virtualGamepadVisible,
-                emulationMode = uiState.gamepadEmulationMode
-            )
-        }
-        val gamepadActive = uiState.virtualGamepadVisible || uiState.connectedHardwareGamepads.isNotEmpty()
-        Surface(
-            color = VelaColors.CardSurface,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(
-                1.dp,
-                if (gamepadActive) VelaColors.AccentCyan.copy(alpha = 0.45f) else VelaColors.Hairline
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .clickable(onClick = onOpenGamepadSettings)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(
-                    imageVector = GamepadVectorIcon,
-                    contentDescription = null,
-                    tint = if (gamepadActive) VelaColors.AccentCyan else VelaColors.TextPrimary,
-                    modifier = Modifier.size(18.dp)
-                )
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "游戏手柄",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = VelaColors.TextPrimary
-                        )
-                        if (uiState.connectedHardwareGamepads.isNotEmpty()) {
-                            Surface(
-                                color = VelaColors.ConnectedGreen.copy(alpha = 0.16f),
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(0.75.dp, VelaColors.ConnectedGreen.copy(alpha = 0.45f))
-                            ) {
-                                Text(
-                                    text = "${uiState.connectedHardwareGamepads.size} 实体",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = VelaColors.ConnectedGreen,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        } else if (uiState.gamepadDriverReady == false &&
-                            WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)
-                        ) {
-                            Surface(
-                                color = VelaColors.WarningAmber.copy(alpha = 0.16f),
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(0.75.dp, VelaColors.WarningAmber.copy(alpha = 0.45f))
-                            ) {
-                                Text(
-                                    text = "未装驱动",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = VelaColors.WarningAmber,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-                    Text(
-                        text = gamepadSummary,
-                        fontSize = 11.5.sp,
-                        color = VelaColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Surface(
-                    color = if (uiState.virtualGamepadVisible) {
-                        VelaColors.AccentCyan
-                    } else {
-                        VelaColors.ElevatedSurface
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(
-                        width = 0.75.dp,
-                        color = if (uiState.virtualGamepadVisible) {
-                            VelaColors.AccentCyan
-                        } else {
-                            VelaColors.HairlineStrong
-                        }
-                    ),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onToggleVirtualGamepad(!uiState.virtualGamepadVisible) }
-                ) {
-                    Text(
-                        text = if (uiState.virtualGamepadVisible) "关闭虚拟" else "虚拟手柄",
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (uiState.virtualGamepadVisible) VelaColors.OnAccent else VelaColors.TextPrimary,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                    )
-                }
-                Icon(
-                    imageVector = VelaIcons.ChevronRight,
-                    contentDescription = "打开手柄设置",
-                    tint = VelaColors.TextSecondary,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
-
-        // 4d. Background Keepalive Health status row
-        val keepalive = uiState.keepaliveHealth
-        val keepaliveDotColor = if (keepalive.isOptimal) VelaColors.ConnectedGreen else VelaColors.WarningAmber
-        Surface(
-            color = VelaColors.CardSurface,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(
-                1.dp,
-                if (keepalive.isOptimal) VelaColors.Hairline else VelaColors.WarningAmber.copy(alpha = 0.42f)
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .clickable(onClick = onFixKeepaliveHealth)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.5.dp)
-                        .background(keepaliveDotColor, CircleShape)
-                )
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "后台保活状态",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = VelaColors.TextPrimary
-                    )
-                    Text(
-                        text = keepalive.summaryLabel,
-                        fontSize = 11.5.sp,
-                        color = if (keepalive.isOptimal) VelaColors.TextSecondary else VelaColors.WarningAmber,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (!keepalive.isOptimal) {
+                if (uiState.hostSupportsDisplaySwitch && uiState.hostDisplays.isNotEmpty()) {
                     Surface(
-                        color = VelaColors.AccentSoft,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
+                        color = VelaColors.CardSurface,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = if (!keepalive.notificationsGranted) "开启通知" else "去优化",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = VelaColors.AccentCyan,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SessionMoreOptionPillRow(
+                                label = "显示目标",
+                                options = uiState.hostDisplays.map { it.id to it.displayLabel },
+                                selectedKey = uiState.activeDisplayId,
+                                onSelect = onSelectDisplayTarget
+                            )
+                            if (!uiState.hostVirtualDisplaySupported && uiState.hostDisplays.none { it.isVirtual }) {
+                                Text(
+                                    text = "虚拟副屏不可用：请在电脑端安装虚拟屏驱动（如 MTT VDD / SudoVDA）",
+                                    color = VelaColors.TextTertiary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
                     }
-                } else {
-                    Icon(
-                        imageVector = VelaIcons.ChevronRight,
-                        contentDescription = "查看后台保活设置",
-                        tint = VelaColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
+                }
+
+                if (hasSwitcherTargets) {
+                    SessionSheetActionRow(
+                        icon = VelaIcons.MacMonitor,
+                        title = "打开全屏切屏预览",
+                        subtitle = "按电脑分组浏览并切换任意屏幕",
+                        tint = VelaColors.AccentCyan,
+                        onClick = onOpenQuickSwitcher
                     )
                 }
             }
-        }
 
-        // 5. Collapsible Advanced Settings (collapsed by default with live 1-line summary)
-        Surface(
-            color = VelaColors.CardSurface,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, VelaColors.Hairline),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { advancedExpanded = !advancedExpanded }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "高级设置",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = VelaColors.TextPrimary
-                        )
-                        Text(
-                            text = advancedSummary,
-                            fontSize = 11.5.sp,
-                            color = VelaColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Icon(
-                        imageVector = VelaIcons.ChevronDown,
-                        contentDescription = if (advancedExpanded) "收起高级设置" else "展开高级设置",
-                        tint = VelaColors.TextSecondary,
-                        modifier = Modifier
-                            .size(18.dp)
-                            .rotate(chevronRotation)
-                    )
-                }
-
-                AnimatedVisibility(
-                    visible = advancedExpanded,
-                    enter = expandVertically(tween(200)) + fadeIn(tween(180)),
-                    exit = shrinkVertically(tween(180)) + fadeOut(tween(140))
+            ControlCenterSubPage.DISPLAY_AND_AUDIO -> {
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(0.75.dp)
-                                .background(VelaColors.Divider)
-                        )
+                        // Orientation controls
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SessionQuickActionTile(
+                                icon = VelaIcons.RotateScreen,
+                                label = if (uiState.isPortrait) "转横屏" else "转竖屏",
+                                active = isManualRotation,
+                                onClick = onRotateOrientation,
+                                modifier = Modifier.weight(1f)
+                            )
+                            SessionQuickActionTile(
+                                icon = VelaIcons.Lock,
+                                label = orientationLockLabel,
+                                active = uiState.orientationMode != SessionOrientationMode.AUTO,
+                                onClick = onToggleOrientationLock,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
 
+                        if (showDisplayPlacement) {
+                            ControlCenterDivider()
+                            SessionMoreOptionPillRow(
+                                label = "副屏拼接位置",
+                                options = listOf(
+                                    "right" to "右侧拼接",
+                                    "left" to "左侧拼接",
+                                    "corner" to "独立防误入"
+                                ),
+                                selectedKey = uiState.displayPlacement,
+                                onSelect = onSelectDisplayPlacement
+                            )
+                        }
+
+                        ControlCenterDivider()
                         SessionMoreOptionPillRow(
-                            label = "刷新率",
+                            label = "刷新率目标",
                             options = listOf(
                                 0 to "自动 (${maxPanelRefreshHz}Hz)",
                                 60 to "60Hz"
@@ -1894,79 +1840,462 @@ fun SessionMoreSheetContent(
                             }
                         }
 
-                        if (showDisplayPlacement) {
-                            SessionMoreOptionPillRow(
-                                label = "副屏位置",
-                                options = listOf(
-                                    "right" to "右侧拼接",
-                                    "left" to "左侧拼接",
-                                    "corner" to "独立防误入"
-                                ),
-                                selectedKey = uiState.displayPlacement,
-                                onSelect = onSelectDisplayPlacement
-                            )
-                        }
+                        ControlCenterDivider()
+                        SessionSwitchRow(
+                            label = "远程声音输出",
+                            subtitle = "通过手机扬声器或耳机播放电脑音频",
+                            checked = uiState.remoteAudioEnabled,
+                            onCheckedChange = { onToggleRemoteAudio() }
+                        )
+                    }
+                }
+            }
 
+            ControlCenterSubPage.INPUT_AND_GESTURES -> {
+                val relativeMouseEnabled = isRelativeMouseControlEnabled(uiState.directTouchMode)
+                val showRomConflictPill = uiState.threeFingerRomConflictDetected &&
+                    uiState.touchpadConfig.preset == GesturePreset.MAC_NATIVE
+                val gamepadSummary = remember(
+                    uiState.hostOs,
+                    uiState.connectedHardwareGamepads,
+                    uiState.virtualGamepadVisible,
+                    uiState.gamepadEmulationMode
+                ) {
+                    if (!WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)) {
+                        "macOS 暂不支持虚拟手柄模拟"
+                    } else {
+                        formatGamepadMoreSheetSummary(
+                            connectedDevices = uiState.connectedHardwareGamepads,
+                            virtualGamepadVisible = uiState.virtualGamepadVisible,
+                            emulationMode = uiState.gamepadEmulationMode
+                        )
+                    }
+                }
+
+                // 1. Pointer Mode + Single Relative Mouse (FPS) + Local Cursor + Ctrl<->Cmd
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        SessionMoreOptionPillRow(
+                            label = "指针方式",
+                            options = listOf(false to "触控板", true to "直触"),
+                            selectedKey = uiState.directTouchMode,
+                            onSelect = { direct ->
+                                if (direct != uiState.directTouchMode) {
+                                    onToggleDirectTouch()
+                                }
+                            }
+                        )
+                        ControlCenterDivider()
+                        SessionSwitchRow(
+                            label = "相对鼠标 (FPS)",
+                            subtitle = if (relativeMouseEnabled) {
+                                "锁定相对位移输入，适合 3D 视角与 FPS 游戏"
+                            } else {
+                                "直触模式下不可用，切换为触控板后可开启"
+                            },
+                            checked = relativeMouseEnabled && uiState.relativeMouseForced,
+                            enabled = relativeMouseEnabled,
+                            onCheckedChange = onToggleRelativeMouseForced
+                        )
+                        ControlCenterDivider()
                         SessionSwitchRow(
                             label = "本地低延迟光标",
+                            subtitle = "本地即时渲染远程光标，降低体感延迟",
                             checked = uiState.clientCursorEnabled,
                             onCheckedChange = onToggleClientCursor
                         )
-
-                        SessionSwitchRow(
-                            label = "相对鼠标 (FPS) / Relative Mouse",
-                            checked = uiState.relativeMouseForced,
-                            onCheckedChange = onToggleRelativeMouseForced
-                        )
-
-                        if (!WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)) {
+                        if (!isWindowsHost) {
+                            ControlCenterDivider()
                             SessionSwitchRow(
                                 label = "外接键盘 Ctrl ↔ ⌘ 互换",
+                                subtitle = "将外接键盘 Ctrl 键映射为 macOS Command (⌘)",
                                 checked = uiState.swapCtrlAndCmd,
                                 onCheckedChange = onToggleSwapCtrlCmd
                             )
                         }
+                    }
+                }
 
-                        // Client virtual microphone uplink stays hidden until host virtual-mic drivers are available.
+                // 2. Sub-Sheet Navigation: Gestures, Shortcut Strip / Editor, Gamepad
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        ControlCenterNavRow(
+                            icon = VelaIcons.PointerArrow,
+                            title = "触控板与手势",
+                            summary = gesturePresetTitle(uiState.touchpadConfig.preset),
+                            warningBadge = if (showRomConflictPill) "三指冲突" else null,
+                            onClick = onOpenGestureSettings
+                        )
+                        ControlCenterDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = VelaIcons.CommandKey,
+                                contentDescription = null,
+                                tint = VelaColors.TextPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "快捷组合键栏",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = VelaColors.TextPrimary
+                                )
+                                Text(
+                                    text = if (uiState.showShortcutStrip) "已在 Dock 上方展开" else "在 Dock 上方展开常用组合键",
+                                    fontSize = 11.5.sp,
+                                    color = VelaColors.TextSecondary
+                                )
+                            }
+                            Surface(
+                                color = VelaColors.ElevatedSurface,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(0.75.dp, VelaColors.HairlineStrong),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(onClick = onOpenShortcutEditor)
+                            ) {
+                                Text(
+                                    text = "编辑",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = VelaColors.TextPrimary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                            Switch(
+                                checked = uiState.showShortcutStrip,
+                                onCheckedChange = { onToggleShortcutStrip() },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = VelaColors.OnAccent,
+                                    checkedTrackColor = VelaColors.AccentCyan,
+                                    uncheckedThumbColor = VelaColors.TextSecondary,
+                                    uncheckedTrackColor = VelaColors.ElevatedSurface,
+                                    uncheckedBorderColor = VelaColors.HairlineStrong
+                                )
+                            )
+                        }
+                        ControlCenterDivider()
+                        ControlCenterNavRow(
+                            icon = GamepadVectorIcon,
+                            title = "游戏手柄",
+                            summary = gamepadSummary,
+                            warningBadge = if (uiState.gamepadDriverReady == false && isWindowsHost) "未装驱动" else null,
+                            onClick = onOpenGamepadSettings
+                        )
+                    }
+                }
+            }
+
+            ControlCenterSubPage.CONNECTION_AND_DIAGNOSTICS -> {
+                val keepalive = uiState.keepaliveHealth
+                var devDiagnosticsExpanded by remember { mutableStateOf(false) }
+                val devChevronRotation by animateFloatAsState(
+                    targetValue = if (devDiagnosticsExpanded) 180f else 0f,
+                    animationSpec = tween(durationMillis = 180),
+                    label = "devDiagnosticsChevron"
+                )
+
+                // 1. USB / Transport Preference
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "传输链路偏好",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VelaColors.TextPrimary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            UsbTransportMode.entries.forEach { mode ->
+                                val selected = uiState.usbTransportMode == mode
+                                Surface(
+                                    color = if (selected) {
+                                        VelaColors.AccentCyan.copy(alpha = 0.22f)
+                                    } else {
+                                        VelaColors.OledBlack.copy(alpha = 0.45f)
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) VelaColors.AccentCyan.copy(alpha = 0.65f) else VelaColors.Hairline
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onSelectUsbTransportMode(mode) }
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = mode.shortLabel,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (selected) VelaColors.TextPrimary else VelaColors.TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Text(
+                            text = uiState.usbTransportMode.subtitle,
+                            fontSize = 11.5.sp,
+                            color = VelaColors.TextSecondary
+                        )
+                    }
+                }
+
+                // 2. Keepalive Status (compact when optimal; prominent fix action only when degraded)
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (keepalive.isOptimal) VelaColors.Hairline else VelaColors.WarningAmber.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable(onClick = onFixKeepaliveHealth)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = if (keepalive.isOptimal) 10.dp else 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .background(
+                                    if (keepalive.isOptimal) VelaColors.ConnectedGreen else VelaColors.WarningAmber,
+                                    CircleShape
+                                )
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (keepalive.isOptimal) "后台保活正常" else "后台保活未就绪",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                            if (!keepalive.isOptimal) {
+                                Text(
+                                    text = keepalive.summaryLabel,
+                                    fontSize = 11.5.sp,
+                                    color = VelaColors.WarningAmber,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (!keepalive.isOptimal) {
+                            Surface(
+                                color = VelaColors.AccentSoft,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = if (!keepalive.notificationsGranted) "开启通知" else "去优化",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.AccentCyan,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "已优化",
+                                fontSize = 11.5.sp,
+                                color = VelaColors.ConnectedGreen,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+
+                // 3. Telemetry HUD & Quick Recovery
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         SessionSwitchRow(
                             label = "性能遥测浮层 (RTT / FPS)",
+                            subtitle = "在屏幕右上角实时显示链路延迟、帧率与码率",
                             checked = uiState.telemetryHudEnabled,
                             onCheckedChange = onToggleTelemetryHud
                         )
-
-                        if (!WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs) && uiState.isConnected) {
-                            Surface(
-                                color = VelaColors.OledBlack.copy(alpha = 0.35f),
+                        ControlCenterDivider()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onRequestKeyframe,
+                                enabled = uiState.isConnected,
+                                border = BorderStroke(1.dp, VelaColors.HairlineStrong),
                                 shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, VelaColors.Hairline),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                            ) {
+                                Text("刷新关键帧", fontSize = 12.5.sp, color = VelaColors.TextPrimary)
+                            }
+                            OutlinedButton(
+                                onClick = onRetryReconnect,
+                                border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                            ) {
+                                Text("重新连接", fontSize = 12.5.sp, color = VelaColors.TextPrimary)
+                            }
+                        }
+                    }
+                }
+
+                // 4. Collapsible Developer Diagnostics Submenu (contains AX semantic inspect)
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { devDiagnosticsExpanded = !devDiagnosticsExpanded }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "开发者诊断",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = VelaColors.TextPrimary
+                                )
+                                Text(
+                                    text = "链路详情、色彩空间协商与无障碍检查",
+                                    fontSize = 11.5.sp,
+                                    color = VelaColors.TextSecondary
+                                )
+                            }
+                            Icon(
+                                imageVector = VelaIcons.ChevronDown,
+                                contentDescription = if (devDiagnosticsExpanded) "收起开发者诊断" else "展开开发者诊断",
+                                tint = VelaColors.TextSecondary,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .rotate(devChevronRotation)
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = devDiagnosticsExpanded,
+                            enter = expandVertically(tween(180)) + fadeIn(tween(160)),
+                            exit = shrinkVertically(tween(160)) + fadeOut(tween(120))
+                        ) {
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable(onClick = onInspectAxCenter)
+                                    .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = VelaIcons.PointerArrow,
-                                        contentDescription = null,
-                                        tint = VelaColors.TextSecondary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Column(Modifier.weight(1f)) {
-                                        Text(
-                                            text = "语义检查当前焦点 (AX)",
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = VelaColors.TextPrimary
-                                        )
-                                        Text(
-                                            text = "调试用：读取当前 macOS 无障碍节点信息",
-                                            fontSize = 11.sp,
-                                            color = VelaColors.TextSecondary
-                                        )
+                                ControlCenterDivider()
+                                Text(
+                                    text = buildString {
+                                        append("通道：")
+                                        append(pathKind.label)
+                                        if (uiState.negotiatedColorPrimaries != null || uiState.negotiatedColorTransfer != null) {
+                                            append(" · 色彩：")
+                                            append(uiState.negotiatedColorPrimaries ?: "default")
+                                            append("/")
+                                            append(uiState.negotiatedColorTransfer ?: "default")
+                                        }
+                                    },
+                                    fontSize = 11.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = VelaColors.TextSecondary
+                                )
+                                if (!isWindowsHost && uiState.isConnected) {
+                                    Surface(
+                                        color = VelaColors.OledBlack.copy(alpha = 0.35f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable(onClick = onInspectAxCenter)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = VelaIcons.PointerArrow,
+                                                contentDescription = null,
+                                                tint = VelaColors.TextSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "语义检查当前焦点 (AX)",
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = VelaColors.TextPrimary
+                                                )
+                                                Text(
+                                                    text = "调试用：读取当前 macOS 无障碍节点信息",
+                                                    fontSize = 11.sp,
+                                                    color = VelaColors.TextSecondary
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1975,16 +2304,134 @@ fun SessionMoreSheetContent(
                 }
             }
         }
+    }
+}
 
-        // 6. Clean disconnect row
-        SessionSheetActionRow(
-            icon = VelaIcons.CloseX,
-            title = if (uiState.standbyHostCount > 0) "断开当前主机" else "断开连接",
-            subtitle = if (uiState.standbyHostCount > 0) "其余 ${uiState.standbyHostCount} 台待机主机保持连接" else null,
-            tint = VelaColors.DestructiveRed,
-            onClick = onDisconnect
+@Composable
+private fun ControlCenterSubPageHeader(
+    title: String,
+    onBack: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                .semantics {
+                    contentDescription = "返回控制中心"
+                    role = Role.Button
+                }
+                .clickable(onClick = onBack),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                color = VelaColors.ElevatedSurface,
+                shape = CircleShape,
+                border = BorderStroke(0.75.dp, VelaColors.HairlineStrong),
+                modifier = Modifier.size(34.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = VelaIcons.ChevronLeft,
+                        contentDescription = null,
+                        tint = VelaColors.TextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+        Text(
+            text = title,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = VelaColors.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
         )
     }
+}
+
+@Composable
+private fun ControlCenterNavRow(
+    icon: ImageVector,
+    title: String,
+    summary: String,
+    warningBadge: String? = null,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 54.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = VelaColors.AccentCyan,
+            modifier = Modifier.size(18.dp)
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = title,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = VelaColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!warningBadge.isNullOrBlank()) {
+                    Surface(
+                        color = VelaColors.WarningAmber.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(0.75.dp, VelaColors.WarningAmber.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = warningBadge,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VelaColors.WarningAmber,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            Text(
+                text = summary,
+                fontSize = 11.5.sp,
+                color = VelaColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Icon(
+            imageVector = VelaIcons.ChevronRight,
+            contentDescription = "进入$title",
+            tint = VelaColors.TextSecondary,
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+@Composable
+private fun ControlCenterDivider() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(0.75.dp)
+            .background(VelaColors.Divider)
+    )
 }
 
 @Composable
@@ -2264,7 +2711,8 @@ private fun SessionMultiHostSwitcherCard(
 
 /**
  * In-window Immersive OLED Bottom Sheet (never opens a separate Dialog window so Android
- * system status/navigation bars remain 100% hidden).
+ * system status/navigation bars remain 100% hidden) with real swipe-down-to-dismiss gesture on
+ * the top drag handle.
  */
 @Composable
 fun BoxScope.ImmersiveOledSheet(
@@ -2273,6 +2721,23 @@ fun BoxScope.ImmersiveOledSheet(
     onDismiss: () -> Unit,
     content: @Composable () -> Unit
 ) {
+    val density = LocalDensity.current
+    val dismissDistancePx = with(density) { 88.dp.toPx() }
+    val dismissVelocityPx = with(density) { 900.dp.toPx() }
+    var dragOffsetPx by remember { mutableFloatStateOf(0f) }
+    var isDragging by remember { mutableStateOf(false) }
+
+    LaunchedEffect(visible) {
+        dragOffsetPx = 0f
+        isDragging = false
+    }
+
+    val animatedOffsetPx by animateFloatAsState(
+        targetValue = dragOffsetPx,
+        animationSpec = tween(durationMillis = if (isDragging) 0 else 180),
+        label = "immersiveSheetDragOffset"
+    )
+
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(),
@@ -2302,19 +2767,52 @@ fun BoxScope.ImmersiveOledSheet(
             border = BorderStroke(1.dp, VelaColors.Hairline),
             modifier = Modifier
                 .fillMaxWidth()
+                .graphicsLayer {
+                    translationY = animatedOffsetPx.coerceAtLeast(0f)
+                }
                 .clickable(enabled = false) {}
         ) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                // Real swipe-down-to-dismiss drag handle zone (generous hit height for effortless fling)
                 Box(
                     modifier = Modifier
-                        .padding(top = 10.dp, bottom = 14.dp)
-                        .width(38.dp)
-                        .height(4.dp)
-                        .background(VelaColors.HairlineStrong, RoundedCornerShape(2.dp))
-                )
+                        .fillMaxWidth()
+                        .height(32.dp)
+                        .semantics { contentDescription = "向下滑动关闭面板" }
+                        .draggable(
+                            orientation = Orientation.Vertical,
+                            state = rememberDraggableState { delta ->
+                                dragOffsetPx = (dragOffsetPx + delta).coerceAtLeast(0f)
+                            },
+                            onDragStarted = { isDragging = true },
+                            onDragStopped = { velocity ->
+                                isDragging = false
+                                if (shouldDismissSheetOnDragEnd(
+                                        dragOffsetPx = dragOffsetPx,
+                                        velocityPxPerSec = velocity,
+                                        dismissDistancePx = dismissDistancePx,
+                                        dismissVelocityPxPerSec = dismissVelocityPx
+                                    )
+                                ) {
+                                    dragOffsetPx = 0f
+                                    onDismiss()
+                                } else {
+                                    dragOffsetPx = 0f
+                                }
+                            }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(40.dp)
+                            .height(4.dp)
+                            .background(VelaColors.HairlineStrong, RoundedCornerShape(2.dp))
+                    )
+                }
                 content()
             }
         }
@@ -2324,22 +2822,39 @@ fun BoxScope.ImmersiveOledSheet(
 @Composable
 private fun SessionSwitchRow(
     label: String,
+    subtitle: String? = null,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.52f),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = label,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            color = VelaColors.TextPrimary
-        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = VelaColors.TextPrimary
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    fontSize = 11.5.sp,
+                    color = VelaColors.TextSecondary
+                )
+            }
+        }
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = VelaColors.OnAccent,

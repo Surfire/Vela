@@ -251,6 +251,10 @@ object VelaHostStore {
      * 2. Matching 64-hex TLS [fingerprint]
      * 3. Matching non-blank [p2pEndpointId]
      * 4. Matching [lanIp] + [port] ONLY when neither side has a conflicting fingerprint
+     *
+     * Invariant: [markConnectedNow] MUST remain `false` for pre-connection saves, QR imports, or
+     * clipboard pastes so failed connection attempts never pollute MRU ordering; only verified
+     * session handshakes (`HelloAck`) should update `lastConnectedMs`.
      */
     fun upsertHost(
         context: Context,

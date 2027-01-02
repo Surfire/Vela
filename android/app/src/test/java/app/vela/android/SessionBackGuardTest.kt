@@ -136,4 +136,61 @@ class SessionBackGuardTest {
             )
         )
     }
+
+    @Test
+    fun coversRfbUnlockExternalOverlayTapSwitcherSubPageFileOfferAndAxInspect() {
+        // RFB lock screen takes highest priority and never drops to double-back disconnect
+        assertEquals(
+            Action.DISMISS_RFB_UNLOCK_UI,
+            SessionBackGuard.decide(
+                State(showRfbUnlockUi = true, showWindowsPasswordDialog = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+        // External overlay hook dismisses before tap switcher and local sheets
+        assertEquals(
+            Action.DISMISS_EXTERNAL_OVERLAY,
+            SessionBackGuard.decide(
+                State(hasExternalExpandedOverlay = true, showTapQuickSwitcher = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+        // Tap Quick Switcher dismisses before Control Center
+        assertEquals(
+            Action.DISMISS_TAP_QUICK_SWITCHER,
+            SessionBackGuard.decide(
+                State(showTapQuickSwitcher = true, showMoreSheet = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+        // Control Center Level 2 sub-page pops back to Control Center root instead of closing sheet
+        assertEquals(
+            Action.POP_CONTROL_CENTER_SUB_PAGE,
+            SessionBackGuard.decide(
+                State(showMoreSheet = true, hasControlCenterSubPage = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+        // Incoming file offer & AX inspect dismiss before focus notice or disconnect
+        assertEquals(
+            Action.DISMISS_INCOMING_FILE_OFFER,
+            SessionBackGuard.decide(
+                State(hasPendingIncomingFileOffer = true, hasAxInspectSnapshot = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+        assertEquals(
+            Action.DISMISS_AX_INSPECT,
+            SessionBackGuard.decide(
+                State(hasAxInspectSnapshot = true, hasFocusNotice = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+    }
 }

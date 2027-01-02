@@ -181,6 +181,53 @@ class VelaAppPrefsTest {
     }
 
     @Test
+    fun touchpadPresetUsesFormFactorDefaultOnFreshInstallAndPreservesMacNativeOnUpgrade() {
+        // Fresh phone install (< 600dp) -> ONE_HANDED_CAPSULE (safe on Chinese ROMs)
+        val freshPhone = InMemorySharedPreferences()
+        assertEquals(
+            GesturePreset.ONE_HANDED_CAPSULE,
+            VelaAppPrefs.loadTouchpadTuningConfig(freshPhone, smallestWidthDp = 393).preset
+        )
+        assertEquals(
+            GesturePreset.ONE_HANDED_CAPSULE,
+            VelaAppPrefs.loadHomeSnapshot(freshPhone, smallestWidthDp = 599).touchpadConfig.preset
+        )
+
+        // Fresh tablet/large-foldable install (>= 600dp) -> CHORDED_MODIFIER
+        val freshTablet = InMemorySharedPreferences()
+        assertEquals(
+            GesturePreset.CHORDED_MODIFIER,
+            VelaAppPrefs.loadTouchpadTuningConfig(freshTablet, smallestWidthDp = 600).preset
+        )
+        assertEquals(
+            GesturePreset.CHORDED_MODIFIER,
+            VelaAppPrefs.loadHomeSnapshot(freshTablet, smallestWidthDp = 800).touchpadConfig.preset
+        )
+
+        // Existing install upgrading without KEY_TOUCHPAD_PRESET preserves legacy MAC_NATIVE
+        val existingUpgrade = InMemorySharedPreferences()
+        VelaAppPrefs.setRemoteAudioEnabled(existingUpgrade, true)
+        assertEquals(
+            GesturePreset.MAC_NATIVE,
+            VelaAppPrefs.loadTouchpadTuningConfig(existingUpgrade, smallestWidthDp = 393).preset
+        )
+        assertEquals(
+            GesturePreset.MAC_NATIVE,
+            VelaAppPrefs.loadTouchpadTuningConfig(existingUpgrade, smallestWidthDp = 800).preset
+        )
+
+        // Explicit user choice always overrides form-factor default
+        VelaAppPrefs.saveTouchpadTuningConfig(
+            freshTablet,
+            TouchpadTuningConfig(preset = GesturePreset.ONE_HANDED_CAPSULE)
+        )
+        assertEquals(
+            GesturePreset.ONE_HANDED_CAPSULE,
+            VelaAppPrefs.loadTouchpadTuningConfig(freshTablet, smallestWidthDp = 800).preset
+        )
+    }
+
+    @Test
     fun autoImeLockedSharesSingleSourceOfTruthWithAutoShowKeyboard() {
         val prefs = InMemorySharedPreferences()
 

@@ -184,10 +184,53 @@ object VelaAppPrefs {
     fun saveAutoShowKeyboard(context: Context, enabled: Boolean) =
         saveAutoShowKeyboard(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
 
-    internal fun loadTouchpadTuningConfig(prefs: SharedPreferences): TouchpadTuningConfig {
+    /**
+     * Form-factor-aware default trackpad gesture preset for fresh installs:
+     * - Tablets & large foldables (`smallestWidthDp >= 600`) default to [GesturePreset.CHORDED_MODIFIER]
+     * - Phones (`smallestWidthDp < 600`) default to [GesturePreset.ONE_HANDED_CAPSULE]
+     * Both defaults stay 100% conflict-free with Chinese ROM 3-finger screenshot/split-screen gestures.
+     */
+    internal fun defaultGesturePresetForSmallestWidthDp(smallestWidthDp: Int): GesturePreset =
+        if (smallestWidthDp >= 600) {
+            GesturePreset.CHORDED_MODIFIER
+        } else {
+            GesturePreset.ONE_HANDED_CAPSULE
+        }
+
+    /**
+     * Resolves the effective gesture preset from [prefs]:
+     * 1. Explicit persisted [KEY_TOUCHPAD_PRESET] always wins.
+     * 2. Existing installs upgrading from earlier releases (`prefs.all.isNotEmpty()` without
+     *    [KEY_TOUCHPAD_PRESET]) preserve [GesturePreset.MAC_NATIVE] so existing users never
+     *    silently lose 3-finger trackpad gestures.
+     * 3. Fresh installs with a known [smallestWidthDp] select the form-factor-safe default.
+     * 4. Callers that omit [smallestWidthDp] fall back to [TouchpadTuningConfig.DEFAULT].
+     */
+    internal fun resolveInitialGesturePreset(
+        prefs: SharedPreferences,
+        smallestWidthDp: Int? = null
+    ): GesturePreset {
+        val persisted = prefs.getString(KEY_TOUCHPAD_PRESET, null)
+        if (!persisted.isNullOrBlank()) {
+            return GesturePreset.fromPrefKey(persisted)
+        }
+        if (prefs.all.isNotEmpty()) {
+            return GesturePreset.MAC_NATIVE
+        }
+        return if (smallestWidthDp != null && smallestWidthDp > 0) {
+            defaultGesturePresetForSmallestWidthDp(smallestWidthDp)
+        } else {
+            TouchpadTuningConfig.DEFAULT.preset
+        }
+    }
+
+    internal fun loadTouchpadTuningConfig(
+        prefs: SharedPreferences,
+        smallestWidthDp: Int? = null
+    ): TouchpadTuningConfig {
         val defaults = TouchpadTuningConfig.DEFAULT
         return TouchpadTuningConfig(
-            preset = GesturePreset.fromPrefKey(prefs.getString(KEY_TOUCHPAD_PRESET, defaults.preset.prefKey)),
+            preset = resolveInitialGesturePreset(prefs, smallestWidthDp),
             pointerSpeed = prefs.getFloat(KEY_TOUCHPAD_POINTER_SPEED, defaults.pointerSpeed),
             scrollSpeed = prefs.getFloat(KEY_TOUCHPAD_SCROLL_SPEED, defaults.scrollSpeed),
             naturalScroll = prefs.getBoolean(KEY_TOUCHPAD_NATURAL_SCROLL, defaults.naturalScroll),
@@ -221,8 +264,13 @@ object VelaAppPrefs {
             .apply()
     }
 
-    fun loadTouchpadTuningConfig(context: Context): TouchpadTuningConfig =
-        loadTouchpadTuningConfig(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+    fun loadTouchpadTuningConfig(context: Context): TouchpadTuningConfig {
+        val swDp = context.resources?.configuration?.smallestScreenWidthDp?.takeIf { it > 0 }
+        return loadTouchpadTuningConfig(
+            prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+            smallestWidthDp = swDp
+        )
+    }
 
     fun saveTouchpadTuningConfig(context: Context, config: TouchpadTuningConfig) =
         saveTouchpadTuningConfig(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), config)
@@ -595,7 +643,10 @@ object VelaAppPrefs {
     fun saveVirtualGamepadConfig(context: Context, config: VirtualGamepadConfig) =
         saveVirtualGamepadConfig(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), config)
 
-    internal fun loadHomeSnapshot(prefs: SharedPreferences): HomePreferencesSnapshot =
+    internal fun loadHomeSnapshot(
+        prefs: SharedPreferences,
+        smallestWidthDp: Int? = null
+    ): HomePreferencesSnapshot =
         HomePreferencesSnapshot(
             zoomPreset = DisplayZoomPreset.fromKey(
                 prefs.getString(KEY_DISPLAY_ZOOM_PRESET, DisplayZoomPreset.STANDARD.key)
@@ -614,9 +665,14 @@ object VelaAppPrefs {
             videoColorMode = getVideoColorMode(prefs),
             clientCursorEnabled = isClientCursorEnabled(prefs),
             telemetryHudEnabled = isTelemetryHudEnabled(prefs),
-            touchpadConfig = loadTouchpadTuningConfig(prefs)
+            touchpadConfig = loadTouchpadTuningConfig(prefs, smallestWidthDp)
         )
 
-    fun loadHomeSnapshot(context: Context): HomePreferencesSnapshot =
-        loadHomeSnapshot(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+    fun loadHomeSnapshot(context: Context): HomePreferencesSnapshot {
+        val swDp = context.resources?.configuration?.smallestScreenWidthDp?.takeIf { it > 0 }
+        return loadHomeSnapshot(
+            prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+            smallestWidthDp = swDp
+        )
+    }
 }
