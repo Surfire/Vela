@@ -39,7 +39,7 @@ final class MacOSUiUxRedesignTests: XCTestCase {
         XCTAssertTrue(src.contains("controller.inputEngine.pulledWindowIds().count"))
 
         // 2. Single prioritized permission fix step instead of multi-card stack, reflected in header even when idle.
-        XCTAssertTrue(src.contains("enum VelaMenuBarPermissionStep"))
+        XCTAssertTrue(src.contains("VelaMenuBarPermissionStep"))
         XCTAssertTrue(src.contains("var nextCriticalPermissionStep: VelaMenuBarPermissionStep?"))
         XCTAssertTrue(src.contains("singleCriticalPermissionBanner(step: step)"))
         XCTAssertTrue(src.contains("return step.shortHeaderStatus"))

@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -286,6 +287,8 @@ public final class VelaDiagnosticLog: @unchecked Sendable {
         let appBuild = VelaUpdater.currentAppBuild()
         let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
         let signingSummary = Self.formatSigningMode(VelaUpdater.inspectSigningMode(at: Bundle.main.bundleURL))
+        let screenRecordingGranted = CGPreflightScreenCaptureAccess()
+        let accessibilityGranted = AXIsProcessTrusted()
         let displayLines = Self.describeActiveDisplays()
 
         var lines: [String] = [
@@ -294,6 +297,7 @@ public final class VelaDiagnosticLog: @unchecked Sendable {
             "AppVersion: \(appVersion) (build \(appBuild))",
             "macOSVersion: \(osVersion)",
             "SigningMode: \(signingSummary)",
+            "Permissions: screenRecording=\(screenRecordingGranted) accessibility=\(accessibilityGranted)",
             "ActiveDisplays (\(displayLines.count)):",
         ]
         if displayLines.isEmpty {

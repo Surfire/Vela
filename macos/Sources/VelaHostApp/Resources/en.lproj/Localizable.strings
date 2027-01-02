@@ -388,3 +388,22 @@
 /* Added for PR #157 HDR10 Pipeline */
 "viewer.hdr.help_edr_enabled" = "HDR10 PQ (BT.2020) · Apple EDR extended dynamic range enabled";
 "viewer.hdr.help_sdr_tonemap" = "HDR10 PQ (BT.2020) · External display is SDR, automatic tone mapping active";
+
+/* Added for PR #158/#159 Permission & Relaunch Flow */
+"menubar.feedback.relaunch_failed" = "Automatic relaunch failed. Please quit from the menu bar and reopen Vela";
+"menubar.perms.step.relaunch.short" = "Relaunch Vela";
+"menubar.perms.step.screen_recording.short" = "Enable Screen Recording";
+"menubar.perms.step.accessibility.short" = "Enable Accessibility";
+"menubar.perms.step.relaunch.title" = "Relaunch Vela to Activate Screen Recording";
+"menubar.perms.step.screen_recording.title" = "Enable \"Screen Recording\" First";
+"menubar.perms.step.accessibility.title" = "Enable \"Accessibility\" for Keyboard & Mouse";
+"menubar.perms.step.relaunch.detail" = "Screen Recording is granted. Relaunch Vela on this Mac to start streaming.";
+"menubar.perms.step.screen_recording.detail" = "Required to capture this Mac's screen or virtual display. Detected automatically once granted.";
+"menubar.perms.step.accessibility.detail" = "Required for remote keyboard, mouse, and window management. Takes effect automatically once granted.";
+"menubar.perms.step.screen_recording.cta" = "Open Screen Recording Settings";
+"menubar.perms.step.accessibility.cta" = "Open Accessibility Settings";
+"menubar.perms.relaunch_ready_title" = "Permission Granted, Relaunch Needed";
+"menubar.perms.pending_title" = "Permissions Needed on This Mac";
+"menubar.perms.view_all_help" = "View all permission statuses";
+"menubar.perms.ready_count" = "Permissions 2/2";
+"menubar.perms.manual_relaunch_fallback" = "Already granted in System Settings? Relaunch Vela";

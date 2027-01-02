@@ -388,3 +388,22 @@
 /* Added for PR #157 HDR10 Pipeline */
 "viewer.hdr.help_edr_enabled" = "HDR10 PQ (BT.2020) · Apple EDR 扩展动态范围已启用";
 "viewer.hdr.help_sdr_tonemap" = "HDR10 PQ (BT.2020) · 当前外接显示器为 SDR，正在自动色调映射";
+
+/* Added for PR #158/#159 Permission & Relaunch Flow */
+"menubar.feedback.relaunch_failed" = "自动重启失败，请从菜单栏退出后重新打开 Vela";
+"menubar.perms.step.relaunch.short" = "需重启 Vela";
+"menubar.perms.step.screen_recording.short" = "需开启屏幕录制";
+"menubar.perms.step.accessibility.short" = "需开启辅助功能";
+"menubar.perms.step.relaunch.title" = "重启 Vela 使屏幕录制生效";
+"menubar.perms.step.screen_recording.title" = "先开启「屏幕录制」";
+"menubar.perms.step.accessibility.title" = "开启「辅助功能」以控制键鼠";
+"menubar.perms.step.relaunch.detail" = "屏幕录制已授权，重启此电脑上的 Vela 后即可传输画面。";
+"menubar.perms.step.screen_recording.detail" = "用于采集此电脑屏幕或虚拟副屏画面，授权后自动检测。";
+"menubar.perms.step.accessibility.detail" = "用于响应远程键鼠与窗口管理，授权后自动生效。";
+"menubar.perms.step.screen_recording.cta" = "前往开启屏幕录制";
+"menubar.perms.step.accessibility.cta" = "前往开启辅助功能";
+"menubar.perms.relaunch_ready_title" = "授权已就绪，需重启生效";
+"menubar.perms.pending_title" = "此电脑待完成授权";
+"menubar.perms.view_all_help" = "查看全部权限状态";
+"menubar.perms.ready_count" = "权限 2/2";
+"menubar.perms.manual_relaunch_fallback" = "已在系统设置中授权？重启 Vela 生效";
