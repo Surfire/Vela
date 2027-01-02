@@ -540,6 +540,32 @@ def check_license_consistency(root: Path, manifest_semver: SemVer | None) -> lis
     return errors
 
 
+def check_windows_pe_version_contract(
+    versions: dict[str, str],
+    parsed_versions: dict[str, SemVer],
+) -> list[str]:
+    """Ensure Windows PE FileVersion sources use strictly numeric X.Y.Z without prerelease/build suffixes.
+
+    `windows/build.rs` embeds `windows/Cargo.toml`'s version into the PE `VS_VERSION_INFO`
+    `FileVersion`, and `scripts/verify-artifact-metadata.py` requires `FileVersion` to start
+    with the numeric `X.Y.Z` prefix. Prerelease identifiers (e.g. `-rc.1`) belong on the git
+    release tag rather than Windows manifests.
+    """
+    errors: list[str] = []
+    for source in ("windows/Cargo.toml", "windows/installer/vela.iss"):
+        ver = versions.get(source)
+        sv = parsed_versions.get(source)
+        if ver is None or sv is None:
+            continue
+        if sv.is_prerelease or sv.build_meta is not None or ver != sv.base:
+            errors.append(
+                f"{source}: version '{ver}' must be strictly numeric X.Y.Z (expected '{sv.base}') "
+                f"for Windows PE FileVersion parity with verify-artifact-metadata.py "
+                f"(prerelease suffixes like '-rc.N' belong on the git tag, not in Windows manifests)"
+            )
+    return errors
+
+
 def check_repo_version_sync(root: Path, *, tag: str = "", strict: bool = False) -> list[str]:
     errors: list[str] = []
 
@@ -565,6 +591,9 @@ def check_repo_version_sync(root: Path, *, tag: str = "", strict: bool = False) 
             parsed_versions[source] = parse_semver(ver, allow_v_prefix=False)
         except ValueError as exc:
             errors.append(f"{source}: invalid SemVer '{ver}' ({exc})")
+
+    # Enforce numeric X.Y.Z contract on Windows PE FileVersion sources before release builds run.
+    errors.extend(check_windows_pe_version_contract(versions, parsed_versions))
 
     unique = set(versions.values())
     if len(unique) != 1:
@@ -821,7 +850,29 @@ def run_self_test() -> None:
         (root / "SOURCE.md").unlink()
         assert check_repo_version_sync(root, strict=True), "Expected error when SOURCE.md is missing"
 
-    print("[vela] check-version-sync.py self-test passed (SemVer 2.0 + version & v0.8+ license gates).")
+        # Windows PE FileVersion guard: prerelease/build suffixes in Windows manifests must fail statically
+        _write_synthetic_repo(root, version="0.9.1-rc.1", build=71, direct_win_cta=False)
+        pe_errs = check_repo_version_sync(root, strict=True, tag="v0.9.1-rc.1")
+        assert any("windows/Cargo.toml" in e and "FileVersion" in e for e in pe_errs), pe_errs
+        assert any("windows/installer/vela.iss" in e and "FileVersion" in e for e in pe_errs), pe_errs
+
+        # Individual Windows manifest prerelease/build-meta mutations must also be caught
+        for rel, old, new in (
+            ("windows/Cargo.toml", 'version = "0.9.1"', 'version = "0.9.1-rc.1"'),
+            ("windows/Cargo.toml", 'version = "0.9.1"', 'version = "0.9.1+build.71"'),
+            ("windows/installer/vela.iss", '#define MyAppVersion "0.9.1"', '#define MyAppVersion "0.9.1-rc.1"'),
+        ):
+            _write_synthetic_repo(root, version="0.9.1", build=71, direct_win_cta=False)
+            p = root / rel
+            p.write_text(p.read_text(encoding="utf-8").replace(old, new, 1), encoding="utf-8")
+            errs = check_repo_version_sync(root, strict=True, tag="v0.9.1-rc.1")
+            assert any(rel in e and "FileVersion" in e for e in errs), f"Expected PE FileVersion guard for {rel}: {errs}"
+
+        # Numeric base manifests with prerelease tag must pass cleanly
+        _write_synthetic_repo(root, version="0.9.1", build=71, direct_win_cta=False)
+        assert check_repo_version_sync(root, strict=True, tag="v0.9.1-rc.1") == []
+
+    print("[vela] check-version-sync.py self-test passed (SemVer 2.0 + Windows PE FileVersion + version & v0.8+ license gates).")
 
 
 def main(argv: list[str]) -> int:

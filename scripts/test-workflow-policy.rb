@@ -109,14 +109,22 @@ def check_release(workflow)
   expect({ "tags" => ["v*"] }, triggers.fetch("push"), "Release tag filter")
   inputs = triggers.fetch("workflow_dispatch").fetch("inputs")
   expect(true, inputs.dig("tag", "required"), "Manual release tag requirement")
+  expect(true, inputs.dig("include_macos", "default"), "Manual release macOS default")
   expect(true, inputs.dig("include_windows", "default"), "Manual release Windows default")
   expect("auto", inputs.dig("include_armv7", "default"), "Manual release Android armv7 auto default")
+
+  build_macos = workflow.fetch("jobs").fetch("build-macos")
+  expect(
+    "github.event_name != 'workflow_dispatch' || inputs.include_macos != false",
+    condition(build_macos.fetch("if")),
+    "Release macOS build trigger guard"
+  )
 
   publish = workflow.fetch("jobs").fetch("publish")
   expect(%w[build-android build-macos build-windows], publish.fetch("needs").sort, "Release publish build dependencies")
   publish_guard = <<~CONDITION
     always() && !cancelled() &&
-    needs.build-macos.result == 'success' &&
+    (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') &&
     needs.build-android.result == 'success' &&
     (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
   CONDITION
@@ -171,6 +179,16 @@ mutations = [
   }],
   ["Release branch trigger", -> {
     check_release(release.merge("on" => events(release).merge("push" => { "branches" => ["main"] })))
+  }],
+  ["Release manual include_macos defaults to false", -> {
+    wd = events(release).fetch("workflow_dispatch")
+    inputs = wd.fetch("inputs").merge("include_macos" => wd.fetch("inputs").fetch("include_macos").merge("default" => false))
+    check_release(release.merge("on" => events(release).merge("workflow_dispatch" => wd.merge("inputs" => inputs))))
+  }],
+  ["Release publish allows failed build-macos", -> {
+    jobs = release.fetch("jobs")
+    pub = jobs.fetch("publish").merge("if" => "always() && !cancelled() && needs.build-android.result == 'success'")
+    check_release(release.merge("jobs" => jobs.merge("publish" => pub)))
   }]
 ]
 

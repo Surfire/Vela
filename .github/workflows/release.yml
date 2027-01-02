@@ -14,6 +14,11 @@ on:
         description: 'Optional release summary line'
         required: false
         type: string
+      include_macos:
+        description: 'Include macOS Host release artifacts on cloud macos-15 runner (enabled by default; disable only for local-macOS RC fast-track)'
+        required: false
+        type: boolean
+        default: true
       include_windows:
         description: 'Include Windows Host release installer and portable archive (enabled by default for GA)'
         required: false
@@ -39,6 +44,8 @@ permissions:
 
 jobs:
   build-macos:
+    # Build macOS Host DMG/ZIP by default on all v* tags (and workflow_dispatch unless opted out for local RC fast-track).
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_macos != false }}
     permissions:
       contents: read
       checks: read
@@ -263,6 +270,10 @@ jobs:
       pull-requests: read
     runs-on: ubuntu-latest
     outputs:
+      tag: ${{ steps.android_meta.outputs.tag }}
+      version: ${{ steps.android_meta.outputs.version }}
+      build_number: ${{ steps.android_meta.outputs.build_number }}
+      is_prerelease: ${{ steps.android_meta.outputs.is_prerelease }}
       signed: ${{ steps.android_meta.outputs.signed }}
       include_armv7: ${{ steps.android_meta.outputs.include_armv7 }}
     steps:
@@ -347,8 +358,15 @@ jobs:
           DEFAULT_VC="$(python3 -c 'import pathlib, re; t = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8"); m = re.search(r"\bversionCode\s*=\s*(\d+)", t); assert m, "versionCode not found"; print(m.group(1))')"
           RUN_NUM="${GITHUB_RUN_NUMBER:-0}"
           VC=$(( RUN_NUM > DEFAULT_VC ? RUN_NUM : DEFAULT_VC ))
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$VC" >> "$GITHUB_OUTPUT"
           echo "version_code=$VC" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
           if [ "$INPUT_INCLUDE_ARMV7" = "true" ]; then
             INCLUDE_ARMV7="true"
           elif [ "$INPUT_INCLUDE_ARMV7" = "false" ]; then
@@ -655,7 +673,7 @@ jobs:
     concurrency:
       group: vela-release-publish
       cancel-in-progress: false
-    if: ${{ always() && !cancelled() && needs.build-macos.result == 'success' && needs.build-android.result == 'success' && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') }}
+    if: ${{ always() && !cancelled() && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') && needs.build-android.result == 'success' && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') }}
     steps:
       - name: Verify required Ed25519 update signing secret
         env:
@@ -669,11 +687,12 @@ jobs:
       - name: Checkout repository for update-feed publisher
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.build-macos.outputs.tag }}
+          ref: ${{ needs.build-macos.outputs.tag || needs.build-android.outputs.tag }}
           path: repo
           fetch-depth: 1
 
       - name: Download macOS artifacts
+        if: ${{ needs.build-macos.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: macos-dist
@@ -695,8 +714,9 @@ jobs:
       - name: Assemble, sign manifests (Ed25519), and verify combined release assets
         env:
           VELA_UPDATE_SIGNING_KEY_PEM: ${{ secrets.VELA_UPDATE_SIGNING_KEY_PEM }}
+          MACOS_INCLUDED: ${{ needs.build-macos.result == 'success' }}
           WINDOWS_INCLUDED: ${{ needs.build-windows.result == 'success' }}
-          TAG: ${{ needs.build-macos.outputs.tag }}
+          TAG: ${{ needs.build-macos.outputs.tag || needs.build-android.outputs.tag }}
         run: |
           if [ -z "${VELA_UPDATE_SIGNING_KEY_PEM:-}" ]; then
             echo "::error::VELA_UPDATE_SIGNING_KEY_PEM is required to sign detached .sig update manifests." >&2
@@ -730,11 +750,11 @@ jobs:
           cmp -s repo/LICENSE-MIT repo/core/vela-protocol/LICENSE
           git -C repo archive --format=tar.gz --prefix="Vela-${TAG}/" HEAD -o "$PWD/release-assets/Vela-${TAG}-src.tar.gz"
 
-          if [ "$WINDOWS_INCLUDED" = "true" ]; then
-            ACTIVE_PLATFORMS="macos,windows,android"
-          else
-            ACTIVE_PLATFORMS="macos,android"
-          fi
+          ACTIVE_PLATFORMS_LIST=()
+          [ "$MACOS_INCLUDED" = "true" ] && ACTIVE_PLATFORMS_LIST+=(macos)
+          [ "$WINDOWS_INCLUDED" = "true" ] && ACTIVE_PLATFORMS_LIST+=(windows)
+          ACTIVE_PLATFORMS_LIST+=(android)
+          ACTIVE_PLATFORMS="$(IFS=,; echo "${ACTIVE_PLATFORMS_LIST[*]}")"
 
           SIGN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vela-update-sign.XXXXXXXX")"
           trap 'rm -rf "$SIGN_DIR"' EXIT
@@ -777,10 +797,11 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build-macos.outputs.tag }}
-          VERSION: ${{ needs.build-macos.outputs.version }}
-          BUILD_NUM: ${{ needs.build-macos.outputs.build_number }}
-          IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
+          TAG: ${{ needs.build-macos.outputs.tag || needs.build-android.outputs.tag }}
+          VERSION: ${{ needs.build-macos.outputs.version || needs.build-android.outputs.version }}
+          BUILD_NUM: ${{ needs.build-macos.outputs.build_number || needs.build-android.outputs.build_number }}
+          IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease || needs.build-android.outputs.is_prerelease }}
+          MACOS_INCLUDED: ${{ needs.build-macos.result == 'success' }}
           MACOS_SIGNED: ${{ needs.build-macos.outputs.signed }}
           ANDROID_SIGNED: ${{ needs.build-android.outputs.signed }}
           ANDROID_ARMV7_INCLUDED: ${{ needs.build-android.outputs.include_armv7 }}
@@ -798,6 +819,7 @@ jobs:
             --output /tmp/release-body.md
           )
           [ "$IS_PRERELEASE" = "true" ] && RENDER_ARGS+=(--prerelease)
+          [ "$MACOS_INCLUDED" != "true" ] && RENDER_ARGS+=(--skip-macos)
           [ "$MACOS_SIGNED" = "true" ] && RENDER_ARGS+=(--macos-signed)
           [ "$ANDROID_SIGNED" != "true" ] && RENDER_ARGS+=(--android-unsigned)
           [ "$ANDROID_ARMV7_INCLUDED" != "true" ] && RENDER_ARGS+=(--skip-armv7)
@@ -822,19 +844,20 @@ jobs:
       - name: Publish signed update-feed branch and purge jsDelivr CDN
         env:
           VELA_UPDATE_SIGNING_KEY_PEM: ${{ secrets.VELA_UPDATE_SIGNING_KEY_PEM }}
-          TAG: ${{ needs.build-macos.outputs.tag }}
-          VERSION: ${{ needs.build-macos.outputs.version }}
+          TAG: ${{ needs.build-macos.outputs.tag || needs.build-android.outputs.tag }}
+          VERSION: ${{ needs.build-macos.outputs.version || needs.build-android.outputs.version }}
+          MACOS_INCLUDED: ${{ needs.build-macos.result == 'success' }}
           WINDOWS_INCLUDED: ${{ needs.build-windows.result == 'success' }}
         run: |
           if [ -z "${VELA_UPDATE_SIGNING_KEY_PEM:-}" ]; then
             echo "::error::VELA_UPDATE_SIGNING_KEY_PEM is required to publish the signed update-feed branch." >&2
             exit 1
           fi
-          if [ "$WINDOWS_INCLUDED" = "true" ]; then
-            ACTIVE_PLATFORMS="macos,windows,android"
-          else
-            ACTIVE_PLATFORMS="macos,android"
-          fi
+          ACTIVE_PLATFORMS_LIST=()
+          [ "$MACOS_INCLUDED" = "true" ] && ACTIVE_PLATFORMS_LIST+=(macos)
+          [ "$WINDOWS_INCLUDED" = "true" ] && ACTIVE_PLATFORMS_LIST+=(windows)
+          ACTIVE_PLATFORMS_LIST+=(android)
+          ACTIVE_PLATFORMS="$(IFS=,; echo "${ACTIVE_PLATFORMS_LIST[*]}")"
           WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vela-update-sign.XXXXXXXX")"
           trap 'rm -rf "$WORK_DIR"' EXIT
           KEY_FILE="$WORK_DIR/update-signing-key.pem"
@@ -886,20 +909,23 @@ jobs:
         run: |
           rm -rf "${RUNNER_TEMP:-/tmp}"/vela-update-sign.*
 
-      - name: Skip Homebrew tap sync on prerelease or unset credentials
-        if: needs.build-macos.outputs.is_prerelease == 'true' || (needs.build-macos.outputs.has_homebrew_tap_deploy_key != 'true' && needs.build-macos.outputs.has_homebrew_tap_token != 'true')
+      - name: Skip Homebrew tap sync on prerelease, skipped macOS, or unset credentials
+        if: needs.build-macos.result != 'success' || (needs.build-macos.outputs.is_prerelease || needs.build-android.outputs.is_prerelease) == 'true' || (needs.build-macos.outputs.has_homebrew_tap_deploy_key != 'true' && needs.build-macos.outputs.has_homebrew_tap_token != 'true')
         env:
-          IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
-          RELEASE_TAG: ${{ needs.build-macos.outputs.tag }}
+          MACOS_INCLUDED: ${{ needs.build-macos.result == 'success' }}
+          IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease || needs.build-android.outputs.is_prerelease }}
+          RELEASE_TAG: ${{ needs.build-macos.outputs.tag || needs.build-android.outputs.tag }}
         run: |
-          if [ "$IS_PRERELEASE" = "true" ]; then
+          if [ "$MACOS_INCLUDED" != "true" ]; then
+            echo "::notice::macOS build was skipped for ${RELEASE_TAG}; skipping Surfire/homebrew-tap Casks/vela.rb sync."
+          elif [ "$IS_PRERELEASE" = "true" ]; then
             echo "::notice::Release ${RELEASE_TAG} is a prerelease; skipping Surfire/homebrew-tap Casks/vela.rb sync."
           else
             echo "::notice::Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is set; skipping Surfire/homebrew-tap Casks/vela.rb sync."
           fi
 
       - name: Checkout Surfire/homebrew-tap (Deploy Key)
-        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_deploy_key == 'true'
+        if: needs.build-macos.result == 'success' && needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_deploy_key == 'true'
         uses: actions/checkout@v4
         with:
           repository: Surfire/homebrew-tap
@@ -908,7 +934,7 @@ jobs:
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
 
       - name: Checkout Surfire/homebrew-tap (PAT)
-        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_deploy_key != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
+        if: needs.build-macos.result == 'success' && needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_deploy_key != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
         uses: actions/checkout@v4
         with:
           repository: Surfire/homebrew-tap
@@ -917,7 +943,7 @@ jobs:
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
       - name: Sync Casks/vela.rb to Surfire/homebrew-tap
-        if: needs.build-macos.outputs.is_prerelease != 'true' && (needs.build-macos.outputs.has_homebrew_tap_deploy_key == 'true' || needs.build-macos.outputs.has_homebrew_tap_token == 'true')
+        if: needs.build-macos.result == 'success' && needs.build-macos.outputs.is_prerelease != 'true' && (needs.build-macos.outputs.has_homebrew_tap_deploy_key == 'true' || needs.build-macos.outputs.has_homebrew_tap_token == 'true')
         env:
           RELEASE_VERSION: ${{ needs.build-macos.outputs.version }}
         run: |
