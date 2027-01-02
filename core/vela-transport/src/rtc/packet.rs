@@ -10,7 +10,9 @@ use vela_protocol::{
     RTC_SHARD_FLAG_RETRANSMIT, VideoFrameHeader, VideoShardHeader,
 };
 
-use super::fec::{compute_parity_shards_for_burst, encode_block_into_flat};
+use super::fec::{
+    cap_total_parity_shards, compute_parity_shards_for_burst, encode_block_into_flat,
+};
 
 /// Deterministic byte layout for a single FEC sub-block inside a sharded video frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +217,29 @@ pub fn shard_frame_with_fec_options(
     max_fec_ratio: Option<f64>,
     ulp_duplicate_idr_shard0: bool,
 ) -> Result<Vec<PreparedShard>, ProtocolError> {
+    shard_frame_with_fec_budgeted(
+        header,
+        payload,
+        loss_rate,
+        mean_burst_len,
+        max_fec_ratio,
+        None,
+        ulp_duplicate_idr_shard0,
+    )
+}
+
+/// Like [`shard_frame_with_fec_options`], also enforcing an optional rolling total baseline+burst
+/// parity cap (`rolling_total_fec_cap`) while preserving small-block (`K <= 6` / IDR) 0-RTT floors.
+#[allow(clippy::too_many_arguments)]
+pub fn shard_frame_with_fec_budgeted(
+    header: &VideoFrameHeader,
+    payload: &[u8],
+    loss_rate: f64,
+    mean_burst_len: f64,
+    max_fec_ratio: Option<f64>,
+    rolling_total_fec_cap: Option<f64>,
+    ulp_duplicate_idr_shard0: bool,
+) -> Result<Vec<PreparedShard>, ProtocolError> {
     let frame_len = VideoFrameHeader::WIRE_LEN
         .checked_add(payload.len())
         .ok_or(ProtocolError::MessageTooLarge(usize::MAX))?;
@@ -244,7 +269,7 @@ pub fn shard_frame_with_fec_options(
         }
         let env_bytes = env_buf.freeze();
 
-        let r = compute_parity_shards_for_burst(
+        let r_raw = compute_parity_shards_for_burst(
             geom.data_shards_k,
             1,
             loss_rate,
@@ -252,6 +277,12 @@ pub fn shard_frame_with_fec_options(
             max_fec_ratio,
             header.is_keyframe(),
             header.is_disposable(),
+        );
+        let r = cap_total_parity_shards(
+            geom.data_shards_k,
+            r_raw,
+            rolling_total_fec_cap,
+            header.is_keyframe(),
         );
         let r_usize = usize::from(r);
         let ulp_dup = ulp_duplicate_idr_shard0 && header.is_keyframe() && r > 0;
@@ -342,7 +373,7 @@ pub fn shard_frame_with_fec_options(
             ));
         }
         let k = usize::from(geom.data_shards_k);
-        let r = compute_parity_shards_for_burst(
+        let r_raw = compute_parity_shards_for_burst(
             geom.data_shards_k,
             block_count,
             loss_rate,
@@ -350,6 +381,12 @@ pub fn shard_frame_with_fec_options(
             max_fec_ratio,
             header.is_keyframe(),
             header.is_disposable(),
+        );
+        let r = cap_total_parity_shards(
+            geom.data_shards_k,
+            r_raw,
+            rolling_total_fec_cap,
+            header.is_keyframe(),
         );
         let r_usize = usize::from(r);
         any_parity |= r_usize > 0;

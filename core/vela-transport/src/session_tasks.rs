@@ -94,6 +94,7 @@ pub(crate) struct SessionTaskInputs {
     pub(crate) rtc_last_shard_elapsed_ms: Arc<AtomicU64>,
     pub(crate) rtc_estimated_jitter_us: Arc<AtomicU64>,
     pub(crate) path_epoch: Arc<AtomicU64>,
+    pub(crate) abr_action_watch: Arc<crate::AbrActionWatch>,
 }
 
 pub(crate) struct SessionTaskHandles {
@@ -137,6 +138,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
         rtc_last_shard_elapsed_ms,
         rtc_estimated_jitter_us,
         path_epoch,
+        abr_action_watch,
     } = inputs;
 
     let rtc_feedback_notify = Arc::new(Notify::new());
@@ -153,8 +155,10 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
     let demux_conn = conn.clone();
     let demux_latest_gop = latest_video_gop.clone();
     let demux_rtc_sender = rtc_sender.clone();
+    let demux_rtc_receiver = rtc_receiver.clone();
     let demux_rtc_peer_capable = rtc_peer_capable.clone();
     let demux_pending_stream_roam_idr = pending_stream_roam_idr.clone();
+    let demux_abr_watch = abr_action_watch.clone();
     let uni_fast_input_tx = fast_input_tx.clone();
     let uni_cursor_tx = cursor_tx.clone();
     let uni_dgram_cursor_pos = last_dgram_cursor_pos.clone();
@@ -187,9 +191,11 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
             let client_audio_tx = client_audio_tx.clone();
             let rtc_caps_tx = rtc_caps_tx.clone();
             let demux_rtc_sender = demux_rtc_sender.clone();
+            let demux_rtc_receiver = demux_rtc_receiver.clone();
             let demux_rtc_active_mode = demux_rtc_active_mode.clone();
             let demux_rtc_peer_capable = demux_rtc_peer_capable.clone();
             let demux_pending_stream_roam_idr = demux_pending_stream_roam_idr.clone();
+            let demux_abr_watch = demux_abr_watch.clone();
             let latest_gop = demux_latest_gop.clone();
             let binary_asset_sem = binary_asset_sem.clone();
             let heavy_asset_sem = heavy_asset_sem.clone();
@@ -425,26 +431,29 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             uni.stop(0);
                             return;
                         };
-                        let (capable, active_rtc, exited_needs_idr) = {
+                        let (capable, active_rtc, exited_needs_idr, abr_seq, abr_action) = {
                             let mut sender =
                                 demux_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-                            sender.set_peer_capabilities(
-                                caps.version,
-                                caps.max_datagram_bytes,
-                                caps.fec_schemes,
-                                caps.adaptive_enabled,
-                            );
+                            sender.set_peer_capabilities_header(caps);
+                            let abr_seq = demux_abr_watch.reserve_seq();
                             (
                                 sender.router().is_peer_rtc_capable(),
                                 sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
                                 sender.take_pending_stream_exit_idr(),
+                                abr_seq,
+                                sender.current_abr_action(),
                             )
                         };
+                        demux_rtc_receiver
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set_peer_capabilities_header(caps);
                         demux_rtc_active_mode.store(active_rtc, Ordering::Relaxed);
                         if exited_needs_idr {
                             demux_pending_stream_roam_idr.store(true, Ordering::Release);
                         }
                         demux_rtc_peer_capable.store(capable, Ordering::Release);
+                        demux_abr_watch.publish(abr_seq, abr_action);
                         let _ = rtc_caps_tx.try_send(caps);
                     }
                 }
@@ -469,6 +478,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
     let dgram_srtt_tracker = rtc_cwnd_srtt_tracker.clone();
     let dgram_cursor_pos = last_dgram_cursor_pos.clone();
     let dgram_path_epoch = path_epoch.clone();
+    let dgram_abr_watch = abr_action_watch;
     let dgram_peer_media_flags = peer_media_flags.clone();
     let dgram_input_bundle_tx = input_bundle_tx.clone();
     let dgram_input_bundle_rx = input_bundle_rx.clone();
@@ -519,6 +529,12 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                     // preserves exact network arrival timing without scheduling jitter.
                     let _ = rtc_shard_tx.try_send((dgram, Instant::now()));
                 }
+                Ok(DatagramKind::RtcProbePad) => {
+                    // Disposable 0x1D probe pad: preserve exact network arrival timestamp on the
+                    // same ordered queue as 0x17 shards; receiver counts bytes/TWCC/settled loss
+                    // and never feeds it to reassembly/decoder/NACK/PLI.
+                    let _ = rtc_shard_tx.try_send((dgram, Instant::now()));
+                }
                 Ok(DatagramKind::VideoFeedback) => {
                     if let Ok(fb) = VideoFeedbackDatagram::decode(&dgram) {
                         let fb_epoch = dgram_path_epoch.load(Ordering::Acquire);
@@ -528,10 +544,11 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .observe(now, srtt);
-                        let (has_pending, active_rtc, pacing_bps, cwnd_floor) = {
+                        let (abr_seq, abr_action, has_pending, active_rtc, pacing_bps, cwnd_floor) = {
                             let mut sender =
                                 dgram_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = sender.on_feedback_for_epoch(fb_epoch, &fb, now, srtt);
+                            let action = sender.on_feedback_for_epoch(fb_epoch, &fb, now, srtt);
+                            let abr_seq = dgram_abr_watch.reserve_seq();
                             let tel = sender.telemetry();
                             let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
                             let bps = sender.pacer_rate_bps();
@@ -543,8 +560,16 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                                 tel.active_loss_rate(),
                                 srtt_jumped_2x,
                             );
-                            (sender.next_send_deadline().is_some(), active, bps, floor)
+                            (
+                                abr_seq,
+                                action,
+                                sender.next_send_deadline().is_some(),
+                                active,
+                                bps,
+                                floor,
+                            )
                         };
+                        dgram_abr_watch.publish(abr_seq, abr_action);
                         dgram_rtc_active_mode.store(active_rtc, Ordering::Relaxed);
                         dgram_rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
                         dgram_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
@@ -659,7 +684,12 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
             rx_last_shard_elapsed_ms.store(elapsed_ms, Ordering::Relaxed);
             let (reassembled, prepared_fb, jitter_us) = {
                 let mut rx = rx_rtc_receiver.lock().unwrap_or_else(|e| e.into_inner());
-                let frame = rx.on_shard_bytes(dgram, recv_now).ok().flatten();
+                let frame = if dgram.first().copied() == Some(DatagramKind::RtcProbePad as u8) {
+                    let _ = rx.on_probe_pad_bytes(dgram, recv_now);
+                    None
+                } else {
+                    rx.on_shard_bytes(dgram, recv_now).ok().flatten()
+                };
                 let fb = rx
                     .prepare_feedback_datagram(Instant::now(), rx_conn.rtt())
                     .ok()
@@ -706,6 +736,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
     let pacer_srtt_tracker = rtc_cwnd_srtt_tracker.clone();
     let rtc_pacer_handle = tokio::spawn(async move {
         let mut backpressure_backoff_us = 250u64;
+        let mut ready_batch = Vec::with_capacity(16);
         loop {
             if pacer_conn.is_closed() {
                 pacer_delay_ms.store(0, Ordering::Relaxed);
@@ -755,15 +786,40 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
             backpressure_backoff_us = 250;
             let max_batch =
                 ((free_space - min_free) / vela_protocol::RTC_MAX_DATAGRAM_BYTES).clamp(1, 16);
-            let (active_rtc, pacing_bps, cwnd_floor, ready_dgrams, next_deadline, queued_delay_ms) = {
+            // Stage paced datagrams WITHOUT burning `transport_seq` or recording them in
+            // `sent_packet_ring` until QUIC `send_datagram` actually admits them.
+            {
                 let mut sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
-                let now = Instant::now();
-                let mut batch = Vec::new();
-                while batch.len() < max_batch {
-                    match sender.poll_next_datagram(now) {
-                        Ok(Some(dg)) => batch.push(dg),
-                        Ok(None) | Err(_) => break,
+                if sender
+                    .prepare_tx_batch_into(max_batch, Instant::now(), &mut ready_batch)
+                    .is_err()
+                {
+                    ready_batch.clear();
+                }
+            }
+
+            let mut admitted_count = 0usize;
+            for pkt in &ready_batch {
+                match pacer_conn.send_datagram(pkt.wire.clone()) {
+                    Ok(()) => admitted_count += 1,
+                    Err(_) => {
+                        if pacer_conn.is_closed() {
+                            return;
+                        }
+                        break;
                     }
+                }
+            }
+            let hit_backpressure = admitted_count < ready_batch.len();
+
+            let (active_rtc, pacing_bps, cwnd_floor, next_deadline, queued_delay_ms) = {
+                let mut sender = pacer_sender.lock().unwrap_or_else(|e| e.into_inner());
+                let commit_now = Instant::now();
+                for pkt in ready_batch.drain(..admitted_count) {
+                    sender.commit_admitted_datagram(pkt, commit_now);
+                }
+                if !ready_batch.is_empty() {
+                    sender.requeue_backpressured_drain(ready_batch.drain(..), commit_now);
                 }
                 let tel = sender.telemetry();
                 let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
@@ -778,17 +834,21 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                 );
                 let deadline = sender.next_send_deadline();
                 let delay_ms = sender.pacer_ingress_backlog_delay_ms();
-                (active, bps, floor, batch, deadline, delay_ms)
+                (active, bps, floor, deadline, delay_ms)
             };
             pacer_active_mode.store(active_rtc, Ordering::Relaxed);
             pacer_rate_bps_atomic.store(pacing_bps, Ordering::Relaxed);
             pacer_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);
             pacer_delay_ms.store(queued_delay_ms, Ordering::Relaxed);
 
-            for dg in ready_dgrams {
-                if pacer_conn.send_datagram(dg).is_err() && pacer_conn.is_closed() {
-                    return;
+            if hit_backpressure {
+                let wait = Duration::from_micros(backpressure_backoff_us);
+                backpressure_backoff_us = (backpressure_backoff_us * 2).min(2_000);
+                tokio::select! {
+                    _ = pacer_notify.notified() => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
+                continue;
             }
 
             match next_deadline {

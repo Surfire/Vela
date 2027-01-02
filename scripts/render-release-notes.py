@@ -93,6 +93,7 @@ def render_github_release_body(
     changelog_section: str | None,
     input_notes: str = "",
     is_prerelease: bool = False,
+    macos_included: bool = True,
     macos_signed: bool = False,
     android_signed: bool = True,
     armv7_included: bool = True,
@@ -116,7 +117,7 @@ def render_github_release_body(
         ),
     ]
 
-    if not macos_signed:
+    if macos_included and not macos_signed:
         parts.extend(
             [
                 "",
@@ -161,33 +162,39 @@ def render_github_release_body(
     # macOS section
     parts.append("")
     parts.append("##### macOS Host（Apple Silicon `arm64`，macOS 15.0+）")
-    if not is_prerelease:
-        parts.extend(
-            [
-                "- **Homebrew Cask**（推荐）：",
-                "  ```sh",
-                "  brew install --cask --no-quarantine surfire/tap/vela",
-                "  ```",
-            ]
+    if macos_included:
+        if not is_prerelease:
+            parts.extend(
+                [
+                    "- **Homebrew Cask**（推荐）：",
+                    "  ```sh",
+                    "  brew install --cask --no-quarantine surfire/tap/vela",
+                    "  ```",
+                ]
+            )
+        parts.append(
+            "- **安装包 / Artifacts**：`Vela-macos-arm64.dmg`（拖拽安装）、"
+            "`Vela-macos-arm64.zip`、`vela-update-macos.json(.sig)`"
         )
-    parts.append(
-        "- **安装包 / Artifacts**：`Vela-macos-arm64.dmg`（拖拽安装）、"
-        "`Vela-macos-arm64.zip`、`vela-update-macos.json(.sig)`"
-    )
-    if not macos_signed:
-        parts.extend(
-            [
-                "",
-                "> **首次启动说明（社区 Ad-hoc 构建） / First-launch note (Community ad-hoc build)**：",
-                "> 将 `VelaHost.app` 拖入 `/Applications` 后，在终端执行一次：",
-                "> ```sh",
-                "> xattr -dr com.apple.quarantine /Applications/VelaHost.app",
-                "> ```",
-                "> 如需使用本机签名后的应用内更新，参见 [macOS 安装与权限说明]"
-                f"(https://github.com/{repo}/blob/{tag}/docs/i18n/README.zh-CN.md)。",
-                "> See the [installation and permissions guide]"
-                f"(https://github.com/{repo}/blob/{tag}/README.md) for optional local signing and in-app updates.",
-            ]
+        if not macos_signed:
+            parts.extend(
+                [
+                    "",
+                    "> **首次启动说明（社区 Ad-hoc 构建） / First-launch note (Community ad-hoc build)**：",
+                    "> 将 `VelaHost.app` 拖入 `/Applications` 后，在终端执行一次：",
+                    "> ```sh",
+                    "> xattr -dr com.apple.quarantine /Applications/VelaHost.app",
+                    "> ```",
+                    "> 如需使用本机签名后的应用内更新，参见 [macOS 安装与权限说明]"
+                    f"(https://github.com/{repo}/blob/{tag}/docs/i18n/README.zh-CN.md)。",
+                    "> See the [installation and permissions guide]"
+                    f"(https://github.com/{repo}/blob/{tag}/README.md) for optional local signing and in-app updates.",
+                ]
+            )
+    else:
+        parts.append(
+            "- Skipped in this manual dispatch (`include_macos=false`); "
+            "upload local Apple Silicon builds via `scripts/publish-local-macos.sh` if needed."
         )
 
     # Windows section
@@ -319,6 +326,22 @@ def run_self_test() -> None:
     assert "Vela-android-arm64.apk" in pre
     assert "预发布版本默认仅构建 `arm64-v8a`" in pre
 
+    skip_mac = render_github_release_body(
+        tag="v0.9.1-rc.1",
+        build_number="71",
+        repo="Surfire/Vela",
+        changelog_section=sec_rc6,
+        is_prerelease=True,
+        macos_included=False,
+        macos_signed=False,
+        android_signed=True,
+        armv7_included=False,
+        windows_included=True,
+    )
+    assert "Skipped in this manual dispatch (`include_macos=false`)" in skip_mac
+    assert "Vela-macos-arm64.dmg" not in skip_mac
+    assert "Before upgrading on macOS" not in skip_mac
+
     print("[vela] render-release-notes.py self-test passed.")
 
 
@@ -343,6 +366,7 @@ def main(argv: list[str]) -> int:
     p_body.add_argument("--repo", default="Surfire/Vela")
     p_body.add_argument("--input-notes", default="")
     p_body.add_argument("--prerelease", action="store_true")
+    p_body.add_argument("--skip-macos", action="store_true")
     p_body.add_argument("--macos-signed", action="store_true")
     p_body.add_argument("--android-unsigned", action="store_true")
     p_body.add_argument("--skip-armv7", action="store_true")
@@ -386,6 +410,7 @@ def main(argv: list[str]) -> int:
         changelog_section=section,
         input_notes=args.input_notes,
         is_prerelease=args.prerelease,
+        macos_included=not args.skip_macos,
         macos_signed=args.macos_signed,
         android_signed=not args.android_unsigned,
         armv7_included=not args.skip_armv7,

@@ -20,7 +20,7 @@ use crate::abr::{
     ABR_APP_LIMITED_MIN_RTT_MS, ABR_HARD_MAX_FPS, ABR_HARD_MAX_KBPS, ABR_MIN_FPS, ABR_MIN_KBPS,
     AbrAction, AbrController, TransportStatsSample,
 };
-use crate::rtc::gcc::{BbrPhase, GccController};
+use crate::rtc::gcc::{BbrPhase, DeliveryRateSample, GccController};
 use crate::rtc::router::VideoTransportMode;
 
 /// Default conservative startup bitrates (kbps) by verified transport path class.
@@ -932,6 +932,30 @@ impl UnifiedRateController {
         )
     }
 
+    /// Steps ONLY Layer-1 BBR-Media / GCC using a strictly tagged [`DeliveryRateSample`]
+    /// (`MeasuredSaturated` vs `AppLimited` vs `Stale`) with zero 45s stale cache re-feed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_rtc_gcc_with_delivery_sample(
+        &mut self,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+        send_kbps: u32,
+        delivery_sample: DeliveryRateSample,
+        last_acked_packet_sent_at: Option<Instant>,
+        causal_loss_override: Option<f64>,
+    ) -> AbrAction {
+        self.gcc.on_feedback_with_delivery_sample(
+            feedback,
+            now,
+            rtt,
+            Some(send_kbps),
+            delivery_sample,
+            last_acked_packet_sent_at,
+            causal_loss_override,
+        )
+    }
+
     /// Strict Layer-2 byte-conservation partitioner operating on the already-updated Layer-1
     /// `gcc_action` and **phase-consistent** post-transition `fec_ratio`.
     pub fn partition_rtc_media_budget(
@@ -942,15 +966,40 @@ impl UnifiedRateController {
         rtx_kbps: u32,
         enc_gain_ewma: f64,
     ) -> AbrAction {
+        self.partition_rtc_media_budget_with_probe(
+            gcc_action,
+            fec_ratio,
+            observed_loss_rate,
+            rtx_kbps,
+            0,
+            enc_gain_ewma,
+        )
+    }
+
+    /// Strict DP3 byte-conservation partitioner enforcing:
+    /// `B_video + B_FEC + B_RTX + B_audio + B_hdr + B_probe <= B_pacer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn partition_rtc_media_budget_with_probe(
+        &mut self,
+        gcc_action: AbrAction,
+        fec_ratio: f64,
+        observed_loss_rate: f64,
+        rtx_kbps: u32,
+        probe_kbps: u32,
+        enc_gain_ewma: f64,
+    ) -> AbrAction {
         let wire_budget_kbps = f64::from(gcc_action.target_bitrate_kbps);
         let audio_reserve = f64::from(self.audio_bitrate_kbps);
         let rtx_reserve = f64::from(rtx_kbps).min(wire_budget_kbps * 0.20);
+        let probe_reserve = f64::from(probe_kbps).min(wire_budget_kbps * 0.25);
         let safe_enc_gain = enc_gain_ewma.clamp(1.0, 2.25);
         let fec = fec_ratio.clamp(0.0, 0.50);
         // Header/framing overhead (~4.5% for 48B shard header + QUIC datagram over ~1032B payload)
-        // plus small VBV ripple cushion ONLY when encoder/FEC byte conservation is active.
-        let conservation_active = safe_enc_gain > 1.03 || fec > 0.0 || rtx_kbps > 0;
-        let pacer_wire = (wire_budget_kbps - audio_reserve - rtx_reserve).max(800.0);
+        // plus small VBV ripple cushion ONLY when encoder/FEC/RTX/probe byte conservation is active.
+        let conservation_active =
+            safe_enc_gain > 1.03 || fec > 0.0 || rtx_kbps > 0 || probe_kbps > 0;
+        let pacer_wire =
+            (wire_budget_kbps - audio_reserve - rtx_reserve - probe_reserve).max(800.0);
         let media_kbps = if conservation_active {
             // Keep actual wire output (`video * enc_gain * (1 + fec + framing) + rtx + audio`)
             // cleanly below FramePacer's drain rate WITHOUT a discontinuous -16%/+19% step cliff
@@ -960,8 +1009,9 @@ impl UnifiedRateController {
             // - Mild VBV ripples (`1.03 < enc_gain < 1.15`) ramp smoothly (`0.0 -> 1.0`) so
             //   `target_bitrate_kbps` stays C0-continuous across `enc_gain = 1.03`.
             let gain_ramp = ((safe_enc_gain - 1.03) / 0.12).clamp(0.0, 1.0);
-            let loss_or_fec_heavy = observed_loss_rate > 0.010 || fec > 0.13;
-            let guard_weight = if loss_or_fec_heavy { 1.0 } else { gain_ramp };
+            let fec_ramp = ((fec - 0.08) / 0.07).clamp(0.0, 1.0);
+            let loss_ramp = ((observed_loss_rate - 0.005) / 0.015).clamp(0.0, 1.0);
+            let guard_weight = gain_ramp.max(fec_ramp).max(loss_ramp);
             let framing_overhead = 0.045 * guard_weight;
             let light_margin = if fec > 0.0 || rtx_kbps > 0 {
                 0.98
@@ -1188,6 +1238,7 @@ mod tests {
                 loss_rate_q16: 0,
                 twcc_samples: samples,
                 nack_entries: Vec::new(),
+                rx_counters_v2: None,
             };
             let _ = ctrl.on_rtc_feedback(
                 &fb,
@@ -1379,6 +1430,7 @@ mod tests {
             loss_rate_q16: 0,
             twcc_samples: Vec::new(),
             nack_entries: Vec::new(),
+            rx_counters_v2: None,
         };
         let stale_rtc = ctrl.on_rtc_feedback_for_epoch(
             0,
@@ -1420,6 +1472,7 @@ mod tests {
             loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(0.03),
             twcc_samples: Vec::new(),
             nack_entries: Vec::new(),
+            rx_counters_v2: None,
         };
         let fec_ratio = 0.20;
         let act = ctrl.on_rtc_feedback(
@@ -1455,6 +1508,7 @@ mod tests {
             loss_rate_q16: 0,
             twcc_samples: Vec::new(),
             nack_entries: Vec::new(),
+            rx_counters_v2: None,
         };
 
         // Default is 96 kbps (Opus).
@@ -1530,6 +1584,7 @@ mod tests {
             loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(0.15),
             twcc_samples: Vec::new(),
             nack_entries: Vec::new(),
+            rx_counters_v2: None,
         };
         let _ = ctrl.step_rtc_gcc_with_causal_loss(
             &loss_fb,

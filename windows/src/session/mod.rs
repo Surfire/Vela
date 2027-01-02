@@ -2349,6 +2349,45 @@ fn resolve_active_abr_fps(latest_abr: &Mutex<AbrAction>, abr_max_fps: u8) -> u8 
     }
 }
 
+/// Synchronizes `latest_abr` and pushes an updated [`AbrAction`] into the active
+/// [`CaptureControl`] immediately (shared by the 250ms stats/DRS tick, roam resets, and the
+/// 0ms `VelaSession::subscribe_abr_action()` event-driven feedback hook).
+///
+/// Only latches `*last_applied = Some(action)` once a live [`CaptureControl`] is mounted in
+/// `shared_ctrl`, so an early pre-`Hello` or mid-restart watch notification never masks the first
+/// post-attach control sync. Returns `true` when `action` was newly applied to an active
+/// [`CaptureControl`].
+fn apply_abr_action_to_capture_control(
+    action: AbrAction,
+    latest_abr: &Mutex<AbrAction>,
+    shared_ctrl: &Mutex<Option<Arc<CaptureControl>>>,
+    last_applied: &mut Option<AbrAction>,
+    update_is_wan: Option<bool>,
+    request_keyframe: bool,
+) -> bool {
+    *latest_abr.lock().unwrap_or_else(|e| e.into_inner()) = action;
+    let guard = shared_ctrl.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ctrl) = guard.as_ref() else {
+        *last_applied = None;
+        return false;
+    };
+    let changed = *last_applied != Some(action);
+    if changed || update_is_wan.is_some() || request_keyframe {
+        *last_applied = Some(action);
+        if let Some(is_wan) = update_is_wan {
+            ctrl.set_is_wan(is_wan);
+        }
+        if changed || update_is_wan.is_some() {
+            ctrl.set_target_bitrate_kbps(action.target_bitrate_kbps);
+            ctrl.set_target_fps(action.target_fps);
+        }
+        if request_keyframe {
+            ctrl.request_keyframe();
+        }
+    }
+    changed
+}
+
 /// Runs the QUIC accept loop for `server`, serving one active Android client session at a time.
 pub async fn run_server_loop(
     server: Arc<VelaServer>,
@@ -2961,9 +3000,10 @@ async fn handle_session_with_endpoints(
         let has_vdd_abr = Arc::clone(&has_vdd_flag);
         let res_tx = res_change_tx.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            let first_tick = tokio::time::Instant::now() + Duration::from_millis(250);
+            let mut tick = tokio::time::interval_at(first_tick, Duration::from_millis(250));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            tick.tick().await;
+            let mut abr_rx = sess_abr.subscribe_abr_action();
             let mut prev_stats = sess_abr.connection_abr_stats_snapshot();
             let mut prev_tick_at = Instant::now();
             let mut last_applied: Option<AbrAction> = None;
@@ -2977,16 +3017,24 @@ async fn handle_session_with_endpoints(
             let mut path_baseline_kbps = initial_policy.initial_bitrate_kbps;
             let mut four_k_guard = crate::capture::FourKBitrateDownscaleGuard::new(1920, 1080);
             loop {
-                tick.tick().await;
-                if sess_abr.is_closed() {
-                    break;
-                }
+                let is_event_push = tokio::select! {
+                    biased;
+                    changed = abr_rx.changed() => {
+                        if changed.is_err() || sess_abr.is_closed() {
+                            break;
+                        }
+                        true
+                    }
+                    _ = tick.tick() => {
+                        if sess_abr.is_closed() {
+                            break;
+                        }
+                        false
+                    }
+                };
                 let now = Instant::now();
-                let elapsed = now.saturating_duration_since(prev_tick_at);
-                let rtt = sess_abr.rtt();
-                let cur_stats = sess_abr.connection_abr_stats_snapshot();
                 let caps_now = sess_abr.abr_caps();
-                if let Some((_new_epoch, new_id, new_policy, roam_action)) = sess_abr
+                if let Some((_new_epoch, new_id, new_policy, _roam_action)) = sess_abr
                     .poll_path_change_and_reset(InitialVideoCapabilities {
                         max_bitrate_kbps: caps_now.0,
                         max_fps: caps_now.1,
@@ -3000,20 +3048,21 @@ async fn handle_session_with_endpoints(
                         &audio_kbps_abr,
                         new_is_wan,
                     );
-                    path_baseline_kbps = new_policy.initial_bitrate_kbps;
+                    // Consume the watch update published by `on_path_changed` / audio reserve sync
+                    // so we apply the authoritative post-audio roam action once without self-waking.
+                    let effective_roam_action = *abr_rx.borrow_and_update();
+                    path_baseline_kbps = new_policy
+                        .initial_bitrate_kbps
+                        .max(effective_roam_action.target_bitrate_kbps);
                     last_adaptation_reason = "roam_reset";
-                    if let Ok(mut slot) = latest_ref.lock() {
-                        *slot = roam_action;
-                    }
-                    if let Ok(guard) = ctrl_ref.lock()
-                        && let Some(ctrl) = guard.as_ref()
-                    {
-                        ctrl.set_is_wan(new_is_wan);
-                        ctrl.set_target_bitrate_kbps(roam_action.target_bitrate_kbps);
-                        ctrl.set_target_fps(roam_action.target_fps);
-                        ctrl.request_keyframe();
-                    }
-                    last_applied = Some(roam_action);
+                    let _ = apply_abr_action_to_capture_control(
+                        effective_roam_action,
+                        &latest_ref,
+                        &ctrl_ref,
+                        &mut last_applied,
+                        Some(new_is_wan),
+                        true,
+                    );
                     let pk = new_policy.path_kind.as_wire().to_string();
                     let tk = coarse_transport_kind_for_identity(new_id).to_string();
                     let tm = transport_mode_wire(sess_abr.video_transport_mode()).to_string();
@@ -3028,14 +3077,49 @@ async fn handle_session_with_endpoints(
                         s.bitrate_kbps = if paused_abr.load(Ordering::Relaxed) {
                             0
                         } else {
-                            roam_action.target_bitrate_kbps
+                            effective_roam_action.target_bitrate_kbps
                         };
                         s.adaptation_reason = Some(last_adaptation_reason.to_string());
                     });
-                    prev_stats = cur_stats;
+                    prev_stats = sess_abr.connection_abr_stats_snapshot();
                     prev_tick_at = now;
                     continue;
                 }
+
+                if is_event_push {
+                    let pushed = *abr_rx.borrow_and_update();
+                    let is_paused = paused_abr.load(Ordering::Relaxed);
+                    if !is_paused && pushed.target_bitrate_kbps > path_baseline_kbps {
+                        path_baseline_kbps = pushed.target_bitrate_kbps;
+                    }
+                    let action_changed = apply_abr_action_to_capture_control(
+                        pushed,
+                        &latest_ref,
+                        &ctrl_ref,
+                        &mut last_applied,
+                        None,
+                        false,
+                    );
+                    let cur_mode_wire =
+                        transport_mode_wire(sess_abr.video_transport_mode()).to_string();
+                    let mode_changed = cur_mode_wire != last_published_mode;
+                    if action_changed || mode_changed {
+                        last_published_mode = cur_mode_wire.clone();
+                        status_tx_abr.send_modify(|s| {
+                            s.bitrate_kbps = if is_paused {
+                                0
+                            } else {
+                                pushed.target_bitrate_kbps
+                            };
+                            s.transport_mode = Some(cur_mode_wire);
+                        });
+                    }
+                    continue;
+                }
+
+                let elapsed = now.saturating_duration_since(prev_tick_at);
+                let rtt = sess_abr.rtt();
+                let cur_stats = sess_abr.connection_abr_stats_snapshot();
                 let sample_epoch = sess_abr.path_epoch();
                 let actual_send_kbps = if elapsed >= Duration::from_millis(100) {
                     let sent_bytes_delta =
@@ -3066,7 +3150,14 @@ async fn handle_session_with_endpoints(
 
                 let mode = sess_abr.video_transport_mode();
                 let action = sess_abr.on_stream_abr_sample_for_epoch(sample_epoch, sample, false);
-                if action.target_bitrate_kbps > path_baseline_kbps {
+                // Mark `abr_rx` seen when it holds the exact action we just computed so the 250ms
+                // tick doesn't self-trigger a redundant `abr_rx.changed()` wakeup, while preserving
+                // any newer concurrent `0x18` feedback update that raced ahead of `action`.
+                if *abr_rx.borrow() == action {
+                    let _ = abr_rx.borrow_and_update();
+                }
+                let is_paused = paused_abr.load(Ordering::Relaxed);
+                if !is_paused && action.target_bitrate_kbps > path_baseline_kbps {
                     path_baseline_kbps = action.target_bitrate_kbps;
                 }
                 if let Ok(mut slot) = latest_ref.lock() {
@@ -3092,7 +3183,6 @@ async fn handle_session_with_endpoints(
                 } else {
                     (rtt.as_micros().min(u32::MAX as u128) as u32 / 1000).max(1)
                 };
-                let is_paused = paused_abr.load(Ordering::Relaxed);
                 let is_congested = is_resolution_ladder_congested(
                     is_paused,
                     loss_permille,
@@ -3201,16 +3291,14 @@ async fn handle_session_with_endpoints(
                         last_adaptation_reason,
                     );
                 }
-                let action_changed = last_applied != Some(action);
-                if action_changed {
-                    last_applied = Some(action);
-                    if let Ok(guard) = ctrl_ref.lock()
-                        && let Some(ctrl) = guard.as_ref()
-                    {
-                        ctrl.set_target_bitrate_kbps(action.target_bitrate_kbps);
-                        ctrl.set_target_fps(action.target_fps);
-                    }
-                }
+                let action_changed = apply_abr_action_to_capture_control(
+                    action,
+                    &latest_ref,
+                    &ctrl_ref,
+                    &mut last_applied,
+                    None,
+                    false,
+                );
                 let cur_path_kind = sess_abr.path_identity().kind.as_wire().to_string();
                 let cur_mode_wire = transport_mode_wire(mode).to_string();
                 ticks_since_publish = ticks_since_publish.saturating_add(1);
@@ -15293,6 +15381,159 @@ mod tests {
         .join();
         assert!(poisoned.is_poisoned());
         assert_eq!(clamped_latest_abr_bitrate_kbps(&poisoned), 1_200);
+    }
+
+    #[test]
+    fn apply_abr_action_to_capture_control_pushes_immediately_deduplicates_and_handles_roam_reset()
+    {
+        let latest_abr = Mutex::new(AbrAction {
+            target_bitrate_kbps: 6_000,
+            target_fps: 60,
+        });
+        let ctrl = CaptureControl::new(60, 6_000, false);
+        let shared_ctrl = Mutex::new(Some(Arc::clone(&ctrl)));
+        let mut last_applied: Option<AbrAction> = None;
+        let kf_gen0 = ctrl.keyframe_generation();
+
+        // 1. Initial event-driven push updates latest_abr + CaptureControl immediately.
+        let probe_up = AbrAction {
+            target_bitrate_kbps: 6_450,
+            target_fps: 60,
+        };
+        assert!(apply_abr_action_to_capture_control(
+            probe_up,
+            &latest_abr,
+            &shared_ctrl,
+            &mut last_applied,
+            None,
+            false,
+        ));
+        assert_eq!(*latest_abr.lock().unwrap(), probe_up);
+        assert_eq!(ctrl.target_bitrate_kbps(), 6_450);
+        assert_eq!(ctrl.target_fps(), 60);
+        assert_eq!(ctrl.keyframe_generation(), kf_gen0);
+
+        // 2. Identical follow-up poll is deduplicated (`false`).
+        assert!(!apply_abr_action_to_capture_control(
+            probe_up,
+            &latest_abr,
+            &shared_ctrl,
+            &mut last_applied,
+            None,
+            false,
+        ));
+
+        // 3. Roam reset updates `is_wan` and bumps keyframe generation even if action matches.
+        assert!(!apply_abr_action_to_capture_control(
+            probe_up,
+            &latest_abr,
+            &shared_ctrl,
+            &mut last_applied,
+            Some(true),
+            true,
+        ));
+        assert!(ctrl.is_wan());
+        assert_eq!(ctrl.keyframe_generation(), kf_gen0 + 1);
+
+        // 4. Pre-Hello / mid-restart `None` shared_ctrl updates `latest_abr` without latching
+        //    `last_applied`, so the first sync after `CaptureControl` attaches still applies.
+        let unmounted: Mutex<Option<Arc<CaptureControl>>> = Mutex::new(None);
+        let pre_hello = AbrAction {
+            target_bitrate_kbps: 9_200,
+            target_fps: 60,
+        };
+        assert!(!apply_abr_action_to_capture_control(
+            pre_hello,
+            &latest_abr,
+            &unmounted,
+            &mut last_applied,
+            None,
+            false,
+        ));
+        assert_eq!(*latest_abr.lock().unwrap(), pre_hello);
+        assert_eq!(last_applied, None);
+
+        let fresh_ctrl = CaptureControl::new(60, 5_000, false);
+        *unmounted.lock().unwrap() = Some(Arc::clone(&fresh_ctrl));
+        assert!(apply_abr_action_to_capture_control(
+            pre_hello,
+            &latest_abr,
+            &unmounted,
+            &mut last_applied,
+            None,
+            false,
+        ));
+        assert_eq!(fresh_ctrl.target_bitrate_kbps(), 9_200);
+    }
+
+    #[tokio::test]
+    async fn session_subscribe_abr_action_pushes_to_capture_control_without_250ms_poll_lag() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let token = server.active_pairing_token();
+        let srv = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move { Arc::new(srv.accept().await.unwrap()) });
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "AbrSubscribePushTest".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: token,
+                client_id: Some("abr-subscribe-push-test".into()),
+            })
+            .await
+            .unwrap();
+        let session = accept_task.await.unwrap();
+        let _ = session.set_abr_caps(ABR_HARD_MAX_KBPS, 60);
+        session.seed_abr_cold_start(5_000, 60);
+
+        let latest_abr = Arc::new(Mutex::new(session.current_abr_action()));
+        let ctrl = CaptureControl::new(60, 5_000, false);
+        let shared_ctrl = Arc::new(Mutex::new(Some(Arc::clone(&ctrl))));
+        let mut abr_rx = session.subscribe_abr_action();
+
+        let latest_bg = Arc::clone(&latest_abr);
+        let ctrl_bg = Arc::clone(&shared_ctrl);
+        let watcher = tokio::spawn(async move {
+            let mut last_applied = None;
+            if abr_rx.changed().await.is_ok() {
+                let pushed = *abr_rx.borrow_and_update();
+                let _ = apply_abr_action_to_capture_control(
+                    pushed,
+                    &latest_bg,
+                    &ctrl_bg,
+                    &mut last_applied,
+                    None,
+                    false,
+                );
+            }
+        });
+
+        let t0 = Instant::now();
+        session.seed_abr_rate(8_750, 60);
+        tokio::time::timeout(Duration::from_millis(50), watcher)
+            .await
+            .expect("subscribe_abr_action must push in << 250ms")
+            .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "expected <50ms event-driven push, took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(ctrl.target_bitrate_kbps(), 8_750);
+        assert_eq!(latest_abr.lock().unwrap().target_bitrate_kbps, 8_750);
+
+        client.close();
+        session.close();
+        server.close();
     }
 
     #[tokio::test]

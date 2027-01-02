@@ -187,6 +187,32 @@ fn wrapping_diff_us(later: u32, earlier: u32) -> i64 {
     i64::from(later.wrapping_sub(earlier) as i32)
 }
 
+/// Strictly tagged receiver delivery-rate observation fed from the truth sensor into GCC/BBR.
+///
+/// Replaces silent 45-second stale cache re-feeding:
+/// - [`Self::MeasuredSaturated`]: live rate measured while actively loading the path (may both
+///   raise and anchor/lower capacity estimates).
+/// - [`Self::AppLimited`]: live rate measured while application/encoder-limited (may raise
+///   capacity lower bound when exceeding current estimate, NEVER lowers capacity estimate or
+///   triggers delivery-deficit cuts).
+/// - [`Self::Stale`]: no fresh measurement in the active window (treated strictly as `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryRateSample {
+    MeasuredSaturated(u32),
+    AppLimited(u32),
+    Stale,
+}
+
+impl DeliveryRateSample {
+    #[inline]
+    pub fn raw_kbps(self) -> Option<u32> {
+        match self {
+            Self::MeasuredSaturated(k) | Self::AppLimited(k) if k > 0 => Some(k),
+            _ => None,
+        }
+    }
+}
+
 pub struct GccController {
     min_kbps: u32,
     max_kbps: u32,
@@ -324,7 +350,7 @@ impl GccController {
             probe_baseline_acked_kbps: 0,
             probe_peak_acked_kbps: 0,
             consecutive_probe_breakthroughs: 0,
-            pacing_gain: 1.20,
+            pacing_gain: 1.00,
             last_backoff_at: None,
             last_real_congestion_backoff_at: None,
             last_probe_wall_hit_at: None,
@@ -417,7 +443,7 @@ impl GccController {
         self.current_fps = fps.clamp(ABR_MIN_FPS, self.max_fps);
         self.phase = BbrPhase::Startup;
         self.in_startup = false;
-        self.pacing_gain = 1.15;
+        self.pacing_gain = 1.00;
         self.usage = BandwidthUsage::Normal;
         self.prev_group = None;
         self.current_group = None;
@@ -516,7 +542,7 @@ impl GccController {
         self.probe_baseline_acked_kbps = 0;
         self.probe_peak_acked_kbps = 0;
         self.consecutive_probe_breakthroughs = 0;
-        self.pacing_gain = 1.15;
+        self.pacing_gain = 1.00;
         self.last_backoff_at = None;
         self.last_real_congestion_backoff_at = None;
         self.last_probe_wall_hit_at = None;
@@ -612,11 +638,44 @@ impl GccController {
         last_acked_packet_sent_at: Option<Instant>,
         causal_loss_override: Option<f64>,
     ) -> AbrAction {
+        let sample = match acked_receive_kbps.filter(|&k| k > 0) {
+            Some(k) => DeliveryRateSample::MeasuredSaturated(k),
+            None => DeliveryRateSample::Stale,
+        };
+        self.on_feedback_with_delivery_sample(
+            feedback,
+            now,
+            rtt,
+            actual_send_kbps,
+            sample,
+            last_acked_packet_sent_at,
+            causal_loss_override,
+        )
+    }
+
+    /// Feedback entrypoint accepting a strictly tagged [`DeliveryRateSample`] (`MeasuredSaturated`
+    /// vs `AppLimited` vs `Stale`) so app-limited observations can raise the capacity lower bound
+    /// without ever lowering capacity estimates or triggering false delivery-deficit cuts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_feedback_with_delivery_sample(
+        &mut self,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+        actual_send_kbps: Option<u32>,
+        delivery_sample: DeliveryRateSample,
+        last_acked_packet_sent_at: Option<Instant>,
+        causal_loss_override: Option<f64>,
+    ) -> AbrAction {
         let loss_rate = causal_loss_override
             .unwrap_or_else(|| feedback.loss_rate())
             .clamp(0.0, 1.0);
         self.observed_loss_rate = loss_rate;
-        let active_acked_kbps = acked_receive_kbps.filter(|&k| k > 0);
+        let (active_acked_kbps, sample_is_app_limited) = match delivery_sample {
+            DeliveryRateSample::MeasuredSaturated(k) if k > 0 => (Some(k), false),
+            DeliveryRateSample::AppLimited(k) if k > 0 => (Some(k), true),
+            _ => (None, false),
+        };
         self.last_acked_receive_kbps = active_acked_kbps;
 
         for sample in &feedback.twcc_samples {
@@ -695,6 +754,7 @@ impl GccController {
             loss_rate,
             actual_send_kbps,
             active_acked_kbps,
+            sample_is_app_limited,
             last_acked_packet_sent_at,
             standing_queue_ms,
             standing_queue_hold_ms,
@@ -835,7 +895,7 @@ impl GccController {
         self.probe_baseline_acked_kbps = 0;
         self.probe_peak_acked_kbps = 0;
         self.consecutive_probe_breakthroughs = 0;
-        self.pacing_gain = 1.20;
+        self.pacing_gain = 1.00;
         self.last_backoff_at = None;
         self.last_real_congestion_backoff_at = None;
         self.last_probe_wall_hit_at = None;
@@ -1289,6 +1349,7 @@ impl GccController {
         loss_rate: f64,
         actual_send_kbps: Option<u32>,
         acked_receive_kbps: Option<u32>,
+        sample_is_app_limited: bool,
         last_acked_packet_sent_at: Option<Instant>,
         standing_queue_ms: f64,
         standing_queue_hold_ms: f64,
@@ -1296,8 +1357,30 @@ impl GccController {
     ) {
         self.expire_stale_loss_wall(now);
         if let Some(acked) = acked_receive_kbps {
-            self.record_btl_bw(now, acked);
+            // AppLimited samples may raise `btl_bw` / capacity lower bound when exceeding prior
+            // observations, and NEVER lower an existing capacity estimate.
+            if !sample_is_app_limited || self.current_btl_bw().is_none_or(|cur| acked > cur) {
+                self.record_btl_bw(now, acked);
+            }
+            if sample_is_app_limited
+                && loss_rate <= 0.005
+                && let Some(ceil) = self.ceiling_kbps
+                && acked > ceil
+            {
+                let lifted = acked.clamp(self.min_kbps, self.max_kbps);
+                self.ceiling_kbps = Some(lifted);
+                if self.proven_bottleneck_kbps.is_some_and(|p| lifted > p) {
+                    self.proven_bottleneck_kbps = Some(lifted);
+                }
+            }
         }
+        // Only non-AppLimited (MeasuredSaturated) samples may anchor downward cuts or trigger
+        // delivery-deficit congestion checks.
+        let saturated_acked_kbps = if sample_is_app_limited {
+            None
+        } else {
+            acked_receive_kbps
+        };
         if rtt > Duration::from_millis(700) {
             let _ = self.high_rtt_glitch_since.get_or_insert(now);
         } else if rtt <= Duration::from_millis(500) {
@@ -1324,11 +1407,12 @@ impl GccController {
         } else {
             52
         };
-        let send_is_app_limited = self.pacer_queue_delay_ms <= 10
-            && !(self.usage == BandwidthUsage::Overusing && standing_queue_ms >= 50.0)
-            && actual_send_kbps.is_some_and(|send| {
-                u64::from(send) * 100 < u64::from(app_limited_ref_kbps) * app_limited_pct
-            });
+        let send_is_app_limited = sample_is_app_limited
+            || (self.pacer_queue_delay_ms <= 10
+                && !(self.usage == BandwidthUsage::Overusing && standing_queue_ms >= 50.0)
+                && actual_send_kbps.is_some_and(|send| {
+                    u64::from(send) * 100 < u64::from(app_limited_ref_kbps) * app_limited_pct
+                }));
         if self.was_app_limited
             && !send_is_app_limited
             && self.ceiling_kbps.is_none()
@@ -1350,7 +1434,7 @@ impl GccController {
         let delivery_deficit = !in_burst_warmup
             && actual_send_kbps.is_some_and(|send| {
                 send >= 400
-                    && acked_receive_kbps
+                    && saturated_acked_kbps
                         .is_some_and(|acked| u64::from(acked) * 100 < u64::from(send) * 85)
             });
         // Ignore phantom zero-loss, low-queue, zero-deficit TWCC `Overusing` ripples in `Cruise`
@@ -1520,7 +1604,7 @@ impl GccController {
                         self.severe_loss_since = None;
                         self.probe_interval = Duration::from_secs(2);
                         self.phase = BbrPhase::Drain;
-                        self.pacing_gain = 0.85;
+                        self.pacing_gain = 1.00;
                         let drain_dur = rtt
                             .min(Duration::from_millis(350))
                             .max(Duration::from_millis(160));
@@ -1551,7 +1635,7 @@ impl GccController {
                     let pre_cut_phase = self.phase;
                     let pre_cut_target_kbps = self.current_kbps;
                     let pre_cut_probe_peak = self.probe_peak_acked_kbps;
-                    if let Some(bw) = acked_receive_kbps.filter(|&a| a >= 600) {
+                    if let Some(bw) = saturated_acked_kbps.filter(|&a| a >= 600) {
                         let new_ceiling = if let Some(old) = self.ceiling_kbps {
                             let ratio = f64::from(bw) / f64::from(old.max(1));
                             if sustained_severe_loss {
@@ -1628,7 +1712,9 @@ impl GccController {
                     self.phase = BbrPhase::Drain;
                     let deep_queue =
                         delay_congested && loss_rate <= 0.0055 && standing_queue_ms > 60.0;
-                    self.pacing_gain = if deep_queue { 0.75 } else { 0.85 };
+                    // Single wire-budget authority: `current_kbps` already encodes the Drain cut
+                    // (`0.70x` / `0.85x`), so `pacing_gain` stays `1.00` (no double squaring).
+                    self.pacing_gain = 1.00;
                     let drain_dur = if deep_queue {
                         rtt.saturating_mul(2)
                             .clamp(Duration::from_millis(400), Duration::from_millis(1_500))
@@ -1699,7 +1785,7 @@ impl GccController {
                         // Post-blackout drain with no permanent ceiling: return to Startup promptly.
                         self.phase = BbrPhase::Startup;
                         self.in_startup = true;
-                        self.pacing_gain = 1.18;
+                        self.pacing_gain = 1.00;
                     }
                     self.last_increase_at = Some(now);
                 }
@@ -1754,7 +1840,7 @@ impl GccController {
                         self.uncontested_nudge_cooldown = BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL;
                         self.phase = BbrPhase::Startup;
                         self.in_startup = true;
-                        self.pacing_gain = 1.14;
+                        self.pacing_gain = 1.00;
                         self.phase_until = None;
                         self.next_probe_at = None;
                         self.last_increase_at = Some(now);
@@ -1783,25 +1869,22 @@ impl GccController {
                         // Reset peak acked to 0 so we measure ONLY delivery achieved during this
                         // 600ms ProbeUp window (spanning the full 500ms acked_receive_kbps window!).
                         self.probe_peak_acked_kbps = 0;
-                        let (probe_target, probe_gain) = if let Some((
-                            _wall_acked,
-                            wall_cap,
-                            _hits,
-                        )) = self.active_loss_wall(now)
+                        // Single wire-budget authority: `probe_target` already applies the exact
+                        // probe multiplier (`1.12x` / `1.16x`), so `pacing_gain` stays `1.00`
+                        // (eliminating stacked `1.16 * 1.12 = 1.299C` policer blowouts).
+                        let probe_target = if let Some((_wall_acked, wall_cap, _hits)) =
+                            self.active_loss_wall(now)
                         {
                             let bounded =
                                 ((f64::from(ceil)) * BBR_LOSS_WALL_PROBE_FACTOR).round() as u32;
                             // Never overshoot a remembered hard loss wall; allow at least
                             // `ceil` if an uncontested nudge lifted `ceil` above the old cap.
-                            (bounded.min(wall_cap.max(ceil)), 1.12)
+                            bounded.min(wall_cap.max(ceil))
                         } else {
-                            (
-                                ((f64::from(ceil)) * BBR_PROBE_UP_FACTOR).round() as u32,
-                                1.12,
-                            )
+                            ((f64::from(ceil)) * BBR_PROBE_UP_FACTOR).round() as u32
                         };
                         self.current_kbps = probe_target.clamp(self.min_kbps, self.max_kbps);
-                        self.pacing_gain = probe_gain;
+                        self.pacing_gain = 1.00;
                         let probe_dur = rtt
                             .saturating_mul(3)
                             .clamp(Duration::from_millis(600), Duration::from_millis(1_000));
@@ -1810,7 +1893,7 @@ impl GccController {
                 } else {
                     self.phase = BbrPhase::Startup;
                     self.in_startup = true;
-                    self.pacing_gain = 1.18;
+                    self.pacing_gain = 1.00;
                 }
             }
             BbrPhase::ProbeUp => {
@@ -1826,7 +1909,7 @@ impl GccController {
                 if probe_hit_wall {
                     let pre_cut_target_kbps = self.current_kbps;
                     self.phase = BbrPhase::Drain;
-                    self.pacing_gain = 0.85;
+                    self.pacing_gain = 1.00;
                     self.consecutive_probe_breakthroughs = 0;
                     self.bottleneck_disproven_ticks = 0;
                     self.bottleneck_disproven_entry_acked_kbps = None;
@@ -1990,7 +2073,7 @@ impl GccController {
                                 let next_probe =
                                     ((f64::from(next_ceiling)) * step_factor).round() as u32;
                                 self.current_kbps = next_probe.clamp(self.min_kbps, self.max_kbps);
-                                self.pacing_gain = 1.10;
+                                self.pacing_gain = 1.00;
                                 let probe_dur = rtt.saturating_mul(3).clamp(
                                     Duration::from_millis(600),
                                     Duration::from_millis(1_000),
@@ -2079,14 +2162,14 @@ impl GccController {
                 }
             }
             BbrPhase::Startup => {
-                self.pacing_gain = 1.14;
+                self.pacing_gain = 1.00;
                 // Enforce WebRTC `<= 1.5 * acked` upper envelope immediately when actively
                 // saturating a finite bottleneck (`acked < 0.85 * send` or `send == None`), while
                 // giving 1 post-warmup window grace after waking from idle silence.
                 if !in_handover_dwell
                     && !in_burst_warmup
                     && !send_is_app_limited
-                    && let Some(acked) = acked_receive_kbps
+                    && let Some(acked) = saturated_acked_kbps
                     && acked >= 500
                     && actual_send_kbps.is_none_or(|s| u64::from(acked) * 100 < u64::from(s) * 85)
                 {
@@ -2341,6 +2424,7 @@ mod tests {
             loss_rate_q16: VideoFeedbackDatagram::quantize_loss_rate(loss_rate),
             twcc_samples,
             nack_entries: Vec::new(),
+            rx_counters_v2: None,
         }
     }
 

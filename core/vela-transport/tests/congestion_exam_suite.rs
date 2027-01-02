@@ -485,6 +485,7 @@ struct PhaseSnapshot {
     acked_kbps: Option<u32>,
     pacer_delay_ms: u32,
     pli_total: u64,
+    enc_gain_ewma: f64,
 }
 
 #[allow(dead_code)]
@@ -532,6 +533,8 @@ struct ExamReport {
     p95_playout_delay_ms: f64,
     audio_underruns: u64,
     parity_shards_measured: u64,
+    final_enc_gain_ewma: f64,
+    max_enc_gain_ewma: f64,
     timeline: Vec<PhaseSnapshot>,
 }
 
@@ -615,12 +618,14 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
         cfg.routing_policy,
         t0,
     );
-    sender.set_peer_capabilities(
-        RTC_PROTOCOL_VERSION,
-        RTC_MAX_DATAGRAM_BYTES as u16,
-        RTC_FEC_XOR | RTC_FEC_RS_GF256,
-        true,
-    );
+    sender.set_peer_capabilities_header(vela_protocol::RtcCapabilitiesHeader {
+        version: RTC_PROTOCOL_VERSION,
+        max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+        fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+        adaptive_enabled: true,
+        feature_flags: vela_protocol::RTC_CAPS_FLAG_RX_COUNTERS
+            | vela_protocol::RTC_CAPS_FLAG_PROBE_PAD,
+    });
     if cfg.audio_kbps > 0 {
         sender.set_audio_bitrate_kbps(cfg.audio_kbps);
     }
@@ -641,6 +646,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
     }
 
     let mut receiver = RtcReceiverEngine::new(t0);
+    receiver.set_emit_rx_counters_v2(true);
     let mut playout = AdaptivePlayoutPacer::new(u32::from(cfg.max_fps));
     let mut audio_ring = AudioRingSim::new();
     let mut legacy_ladder =
@@ -710,6 +716,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
     let mut min_target_kbps = u32::MAX;
     let mut max_target_kbps = 0u32;
     let mut max_target_fps = 0u8;
+    let mut max_enc_gain_ewma = 1.0f64;
     let mut probe_up_entries = 0u64;
     let mut last_gcc_phase = sender.gcc().phase();
     let mut prev_steady_target_kbps: Option<(u32, u32)> = None;
@@ -786,6 +793,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
                 min_target_kbps = min_target_kbps.min(tel.target_bitrate_kbps);
                 max_target_kbps = max_target_kbps.max(tel.target_bitrate_kbps);
                 max_target_fps = max_target_fps.max(tel.target_fps);
+                max_enc_gain_ewma = max_enc_gain_ewma.max(tel.enc_gain_ewma);
                 if !ch.blackout
                     && scene != SceneKind::StaticIdle
                     && tel.active_loss_rate() <= 0.01
@@ -845,6 +853,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
                     acked_kbps: tel.acked_receive_kbps,
                     pacer_delay_ms: sender.pacer_queue_delay_ms(),
                     pli_total: tel.pli_received,
+                    enc_gain_ewma: tel.enc_gain_ewma,
                 });
                 next_snapshot_sec += 1.0;
             }
@@ -1341,6 +1350,8 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
         parity_shards_measured: tel
             .parity_shards_enqueued
             .saturating_sub(parity_at_measure_start),
+        final_enc_gain_ewma: tel.enc_gain_ewma,
+        max_enc_gain_ewma: max_enc_gain_ewma.max(tel.enc_gain_ewma),
         timeline,
     }
 }
@@ -3604,5 +3615,111 @@ fn exam_rc7_probe_up_does_not_recrash_same_cellular_wall_every_23s() {
         r.active_delivered_fps >= 50.0,
         "rc7 03:56: active FPS dropped to {:.1} (< 50)",
         r.active_delivered_fps
+    );
+}
+
+// ===========================================================================
+// E22: Real 13:37 Cellular 10.5 Mbps HDR10 + 144 KB IDR Burst Baseline Exam
+// ===========================================================================
+
+#[test]
+fn exam_e22_cellular_10_5m_hdr10_144kb_idr() {
+    // Faithfully reproduces the user's real 13:37 cellular HDR10 log:
+    // - 10.5 Mbps shallow policer (~10-packet bucket, within the 8–12 packet window)
+    // - 32ms base RTT (±2ms cellular jitter)
+    // - 60fps 4K HDR10 active stream with 144 KB IDR burst on startup / PLI
+    // - 40s closed-loop run recording PR-1 baseline metrics for PR-2 & PR-3 gains
+    //   (target in PR-3: steady_target_kbps >= 8_500 kbps / utilization_pct >= 82%).
+    let mut ch = ChannelPhase::clean(0.0, 10_500_000.0, 10 * RTC_MAX_DATAGRAM_BYTES, 32.0);
+    ch.jitter_one_way_ms = 2.0;
+
+    let cfg = ExamConfig {
+        name: "E22_cellular_10_5m_hdr10_144kb_idr",
+        seed: 0xE022_1337,
+        total_secs: 40.0,
+        warmup_secs: 4.0,
+        base_width: 3840,
+        base_height: 2160,
+        max_fps: 60,
+        initial_kbps: 5_000,
+        max_kbps: 50_000,
+        encoder_overshoot: 1.0,
+        idr_multiplier: 8.0,
+        idr_min_bytes: 144_000,
+        idr_max_bytes: 148_000,
+        gop_frames: 1_800,
+        audio_kbps: 128,
+        audio_burst_period_ms: 20,
+        gamepad_ull: true,
+        encoder_vbv_lag_ms: 150,
+        encoder_floor_kbps: 800,
+        channel_phases: vec![ch],
+        scene_phases: vec![ScenePhase {
+            start_sec: 0.0,
+            kind: SceneKind::ActiveMotion,
+        }],
+        ..Default::default()
+    };
+
+    let r = run_closed_loop_exam(&cfg);
+    r.print_summary();
+
+    let steady_samples: Vec<&PhaseSnapshot> =
+        r.timeline.iter().filter(|s| s.t_sec >= 10.0).collect();
+    assert!(
+        !steady_samples.is_empty(),
+        "E22 must collect steady-state timeline samples (t >= 10s)"
+    );
+    let steady_target_kbps = (steady_samples
+        .iter()
+        .map(|s| u64::from(s.target_kbps))
+        .sum::<u64>() as f64
+        / steady_samples.len() as f64)
+        .round() as u32;
+    let steady_wire_kbps = (steady_samples
+        .iter()
+        .map(|s| u64::from(s.wire_budget_kbps))
+        .sum::<u64>() as f64
+        / steady_samples.len() as f64)
+        .round() as u32;
+    let steady_enc_gain_ewma =
+        steady_samples.iter().map(|s| s.enc_gain_ewma).sum::<f64>() / steady_samples.len() as f64;
+
+    eprintln!(
+        "[EXAM:E22_baseline] steady_target_kbps={} steady_wire_kbps={} enc_gain_ewma={:.3} (final={:.3} max={:.3}) pli_count={} (measured={}) utilization_pct={:.1}% goodput_kbps={:.0} active_fps={:.1} max_freeze_ms={:.0}",
+        steady_target_kbps,
+        steady_wire_kbps,
+        steady_enc_gain_ewma,
+        r.final_enc_gain_ewma,
+        r.max_enc_gain_ewma,
+        r.pli_total,
+        r.pli_measured,
+        r.wire_utilization_pct,
+        r.goodput_kbps,
+        r.active_delivered_fps,
+        r.max_freeze_ms,
+    );
+
+    // PR-1 baseline assertions: deterministic execution, zero stalls/panics, and valid telemetry.
+    assert!(
+        r.delivered_frames > 0 && r.active_delivered_fps >= 30.0,
+        "E22 stalled or failed to sustain playback: delivered_frames={} active_fps={:.1}",
+        r.delivered_frames,
+        r.active_delivered_fps
+    );
+    assert!(
+        steady_target_kbps > 0 && steady_wire_kbps > 0,
+        "E22 reported invalid zero steady bitrate: target={steady_target_kbps} wire={steady_wire_kbps}"
+    );
+    assert!(
+        r.wire_utilization_pct.is_finite() && r.wire_utilization_pct > 0.0,
+        "E22 reported invalid utilization_pct={}",
+        r.wire_utilization_pct
+    );
+    assert!(
+        r.final_enc_gain_ewma.is_finite() && r.max_enc_gain_ewma >= 1.0,
+        "E22 reported invalid enc_gain_ewma: final={} max={}",
+        r.final_enc_gain_ewma,
+        r.max_enc_gain_ewma
     );
 }

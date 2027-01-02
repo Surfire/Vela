@@ -211,6 +211,7 @@ fn hot_path_gcc_controller_steady_state_zero_alloc() {
             loss_rate_q16: 0,
             twcc_samples: samples.to_vec(),
             nack_entries: Vec::new(),
+            rx_counters_v2: None,
         };
         let _ = gcc.on_feedback(&fb, now, Duration::from_millis(25));
     }
@@ -227,6 +228,7 @@ fn hot_path_gcc_controller_steady_state_zero_alloc() {
         loss_rate_q16: 0,
         twcc_samples: samples.to_vec(),
         nack_entries: Vec::new(),
+        rx_counters_v2: None,
     };
     assert_zero_allocs("GccController::on_feedback", || {
         for tick in 0..200u32 {
