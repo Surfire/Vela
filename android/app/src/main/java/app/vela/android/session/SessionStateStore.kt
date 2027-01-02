@@ -893,12 +893,77 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         _state.update { it.copy(showWindowsSheet = show) }
     }
 
-    fun setShowMoreSheet(show: Boolean) {
-        _state.update { it.copy(showMoreSheet = show) }
+    fun setShowMoreSheet(show: Boolean, resetSubPage: Boolean = true) {
+        _state.update {
+            it.copy(
+                showMoreSheet = show,
+                controlCenterSubPage = if (!show && resetSubPage) ControlCenterSubPage.ROOT else it.controlCenterSubPage,
+                controlCenterReturnPage = if (show) null else it.controlCenterReturnPage
+            )
+        }
+    }
+
+    fun setControlCenterSubPage(page: ControlCenterSubPage) {
+        _state.update {
+            if (it.controlCenterSubPage == page) it else it.copy(controlCenterSubPage = page)
+        }
+    }
+
+    fun popControlCenterSubPage(): Boolean {
+        val currentPage = _state.value.controlCenterSubPage
+        if (currentPage == ControlCenterSubPage.ROOT) return false
+        _state.update { it.copy(controlCenterSubPage = ControlCenterSubPage.ROOT) }
+        return true
+    }
+
+    fun openSubSheetFromControlCenter(
+        openGesture: Boolean = false,
+        openGamepad: Boolean = false,
+        openShortcutEditor: Boolean = false
+    ) {
+        _state.update { cur ->
+            val returnPage = if (cur.showMoreSheet) cur.controlCenterSubPage else null
+            cur.copy(
+                showMoreSheet = false,
+                controlCenterReturnPage = returnPage,
+                showGestureSettingsSheet = openGesture,
+                showGamepadSettingsSheet = openGamepad,
+                showShortcutEditorSheet = openShortcutEditor
+            )
+        }
+    }
+
+    fun dismissSubSheetWithControlCenterReturn(
+        dismissGesture: Boolean = false,
+        dismissGamepad: Boolean = false,
+        dismissShortcutEditor: Boolean = false
+    ) {
+        _state.update { cur ->
+            val returnPage = cur.controlCenterReturnPage
+            cur.copy(
+                showGestureSettingsSheet = if (dismissGesture) false else cur.showGestureSettingsSheet,
+                showGamepadSettingsSheet = if (dismissGamepad) false else cur.showGamepadSettingsSheet,
+                showShortcutEditorSheet = if (dismissShortcutEditor) false else cur.showShortcutEditorSheet,
+                showMoreSheet = returnPage != null || cur.showMoreSheet,
+                controlCenterSubPage = returnPage ?: cur.controlCenterSubPage,
+                controlCenterReturnPage = null
+            )
+        }
+    }
+
+    fun clearControlCenterReturnPage() {
+        _state.update {
+            if (it.controlCenterReturnPage == null) it else it.copy(controlCenterReturnPage = null)
+        }
     }
 
     fun setShowShortcutEditorSheet(show: Boolean) {
-        _state.update { it.copy(showShortcutEditorSheet = show) }
+        _state.update {
+            it.copy(
+                showShortcutEditorSheet = show,
+                controlCenterReturnPage = if (!show) null else it.controlCenterReturnPage
+            )
+        }
     }
 
     fun setTouchpadConfig(config: TouchpadTuningConfig) {

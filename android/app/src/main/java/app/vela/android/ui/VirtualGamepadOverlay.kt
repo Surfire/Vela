@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
@@ -163,7 +164,8 @@ fun VirtualGamepadOverlay(
     onCloseOverlay: () -> Unit,
     modifier: Modifier = Modifier,
     stickDeadzone: Float = VirtualGamepadStateEngine.DEFAULT_DEADZONE,
-    resetToken: Int = 0
+    resetToken: Int = 0,
+    slotIndex: Int? = 0
 ) {
     val density = LocalDensity.current
     val composeView = LocalView.current
@@ -658,17 +660,12 @@ fun VirtualGamepadOverlay(
             )
         }
 
-        // 9. Minimalist Top-Center Collapsible Handle / Quick Strip
+        // 9. Minimalist Top-Center Collapsible Handle / 3-Target Quick Bar (`手柄 P1 / 设置 / 退出`)
         TopGamepadStatusStrip(
+            slotIndex = slotIndex ?: 0,
             glyphStyle = cleanConfig.glyphStyle,
-            opacity = cleanConfig.opacity,
             editMode = editMode,
             throttleLockedState = throttleLockedState,
-            onStepOpacity = { delta ->
-                VelaHaptics.tick(composeView)
-                val nextOpacity = stepVirtualGamepadOpacity(latestConfig.opacity, delta)
-                onConfigChange(latestConfig.copy(opacity = nextOpacity).sanitized())
-            },
             onUnlockThrottle = {
                 dispatchFrame(engine.setThrottleLocked(false))
                 if (latestConfig.hapticOnPress) VelaHaptics.confirm(composeView)
@@ -688,7 +685,7 @@ fun VirtualGamepadOverlay(
             },
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 6.dp)
+                .padding(top = 4.dp)
         )
 
         // 10. Edit Mode Inline Compact Control Bar
@@ -1704,11 +1701,10 @@ private fun ThrottleLockPill(
 
 @Composable
 private fun TopGamepadStatusStrip(
+    slotIndex: Int,
     glyphStyle: VirtualGamepadGlyphStyle,
-    opacity: Float,
     editMode: Boolean,
     throttleLockedState: State<Boolean>,
-    onStepOpacity: (Float) -> Unit,
     onUnlockThrottle: () -> Unit,
     onToggleEditMode: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -1756,59 +1752,65 @@ private fun TopGamepadStatusStrip(
         animationSpec = tween(durationMillis = 220),
         label = "TopGamepadStripAlpha"
     )
+    val slotBadge = "手柄 ${gamepadSlotLabel(slotIndex)}"
 
     if (!stripState.expanded) {
-        Surface(
-            color = VelaColors.GlassPill,
-            shape = CircleShape,
-            border = BorderStroke(
-                width = 0.75.dp,
-                color = if (throttleLocked) VelaColors.WarningAmber.copy(alpha = 0.8f) else VelaColors.HairlineStrong
-            ),
+        Box(
             modifier = modifier
                 .alpha(animatedAlpha)
-                .height(TOP_STRIP_COLLAPSED_HEIGHT_DP.dp)
-                .clip(CircleShape)
+                .sizeIn(minWidth = 64.dp, minHeight = 48.dp)
                 .clickable {
                     requestedExpanded = true
                     idleDimmed = false
                     interactionSeq++
                 }
-                .semantics { contentDescription = "展开虚拟手柄快捷栏" }
+                .semantics { contentDescription = "展开虚拟手柄快捷栏" },
+            contentAlignment = Alignment.TopCenter
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            Surface(
+                color = VelaColors.GlassPill,
+                shape = CircleShape,
+                border = BorderStroke(
+                    width = 0.75.dp,
+                    color = if (throttleLocked) VelaColors.WarningAmber.copy(alpha = 0.8f) else VelaColors.HairlineStrong
+                ),
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .height(TOP_STRIP_COLLAPSED_HEIGHT_DP.dp)
             ) {
-                if (throttleLocked) {
-                    Box(
-                        modifier = Modifier
-                            .size(5.dp)
-                            .background(VelaColors.WarningAmber, CircleShape)
-                    )
-                    Text(
-                        text = "${glyphStyle.rightTriggerLabel} LOCK",
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = VelaColors.WarningAmber,
-                        maxLines = 1
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .width(26.dp)
-                            .height(3.dp)
-                            .background(VelaColors.TextSecondary, CircleShape)
-                    )
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (throttleLocked) {
+                        Box(
+                            modifier = Modifier
+                                .size(5.dp)
+                                .background(VelaColors.WarningAmber, CircleShape)
+                        )
+                        Text(
+                            text = "${glyphStyle.rightTriggerLabel} LOCK",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = VelaColors.WarningAmber,
+                            maxLines = 1
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .width(26.dp)
+                                .height(3.dp)
+                                .background(VelaColors.TextSecondary, CircleShape)
+                        )
+                    }
                 }
             }
         }
         return
     }
 
-    val opacityPct = (VirtualGamepadConfig.sanitizeOpacity(opacity) * 100f).roundToInt()
-
+    // Simplified 3-target (>= 48dp each) top bar: `手柄 P1` (or `完成布局` / `RT 锁定`) · `设置` · `退出`
     Surface(
         color = VelaColors.GlassPill,
         shape = CircleShape,
@@ -1819,145 +1821,113 @@ private fun TopGamepadStatusStrip(
         modifier = modifier.alpha(animatedAlpha)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            if (throttleLocked) {
-                Surface(
-                    color = VelaColors.WarningAmber.copy(alpha = 0.2f),
-                    shape = CircleShape,
-                    border = BorderStroke(1.dp, VelaColors.WarningAmber),
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable {
-                            interactionSeq++
-                            onUnlockThrottle()
-                        }
-                ) {
-                    Text(
-                        text = "${glyphStyle.rightTriggerLabel} LOCK",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = VelaColors.WarningAmber,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                    )
-                }
+            val primaryLabel = when {
+                editMode -> "完成布局"
+                throttleLocked -> "${glyphStyle.rightTriggerLabel} 锁定"
+                else -> slotBadge
             }
-
-            // Quick inline opacity stepper (- / pct% / +)
-            Surface(
-                color = VelaColors.ElevatedSurface,
-                shape = CircleShape,
-                border = BorderStroke(0.75.dp, VelaColors.Hairline)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.padding(horizontal = 2.dp, vertical = 1.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                interactionSeq++
-                                onStepOpacity(-TOP_STRIP_OPACITY_STEP)
-                            }
-                            .semantics { contentDescription = "降低透明度" },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "−",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = VelaColors.TextPrimary
-                        )
-                    }
-                    Text(
-                        text = "$opacityPct%",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = VelaColors.AccentCyan,
-                        modifier = Modifier.padding(horizontal = 2.dp)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                interactionSeq++
-                                onStepOpacity(TOP_STRIP_OPACITY_STEP)
-                            }
-                            .semantics { contentDescription = "提高透明度" },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "+",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = VelaColors.TextPrimary
-                        )
-                    }
-                }
-            }
-
-            Surface(
-                color = if (editMode) VelaColors.AccentCyan else VelaColors.ElevatedSurface,
-                shape = CircleShape,
-                border = BorderStroke(
-                    width = 0.75.dp,
-                    color = if (editMode) VelaColors.AccentCyan else VelaColors.Hairline
-                ),
+            Box(
                 modifier = Modifier
-                    .clip(CircleShape)
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics {
+                        contentDescription = when {
+                            editMode -> "完成虚拟手柄布局编辑"
+                            throttleLocked -> "解除油门锁定"
+                            else -> "$slotBadge，点击编辑布局"
+                        }
+                    }
                     .clickable {
                         interactionSeq++
-                        onToggleEditMode()
-                    }
+                        if (!editMode && throttleLocked) {
+                            onUnlockThrottle()
+                        } else {
+                            onToggleEditMode()
+                        }
+                    },
+                contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = if (editMode) "完成布局" else "编辑布局",
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (editMode) VelaColors.OnAccent else VelaColors.TextPrimary,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                )
+                Surface(
+                    color = when {
+                        editMode -> VelaColors.AccentCyan
+                        throttleLocked -> VelaColors.WarningAmber.copy(alpha = 0.2f)
+                        else -> VelaColors.ElevatedSurface
+                    },
+                    shape = CircleShape,
+                    border = BorderStroke(
+                        width = 0.75.dp,
+                        color = when {
+                            editMode -> VelaColors.AccentCyan
+                            throttleLocked -> VelaColors.WarningAmber
+                            else -> VelaColors.HairlineStrong
+                        }
+                    )
+                ) {
+                    Text(
+                        text = primaryLabel,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = when {
+                            editMode -> VelaColors.OnAccent
+                            throttleLocked -> VelaColors.WarningAmber
+                            else -> VelaColors.TextPrimary
+                        },
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                    )
+                }
             }
 
             Box(
                 modifier = Modifier
-                    .size(24.dp)
-                    .clip(CircleShape)
-                    .background(VelaColors.ElevatedSurface)
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics { contentDescription = "手柄设置" }
                     .clickable {
                         requestedExpanded = false
                         onOpenSettings()
                     },
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = VelaIcons.Settings,
-                    contentDescription = "手柄设置",
-                    tint = VelaColors.TextPrimary,
-                    modifier = Modifier.size(13.dp)
-                )
+                Surface(
+                    color = VelaColors.ElevatedSurface,
+                    shape = CircleShape,
+                    border = BorderStroke(0.75.dp, VelaColors.Hairline)
+                ) {
+                    Text(
+                        text = "设置",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextPrimary,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                    )
+                }
             }
 
             Box(
                 modifier = Modifier
-                    .size(24.dp)
-                    .clip(CircleShape)
-                    .background(VelaColors.ElevatedSurface)
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics { contentDescription = "退出虚拟手柄" }
                     .clickable { onCloseOverlay() },
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = VelaIcons.CloseX,
-                    contentDescription = "关闭虚拟手柄",
-                    tint = VelaColors.TextPrimary,
-                    modifier = Modifier.size(13.dp)
-                )
+                Surface(
+                    color = VelaColors.DestructiveRed.copy(alpha = 0.16f),
+                    shape = CircleShape,
+                    border = BorderStroke(0.75.dp, VelaColors.DestructiveRed.copy(alpha = 0.42f))
+                ) {
+                    Text(
+                        text = "退出",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = VelaColors.DestructiveRed,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                    )
+                }
             }
         }
     }

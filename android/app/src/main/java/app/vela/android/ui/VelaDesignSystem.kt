@@ -16,11 +16,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -74,6 +78,109 @@ object VelaColors {
     val TextSecondary = Color(0xFFA2A8B0)
     val TextTertiary = Color(0xFF8F96A0)
 }
+
+/**
+ * Editorial Light & Dark Home palette synced 1:1 with `docs/brand/design-tokens.json` v2.0.0
+ * (`themes.lightEditorial` and `themes.darkEditorial`).
+ *
+ * Used strictly on Home / Settings / Pairing flows (`MainActivity`), while full-screen remote
+ * sessions (`SessionActivity`) remain on pure OLED [VelaColors] (`themes.sessionOled`).
+ */
+data class VelaEditorialPalette(
+    val isDark: Boolean,
+    val canvas: Color,
+    val canvasAlt: Color,
+    val sidebar: Color,
+    val card: Color,
+    val well: Color,
+    val inkPrimary: Color,
+    val inkSecondary: Color,
+    val inkMuted: Color,
+    val onAccent: Color,
+    val ctaBg: Color,
+    val ctaHover: Color,
+    val ctaInk: Color,
+    val accentPrimary: Color,
+    val accentBright: Color,
+    val accentSoft: Color,
+    val success: Color,
+    val successSoft: Color,
+    val onSuccess: Color,
+    val warning: Color,
+    val warningSoft: Color,
+    val danger: Color,
+    val dangerSoft: Color,
+    val onDanger: Color,
+    val borderSubtle: Color,
+    val borderStrong: Color,
+    val glassPillHigh: Color
+)
+
+object VelaEditorialPalettes {
+    val Light = VelaEditorialPalette(
+        isDark = false,
+        canvas = Color(0xFFFAF8F5),
+        canvasAlt = Color(0xFFF3EFE8),
+        sidebar = Color(0xFFF5F2ED),
+        card = Color(0xFFFFFFFF),
+        well = Color(0xFFF1EEE8),
+        inkPrimary = Color(0xFF1C1917),
+        inkSecondary = Color(0xFF57534E),
+        inkMuted = Color(0xFF6B655F),
+        onAccent = Color(0xFFFFFFFF),
+        ctaBg = Color(0xFF0C7C94),
+        ctaHover = Color(0xFF08667B),
+        ctaInk = Color(0xFFFFFFFF),
+        accentPrimary = Color(0xFF08667B),
+        accentBright = Color(0xFF0C7C94),
+        accentSoft = Color(0x1F08667B),
+        success = Color(0xFF1B733A),
+        successSoft = Color(0x1F1B733A),
+        onSuccess = Color(0xFFFFFFFF),
+        warning = Color(0xFF945600),
+        warningSoft = Color(0x1F945600),
+        danger = Color(0xFFC42B2B),
+        dangerSoft = Color(0x1FC42B2B),
+        onDanger = Color(0xFFFFFFFF),
+        borderSubtle = Color(0x1A1C1917),
+        borderStrong = Color(0x2B1C1917),
+        glassPillHigh = Color(0xEBFFFFFF)
+    )
+
+    val Dark = VelaEditorialPalette(
+        isDark = true,
+        canvas = Color(0xFF1C1C1F),
+        canvasAlt = Color(0xFF202024),
+        sidebar = Color(0xFF161618),
+        card = Color(0xFF232327),
+        well = Color(0xFF2B2B31),
+        inkPrimary = Color(0xFFF4F4F6),
+        inkSecondary = Color(0xFFA9A9B4),
+        inkMuted = Color(0xFF92929E),
+        onAccent = Color(0xFF04161B),
+        ctaBg = Color(0xFF149EB8),
+        ctaHover = Color(0xFF17A4C0),
+        ctaInk = Color(0xFF04161B),
+        accentPrimary = Color(0xFF2AD1E3),
+        accentBright = Color(0xFF149EB8),
+        accentSoft = Color(0x292AD1E3),
+        success = Color(0xFF52C47B),
+        successSoft = Color(0x2952C47B),
+        onSuccess = Color(0xFF04140A),
+        warning = Color(0xFFF2B645),
+        warningSoft = Color(0x2BF2B645),
+        danger = Color(0xFFFF7A7A),
+        dangerSoft = Color(0x29FF7A7A),
+        onDanger = Color(0xFF04161B),
+        borderSubtle = Color(0x1AFFFFFF),
+        borderStrong = Color(0x2EFFFFFF),
+        glassPillHigh = Color(0xEB2B2B31)
+    )
+
+    fun resolve(darkTheme: Boolean): VelaEditorialPalette = if (darkTheme) Dark else Light
+}
+
+val LocalVelaEditorialPalette = staticCompositionLocalOf { VelaEditorialPalettes.Dark }
 
 /**
  * API 29-safe tactile haptic choreography across onboarding, dock, window overview, and QR scan.
@@ -214,21 +321,67 @@ private val VelaDarkScheme = darkColorScheme(
     error = VelaColors.DestructiveRed
 )
 
+private val VelaHomeLightScheme = lightColorScheme(
+    primary = VelaEditorialPalettes.Light.ctaBg,
+    onPrimary = VelaEditorialPalettes.Light.ctaInk,
+    secondary = VelaEditorialPalettes.Light.accentPrimary,
+    onSecondary = VelaEditorialPalettes.Light.onAccent,
+    background = VelaEditorialPalettes.Light.canvas,
+    onBackground = VelaEditorialPalettes.Light.inkPrimary,
+    surface = VelaEditorialPalettes.Light.card,
+    onSurface = VelaEditorialPalettes.Light.inkPrimary,
+    surfaceVariant = VelaEditorialPalettes.Light.well,
+    onSurfaceVariant = VelaEditorialPalettes.Light.inkSecondary,
+    outline = VelaEditorialPalettes.Light.borderStrong,
+    error = VelaEditorialPalettes.Light.danger
+)
+
+private val VelaHomeDarkScheme = darkColorScheme(
+    primary = VelaEditorialPalettes.Dark.ctaBg,
+    onPrimary = VelaEditorialPalettes.Dark.ctaInk,
+    secondary = VelaEditorialPalettes.Dark.accentPrimary,
+    onSecondary = VelaEditorialPalettes.Dark.onAccent,
+    background = VelaEditorialPalettes.Dark.canvas,
+    onBackground = VelaEditorialPalettes.Dark.inkPrimary,
+    surface = VelaEditorialPalettes.Dark.card,
+    onSurface = VelaEditorialPalettes.Dark.inkPrimary,
+    surfaceVariant = VelaEditorialPalettes.Dark.well,
+    onSurfaceVariant = VelaEditorialPalettes.Dark.inkSecondary,
+    outline = VelaEditorialPalettes.Dark.borderStrong,
+    error = VelaEditorialPalettes.Dark.danger
+)
+
 @Composable
 fun VelaTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = VelaDarkScheme, content = content)
 }
 
-/** Edge-to-edge pure OLED chrome for Home screen (dark icons off, transparent system bars). */
-fun Activity.applyVelaEdgeToEdge() {
+/**
+ * Editorial Light/Dark theme for Home & onboarding surfaces following the system appearance
+ * (`docs/brand/design-tokens.json` `lightEditorial` / `darkEditorial`).
+ */
+@Composable
+fun VelaHomeTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    content: @Composable () -> Unit
+) {
+    val palette = VelaEditorialPalettes.resolve(darkTheme)
+    val scheme = if (darkTheme) VelaHomeDarkScheme else VelaHomeLightScheme
+    CompositionLocalProvider(LocalVelaEditorialPalette provides palette) {
+        MaterialTheme(colorScheme = scheme, content = content)
+    }
+}
+
+/** Edge-to-edge chrome for Home screen (adapts system bar icon contrast for Editorial Light/Dark). */
+fun Activity.applyVelaEdgeToEdge(lightSystemBars: Boolean = false) {
     WindowCompat.setDecorFitsSystemWindows(window, false)
     @Suppress("DEPRECATION")
     window.statusBarColor = android.graphics.Color.TRANSPARENT
     @Suppress("DEPRECATION")
     window.navigationBarColor = android.graphics.Color.TRANSPARENT
     val controller = WindowInsetsControllerCompat(window, window.decorView)
-    controller.isAppearanceLightStatusBars = false
-    controller.isAppearanceLightNavigationBars = false
+    controller.isAppearanceLightStatusBars = lightSystemBars
+    controller.isAppearanceLightNavigationBars = lightSystemBars
 }
 
 /** True immersive OLED mode for Session screen: hides both status bar and navigation bar. */
@@ -719,12 +872,17 @@ private val ColophonPillBrush = Brush.horizontalGradient(
  * Editorial heart + sparkles colophon pill matching Vela macOS About badge.
  */
 @Composable
-fun VelaLoveGeminiColophon(modifier: Modifier = Modifier) {
+fun VelaLoveGeminiColophon(
+    modifier: Modifier = Modifier,
+    textColor: Color = VelaColors.TextSecondary,
+    borderColor: Color = VelaColors.Hairline,
+    brandAccentColor: Color = ColophonAmber
+) {
     Row(
         modifier = modifier
             .clip(CircleShape)
             .background(ColophonPillBrush, CircleShape)
-            .border(1.dp, VelaColors.Hairline, CircleShape)
+            .border(1.dp, borderColor, CircleShape)
             .padding(horizontal = 12.dp, vertical = 6.dp)
             .clearAndSetSemantics {
                 contentDescription = "用爱和 Gemini 打造"
@@ -746,25 +904,25 @@ fun VelaLoveGeminiColophon(modifier: Modifier = Modifier) {
                 text = "用爱和",
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
-                color = VelaColors.TextSecondary
+                color = textColor
             )
             Text(
                 text = "Gemini",
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = ColophonAmber
+                color = brandAccentColor
             )
             Text(
                 text = "打造",
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
-                color = VelaColors.TextSecondary
+                color = textColor
             )
         }
         Icon(
             imageVector = VelaIcons.Sparkles,
             contentDescription = null,
-            tint = ColophonAmber.copy(alpha = 0.85f),
+            tint = brandAccentColor.copy(alpha = 0.85f),
             modifier = Modifier.size(12.dp)
         )
     }

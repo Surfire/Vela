@@ -165,6 +165,7 @@ import app.vela.android.session.HostSessionTransport
 import app.vela.android.session.ActiveSessionOwnership
 import app.vela.android.session.ConnectionLivenessWatchdog
 import app.vela.android.session.HostSlotStatus
+import app.vela.android.session.ImeStickyModifierChordResolver
 import app.vela.android.session.LivenessCheckResult
 import app.vela.android.session.LockScreenDecision
 import app.vela.android.session.MultiHostSessionHub
@@ -172,11 +173,14 @@ import app.vela.android.session.NdkSurfaceFallbackGuard
 import app.vela.android.session.ndkRenderedGopStartNs
 import app.vela.android.session.NetworkLostAction
 import app.vela.android.session.NetworkRoamingAction
+import app.vela.android.session.ControlCenterSubPage
 import app.vela.android.session.DesktopStateKind
 import app.vela.android.session.DesktopStateV2Payload
 import app.vela.android.session.LockScreenMode
 import app.vela.android.session.NetworkRoamingPolicy
 import app.vela.android.session.OrientationChangeVerifier
+import app.vela.android.session.RefreshRateConfirmationTracker
+import app.vela.android.session.ReturnAllWindowsConfirmationTracker
 import app.vela.android.session.RotationCommitResult
 import app.vela.android.session.RotationTransitionCoordinator
 import app.vela.android.session.OrientationLayoutReconciler
@@ -190,9 +194,13 @@ import app.vela.android.session.RfbUnlockStrategy
 import app.vela.android.session.SessionBackGuard
 import app.vela.android.session.SessionControlParser
 import app.vela.android.session.SessionDisconnectClassifier
+import app.vela.android.session.SessionInputOwner
+import app.vela.android.session.SessionInputOwnerInputs
+import app.vela.android.session.SessionInputOwnerTracker
 import app.vela.android.session.SessionNewIntentAction
 import app.vela.android.session.SessionOrientationGeometry
 import app.vela.android.session.SessionOrientationMode
+import app.vela.android.session.SessionOverlayStack
 import app.vela.android.session.SessionStateStore
 import app.vela.android.session.SessionUiState
 import app.vela.android.session.SwitchTransitionCoordinator
@@ -203,6 +211,7 @@ import app.vela.android.session.ThumbnailRequestBudget
 import app.vela.android.session.ThumbnailRequestBudgeter
 import app.vela.android.session.UnlockSessionResponsePayload
 import app.vela.android.session.VirtualDisplayOrientationSpec
+import app.vela.android.session.VoiceDraftGuard
 import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.session.decideSessionNewIntentAction
 import app.vela.android.transport.ConnectionPathClassifier
@@ -2159,6 +2168,16 @@ class SessionActivity : FragmentActivity() {
     private var switchTransitionBlockingInput by mutableStateOf(false)
     private var switchOverlayShowSpinner by mutableStateOf(false)
     private var showTapQuickSwitcher by mutableStateOf(false)
+    private var imeStickyModifiers by mutableIntStateOf(0)
+    private val inputOwnerTracker = SessionInputOwnerTracker()
+    private val voiceDraftGuard = VoiceDraftGuard()
+    private val returnAllWindowsTracker = ReturnAllWindowsConfirmationTracker()
+    private var returnAllWindowsTimeoutRunnable: Runnable? = null
+    private val refreshRateConfirmTracker = RefreshRateConfirmationTracker()
+    private var refreshRateTimeoutRunnable: Runnable? = null
+    protected var externalExpandedOverlayActive by mutableStateOf(false)
+    protected var externalOverlayCapturesInput by mutableStateOf(false)
+    protected var onDismissExternalExpandedOverlay: (() -> Unit)? = null
     private var switchTransitionTimeoutRunnable: Runnable? = null
     private var switchSpinnerDelayRunnable: Runnable? = null
     private var firstFrameWatchdogRunnable: Runnable? = null
@@ -3087,27 +3106,29 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun handleSessionBackPressed() {
-        if (showTapQuickSwitcher) {
-            showTapQuickSwitcher = false
-            lastBackPressMs = 0L
-            return
-        }
-        if (sessionStore.current.axInspectSnapshot != null) {
-            sessionStore.dismissAxInspect()
-            lastBackPressMs = 0L
-            return
-        }
         val snap = sessionStore.current
+        val allowLockOverlay = shouldDisplayConnectedLockOverlay(
+            isConnected = snap.isConnected,
+            authRejected = snap.authRejected,
+            reconnectExhausted = snap.reconnectExhausted
+        )
+        val effectiveRfbUnlockOpen = showRfbUnlockUi && (allowLockOverlay || manualRfbUnlockRequested)
         val nowMs = SystemClock.uptimeMillis()
         val action = SessionBackGuard.decide(
             state = SessionBackGuard.State(
+                showRfbUnlockUi = effectiveRfbUnlockOpen,
                 showWindowsPasswordDialog = showWindowsPasswordDialog,
+                hasExternalExpandedOverlay = externalExpandedOverlayActive,
+                showTapQuickSwitcher = showTapQuickSwitcher,
                 showShortcutEditorSheet = snap.showShortcutEditorSheet,
                 showGestureSettingsSheet = snap.showGestureSettingsSheet,
                 showGamepadSettingsSheet = snap.showGamepadSettingsSheet,
                 showMoreSheet = snap.showMoreSheet,
+                hasControlCenterSubPage = snap.controlCenterSubPage != ControlCenterSubPage.ROOT,
                 showWindowsSheet = snap.showWindowsSheet,
                 hasVoiceCapsule = snap.voiceCapsuleText != null,
+                hasPendingIncomingFileOffer = snap.pendingIncomingFileOffer != null,
+                hasAxInspectSnapshot = snap.axInspectSnapshot != null,
                 hasFocusNotice = snap.focusNotice != null,
                 virtualGamepadEditMode = snap.virtualGamepadEditMode,
                 isConnected = snap.isConnected,
@@ -3117,20 +3138,54 @@ class SessionActivity : FragmentActivity() {
             lastBackPressMs = lastBackPressMs
         )
         when (action) {
+            SessionBackGuard.Action.DISMISS_RFB_UNLOCK_UI -> {
+                if (rfbConnected) {
+                    stopRfbUnlock(hideUi = !isMacLocked)
+                    lastBackPressMs = 0L
+                } else if (!isMacLocked) {
+                    stopRfbUnlock(hideUi = true)
+                    manualRfbUnlockRequested = false
+                    lastBackPressMs = 0L
+                } else {
+                    val delta = nowMs - lastBackPressMs
+                    if (lastBackPressMs > 0L && delta in 0L..SessionBackGuard.DOUBLE_BACK_WINDOW_MS) {
+                        lastBackPressMs = 0L
+                        stopRfbUnlock(hideUi = true)
+                        finish()
+                    } else {
+                        lastBackPressMs = nowMs
+                        showToast("电脑已锁屏，再按一次返回将断开连接", SessionBackGuard.DOUBLE_BACK_WINDOW_MS)
+                    }
+                }
+            }
             SessionBackGuard.Action.DISMISS_WINDOWS_PASSWORD_DIALOG -> {
                 showWindowsPasswordDialog = false
                 lastBackPressMs = 0L
             }
+            SessionBackGuard.Action.DISMISS_EXTERNAL_OVERLAY -> {
+                onDismissExternalExpandedOverlay?.invoke()
+                externalExpandedOverlayActive = false
+                externalOverlayCapturesInput = false
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.DISMISS_TAP_QUICK_SWITCHER -> {
+                showTapQuickSwitcher = false
+                lastBackPressMs = 0L
+            }
             SessionBackGuard.Action.DISMISS_SHORTCUT_EDITOR -> {
-                sessionStore.setShowShortcutEditorSheet(false)
+                sessionStore.dismissSubSheetWithControlCenterReturn(dismissShortcutEditor = true)
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_GESTURE_SETTINGS_SHEET -> {
-                sessionStore.setShowGestureSettingsSheet(false)
+                sessionStore.dismissSubSheetWithControlCenterReturn(dismissGesture = true)
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_GAMEPAD_SETTINGS_SHEET -> {
-                sessionStore.setShowGamepadSettingsSheet(false)
+                sessionStore.dismissSubSheetWithControlCenterReturn(dismissGamepad = true)
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.POP_CONTROL_CENTER_SUB_PAGE -> {
+                sessionStore.popControlCenterSubPage()
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_MORE_DRAWER -> {
@@ -3142,9 +3197,17 @@ class SessionActivity : FragmentActivity() {
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_VOICE_CAPSULE -> {
-                runCatching { speechRecognizer?.cancel() }
-                sessionStore.setListeningVoice(false)
-                sessionStore.setVoiceCapsuleText(null)
+                cancelVoiceDraftSession()
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.DISMISS_INCOMING_FILE_OFFER -> {
+                snap.pendingIncomingFileOffer?.let { offer ->
+                    respondToDisplayedFileOffer(snap.activeHostId, offer, accept = false)
+                }
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.DISMISS_AX_INSPECT -> {
+                sessionStore.dismissAxInspect()
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_FOCUS_NOTICE -> {
@@ -3164,6 +3227,7 @@ class SessionActivity : FragmentActivity() {
                 finish()
             }
         }
+        syncSessionInputOwner()
     }
 
     private fun markIntentionalDisconnect() {
@@ -3620,16 +3684,96 @@ class SessionActivity : FragmentActivity() {
 
     private fun toggleAutoImeLock() {
         val newLocked = !sessionStore.current.autoImeLocked
+        // Session-scoped auto-IME pause: never silently overwrite the user's global
+        // `autoShowKeyboard` preference from the in-session dock long-press.
         sessionStore.setAutoImeLocked(newLocked)
-        VelaAppPrefs.saveAutoShowKeyboard(this, !newLocked)
         showToast(
             if (newLocked) {
-                "已锁定键盘：禁止自动弹出（短按仍可手动打开）"
+                "本次会话已暂停自动弹键盘（短按仍可手动打开）"
             } else {
-                "已解除锁定：恢复自动弹出键盘"
+                "已恢复自动弹出键盘"
             },
             2000L
         )
+    }
+
+    private fun cancelVoiceDraftSession() {
+        voiceDraftGuard.onCancelledOrCommitted()
+        runCatching { speechRecognizer?.cancel() }
+        sessionStore.setListeningVoice(false)
+        sessionStore.setVoiceCapsuleText(null)
+    }
+
+    private fun clearReturnAllWindowsConfirmation() {
+        returnAllWindowsTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        returnAllWindowsTimeoutRunnable = null
+        returnAllWindowsTracker.reset()
+    }
+
+    private fun requestReturnAllWindowsWithConfirmation(isVirtualDisplay: Boolean) {
+        if (!sessionStore.current.isConnected) {
+            showToast("当前未连接，无法归位窗口", 1600L)
+            return
+        }
+        returnAllWindowsTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        val gen = returnAllWindowsTracker.beginRequest(isVirtualDisplay)
+        client.returnAllWindows()
+        showToast(WindowSwitcherDisplayPolicy.copyForDisplay(isVirtualDisplay).returnAllInProgressToast, 1800L)
+        mainHandler.postDelayed({
+            if (returnAllWindowsTracker.isPending && returnAllWindowsTracker.pendingGeneration == gen && sessionStore.current.isConnected) {
+                client.requestWindows()
+            }
+        }, 350L)
+        mainHandler.postDelayed({
+            if (returnAllWindowsTracker.isPending && returnAllWindowsTracker.pendingGeneration == gen && sessionStore.current.isConnected) {
+                client.requestWindows()
+            }
+        }, 1200L)
+        val timeoutTask = Runnable {
+            returnAllWindowsTimeoutRunnable = null
+            if (returnAllWindowsTracker.onTimeout(gen) == ReturnAllWindowsConfirmationTracker.Outcome.TIMED_OUT_PARTIAL) {
+                showToast("部分窗口尚未确认归位，请稍后刷新查看", 2200L)
+            }
+        }
+        returnAllWindowsTimeoutRunnable = timeoutTask
+        mainHandler.postDelayed(timeoutTask, 4_000L)
+    }
+
+    private fun clearRefreshRateConfirmation() {
+        refreshRateTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        refreshRateTimeoutRunnable = null
+        refreshRateConfirmTracker.reset()
+    }
+
+    private fun requestRefreshRateChangeWithConfirmation(selectedHz: Int) {
+        sessionStore.setPreferredRefreshHz(selectedHz)
+        VelaAppPrefs.setPreferredRefreshHz(this@SessionActivity, selectedHz)
+        val resolvedHz = effectiveTargetRefreshHz()
+        applyPreferredWindowRefreshRate(resolvedHz)
+        clearRefreshRateConfirmation()
+        if (!sessionStore.current.isConnected) {
+            showToast("刷新率偏好已设为 ${resolvedHz}Hz（重连后生效）", 1800L)
+            return
+        }
+        val sent = client.sendRefreshRate(resolvedHz)
+        if (!sent) {
+            showToast("刷新率请求发送失败，请检查连接", 1800L)
+            return
+        }
+        val fenceTsUs = SystemClock.elapsedRealtimeNanos() / 1000L
+        val gen = refreshRateConfirmTracker.beginRequest(resolvedHz, fenceTsUs)
+        showToast("已请求切换刷新率至 ${resolvedHz}Hz…", 1800L)
+        lifecycleScope.launch(Dispatchers.IO) {
+            client.sendPing(fenceTsUs)
+        }
+        val timeoutTask = Runnable {
+            refreshRateTimeoutRunnable = null
+            if (refreshRateConfirmTracker.onTimeout(gen)) {
+                showToast("主机未响应刷新率请求，仍保持当前刷新率", 2200L)
+            }
+        }
+        refreshRateTimeoutRunnable = timeoutTask
+        mainHandler.postDelayed(timeoutTask, 4_000L)
     }
 
     private fun updateTouchpadConfig(newConfig: TouchpadTuningConfig) {
@@ -4377,6 +4521,7 @@ class SessionActivity : FragmentActivity() {
     private fun flushActiveHostInputBeforeTransition(targetClient: VelaNativeClient = client) {
         gestureEngine?.cancelActiveGestures()
         modifierAnchorActive = false
+        imeStickyModifiers = 0
         requestVirtualGamepadReset()
         flushActiveGamepadsToNeutralDirect(
             hardwareGamepadBridge = hardwareGamepadBridge,
@@ -4407,9 +4552,9 @@ class SessionActivity : FragmentActivity() {
         audioPlayer?.resetStream()
         focusNoticeDismissRunnable?.let { mainHandler.removeCallbacks(it) }
         focusNoticeDismissRunnable = null
-        runCatching { speechRecognizer?.cancel() }
-        sessionStore.setListeningVoice(false)
-        sessionStore.setVoiceCapsuleText(null)
+        cancelVoiceDraftSession()
+        clearReturnAllWindowsConfirmation()
+        clearRefreshRateConfirmation()
         sessionStore.setFocusNotice(null)
         stopClientMicCapture(notifyHost = sessionStore.current.isConnected)
         stopTelemetryPingLoop()
@@ -7954,11 +8099,14 @@ class SessionActivity : FragmentActivity() {
             composingPreview = composingPreview,
             voiceCapsuleText = uiState.voiceCapsuleText,
             imeVisible = uiState.imeVisible,
-            onVoiceTextChange = { sessionStore.setVoiceCapsuleText(it) },
+            onVoiceTextChange = {
+                voiceDraftGuard.onUserEditedDraft()
+                sessionStore.setVoiceCapsuleText(it)
+            },
             onCommitVoiceOnly = { text ->
                 when (decideVoiceCapsuleCommit(text, isRemoteCanvasInputAllowed(), withEnter = false)) {
                     VoiceCapsuleCommitAction.NO_OP_EMPTY -> {
-                        sessionStore.setVoiceCapsuleText(null)
+                        cancelVoiceDraftSession()
                     }
                     VoiceCapsuleCommitAction.BLOCKED_DISCONNECTED -> {
                         showToast("当前未连接，无法发送语音文字", 1600L)
@@ -7967,14 +8115,14 @@ class SessionActivity : FragmentActivity() {
                     VoiceCapsuleCommitAction.SEND_TEXT_AND_ENTER -> {
                         markRemoteInputActivity()
                         client.sendTextCommit(text, bracketedPasteIfMultiline = true)
-                        sessionStore.setVoiceCapsuleText(null)
+                        cancelVoiceDraftSession()
                     }
                 }
             },
             onCommitVoiceAndEnter = { text ->
                 when (decideVoiceCapsuleCommit(text, isRemoteCanvasInputAllowed(), withEnter = true)) {
                     VoiceCapsuleCommitAction.NO_OP_EMPTY -> {
-                        sessionStore.setVoiceCapsuleText(null)
+                        cancelVoiceDraftSession()
                     }
                     VoiceCapsuleCommitAction.BLOCKED_DISCONNECTED -> {
                         showToast("当前未连接，无法发送语音文字", 1600L)
@@ -7982,17 +8130,17 @@ class SessionActivity : FragmentActivity() {
                     VoiceCapsuleCommitAction.SEND_TEXT -> {
                         markRemoteInputActivity()
                         client.sendTextCommit(text, bracketedPasteIfMultiline = true)
-                        sessionStore.setVoiceCapsuleText(null)
+                        cancelVoiceDraftSession()
                     }
                     VoiceCapsuleCommitAction.SEND_TEXT_AND_ENTER -> {
                         markRemoteInputActivity()
                         client.sendTextCommit(text, bracketedPasteIfMultiline = true)
                         client.sendKeyTap(36 /* Return */)
-                        sessionStore.setVoiceCapsuleText(null)
+                        cancelVoiceDraftSession()
                     }
                 }
             },
-            onCancelVoice = { sessionStore.setVoiceCapsuleText(null) }
+            onCancelVoice = { cancelVoiceDraftSession() }
         )
     }
 
@@ -8336,6 +8484,37 @@ class SessionActivity : FragmentActivity() {
             }
         }
 
+        // Atomically synchronize unified SessionInputOwner on any overlay/lock transition so held
+        // hardware modifiers, mouse buttons, and pointer capture are released the instant focus leaves canvas.
+        LaunchedEffect(
+            uiState.isConnected,
+            uiState.hasFirstFrame,
+            uiState.waitingForFrameRecovery,
+            uiState.showMoreSheet,
+            uiState.showWindowsSheet,
+            uiState.showShortcutEditorSheet,
+            uiState.showGestureSettingsSheet,
+            uiState.showGamepadSettingsSheet,
+            uiState.voiceCapsuleText != null,
+            uiState.pendingIncomingFileOffer != null,
+            uiState.axInspectSnapshot != null,
+            uiState.virtualGamepadVisible,
+            uiState.virtualGamepadEditMode,
+            showTapQuickSwitcher,
+            showRfbUnlockUi,
+            showWindowsPasswordDialog,
+            externalOverlayCapturesInput,
+            isMacLocked
+        ) {
+            syncSessionInputOwner()
+        }
+
+        LaunchedEffect(uiState.imeVisible) {
+            if (!uiState.imeVisible && imeStickyModifiers != 0) {
+                imeStickyModifiers = 0
+            }
+        }
+
         // On-screen OLED Liquid Glass Virtual Gamepad Overlay (above video/touchpad, below modal sheets)
         if (uiState.virtualGamepadVisible &&
             !showRfbUnlockUi &&
@@ -8353,11 +8532,13 @@ class SessionActivity : FragmentActivity() {
                     sessionStore.setVirtualGamepadEditMode(false)
                     hardwareGamepadBridge?.resetAllSlots()
                     requestVirtualGamepadReset()
+                    sessionStore.clearControlCenterReturnPage()
                     sessionStore.setShowGamepadSettingsSheet(true)
                 },
                 onCloseOverlay = { setVirtualGamepadVisible(false) },
                 modifier = Modifier.fillMaxSize(),
-                resetToken = virtualGamepadResetToken
+                resetToken = virtualGamepadResetToken,
+                slotIndex = uiState.virtualGamepadSlot
             )
         }
 
@@ -8442,6 +8623,22 @@ class SessionActivity : FragmentActivity() {
         SessionOverlayLayerModifierAnchor()
 
         val incomingFileHostId = uiState.activeHostId
+        val fileOfferTopInsetInt = resolveSessionTopStatusInsetDp(
+            showWindowsUnlockBar = allowHudLockOverlay && (
+                activeOverlayLockDecision.showUnlockBar ||
+                    activeOverlayLockDecision.showSecurePromptPill ||
+                    activeOverlayLockDecision.showTransitioningPill
+                ),
+            virtualGamepadVisible = uiState.virtualGamepadVisible
+        )
+        val hasTopBannerVisible = !uiState.isConnected ||
+            uiState.transientToast != null ||
+            uiState.fileTransferBanner != null ||
+            (uiState.isConnected && uiState.ambientBadgeText != null && !(showRfbUnlockUi && allowHudLockOverlay))
+        val fileOfferTopPadding = SessionOverlayStack.resolveTopTransientCardOffsetDp(
+            topStatusInsetDp = fileOfferTopInsetInt,
+            hasTopBannerVisible = hasTopBannerVisible
+        ).dp
         SessionIncomingFileOfferOverlay(
             hostName = uiState.hostName,
             offer = uiState.pendingIncomingFileOffer,
@@ -8449,7 +8646,8 @@ class SessionActivity : FragmentActivity() {
             onAcceptAndAutoAcceptSession = { offer ->
                 respondToDisplayedFileOffer(incomingFileHostId, offer, accept = true, autoAcceptSession = true)
             },
-            onAccept = { offer -> respondToDisplayedFileOffer(incomingFileHostId, offer, accept = true) }
+            onAccept = { offer -> respondToDisplayedFileOffer(incomingFileHostId, offer, accept = true) },
+            topPadding = fileOfferTopPadding
         )
 
         val activeHandleAnchor = if (uiState.isPortrait) {
@@ -8523,6 +8721,7 @@ class SessionActivity : FragmentActivity() {
             onToggleShortcutStrip = { sessionStore.toggleShortcutStrip() },
             onOpenShortcutEditor = {
                 releaseMousePointerCapture()
+                sessionStore.clearControlCenterReturnPage()
                 sessionStore.setShowShortcutEditorSheet(true)
             },
             onOpenMoreSheet = {
@@ -8572,6 +8771,19 @@ class SessionActivity : FragmentActivity() {
                 uiState = uiState.withTelemetry(moreTelemetry),
                 windowsList = windowsList,
                 maxPanelRefreshHz = hardwareCapabilities.maxRefreshHz,
+                activeSubPage = uiState.controlCenterSubPage,
+                onNavigateSubPage = { subPage -> sessionStore.setControlCenterSubPage(subPage) },
+                onToggleDirectTouch = {
+                    val next = sessionStore.toggleDirectTouchMode()
+                    if (next && sessionStore.current.relativeMouseForced) {
+                        applyRelativeMouseForced(false, showFeedback = false)
+                    }
+                    showToast(if (next) "直触模式" else "触控板模式", 1400L)
+                },
+                onOpenShortcutEditor = {
+                    releaseMousePointerCapture()
+                    sessionStore.openSubSheetFromControlCenter(openShortcutEditor = true)
+                },
                 onRequestKeyframe = {
                     if (sessionStore.current.isConnected) {
                         client.requestKeyframe()
@@ -8640,14 +8852,7 @@ class SessionActivity : FragmentActivity() {
                 onToggleRemoteAudio = { toggleRemoteAudioMute() },
                 onToggleClientMic = { enabled -> toggleClientMic(enabled) },
                 onSelectRefreshHz = { selectedHz ->
-                    sessionStore.setPreferredRefreshHz(selectedHz)
-                    VelaAppPrefs.setPreferredRefreshHz(this@SessionActivity, selectedHz)
-                    val resolvedHz = effectiveTargetRefreshHz()
-                    applyPreferredWindowRefreshRate(resolvedHz)
-                    if (sessionStore.current.isConnected) {
-                        client.sendRefreshRate(resolvedHz)
-                    }
-                    showToast("已切换至 ${resolvedHz}Hz", 1400L)
+                    requestRefreshRateChangeWithConfirmation(selectedHz)
                 },
                 onSelectDisplayPlacement = { placement ->
                     sessionStore.setDisplayPlacement(placement)
@@ -8811,20 +9016,16 @@ class SessionActivity : FragmentActivity() {
                         activeDisplayId = uiState.activeDisplayId,
                         hostSupportsDisplaySwitch = uiState.hostSupportsDisplaySwitch
                     )
-                    client.returnAllWindows()
                     sessionStore.setShowMoreSheet(false)
-                    showToast(WindowSwitcherDisplayPolicy.copyForDisplay(isVirtual).returnAllToast, 1600L)
-                    mainHandler.postDelayed({ client.requestWindows() }, 350L)
+                    requestReturnAllWindowsWithConfirmation(isVirtual)
                 },
                 onOpenGestureSettings = {
-                    sessionStore.setShowMoreSheet(false)
                     hardwareGamepadBridge?.resetAllSlots()
-                    sessionStore.setShowGestureSettingsSheet(true)
+                    sessionStore.openSubSheetFromControlCenter(openGesture = true)
                 },
                 onOpenGamepadSettings = {
-                    sessionStore.setShowMoreSheet(false)
                     hardwareGamepadBridge?.resetAllSlots()
-                    sessionStore.setShowGamepadSettingsSheet(true)
+                    sessionStore.openSubSheetFromControlCenter(openGamepad = true)
                 },
                 onToggleVirtualGamepad = { enabled ->
                     sessionStore.setShowMoreSheet(false)
@@ -8868,10 +9069,8 @@ class SessionActivity : FragmentActivity() {
                 },
                 onReturnAll = {
                     VelaHaptics.gestureEnd(composeView)
-                    client.returnAllWindows()
                     sessionStore.setShowWindowsSheet(false)
-                    showToast(WindowSwitcherDisplayPolicy.copyForDisplay(isVirtualDisplay).returnAllToast, 1600L)
-                    mainHandler.postDelayed({ client.requestWindows() }, 350L)
+                    requestReturnAllWindowsWithConfirmation(isVirtualDisplay)
                 },
                 onFocusWindow = { windowId ->
                     VelaHaptics.tick(composeView)
@@ -8896,7 +9095,7 @@ class SessionActivity : FragmentActivity() {
         ImmersiveOledSheet(
             visible = uiState.showShortcutEditorSheet,
             maxWidth = 520.dp,
-            onDismiss = { sessionStore.setShowShortcutEditorSheet(false) }
+            onDismiss = { sessionStore.dismissSubSheetWithControlCenterReturn(dismissShortcutEditor = true) }
         ) {
             VelaShortcutEditorSheetContent(
                 shortcuts = customShortcuts,
@@ -8944,7 +9143,7 @@ class SessionActivity : FragmentActivity() {
         ImmersiveOledSheet(
             visible = uiState.showGestureSettingsSheet,
             maxWidth = 540.dp,
-            onDismiss = { sessionStore.setShowGestureSettingsSheet(false) }
+            onDismiss = { sessionStore.dismissSubSheetWithControlCenterReturn(dismissGesture = true) }
         ) {
             GestureSettingsSheetContent(
                 config = uiState.touchpadConfig,
@@ -8972,7 +9171,7 @@ class SessionActivity : FragmentActivity() {
         ImmersiveOledSheet(
             visible = uiState.showGamepadSettingsSheet,
             maxWidth = 540.dp,
-            onDismiss = { sessionStore.setShowGamepadSettingsSheet(false) }
+            onDismiss = { sessionStore.dismissSubSheetWithControlCenterReturn(dismissGamepad = true) }
         ) {
             GamepadSettingsSheetContent(
                 hostOs = uiState.hostOs,
@@ -8994,6 +9193,7 @@ class SessionActivity : FragmentActivity() {
                     setVirtualGamepadVisible(true)
                     if (sessionStore.current.virtualGamepadVisible) {
                         sessionStore.setVirtualGamepadEditMode(true)
+                        sessionStore.clearControlCenterReturnPage()
                         sessionStore.setShowGamepadSettingsSheet(false)
                     }
                 },
@@ -9079,6 +9279,7 @@ class SessionActivity : FragmentActivity() {
                 hasSavedBiometricCredential = hasSavedBiometricCredential,
                 isQuicMode = true,
                 isPreLogon = lockDecision.isPreLogon,
+                hostOs = uiState.hostOs,
                 onStartUnlock = { user, pass, autoType, rememberBiometric ->
                     if (rememberBiometric && biometricAvailable) {
                         triggerQuicBiometricEncryptAndUnlock(user, pass, autoType)
@@ -9119,6 +9320,7 @@ class SessionActivity : FragmentActivity() {
                 rfbFrame = rfbFrameBitmap,
                 biometricAvailable = biometricAvailable,
                 hasSavedBiometricCredential = hasSavedBiometricCredential,
+                hostOs = uiState.hostOs,
                 onStartUnlock = { user, pass, autoType, rememberBiometric ->
                     if (rememberBiometric && biometricAvailable) {
                         triggerBiometricEncryptAndUnlock(user, pass, autoType)
@@ -9780,26 +9982,57 @@ class SessionActivity : FragmentActivity() {
             onComposingChanged = { c -> mainHandler.post { composingPreview = c } },
             onCommitText = { text ->
                 if (rfbConnected && showRfbUnlockUi) {
+                    imeStickyModifiers = 0
                     rfbClient.sendText(text)
                 } else if (isRemoteCanvasInputAllowed()) {
                     markRemoteInputActivity()
-                    client.sendTextCommit(text, bracketedPasteIfMultiline = true)
+                    val stickyMods = imeStickyModifiers
+                    if (stickyMods != 0) {
+                        imeStickyModifiers = 0
+                        val chord = ImeStickyModifierChordResolver.resolveTextCommit(text, stickyMods)
+                        if (chord != null) {
+                            client.sendKeyTap(chord.macKeycode, chord.modifiers)
+                        } else {
+                            client.sendTextCommit(text, bracketedPasteIfMultiline = true)
+                        }
+                    } else {
+                        client.sendTextCommit(text, bracketedPasteIfMultiline = true)
+                    }
+                } else {
+                    imeStickyModifiers = 0
                 }
             },
             onBackspace = { count ->
                 if (rfbConnected && showRfbUnlockUi) {
+                    imeStickyModifiers = 0
                     repeat(count) { rfbClient.sendKeyTap(VelaRfbClient.KEYSYM_BACKSPACE) }
                 } else if (isRemoteCanvasInputAllowed()) {
                     markRemoteInputActivity()
-                    repeat(count) { client.sendKeyTap(51 /* Mac Delete/Backspace */) }
+                    val stickyMods = imeStickyModifiers
+                    if (stickyMods != 0) {
+                        imeStickyModifiers = 0
+                        client.sendKeyTap(51 /* Mac Delete/Backspace */, stickyMods)
+                        if (count > 1) {
+                            repeat(count - 1) { client.sendKeyTap(51) }
+                        }
+                    } else {
+                        repeat(count) { client.sendKeyTap(51 /* Mac Delete/Backspace */) }
+                    }
+                } else {
+                    imeStickyModifiers = 0
                 }
             },
             onEnter = {
                 if (rfbConnected && showRfbUnlockUi) {
+                    imeStickyModifiers = 0
                     rfbClient.sendKeyTap(VelaRfbClient.KEYSYM_RETURN)
                 } else if (isRemoteCanvasInputAllowed()) {
                     markRemoteInputActivity()
-                    client.sendKeyTap(36 /* Mac Return */)
+                    val stickyMods = imeStickyModifiers
+                    imeStickyModifiers = 0
+                    client.sendKeyTap(36 /* Mac Return */, stickyMods)
+                } else {
+                    imeStickyModifiers = 0
                 }
             }
         ).apply {
@@ -10056,21 +10289,50 @@ class SessionActivity : FragmentActivity() {
         return if (actualShift > 0) base.copy(top = base.top - actualShift) else base
     }
 
-    private fun isRemoteHardwareInputActive(): Boolean {
+    private fun buildSessionInputOwnerInputs(): SessionInputOwnerInputs {
         val snap = sessionStore.current
         val decision = currentLockDecision()
-        return isRemoteCanvasInputAllowed() &&
-            !showRfbUnlockUi &&
-            !showWindowsPasswordDialog &&
-            !decision.showAccessDeniedCard &&
-            !(decision.mode == LockScreenMode.MAC_QUIC_UNLOCK && !snap.hasFirstFrame) &&
-            snap.voiceCapsuleText == null &&
-            !snap.showWindowsSheet &&
-            !snap.showMoreSheet &&
-            !snap.showShortcutEditorSheet &&
-            !snap.showGestureSettingsSheet &&
-            !snap.showGamepadSettingsSheet
+        val allowLockOverlay = shouldDisplayConnectedLockOverlay(
+            isConnected = snap.isConnected,
+            authRejected = snap.authRejected,
+            reconnectExhausted = snap.reconnectExhausted
+        )
+        return SessionInputOwnerInputs(
+            isRemoteCanvasAllowed = isRemoteCanvasInputAllowed(),
+            showRfbUnlockUi = showRfbUnlockUi && (allowLockOverlay || manualRfbUnlockRequested),
+            showWindowsPasswordDialog = showWindowsPasswordDialog,
+            showAccessDeniedCard = allowLockOverlay && decision.showAccessDeniedCard,
+            showMacQuicUnlockCard = allowLockOverlay &&
+                decision.mode == LockScreenMode.MAC_QUIC_UNLOCK &&
+                !snap.hasFirstFrame,
+            externalOverlayCapturesInput = externalOverlayCapturesInput,
+            hasVoiceCapsule = snap.voiceCapsuleText != null,
+            showTapQuickSwitcher = showTapQuickSwitcher,
+            showWindowsSheet = snap.showWindowsSheet,
+            showMoreSheet = snap.showMoreSheet,
+            showShortcutEditorSheet = snap.showShortcutEditorSheet,
+            showGestureSettingsSheet = snap.showGestureSettingsSheet,
+            showGamepadSettingsSheet = snap.showGamepadSettingsSheet,
+            hasPendingIncomingFileOffer = snap.pendingIncomingFileOffer != null,
+            hasAxInspectSnapshot = snap.axInspectSnapshot != null,
+            virtualGamepadVisible = snap.virtualGamepadVisible,
+            virtualGamepadEditMode = snap.virtualGamepadEditMode
+        )
     }
+
+    private fun syncSessionInputOwner(): SessionInputOwner {
+        val owner = inputOwnerTracker.update(buildSessionInputOwnerInputs()) { _, _ ->
+            flushActiveHostInputBeforeTransition()
+            releaseMousePointerCapture()
+        }
+        if (owner != SessionInputOwner.REMOTE_CANVAS && imeStickyModifiers != 0) {
+            imeStickyModifiers = 0
+        }
+        return owner
+    }
+
+    private fun isRemoteHardwareInputActive(): Boolean =
+        syncSessionInputOwner().allowsRemoteHardwareKeyboard
 
     private fun isHardwareKeyboardEvent(event: KeyEvent): Boolean {
         if (event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD || event.deviceId <= 0) return false
@@ -10147,7 +10409,7 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun handleCapturedPointerEvent(root: FrameLayout, ev: MotionEvent): Boolean {
-        if (!isRemoteHardwareInputActive()) {
+        if (!syncSessionInputOwner().allowsRemoteHardwareMouse) {
             releaseMousePointerCapture()
             return false
         }
@@ -10225,10 +10487,11 @@ class SessionActivity : FragmentActivity() {
 
     @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val inputOwner = syncSessionInputOwner()
         val eventSources = event.source or (event.device?.sources ?: 0)
         if (HardwareGamepadBridge.isGamepadSource(eventSources) &&
             !HardwareGamepadBridge.isIgnoredSystemKey(event.keyCode) &&
-            isRemoteHardwareInputActive()
+            inputOwner.allowsRemoteHardwareGamepad
         ) {
             val bridge = hardwareGamepadBridge
             if (bridge != null) {
@@ -10240,8 +10503,8 @@ class SessionActivity : FragmentActivity() {
             }
         }
         if (isHardwareKeyboardEvent(event)) {
-            // Allow hardware keyboard typing directly on the live Mac RFB Lock-Screen overlay.
-            if (showRfbUnlockUi && rfbConnected) {
+            // Allow hardware keyboard typing directly on the live RFB Lock-Screen overlay.
+            if (inputOwner.allowsRfbLiveHardwareKeyboard(rfbConnected)) {
                 if (event.action == KeyEvent.ACTION_DOWN) {
                     val keysym = HardwareInputMapper.mapHardwareKeyToRfbKeysym(
                         keyCode = event.keyCode,
@@ -10260,7 +10523,7 @@ class SessionActivity : FragmentActivity() {
                 }
             }
 
-            if (isRemoteHardwareInputActive()) {
+            if (inputOwner.allowsRemoteHardwareKeyboard) {
                 // Allow Ctrl+Alt+G to release captured mouse pointer back to Android.
                 if (event.action == KeyEvent.ACTION_DOWN &&
                     event.keyCode == KeyEvent.KEYCODE_G &&
@@ -10310,8 +10573,9 @@ class SessionActivity : FragmentActivity() {
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        val inputOwner = syncSessionInputOwner()
         val eventSources = event.source or (event.device?.sources ?: 0)
-        if (HardwareGamepadBridge.isGamepadSource(eventSources) && isRemoteHardwareInputActive()) {
+        if (HardwareGamepadBridge.isGamepadSource(eventSources) && inputOwner.allowsRemoteHardwareGamepad) {
             val bridge = hardwareGamepadBridge
             if (bridge != null) {
                 val knownSlot = ensureHardwareGamepadPreRegistered(event.deviceId, event.device)
@@ -10322,7 +10586,7 @@ class SessionActivity : FragmentActivity() {
             }
         }
         val root = videoRootContainer
-        if (isRemoteHardwareInputActive() && root != null) {
+        if (inputOwner.allowsRemoteHardwareMouse && root != null) {
             val viewport = activeVideoViewport(root)
             if (viewport.isValid) {
                 root.getLocationInWindow(videoRootLocation)
@@ -10439,6 +10703,7 @@ class SessionActivity : FragmentActivity() {
             return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            voiceDraftGuard.openManualDraft()
             sessionStore.setVoiceCapsuleText("")
             showToast("当前设备无可用语音识别服务，可手动输入预览", 2200L)
             return
@@ -10459,8 +10724,13 @@ class SessionActivity : FragmentActivity() {
         val sr = speechRecognizer ?: SpeechRecognizer.createSpeechRecognizer(this).also {
             speechRecognizer = it
         }
+        val draftGeneration = voiceDraftGuard.beginListeningSession()
         sr.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) { sessionStore.setListeningVoice(true) }
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (voiceDraftGuard.isSessionActive && voiceDraftGuard.generation == draftGeneration) {
+                    sessionStore.setListeningVoice(true)
+                }
+            }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
@@ -10469,13 +10739,13 @@ class SessionActivity : FragmentActivity() {
             override fun onResults(results: Bundle?) {
                 sessionStore.setListeningVoice(false)
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                if (!text.isNullOrBlank()) {
+                if (!text.isNullOrBlank() && voiceDraftGuard.shouldAcceptAsrCallback(draftGeneration)) {
                     sessionStore.setVoiceCapsuleText(text)
                 }
             }
             override fun onPartialResults(partialResults: Bundle?) {
                 val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                if (!text.isNullOrBlank()) {
+                if (!text.isNullOrBlank() && voiceDraftGuard.shouldAcceptAsrCallback(draftGeneration)) {
                     sessionStore.setVoiceCapsuleText(text)
                 }
             }
@@ -11587,6 +11857,11 @@ class SessionActivity : FragmentActivity() {
                             if (backgroundResumeProbe.onPongReceived(sample.tsUs)) {
                                 cancelResumeProbeTimeout()
                             }
+                            refreshRateConfirmTracker.onPongReceived(sample.tsUs)?.let { confirmed ->
+                                refreshRateTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                                refreshRateTimeoutRunnable = null
+                                showToast("主机已收到 ${confirmed.targetHz}Hz 请求", 1600L)
+                            }
                             if (awaitingSurfaceResumeFrame && slot.helloAcked) {
                                 slot.transport.requestKeyframe()
                             }
@@ -11781,6 +12056,11 @@ class SessionActivity : FragmentActivity() {
                             }
                         }
                         if (isActive) {
+                            refreshRateConfirmTracker.onDisplayChanged()?.let { confirmed ->
+                                refreshRateTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                                refreshRateTimeoutRunnable = null
+                                showToast("主机已收到 ${confirmed.targetHz}Hz 请求", 1600L)
+                            }
                             val nextScale = dc.scale.coerceIn(1, 4)
                             val prevVideoWidth = remoteVideoWidth
                             val prevVideoHeight = remoteVideoHeight
@@ -11896,6 +12176,17 @@ class SessionActivity : FragmentActivity() {
                             val activeIds = items.mapTo(HashSet(items.size)) { it.windowId }
                             if (windowThumbnailCache.retainKeys(activeIds)) {
                                 windowThumbnails = windowThumbnailCache.snapshot()
+                            }
+                            if (returnAllWindowsTracker.onWindowListReceived(
+                                    hasAnyPulledWindows = items.any { it.onVirtual }
+                                ) == ReturnAllWindowsConfirmationTracker.Outcome.CONFIRMED_ALL_RETURNED
+                            ) {
+                                returnAllWindowsTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                                returnAllWindowsTimeoutRunnable = null
+                                val confirmedToast = WindowSwitcherDisplayPolicy.copyForDisplay(
+                                    returnAllWindowsTracker.isVirtualDisplayContext
+                                ).returnAllToast
+                                showToast(confirmedToast, 1800L)
                             }
                         }
                     }
@@ -12728,7 +13019,7 @@ class SessionActivity : FragmentActivity() {
         }
         if (rfbCandidates.isEmpty()) {
             VelaCredentialVault.wipeChars(passwordChars)
-            rfbError = "未配置 Mac 地址"
+            rfbError = "未配置主机地址"
             return
         }
         // Persist username only for this host (NEVER persist plaintext password!)
