@@ -6,6 +6,79 @@ import ServiceManagement
 import SwiftUI
 import VelaHostCore
 
+// MARK: - Generic Popover Extension Hook (Zero Product-Tier Coupling)
+
+/// Generic, zero-overhead MenuBar Popover extension slot allowing downstream distributions
+/// to register an optional Layer-2 view without embedding product-tier flags in open-source `Vela`.
+@MainActor
+struct VelaMenuBarExtensionSlot: Identifiable {
+    let id: String
+    let makeView: () -> AnyView
+
+    init(id: String, @ViewBuilder content: @escaping () -> some View) {
+        self.id = id
+        self.makeView = { AnyView(content()) }
+    }
+}
+
+@MainActor
+enum VelaMenuBarExtensionRegistry {
+    private(set) static var slots: [VelaMenuBarExtensionSlot] = []
+
+    static func register(_ slot: VelaMenuBarExtensionSlot) {
+        slots.removeAll { $0.id == slot.id }
+        slots.append(slot)
+    }
+
+    static func unregister(id: String) {
+        slots.removeAll { $0.id == id }
+    }
+
+    static func removeAll() {
+        slots.removeAll()
+    }
+}
+
+/// Single prioritized permission recovery action surfaced in the MenuBar Popover so users
+/// always see one clear next fix instead of a tall multi-card stack.
+enum VelaMenuBarPermissionStep: Equatable {
+    case relaunchForScreenRecording
+    case grantScreenRecording
+    case grantAccessibility
+
+    var title: String {
+        switch self {
+        case .relaunchForScreenRecording: return "重启 Vela 使屏幕录制生效"
+        case .grantScreenRecording: return "先开启「屏幕录制」"
+        case .grantAccessibility: return "开启「辅助功能」以控制键鼠"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .relaunchForScreenRecording: return "屏幕录制已授权，重启此电脑上的 Vela 后即可传输画面。"
+        case .grantScreenRecording: return "用于采集此电脑屏幕或虚拟副屏画面，授权后自动检测。"
+        case .grantAccessibility: return "用于响应远程键鼠与窗口管理，授权后自动生效。"
+        }
+    }
+
+    var ctaTitle: String {
+        switch self {
+        case .relaunchForScreenRecording: return "立即重启"
+        case .grantScreenRecording: return "前往开启屏幕录制"
+        case .grantAccessibility: return "前往开启辅助功能"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .relaunchForScreenRecording: return "arrow.clockwise.circle.fill"
+        case .grantScreenRecording: return "rectangle.dashed.badge.record"
+        case .grantAccessibility: return "hand.raised.fill"
+        }
+    }
+}
+
 // MARK: - Shared View Model
 
 @MainActor
@@ -34,6 +107,8 @@ final class VelaMenuBarViewModel: ObservableObject {
     @Published var hasAccessibility: Bool = false
     @Published var hasScreenSharing: Bool = false
     @Published var needsScreenRecordingRelaunch: Bool = false
+    @Published var hasActiveVirtualDisplay: Bool = false
+    @Published var pulledWindowCount: Int = 0
     @Published var qrImage: NSImage?
     @Published var feedbackText: String?
     @Published var isQRExpanded: Bool
@@ -141,6 +216,7 @@ final class VelaMenuBarViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.connectedClient = client
+                self.syncContextualDisplayState()
                 if let client, !client.isEmpty {
                     self.defaults.set(true, forKey: Self.hasEverPairedKey)
                     self.isQRExpanded = false
@@ -220,6 +296,8 @@ final class VelaMenuBarViewModel: ObservableObject {
         hasScreenRecording: Bool,
         hasAccessibility: Bool,
         hasScreenSharing: Bool,
+        hasActiveVirtualDisplay: Bool = false,
+        pulledWindowCount: Int = 0,
         isQRExpanded: Bool,
         isRunningFromAppBundle: Bool,
         launchAtLogin: Bool,
@@ -245,6 +323,8 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.hasScreenRecording = hasScreenRecording
         self.hasAccessibility = hasAccessibility
         self.hasScreenSharing = hasScreenSharing
+        self.hasActiveVirtualDisplay = hasActiveVirtualDisplay
+        self.pulledWindowCount = pulledWindowCount
         self.isQRExpanded = isQRExpanded
         self.isRunningFromAppBundle = isRunningFromAppBundle
         self.launchAtLogin = launchAtLogin
@@ -268,6 +348,8 @@ final class VelaMenuBarViewModel: ObservableObject {
         hasScreenRecording: Bool = true,
         hasAccessibility: Bool = true,
         hasScreenSharing: Bool = true,
+        hasActiveVirtualDisplay: Bool = false,
+        pulledWindowCount: Int = 0,
         isQRExpanded: Bool = true,
         availableRelease: VelaReleaseManifest? = nil,
         statusMessage: String? = "已是最新版本 v\(VelaUpdater.defaultVersion)"
@@ -291,6 +373,8 @@ final class VelaMenuBarViewModel: ObservableObject {
             hasScreenRecording: hasScreenRecording,
             hasAccessibility: hasAccessibility,
             hasScreenSharing: hasScreenSharing,
+            hasActiveVirtualDisplay: hasActiveVirtualDisplay,
+            pulledWindowCount: pulledWindowCount,
             isQRExpanded: isQRExpanded,
             isRunningFromAppBundle: true,
             launchAtLogin: true,
@@ -335,6 +419,48 @@ final class VelaMenuBarViewModel: ObservableObject {
         (hasScreenRecording ? 0 : 1) + (hasAccessibility ? 0 : 1) + (hasScreenSharing ? 0 : 1)
     }
 
+    /// True ONLY when a virtual display is currently active or pulled windows exist and may be recovered.
+    var hasContextualDisplayRecovery: Bool {
+        hasActiveVirtualDisplay || pulledWindowCount > 0
+    }
+
+    /// Returns the single most critical next permission action to highlight in the popover.
+    var nextCriticalPermissionStep: VelaMenuBarPermissionStep? {
+        if needsScreenRecordingRelaunch {
+            return .relaunchForScreenRecording
+        }
+        if !hasScreenRecording {
+            return .grantScreenRecording
+        }
+        if !hasAccessibility {
+            return .grantAccessibility
+        }
+        return nil
+    }
+
+    func performPermissionStep(_ step: VelaMenuBarPermissionStep) {
+        switch step {
+        case .relaunchForScreenRecording:
+            relaunchForPermissions()
+        case .grantScreenRecording:
+            openScreenRecordingSettings()
+        case .grantAccessibility:
+            openAccessibilitySettings()
+        }
+    }
+
+    func syncContextualDisplayState() {
+        guard let controller else { return }
+        let virtualActive = controller.displayManager.displayID != nil
+        let pulledCount = controller.inputEngine.pulledWindowIds().count
+        if hasActiveVirtualDisplay != virtualActive || pulledWindowCount != pulledCount {
+            withAnimation(VelaTheme.springSmooth) {
+                hasActiveVirtualDisplay = virtualActive
+                pulledWindowCount = pulledCount
+            }
+        }
+    }
+
     var shortFingerprint: String {
         let fp = fingerprint.lowercased()
         guard fp.count >= 16 else { return fp }
@@ -376,6 +502,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         )
 
         pollPermissionsOnce()
+        syncContextualDisplayState()
         if isRunningFromAppBundle {
             launchAtLogin = SMAppService.mainApp.status == .enabled
         }
@@ -395,6 +522,7 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func pollPermissionsOnce() {
+        syncContextualDisplayState()
         let prevScreenRec = hasScreenRecording
         let nowScreenRec = CGPreflightScreenCaptureAccess()
         let nowAccessibility = AXIsProcessTrusted()
@@ -471,10 +599,10 @@ final class VelaMenuBarViewModel: ObservableObject {
 
     func copyPairingJSON() {
         guard !pairingToken.isEmpty else {
-            showFeedback("配对码已过期或不可用，请点击「刷新配对码」重新生成")
+            showFeedback("一次性验证码已过期或不可用，请点击「刷新一次性验证码」重新生成")
             return
         }
-        copyToPasteboard(pairingInfo.toQRJSONString(), feedback: "已复制配对码")
+        copyToPasteboard(pairingInfo.toQRJSONString(), feedback: "已复制配对信息")
     }
 
     func copyFingerprint() {
@@ -488,14 +616,14 @@ final class VelaMenuBarViewModel: ObservableObject {
             qrImage = nil
             isQRExpanded = false
             isSettingsQRRevealed = false
-            showFeedback("刷新配对码失败")
+            showFeedback("刷新一次性验证码失败")
             return
         }
         pairingToken = newToken
         let payload = pairingInfo.toQRJSONString()
         lastQRPayload = payload
         qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)
-        showFeedback("配对码已刷新，旧二维码立即失效（已配对设备不受影响）")
+        showFeedback("一次性验证码已刷新，旧二维码立即失效（已配对设备不受影响）")
     }
 
     func revokeAllAuthorizedPeers() {
@@ -514,7 +642,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         let payload = pairingInfo.toQRJSONString()
         lastQRPayload = payload
         qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)
-        showFeedback("已撤销所有授权设备、断开当前连接并刷新配对码")
+        showFeedback("已撤销所有授权设备、断开当前连接并刷新一次性验证码")
     }
 
     func revealSettingsQRTemporarily() {
@@ -626,12 +754,20 @@ final class VelaMenuBarViewModel: ObservableObject {
 
     func returnAllWindows() {
         controller?.returnAllWindowsNow()
-        showFeedback("已归位所有拉入窗口")
+        showFeedback("正在归位已拉入窗口…")
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            self?.syncContextualDisplayState()
+        }
     }
 
     func teardownVirtualDisplay() {
         controller?.teardownVirtualDisplayNow()
-        showFeedback("已回收虚拟副屏")
+        showFeedback("正在回收虚拟副屏…")
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            self?.syncContextualDisplayState()
+        }
     }
 
     func sendFileToPhone() {
@@ -696,22 +832,25 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 }
 
-// MARK: - Editorial Menu Bar Popover (340pt wide)
+// MARK: - Lean 3-Layer Editorial Menu Bar Popover (340pt wide)
 
 struct VelaMenuBarPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: VelaMenuBarViewModel
     @ObservedObject var updateStore: VelaUpdateStore
+    var extensionSlots: [VelaMenuBarExtensionSlot] = VelaMenuBarExtensionRegistry.slots
     var onSizeChange: ((CGFloat) -> Void)? = nil
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
     init(
         model: VelaMenuBarViewModel,
+        extensionSlots: [VelaMenuBarExtensionSlot] = VelaMenuBarExtensionRegistry.slots,
         onSizeChange: ((CGFloat) -> Void)? = nil
     ) {
         self.model = model
         self.updateStore = model.updateStore
+        self.extensionSlots = extensionSlots
         self.onSizeChange = onSizeChange
     }
 
@@ -726,21 +865,36 @@ struct VelaMenuBarPopoverView: View {
                     inlineFeedbackBanner(feedback)
                 }
 
+                // Layer 1: Status / Active Connection / Emergency Stop + Contextual Recovery & Single-Step Permission Fix
                 if model.isConnected {
                     connectedSessionCard
-                    collapsedPairingWhileConnectedCard
                 } else {
-                    pairingCard
                     systemReadinessCard
                 }
 
-                quickControlsRow
+                if model.hasContextualDisplayRecovery {
+                    contextualDisplayRecoveryRow
+                }
+
+                // Layer 2: This Computer Pairing + Other Computers + Clean Extension Hook
+                if model.isConnected {
+                    collapsedPairingWhileConnectedCard
+                } else {
+                    pairingCard
+                }
+
+                otherComputersRow
+
+                ForEach(extensionSlots) { slot in
+                    slot.makeView()
+                }
             }
             .padding(12)
             .background(palette.canvasBg)
 
             VelaHairline()
 
+            // Layer 3: Lean Footer ("设置…" / "退出")
             footerSection
         }
         .frame(width: 340)
@@ -750,6 +904,8 @@ struct VelaMenuBarPopoverView: View {
         .animation(VelaTheme.springSmooth, value: model.feedbackText)
         .animation(VelaTheme.springSmooth, value: model.missingPermissionCount)
         .animation(VelaTheme.springSmooth, value: model.needsScreenRecordingRelaunch)
+        .animation(VelaTheme.springSmooth, value: model.hasActiveVirtualDisplay)
+        .animation(VelaTheme.springSmooth, value: model.pulledWindowCount)
         .animation(VelaTheme.springSmooth, value: model.isQRExpanded)
         .animation(VelaTheme.springSmooth, value: model.isConnectionDetailsExpanded)
         .background(
@@ -954,76 +1110,8 @@ struct VelaMenuBarPopoverView: View {
                     }
                 }
 
-                if !model.hasAccessibility {
-                    VStack(alignment: .leading, spacing: 9) {
-                        HStack(alignment: .top, spacing: 7) {
-                            Image(systemName: "hand.raised.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(palette.amber)
-                                .padding(.top, 1)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("画面已连接，开启辅助功能后可控制")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(palette.inkPrimary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Text("授权后返回此窗口将自动检测并生效。")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(palette.inkSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .padding(9)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(palette.amberSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                        Button {
-                            model.openAccessibilitySettings()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "accessibility")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("开启辅助功能")
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundStyle(palette.primaryCtaInk)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7.5)
-                            .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-
-                        if !model.hasScreenRecording {
-                            permissionRow(title: "同时需要开启「屏幕录制」", granted: false, action: model.openScreenRecordingSettings)
-                        }
-                    }
-                } else if !model.hasScreenRecording {
-                    VStack(alignment: .leading, spacing: 9) {
-                        HStack(alignment: .top, spacing: 7) {
-                            Image(systemName: "rectangle.dashed.badge.record")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(palette.amber)
-                                .padding(.top, 1)
-                            Text("设备已连接，开启屏幕录制后即可传输画面")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(palette.inkPrimary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(9)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(palette.amberSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                        Button {
-                            model.openScreenRecordingSettings()
-                        } label: {
-                            Text("开启屏幕录制")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(palette.primaryCtaInk)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7.5)
-                                .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
+                if let step = model.nextCriticalPermissionStep {
+                    singleCriticalPermissionBanner(step: step)
                 } else {
                     Button {
                         model.sendFileToPhone()
@@ -1036,7 +1124,7 @@ struct VelaMenuBarPopoverView: View {
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(palette.accent)
                             }
-                            Text(model.isSendingFile ? "正在校验并发送…" : "发送文件到手机…")
+                            Text(model.isSendingFile ? "正在校验并发送…" : "发送文件到已连接设备…")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
                             Spacer(minLength: 4)
@@ -1056,11 +1144,6 @@ struct VelaMenuBarPopoverView: View {
                     .buttonStyle(.plain)
                     .disabled(model.isSendingFile)
                 }
-
-                if model.needsScreenRecordingRelaunch {
-                    VelaHairline()
-                    screenRecordingRelaunchBanner
-                }
             }
         }
     }
@@ -1077,7 +1160,7 @@ struct VelaMenuBarPopoverView: View {
                         Image(systemName: "qrcode")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.inkSecondary)
-                        Text("配对新设备与连接详情")
+                        Text("此电脑 · 配对新设备与连接详情")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.inkPrimary)
                         Spacer(minLength: 4)
@@ -1100,11 +1183,11 @@ struct VelaMenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Pairing Card (First-Time / Idle)
+    // MARK: - Pairing Card (This Computer)
 
     private var pairingCard: some View {
         VelaEditorialCard(
-            title: "配对设备",
+            title: "此电脑 · 配对信息",
             icon: "qrcode",
             padding: 12,
             trailing: {
@@ -1155,12 +1238,12 @@ struct VelaMenuBarPopoverView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("用手机上的 Vela 扫码")
+                Text("扫码配对此电脑")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("一次性配对凭证，配对后自动刷新；请勿截屏分享。")
+                Text("含一次性验证码，配对后自动刷新；请勿截屏分享。")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(palette.amber)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1171,7 +1254,7 @@ struct VelaMenuBarPopoverView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.system(size: 9.5, weight: .semibold))
-                        Text("刷新配对码")
+                        Text("刷新一次性验证码")
                             .font(.system(size: 10.5, weight: .semibold))
                     }
                     .foregroundStyle(palette.accent)
@@ -1180,7 +1263,7 @@ struct VelaMenuBarPopoverView: View {
                     .background(palette.accentSoft, in: Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("刷新配对码，旧二维码立即失效（已配对设备不受影响）")
+                .help("刷新一次性验证码，旧二维码立即失效（已配对设备不受影响）")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -1216,7 +1299,7 @@ struct VelaMenuBarPopoverView: View {
                 HStack(spacing: 4.5) {
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text("复制配对码")
+                    Text("复制配对信息")
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .foregroundStyle(palette.inkPrimary)
@@ -1308,11 +1391,49 @@ struct VelaMenuBarPopoverView: View {
         }
     }
 
-    // MARK: - System Readiness Card (Unconnected)
+    // MARK: - System Readiness Card (Collapsed When Granted; Single Critical Fix When Missing)
 
     private var systemReadinessCard: some View {
-        VelaEditorialCard(padding: 12) {
-            if model.corePermissionsGranted {
+        VelaEditorialCard(padding: 11) {
+            if let step = model.nextCriticalPermissionStep {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.amber)
+                        Text("此电脑待完成授权")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.inkPrimary)
+                        Spacer(minLength: 4)
+                        if model.missingCorePermissionCount > 0 {
+                            VelaStatusPill(text: "缺 \(model.missingCorePermissionCount) 项", tone: .amber)
+                        }
+                        Button {
+                            withAnimation(VelaTheme.springSmooth) {
+                                model.isPermissionsExpanded.toggle()
+                            }
+                        } label: {
+                            Image(systemName: model.isPermissionsExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(palette.inkTertiary)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("查看全部权限状态")
+                    }
+
+                    singleCriticalPermissionBanner(step: step)
+
+                    if model.isPermissionsExpanded {
+                        VelaHairline()
+                        permissionRow(title: "屏幕录制", granted: model.hasScreenRecording, action: model.openScreenRecordingSettings)
+                        permissionRow(title: "辅助功能", granted: model.hasAccessibility, action: model.openAccessibilitySettings)
+                        VelaHairline()
+                        contextualScreenSharingRow
+                    }
+                }
+            } else {
                 VStack(alignment: .leading, spacing: 8) {
                     Button {
                         withAnimation(VelaTheme.springSmooth) {
@@ -1321,20 +1442,20 @@ struct VelaMenuBarPopoverView: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.shield.fill")
-                                .font(.system(size: 13))
+                                .font(.system(size: 12.5))
                                 .foregroundStyle(palette.green)
-                            Text("系统权限已就绪")
+                            Text("此电脑已就绪")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
                             Spacer(minLength: 4)
-                            Text("2/2")
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            Text("权限 2/2")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(palette.green)
                                 .padding(.horizontal, 6.5)
                                 .padding(.vertical, 2)
                                 .background(palette.greenSoft, in: Capsule(style: .continuous))
                             Image(systemName: model.isPermissionsExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(palette.inkTertiary)
                         }
                         .contentShape(Rectangle())
@@ -1348,41 +1469,47 @@ struct VelaMenuBarPopoverView: View {
                         VelaHairline()
                         contextualScreenSharingRow
                     }
-                    if model.needsScreenRecordingRelaunch {
-                        VelaHairline()
-                        screenRecordingRelaunchBanner
-                    }
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.shield.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.amber)
-                        Text("核心权限待开启")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(palette.inkPrimary)
-                        Spacer(minLength: 4)
-                        VelaStatusPill(
-                            text: "缺 \(model.missingCorePermissionCount) 项",
-                            tone: .amber
-                        )
-                    }
-
-                    VelaHairline()
-
-                    if !model.hasScreenRecording {
-                        permissionRow(title: "屏幕录制", granted: false, action: model.openScreenRecordingSettings)
-                    }
-                    if !model.hasAccessibility {
-                        permissionRow(title: "辅助功能", granted: false, action: model.openAccessibilitySettings)
-                    }
-                    if model.needsScreenRecordingRelaunch {
-                        VelaHairline()
-                        screenRecordingRelaunchBanner
-                    }
                 }
             }
+        }
+    }
+
+    private func singleCriticalPermissionBanner(step: VelaMenuBarPermissionStep) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: step.icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(step == .relaunchForScreenRecording ? palette.accent : palette.amber)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(step.title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(step.detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                step == .relaunchForScreenRecording ? palette.accentSoft : palette.amberSoft,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+
+            Button {
+                model.performPermissionStep(step)
+            } label: {
+                Text(step.ctaTitle)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.primaryCtaInk)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -1418,30 +1545,6 @@ struct VelaMenuBarPopoverView: View {
         }
     }
 
-    private var screenRecordingRelaunchBanner: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "arrow.clockwise.circle.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(palette.accent)
-            Text("开启屏幕录制后需重启生效")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(palette.inkSecondary)
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            Button {
-                model.relaunchForPermissions()
-            } label: {
-                Text("立即重启")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(palette.primaryCtaInk)
-                    .padding(.horizontal, 8.5)
-                    .padding(.vertical, 3.5)
-                    .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
     private func permissionRow(title: String, granted: Bool, action: @escaping () -> Void) -> some View {
         HStack(spacing: 6) {
             Circle()
@@ -1471,45 +1574,67 @@ struct VelaMenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Quick Controls
+    // MARK: - Contextual Virtual Display / Pulled Windows Recovery (Hidden When Idle)
 
-    private var quickControlsRow: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                quickActionButton(title: "归位已拉入窗口", icon: "macwindow.on.rectangle") {
+    private var contextualDisplayRecoveryRow: some View {
+        HStack(spacing: 8) {
+            if model.pulledWindowCount > 0 {
+                quickActionButton(
+                    title: "归位已拉入窗口 (\(model.pulledWindowCount))",
+                    icon: "macwindow.on.rectangle"
+                ) {
                     model.returnAllWindows()
                 }
-                quickActionButton(title: "回收虚拟副屏", icon: "rectangle.on.rectangle.slash") {
+            }
+            if model.hasActiveVirtualDisplay {
+                quickActionButton(
+                    title: "回收虚拟副屏",
+                    icon: "rectangle.on.rectangle.slash"
+                ) {
                     model.teardownVirtualDisplay()
                 }
             }
+        }
+    }
 
-            Button {
-                model.openDesktopViewer()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "display.2")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(palette.accent)
-                    Text("连接其他电脑…")
-                        .font(.system(size: 11.5, weight: .medium))
+    // MARK: - Layer 2: Other Computers Entry
+
+    private var otherComputersRow: some View {
+        Button {
+            model.openDesktopViewer()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "display.2")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 24, height: 24)
+                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("其他电脑…")
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(palette.inkPrimary)
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                    Text("连接并控制已保存或局域网电脑")
+                        .font(.system(size: 10))
                         .foregroundStyle(palette.inkTertiary)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
-                .padding(.horizontal, 10)
-                .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(palette.cardBorder, lineWidth: 1)
-                )
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(palette.inkTertiary)
             }
-            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(palette.cardBorder, lineWidth: 1)
+            )
         }
+        .buttonStyle(.plain)
     }
 
     private func quickActionButton(title: String, icon: String, action: @escaping () -> Void) -> some View {
@@ -1535,20 +1660,22 @@ struct VelaMenuBarPopoverView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Footer
+    // MARK: - Layer 3: Lean Footer ("设置…" / "退出")
 
     private var footerSection: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             footerButton(title: "设置…", icon: "gearshape") {
                 model.openSettings(tab: .general)
             }
 
-            footerButton(
-                title: "关于",
-                icon: "info.circle",
-                showBadgeDot: updateStore.hasAvailableUpdate
-            ) {
-                model.openSettings(tab: .about)
+            if updateStore.hasAvailableUpdate {
+                Button {
+                    model.openSettings(tab: .about)
+                } label: {
+                    VelaStatusPill(text: "有新版本", tone: .amber, showDot: true)
+                }
+                .buttonStyle(.plain)
+                .help("打开「关于与更新」查看新版本")
             }
 
             Spacer(minLength: 4)
@@ -1738,12 +1865,14 @@ enum VelaUIPreviewRenderer {
 
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
-        // 1. Popover Light (QR expanded, LAN + Tailscale ready, all 3 permissions ready)
+        // 1. Popover Light (Idle, QR expanded, all permissions ready, NO contextual virtual-display noise)
         let popoverLightModel = VelaMenuBarViewModel.makePreview(
             connectedClient: nil,
             hasScreenRecording: true,
             hasAccessibility: true,
             hasScreenSharing: true,
+            hasActiveVirtualDisplay: false,
+            pulledWindowCount: 0,
             isQRExpanded: true
         )
         try renderSnapshot(
@@ -1752,11 +1881,11 @@ enum VelaUIPreviewRenderer {
             outputURL: outputDir.appendingPathComponent("popover_light.png")
         )
 
-        // 2. Popover Dark (Connected client, QR collapsed, 1 missing permission with warm amber CTA)
+        // 2. Popover Dark (Connected client, missing Accessibility -> single critical CTA, active virtual display + pulled windows)
         let sampleUpdate = VelaReleaseManifest(
-            version: "0.6.2",
-            build: "12",
-            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.2/Vela-0.6.2.zip")!,
+            version: "0.9.1",
+            build: "69",
+            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v0.9.1/Vela-0.9.1.zip")!,
             sha256: String(repeating: "0", count: 64),
             notes: "Stable release"
         )
@@ -1765,9 +1894,11 @@ enum VelaUIPreviewRenderer {
             hasScreenRecording: true,
             hasAccessibility: false,
             hasScreenSharing: true,
+            hasActiveVirtualDisplay: true,
+            pulledWindowCount: 2,
             isQRExpanded: false,
             availableRelease: sampleUpdate,
-            statusMessage: "发现新版本 v0.6.2"
+            statusMessage: "发现新版本 v0.9.1"
         )
         try renderSnapshot(
             view: VelaMenuBarPopoverView(model: popoverDarkModel)
@@ -1775,28 +1906,100 @@ enum VelaUIPreviewRenderer {
             outputURL: outputDir.appendingPathComponent("popover_dark.png")
         )
 
-        // 3. Settings Light (660x516 Settings window on "通用" tab with warm paper sidebar + cards)
-        let settingsLightNav = VelaSettingsNavigationState(selectedTab: .general)
+        // 3. Popover Light Missing Permissions (Idle, highlights ONLY the single most critical next fix)
+        let missingPermModel = VelaMenuBarViewModel.makePreview(
+            connectedClient: nil,
+            hasScreenRecording: false,
+            hasAccessibility: false,
+            hasScreenSharing: false,
+            hasActiveVirtualDisplay: false,
+            pulledWindowCount: 0,
+            isQRExpanded: false
+        )
         try renderSnapshot(
-            view: VelaSettingsRootView(model: popoverLightModel, navigation: settingsLightNav, embedInScrollView: false)
+            view: VelaMenuBarPopoverView(model: missingPermModel)
                 .environment(\.colorScheme, .light),
+            outputURL: outputDir.appendingPathComponent("popover_missing_perm_light.png")
+        )
+
+        // 4. Settings Light & Dark — General tab (660x540, clean without duplicate Software Update panel)
+        let settingsSize = CGSize(width: 660, height: 540)
+        try renderSnapshot(
+            view: VelaSettingsRootView(
+                model: popoverLightModel,
+                navigation: VelaSettingsNavigationState(selectedTab: .general),
+                embedInScrollView: false,
+                fixedPreviewSize: settingsSize
+            )
+            .environment(\.colorScheme, .light),
             outputURL: outputDir.appendingPathComponent("settings_light.png")
         )
 
-        // 4. Settings Dark (660x516 Settings window on "通用" tab with dark sidebar + cards)
-        let settingsDarkNav = VelaSettingsNavigationState(selectedTab: .general)
         try renderSnapshot(
-            view: VelaSettingsRootView(model: popoverDarkModel, navigation: settingsDarkNav, embedInScrollView: false)
-                .environment(\.colorScheme, .dark),
+            view: VelaSettingsRootView(
+                model: popoverDarkModel,
+                navigation: VelaSettingsNavigationState(selectedTab: .general),
+                embedInScrollView: false,
+                fixedPreviewSize: settingsSize
+            )
+            .environment(\.colorScheme, .dark),
             outputURL: outputDir.appendingPathComponent("settings_dark.png")
         )
 
-        // 5. Phase 2 Agent Connected Popover (Dark) with live permission tier switcher
+        // 5. Settings Network & Pairing tab (Light & Dark)
+        try renderSnapshot(
+            view: VelaSettingsRootView(
+                model: popoverLightModel,
+                navigation: VelaSettingsNavigationState(selectedTab: .network),
+                embedInScrollView: false,
+                fixedPreviewSize: settingsSize
+            )
+            .environment(\.colorScheme, .light),
+            outputURL: outputDir.appendingPathComponent("settings_network_light.png")
+        )
+
+        try renderSnapshot(
+            view: VelaSettingsRootView(
+                model: popoverDarkModel,
+                navigation: VelaSettingsNavigationState(selectedTab: .network),
+                embedInScrollView: false,
+                fixedPreviewSize: settingsSize
+            )
+            .environment(\.colorScheme, .dark),
+            outputURL: outputDir.appendingPathComponent("settings_network_dark.png")
+        )
+
+        // 6. Settings About & Updates tab (Light & Dark — Sole canonical Software Update owner)
+        try renderSnapshot(
+            view: VelaSettingsRootView(
+                model: popoverLightModel,
+                navigation: VelaSettingsNavigationState(selectedTab: .about),
+                embedInScrollView: false,
+                fixedPreviewSize: settingsSize
+            )
+            .environment(\.colorScheme, .light),
+            outputURL: outputDir.appendingPathComponent("settings_about_light.png")
+        )
+
+        try renderSnapshot(
+            view: VelaSettingsRootView(
+                model: popoverDarkModel,
+                navigation: VelaSettingsNavigationState(selectedTab: .about),
+                embedInScrollView: false,
+                fixedPreviewSize: settingsSize
+            )
+            .environment(\.colorScheme, .dark),
+            outputURL: outputDir.appendingPathComponent("settings_about_dark.png")
+        )
+
+        // 7. Agent Connected Popover (Dark) with live permission tier switcher
         let agentModel = VelaMenuBarViewModel.makePreview(
             connectedClient: "vela-cli",
             hasScreenRecording: true,
             hasAccessibility: true,
             hasScreenSharing: true,
+            hasActiveVirtualDisplay: true,
+            pulledWindowCount: 0,
             isQRExpanded: false
         )
         agentModel.isAgentConnected = true
@@ -1805,6 +2008,64 @@ enum VelaUIPreviewRenderer {
             view: VelaMenuBarPopoverView(model: agentModel)
                 .environment(\.colorScheme, .dark),
             outputURL: outputDir.appendingPathComponent("popover_agent_dark.png")
+        )
+
+        // 8. Desktop Viewer Windowed Toolbar (Light & Dark — wide 1200pt + narrow 920pt 3-tab overflow)
+        let viewerWide = VelaDesktopViewerViewModel.makePreview(
+            hostNames: [("Studio-Win11", "windows")],
+            isFullScreen: false,
+            isRawMouseModeEnabled: true,
+            clipboardSyncEnabled: true,
+            audioEnabled: true
+        )
+        let viewerNarrow = VelaDesktopViewerViewModel.makePreview(
+            hostNames: [("Studio-Win11", "windows"), ("Mac-Mini-M4", "macos"), ("Dev-Box", "windows")],
+            isFullScreen: false,
+            isRawMouseModeEnabled: false,
+            clipboardSyncEnabled: true,
+            audioEnabled: true
+        )
+        try renderSnapshot(
+            view: VelaViewerToolbarPreviewCanvas(wideModel: viewerWide, narrowModel: viewerNarrow)
+                .environment(\.colorScheme, .light),
+            outputURL: outputDir.appendingPathComponent("viewer_toolbar_light.png")
+        )
+        try renderSnapshot(
+            view: VelaViewerToolbarPreviewCanvas(wideModel: viewerWide, narrowModel: viewerNarrow)
+                .environment(\.colorScheme, .dark),
+            outputURL: outputDir.appendingPathComponent("viewer_toolbar_dark.png")
+        )
+
+        // 9. Desktop Viewer Fullscreen Floating HUD (Dark & simulated macOS Light Mode outer env)
+        let hudWide = VelaDesktopViewerViewModel.makePreview(
+            hostNames: [("Studio-Win11", "windows")],
+            isFullScreen: true,
+            isRawMouseModeEnabled: true,
+            clipboardSyncEnabled: true,
+            audioEnabled: true
+        )
+        let hudNarrow = VelaDesktopViewerViewModel.makePreview(
+            hostNames: [("Studio-Win11", "windows"), ("Mac-Mini-M4", "macos"), ("Dev-Box", "windows")],
+            isFullScreen: true,
+            isRawMouseModeEnabled: false,
+            clipboardSyncEnabled: true,
+            audioEnabled: true
+        )
+        try renderSnapshot(
+            view: VelaViewerFullScreenHudPreviewCanvas(
+                wideModel: hudWide,
+                narrowModel: hudNarrow,
+                simulatedHostScheme: .dark
+            ),
+            outputURL: outputDir.appendingPathComponent("viewer_hud_dark.png")
+        )
+        try renderSnapshot(
+            view: VelaViewerFullScreenHudPreviewCanvas(
+                wideModel: hudWide,
+                narrowModel: hudNarrow,
+                simulatedHostScheme: .light
+            ),
+            outputURL: outputDir.appendingPathComponent("viewer_hud_light_env.png")
         )
 
     }

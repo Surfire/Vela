@@ -703,11 +703,31 @@ final class VelaViewerCanvasNSView: NSView {
         )
     }
 
+    private static func isOptionEscapeReleaseChord(_ event: NSEvent, mods: NSEvent.ModifierFlags) -> Bool {
+        mods.contains(.option) && !mods.contains(.control) && !mods.contains(.command) && event.keyCode == 53
+    }
+
+    private static func isRawMouseToggleChord(_ event: NSEvent, mods: NSEvent.ModifierFlags) -> Bool {
+        mods.contains(.control) && mods.contains(.option) && !mods.contains(.command) && !mods.contains(.shift) && event.keyCode == 5
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown else {
             return super.performKeyEquivalent(with: event)
         }
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // Safety escape & toggle chords for Raw FPS mouse capture:
+        // - Option+Escape always releases active Raw FPS mouse capture (bare Esc still passes straight to remote).
+        // - Control+Option+G toggles Raw FPS mouse capture when connected (or releases immediately when captured).
+        if rawMouseController.isCaptured &&
+            (Self.isOptionEscapeReleaseChord(event, mods: mods) || Self.isRawMouseToggleChord(event, mods: mods)) {
+            releaseRawMouseModeIfActive()
+            return true
+        }
+        if isRemoteConnected && window?.firstResponder === self && Self.isRawMouseToggleChord(event, mods: mods) {
+            isRawMouseModeEnabled = !isRawMouseModeEnabled
+            return true
+        }
         switch Self.classifyShortcut(for: event) {
         case .toggleFullScreen:
             releaseHeldRemoteModifiers()
@@ -740,11 +760,15 @@ final class VelaViewerCanvasNSView: NSView {
 
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        // Safety escape chord: Control+Option+G or Option+Escape always releases Raw FPS mouse capture immediately.
+        // Safety escape / toggle chords: Option+Escape or Control+Option+G always releases Raw FPS mouse capture immediately;
+        // bare Esc (keyCode 53 without Option) is NEVER swallowed and forwards directly to the remote host.
         if rawMouseController.isCaptured &&
-            ((mods.contains(.option) && event.keyCode == 53) ||
-                (mods.contains(.control) && mods.contains(.option) && event.keyCode == 5)) {
+            (Self.isOptionEscapeReleaseChord(event, mods: mods) || Self.isRawMouseToggleChord(event, mods: mods)) {
             releaseRawMouseModeIfActive()
+            return
+        }
+        if isRemoteConnected && Self.isRawMouseToggleChord(event, mods: mods) {
+            isRawMouseModeEnabled = !isRawMouseModeEnabled
             return
         }
         if Self.classifyShortcut(for: event) == .toggleFullScreen {
