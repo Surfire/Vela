@@ -1890,9 +1890,13 @@ internal class FrameSurfacePresenter(
                 }
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 if (includeVendorKeys) {
-                    // Vendor low-latency hints (Qualcomm / MediaTek / Dimensity)
+                    // Vendor low-latency hints (Amlogic / Qualcomm / MediaTek / Dimensity)
+                    setInteger("vendor.low-latency.enable", 1)
                     setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                     setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                    setInteger("vendor.mtk-ext-dec-low-latency.enable", 1)
+                    setInteger("vdec-lowlatency", 1)
+                    setInteger("vendor.sec-dec-output.delay", 0)
                 }
                 if (includeAdaptiveMax) {
                     setInteger(MediaFormat.KEY_MAX_WIDTH, adaptiveMaxW)

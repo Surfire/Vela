@@ -49,6 +49,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -296,24 +297,27 @@ class TvGamepadChordDetector(
         fun isTvMenuTriggerKey(keyCode: Int): Boolean = when (keyCode) {
             KeyEvent.KEYCODE_MENU,
             KeyEvent.KEYCODE_SETTINGS,
-            KeyEvent.KEYCODE_GUIDE -> true
+            KeyEvent.KEYCODE_GUIDE,
+            KeyEvent.KEYCODE_INFO,
+            KeyEvent.KEYCODE_BOOKMARK -> true
             else -> false
         }
 
         /**
-         * Strictly gates TV menu/settings/guide key interception to TV mode and non-alphabetic
-         * remote controls so phones/tablets and full Bluetooth/USB keyboards (`ALPHA`) never lose
-         * the Windows context-menu key (`KEYCODE_MENU`).
+         * Strictly gates TV menu/settings/guide/info key interception to TV mode (`isTvMode == true`)
+         * and non-gamepad remotes. Accepts `KeyCharacterMap.ALPHA` in TV mode because 2.4G USB
+         * air-mouse remotes (e.g. `0c45:8101`) and many Bluetooth TV remotes expose a composite HID
+         * keyboard descriptor with `ALPHA` type, and `HardwareInputMapper` never maps these TV keys.
          */
+        @Suppress("UNUSED_PARAMETER")
         fun shouldHandleTvMenuTrigger(
             isTvMode: Boolean,
             isFromGamepad: Boolean,
             keyCode: Int,
-            keyboardType: Int
+            keyboardType: Int = KeyCharacterMap.NUMERIC
         ): Boolean = isTvMode &&
             !isFromGamepad &&
-            isTvMenuTriggerKey(keyCode) &&
-            keyboardType != KeyCharacterMap.ALPHA
+            isTvMenuTriggerKey(keyCode)
 
         /**
          * Strictly gates the 600ms Select+Start TV overlay chord to TV mode so phone/tablet
@@ -390,8 +394,11 @@ fun BoxScope.VelaTvSessionControlOverlay(
     onDisconnect: () -> Unit
 ) {
     val resumeFocusRequester = remember { FocusRequester() }
+    val inputModeManager = LocalInputModeManager.current
     LaunchedEffect(visible) {
         if (visible) {
+            withFrameNanos { }
+            requestTvKeyboardInputMode(inputModeManager)
             runCatching { resumeFocusRequester.requestFocus() }
         }
     }
@@ -523,7 +530,11 @@ private fun TvSessionControlPillButton(
         active -> VelaColors.AccentCyan
         else -> VelaColors.TextPrimary
     }
-    val focusRingColor = if (destructive) VelaColors.DestructiveRed else VelaColors.AccentCyan
+    val focusRingColor = when {
+        destructive -> VelaColors.DestructiveRed
+        highlighted -> Color.White
+        else -> VelaColors.AccentCyan
+    }
 
     Surface(
         color = bgColor,

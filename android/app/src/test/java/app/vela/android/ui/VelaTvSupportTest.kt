@@ -154,9 +154,11 @@ class VelaTvSupportTest {
         assertTrue(TvGamepadChordDetector.isTvMenuTriggerKey(KeyEvent.KEYCODE_MENU))
         assertTrue(TvGamepadChordDetector.isTvMenuTriggerKey(KeyEvent.KEYCODE_SETTINGS))
         assertTrue(TvGamepadChordDetector.isTvMenuTriggerKey(KeyEvent.KEYCODE_GUIDE))
+        assertTrue(TvGamepadChordDetector.isTvMenuTriggerKey(KeyEvent.KEYCODE_INFO))
         assertFalse(TvGamepadChordDetector.isTvMenuTriggerKey(KeyEvent.KEYCODE_DPAD_CENTER))
 
-        // Menu-key & gamepad-chord gates strictly protect phones/tablets and full ALPHA keyboards.
+        // Menu-key & gamepad-chord gates strictly protect phones/tablets while accepting 2.4G TV
+        // remotes that expose KeyCharacterMap.ALPHA composite HID keyboard descriptors.
         assertFalse(
             TvGamepadChordDetector.shouldHandleTvMenuTrigger(
                 isTvMode = false,
@@ -165,7 +167,7 @@ class VelaTvSupportTest {
                 keyboardType = KeyCharacterMap.NUMERIC
             )
         )
-        assertFalse(
+        assertTrue(
             TvGamepadChordDetector.shouldHandleTvMenuTrigger(
                 isTvMode = true,
                 isFromGamepad = false,

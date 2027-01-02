@@ -10646,6 +10646,8 @@ class SessionActivity : FragmentActivity() {
         tvSessionControlVisible = visible
         if (visible) {
             showTvFirstConnectHint = false
+            releaseMousePointerCapture()
+            hardwareGamepadBridge?.resetAllSlots()
         }
         syncSessionInputOwner()
     }
@@ -10685,8 +10687,8 @@ class SessionActivity : FragmentActivity() {
         val isFromGamepad = HardwareGamepadBridge.isGamepadSource(eventSources)
         val keyboardType = event.device?.keyboardType ?: KeyCharacterMap.NUMERIC
 
-        // TV remote menu/settings/guide keys toggle the 10-foot TV Session Control Overlay ONLY
-        // in TV mode and NEVER for full alphabetic Bluetooth/USB keyboards (preserving context-menu).
+        // TV remote menu/settings/guide/info keys toggle the 10-foot TV Session Control Overlay in
+        // TV mode (including 2.4G USB air-mouse remotes that report KeyCharacterMap.ALPHA).
         if (TvGamepadChordDetector.shouldHandleTvMenuTrigger(
                 isTvMode = isTvMode,
                 isFromGamepad = isFromGamepad,
@@ -10698,6 +10700,26 @@ class SessionActivity : FragmentActivity() {
                 updateTvSessionControlVisible(!tvSessionControlVisible)
             }
             return true
+        }
+
+        // On Android TV, handle non-gamepad remote Back directly (even while mouse pointer capture
+        // is armed by a 2.4G air-mouse), and allow holding Esc (~4 repeats) as a fallback for 2.4G
+        // air-mouse remotes whose Back key emits KEYCODE_ESCAPE instead of KEYCODE_BACK.
+        if (isTvMode && !isFromGamepad) {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    releaseMousePointerCapture()
+                    handleSessionBackPressed()
+                }
+                return true
+            }
+            if (event.keyCode == KeyEvent.KEYCODE_ESCAPE &&
+                event.action == KeyEvent.ACTION_DOWN &&
+                event.repeatCount == 4
+            ) {
+                updateTvSessionControlVisible(!tvSessionControlVisible)
+                return true
+            }
         }
 
         if (isFromGamepad && !HardwareGamepadBridge.isIgnoredSystemKey(event.keyCode)) {

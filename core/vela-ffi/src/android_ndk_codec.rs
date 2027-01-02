@@ -37,6 +37,26 @@ pub(crate) const MIN_NDK_MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum pending encoded frames buffered in the native feeder queue in passive viewing mode.
 pub(crate) const MAX_FEEDER_QUEUE_FRAMES: usize = 3;
+/// Vendor-specific `AMediaFormat_setInt32` low-latency keys for SoCs whose OMX/Codec2 HALs ignore
+/// Android 11's standard `"low-latency"` key (especially Android 9/10 TV boxes & phones).
+pub const VENDOR_LOW_LATENCY_INT32_KEYS: &[(&std::ffi::CStr, i32)] = &[
+    // Amlogic (S905X3 / S905X4 / S922X OMX.amlogic.*.decoder.awesome)
+    (c"vendor.low-latency.enable", 1),
+    // Qualcomm OMX / Codec2
+    (c"vendor.qti-ext-dec-low-latency.enable", 1),
+    // MediaTek / Dimensity / Rockchip
+    (c"vendor.rtc-ext-dec-low-latency.enable", 1),
+    (c"vendor.mtk-ext-dec-low-latency.enable", 1),
+    (c"vdec-lowlatency", 1),
+    // Samsung Exynos
+    (c"vendor.sec-dec-output.delay", 0),
+    // Huawei HiSilicon
+    (
+        c"vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req",
+        1,
+    ),
+];
+
 /// Tighter feeder queue cap in ultra-low-latency / active interactive input mode.
 pub(crate) const MAX_FEEDER_QUEUE_FRAMES_INTERACTIVE: usize = 2;
 
@@ -1451,31 +1471,12 @@ mod imp {
                 (self.syms.format_set_int32)(fmt, c"max-input-size".as_ptr(), spec.max_input_size);
                 (self.syms.format_set_int32)(fmt, c"low-latency".as_ptr(), 1);
                 if include_vendor_keys {
-                    // Qualcomm OMX / MediaTek / Exynos / HiSilicon vendor low-latency keys required
-                    // where vendor HALs ignore standard Codec2 "low-latency" and buffer 3-5 frames.
-                    (self.syms.format_set_int32)(
-                        fmt,
-                        c"vendor.qti-ext-dec-low-latency.enable".as_ptr(),
-                        1,
-                    );
-                    (self.syms.format_set_int32)(
-                        fmt,
-                        c"vendor.rtc-ext-dec-low-latency.enable".as_ptr(),
-                        1,
-                    );
-                    (self.syms.format_set_int32)(
-                        fmt,
-                        c"vendor.mtk-ext-dec-low-latency.enable".as_ptr(),
-                        1,
-                    );
-                    (self.syms.format_set_int32)(fmt, c"vdec-lowlatency".as_ptr(), 1);
-                    (self.syms.format_set_int32)(fmt, c"vendor.sec-dec-output.delay".as_ptr(), 0);
-                    (self.syms.format_set_int32)(
-                        fmt,
-                        c"vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req"
-                            .as_ptr(),
-                        1,
-                    );
+                    // Vendor low-latency keys required where Android 9/10 OMX or OEM Codec2 HALs
+                    // ignore standard API 30+ "low-latency" and otherwise buffer 3-8 frames
+                    // (Amlogic S905X3/S905X4, Qualcomm, MediaTek/Rockchip, Exynos, HiSilicon).
+                    for &(key, val) in super::VENDOR_LOW_LATENCY_INT32_KEYS {
+                        (self.syms.format_set_int32)(fmt, key.as_ptr(), val);
+                    }
                 }
                 if include_adaptive_max {
                     (self.syms.format_set_int32)(
@@ -3382,5 +3383,20 @@ mod tests {
 
         drop(worker);
         BARE_MOCK.with(|c| *c.borrow_mut() = None);
+    }
+
+    #[test]
+    fn vendor_low_latency_keys_include_amlogic_and_major_socs() {
+        let keys: Vec<(&str, i32)> = VENDOR_LOW_LATENCY_INT32_KEYS
+            .iter()
+            .map(|(k, v)| (k.to_str().expect("utf8 cstr"), *v))
+            .collect();
+        assert!(
+            keys.contains(&("vendor.low-latency.enable", 1)),
+            "Amlogic S905X3/S905X4 OMX low-latency vendor key must be enabled"
+        );
+        assert!(keys.contains(&("vendor.qti-ext-dec-low-latency.enable", 1)));
+        assert!(keys.contains(&("vendor.mtk-ext-dec-low-latency.enable", 1)));
+        assert!(keys.contains(&("vendor.sec-dec-output.delay", 0)));
     }
 }
