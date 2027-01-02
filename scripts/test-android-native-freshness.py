@@ -19,12 +19,22 @@ GRADLE_FILES = (
 )
 
 
-def run_check(android: Path, *, strict: bool, message: str = "", fails: bool = False) -> None:
+def run_check(
+    android: Path,
+    *,
+    strict: bool,
+    abi: str | None = None,
+    message: str = "",
+    fails: bool = False,
+) -> None:
+    cmd = [
+        "./gradlew", "--max-workers=2", "--console=plain", ":app:checkNativeLibFreshness",
+        f"-PVELA_STRICT_NATIVE_FRESHNESS={str(strict).lower()}",
+    ]
+    if abi is not None:
+        cmd.append(f"-PVELA_ANDROID_ABI={abi}")
     result = subprocess.run(
-        [
-            "./gradlew", "--max-workers=2", "--console=plain", ":app:checkNativeLibFreshness",
-            f"-PVELA_STRICT_NATIVE_FRESHNESS={str(strict).lower()}",
-        ],
+        cmd,
         cwd=android,
         capture_output=True,
         text=True,
@@ -68,6 +78,40 @@ def main() -> None:
         native.unlink()
         run_check(android, strict=False, message="Missing or empty Android JNI library")
         run_check(android, strict=True, message="Missing or empty Android JNI library", fails=True)
+
+        # Verify multi-ABI & armeabi-v7a freshness enforcement via -PVELA_ANDROID_ABI.
+        native.write_bytes(b"fresh arm64 fixture")
+        os.utime(native, (1_700_000_003, 1_700_000_003))
+        run_check(android, strict=True, abi="arm64-v8a")
+        run_check(
+            android,
+            strict=True,
+            abi="armeabi-v7a",
+            message="armeabi-v7a/libvela_ffi.so",
+            fails=True,
+        )
+        run_check(
+            android,
+            strict=True,
+            abi="arm64-v8a,armeabi-v7a",
+            message="armeabi-v7a/libvela_ffi.so",
+            fails=True,
+        )
+
+        armv7_native = android / "app/src/main/jniLibs/armeabi-v7a/libvela_ffi.so"
+        armv7_native.parent.mkdir(parents=True)
+        armv7_native.write_bytes(b"stale armv7 fixture")
+        os.utime(armv7_native, (1_700_000_001, 1_700_000_001))
+        run_check(
+            android,
+            strict=True,
+            abi="arm64-v8a,armeabi-v7a",
+            message="Stale Android JNI library",
+            fails=True,
+        )
+        os.utime(armv7_native, (1_700_000_003, 1_700_000_003))
+        run_check(android, strict=True, abi="armeabi-v7a")
+        run_check(android, strict=True, abi="arm64-v8a,armeabi-v7a")
     print("[vela] Android JNI freshness regression passed.")
 
 

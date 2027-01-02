@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package an Android arm64-v8a release APK, update feed JSON, and SHA256SUMS.txt.
+# Package Android release APK(s) (arm64-v8a + optional armeabi-v7a), update feed JSON, and SHA256SUMS.txt.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -20,32 +20,30 @@ NOTES_FILE="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.a
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/vela-android-release.XXXXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
-# Ensure native Rust JNI library is present before assembling the release APK.
-JNI_LIB="$ROOT/android/app/src/main/jniLibs/arm64-v8a/libvela_ffi.so"
-if [ ! -f "$JNI_LIB" ]; then
-    echo "[vela] libvela_ffi.so missing; building Rust vela-ffi for Android arm64-v8a..."
-    "$ROOT/scripts/build-rust-android.sh"
+ARM64_JNI_LIB="$ROOT/android/app/src/main/jniLibs/arm64-v8a/libvela_ffi.so"
+ARMV7_JNI_LIB="$ROOT/android/app/src/main/jniLibs/armeabi-v7a/libvela_ffi.so"
+
+if [ -n "${VELA_INCLUDE_ARMV7:-}" ]; then
+    INCLUDE_ARMV7="$VELA_INCLUDE_ARMV7"
+elif [ -f "$ARMV7_JNI_LIB" ]; then
+    INCLUDE_ARMV7=1
+else
+    INCLUDE_ARMV7=0
+fi
+
+# Ensure native Rust JNI library is present before assembling each release APK.
+if [ ! -f "$ARM64_JNI_LIB" ]; then
+    echo "[vela] arm64-v8a libvela_ffi.so missing; building Rust vela-ffi for Android arm64-v8a..."
+    VELA_ANDROID_ABIS=arm64-v8a "$ROOT/scripts/build-rust-android.sh"
+fi
+if [ "$INCLUDE_ARMV7" = "1" ] && [ ! -f "$ARMV7_JNI_LIB" ]; then
+    echo "[vela] armeabi-v7a libvela_ffi.so missing; building Rust vela-ffi for Android armeabi-v7a..."
+    VELA_ANDROID_ABIS=armeabi-v7a "$ROOT/scripts/build-rust-android.sh"
 fi
 
 APK_RELEASE_DIR="$ROOT/android/app/build/outputs/apk/release"
 APK_SIGNED_GRADLE="$APK_RELEASE_DIR/app-release.apk"
 APK_UNSIGNED_GRADLE="$APK_RELEASE_DIR/app-release-unsigned.apk"
-TARGET_APK="$WORK/Vela-android-arm64.apk"
-
-if [ "${VELA_SKIP_GRADLE_ASSEMBLE:-0}" = "1" ]; then
-    echo "[vela] Reusing pre-assembled Android release APK (VELA_SKIP_GRADLE_ASSEMBLE=1)..."
-else
-    # Remove any stale release APKs from previous runs so they can never be packaged by mistake.
-    rm -f "$APK_RELEASE_DIR"/*.apk
-
-    echo "[vela] Building Android release APK..."
-    (
-        cd "$ROOT/android"
-        VELA_VERSION_NAME="${VELA_VERSION:-${VELA_VERSION_NAME:-}}" \
-        VELA_VERSION_CODE="${VELA_VERSION_CODE:-}" \
-        ./gradlew :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
-    )
-fi
 
 find_apksigner() {
     if command -v apksigner >/dev/null 2>&1; then
@@ -66,50 +64,89 @@ find_apksigner() {
 }
 
 SIGN_MODE="unsigned"
-if [ "$ALLOW_UNSIGNED" = "1" ]; then
-    if [ ! -f "$APK_UNSIGNED_GRADLE" ]; then
-        echo "[vela] ERROR: Unsigned release APK not found at $APK_UNSIGNED_GRADLE" >&2
+finalize_apk() {
+    local abi="$1"
+    local target_apk="$2"
+    if [ "$ALLOW_UNSIGNED" = "1" ]; then
+        if [ ! -f "$APK_UNSIGNED_GRADLE" ]; then
+            echo "[vela] ERROR: Unsigned release APK (${abi}) not found at $APK_UNSIGNED_GRADLE" >&2
+            exit 1
+        fi
+        cp "$APK_UNSIGNED_GRADLE" "$target_apk"
+        SIGN_MODE="unsigned"
+    elif [ -n "${VELA_KEYSTORE_PATH:-}" ]; then
+        : "${VELA_KEYSTORE_PASSWORD:?Set VELA_KEYSTORE_PASSWORD when VELA_KEYSTORE_PATH is set}"
+        : "${VELA_KEY_ALIAS:?Set VELA_KEY_ALIAS when VELA_KEYSTORE_PATH is set}"
+        : "${VELA_KEY_PASSWORD:?Set VELA_KEY_PASSWORD when VELA_KEYSTORE_PATH is set}"
+        local src_apk="$APK_UNSIGNED_GRADLE"
+        [ -f "$src_apk" ] || src_apk="$APK_SIGNED_GRADLE"
+        if [ ! -f "$src_apk" ]; then
+            echo "[vela] ERROR: Built release APK (${abi}) not found under $APK_RELEASE_DIR" >&2
+            exit 1
+        fi
+        local apksigner_bin
+        apksigner_bin="$(find_apksigner || true)"
+        if [ -z "$apksigner_bin" ]; then
+            echo "[vela] ERROR: apksigner not found in PATH or Android SDK build-tools" >&2
+            exit 1
+        fi
+        echo "[vela] Signing release APK (${abi}) with apksigner..."
+        "$apksigner_bin" sign \
+            --ks "$VELA_KEYSTORE_PATH" \
+            --ks-pass env:VELA_KEYSTORE_PASSWORD \
+            --ks-key-alias "$VELA_KEY_ALIAS" \
+            --key-pass env:VELA_KEY_PASSWORD \
+            --out "$target_apk" \
+            "$src_apk"
+        "$apksigner_bin" verify --verbose "$target_apk" >/dev/null
+        SIGN_MODE="signed"
+    elif [ -f "$APK_SIGNED_GRADLE" ]; then
+        local apksigner_bin
+        apksigner_bin="$(find_apksigner || true)"
+        if [ -z "$apksigner_bin" ]; then
+            echo "[vela] ERROR: apksigner not found in PATH or Android SDK build-tools to verify Gradle-signed APK" >&2
+            exit 1
+        fi
+        cp "$APK_SIGNED_GRADLE" "$target_apk"
+        "$apksigner_bin" verify --verbose "$target_apk" >/dev/null
+        SIGN_MODE="signed"
+    else
+        echo "[vela] ERROR: No signed APK (${abi}) found. Set VELA_KEYSTORE_PATH/VELA_KEYSTORE_PASSWORD/VELA_KEY_ALIAS/VELA_KEY_PASSWORD or VELA_ALLOW_UNSIGNED=1." >&2
         exit 1
     fi
-    cp "$APK_UNSIGNED_GRADLE" "$TARGET_APK"
-    SIGN_MODE="unsigned"
-elif [ -n "${VELA_KEYSTORE_PATH:-}" ]; then
-    : "${VELA_KEYSTORE_PASSWORD:?Set VELA_KEYSTORE_PASSWORD when VELA_KEYSTORE_PATH is set}"
-    : "${VELA_KEY_ALIAS:?Set VELA_KEY_ALIAS when VELA_KEYSTORE_PATH is set}"
-    : "${VELA_KEY_PASSWORD:?Set VELA_KEY_PASSWORD when VELA_KEYSTORE_PATH is set}"
-    SRC_APK="$APK_UNSIGNED_GRADLE"
-    [ -f "$SRC_APK" ] || SRC_APK="$APK_SIGNED_GRADLE"
-    if [ ! -f "$SRC_APK" ]; then
-        echo "[vela] ERROR: Built release APK not found under $APK_RELEASE_DIR" >&2
-        exit 1
-    fi
-    APKSIGNER="$(find_apksigner || true)"
-    if [ -z "$APKSIGNER" ]; then
-        echo "[vela] ERROR: apksigner not found in PATH or Android SDK build-tools" >&2
-        exit 1
-    fi
-    echo "[vela] Signing release APK with apksigner..."
-    "$APKSIGNER" sign \
-        --ks "$VELA_KEYSTORE_PATH" \
-        --ks-pass env:VELA_KEYSTORE_PASSWORD \
-        --ks-key-alias "$VELA_KEY_ALIAS" \
-        --key-pass env:VELA_KEY_PASSWORD \
-        --out "$TARGET_APK" \
-        "$SRC_APK"
-    "$APKSIGNER" verify --verbose "$TARGET_APK" >/dev/null
-    SIGN_MODE="signed"
-elif [ -f "$APK_SIGNED_GRADLE" ]; then
-    APKSIGNER="$(find_apksigner || true)"
-    if [ -z "$APKSIGNER" ]; then
-        echo "[vela] ERROR: apksigner not found in PATH or Android SDK build-tools to verify Gradle-signed APK" >&2
-        exit 1
-    fi
-    cp "$APK_SIGNED_GRADLE" "$TARGET_APK"
-    "$APKSIGNER" verify --verbose "$TARGET_APK" >/dev/null
-    SIGN_MODE="signed"
+}
+
+assemble_release_apk() {
+    local abi="$1"
+    # Remove any stale release APKs from previous runs so they can never be packaged by mistake.
+    rm -f "$APK_RELEASE_DIR"/*.apk
+
+    echo "[vela] Building Android release APK (${abi})..."
+    (
+        cd "$ROOT/android"
+        VELA_VERSION_NAME="${VELA_VERSION:-${VELA_VERSION_NAME:-}}" \
+        VELA_VERSION_CODE="${VELA_VERSION_CODE:-}" \
+        ./gradlew :app:assembleRelease \
+            -PVELA_ANDROID_ABI="$abi" \
+            -PVELA_STRICT_NATIVE_FRESHNESS=true
+    )
+}
+
+# 1. Package arm64-v8a APK (reusing pre-assembled Gradle APK when VELA_SKIP_GRADLE_ASSEMBLE=1).
+if [ "${VELA_SKIP_GRADLE_ASSEMBLE:-0}" = "1" ]; then
+    echo "[vela] Reusing pre-assembled Android arm64-v8a release APK (VELA_SKIP_GRADLE_ASSEMBLE=1)..."
 else
-    echo "[vela] ERROR: No signed APK found. Set VELA_KEYSTORE_PATH/VELA_KEYSTORE_PASSWORD/VELA_KEY_ALIAS/VELA_KEY_PASSWORD or VELA_ALLOW_UNSIGNED=1." >&2
-    exit 1
+    assemble_release_apk "arm64-v8a"
+fi
+finalize_apk "arm64-v8a" "$WORK/Vela-android-arm64.apk"
+
+ASSETS=(Vela-android-arm64.apk)
+
+# 2. Package clean single-ABI armeabi-v7a APK when enabled.
+if [ "$INCLUDE_ARMV7" = "1" ]; then
+    assemble_release_apk "armeabi-v7a"
+    finalize_apk "armeabi-v7a" "$WORK/Vela-android-armv7.apk"
+    ASSETS+=(Vela-android-armv7.apk)
 fi
 
 python3 - "$ROOT/android/app/build.gradle.kts" "$WORK" "$NOTES_FILE" <<'PY'
@@ -131,28 +168,51 @@ version = os.environ.get('VELA_VERSION') or (ver_match.group(1) if ver_match els
 version_code = int(os.environ.get('VELA_VERSION_CODE') or (code_match.group(1) if code_match else '1'))
 min_sdk = int(min_sdk_match.group(1)) if min_sdk_match else 28
 
-apk_path = work / 'Vela-android-arm64.apk'
-digest = hashlib.sha256()
-with apk_path.open('rb') as stream:
-    for block in iter(lambda: stream.read(1 << 20), b''):
-        digest.update(block)
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+arm64_path = work / 'Vela-android-arm64.apk'
+arm64_sha = sha256_file(arm64_path)
+arm64_url = f'https://github.com/Surfire/Vela/releases/download/v{version}/{arm64_path.name}'
+
+abis = {
+    'arm64-v8a': {
+        'url': arm64_url,
+        'sha256': arm64_sha,
+    }
+}
+
+armv7_path = work / 'Vela-android-armv7.apk'
+if armv7_path.is_file():
+    armv7_sha = sha256_file(armv7_path)
+    armv7_url = f'https://github.com/Surfire/Vela/releases/download/v{version}/{armv7_path.name}'
+    abis['armeabi-v7a'] = {
+        'url': armv7_url,
+        'sha256': armv7_sha,
+    }
+    print(f'{armv7_path.name} SHA-256: {armv7_sha}')
 
 manifest = {
     'version': version,
     'version_code': version_code,
-    'sha256': digest.hexdigest(),
-    'url': f'https://github.com/Surfire/Vela/releases/download/v{version}/{apk_path.name}',
+    'sha256': arm64_sha,
+    'url': arm64_url,
     'notes': notes_path.read_text(encoding='utf-8').strip(),
     'min_sdk': min_sdk,
+    'abis': abis,
 }
 (work / 'vela-update-android.json').write_text(
     json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
     encoding='utf-8',
 )
-print(f'{apk_path.name} SHA-256: {manifest["sha256"]}')
+print(f'{arm64_path.name} SHA-256: {manifest["sha256"]}')
 PY
 
-ASSETS=(Vela-android-arm64.apk vela-update-android.json)
+ASSETS+=(vela-update-android.json)
 (
     cd "$WORK"
     if command -v shasum >/dev/null 2>&1; then

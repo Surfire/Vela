@@ -1757,4 +1757,212 @@ class VelaUpdateCheckerTest {
         assertTrue(VelaUpdateChecker.isUpdateAvailable("0.9.0", 65, release, deviceSdk = 28))
         assertFalse(VelaUpdateChecker.isUpdateAvailable("0.9.0", 65, release, deviceSdk = 27))
     }
+
+    @Test
+    fun selectsAbiSpecificApkAndRefusesIncompatibleArm64On32BitDevices() {
+        val arm64Sha = "1".repeat(64)
+        val armv7Sha = "2".repeat(64)
+        val arm64Url = "https://github.com/Surfire/Vela/releases/download/v0.9.0-rc.11/Vela-android-arm64.apk"
+        val armv7Url = "https://github.com/Surfire/Vela/releases/download/v0.9.0-rc.11/Vela-android-armv7.apk"
+        val dualAbiJson = """
+            {
+              "version": "0.9.0-rc.11",
+              "version_code": 69,
+              "url": "$arm64Url",
+              "sha256": "$arm64Sha",
+              "notes": "Dual-ABI release",
+              "min_sdk": 28,
+              "abis": {
+                "arm64-v8a": {
+                  "url": "$arm64Url",
+                  "sha256": "$arm64Sha"
+                },
+                "armeabi-v7a": {
+                  "url": "$armv7Url",
+                  "sha256": "${armv7Sha.uppercase()}"
+                }
+              }
+            }
+        """.trimIndent()
+
+        // 1. 64-bit device (supports both arm64-v8a and armeabi-v7a) prefers arm64-v8a.
+        val arm64Release = VelaUpdateChecker.parseReleaseManifest(
+            dualAbiJson,
+            supportedAbis = listOf("arm64-v8a", "armeabi-v7a", "armeabi")
+        )
+        assertNotNull(arm64Release)
+        assertEquals("arm64-v8a", arm64Release!!.abi)
+        assertEquals(arm64Url, arm64Release.url)
+        assertEquals(arm64Sha, arm64Release.sha256)
+
+        // 2. 32-bit-only device (e.g. Amlogic S905X3 TV box) selects armeabi-v7a APK.
+        val armv7Release = VelaUpdateChecker.parseReleaseManifest(
+            dualAbiJson,
+            supportedAbis = listOf("armeabi-v7a", "armeabi")
+        )
+        assertNotNull(armv7Release)
+        assertEquals("armeabi-v7a", armv7Release!!.abi)
+        assertEquals(armv7Url, armv7Release.url)
+        assertEquals(armv7Sha, armv7Release.sha256)
+        assertTrue(
+            VelaUpdateChecker.isUpdateAvailable(
+                "0.9.0-rc.10",
+                68,
+                armv7Release,
+                deviceSdk = 28,
+                supportedAbis = listOf("armeabi-v7a", "armeabi")
+            )
+        )
+        // Defense in depth: arm64-v8a release is never eligible on a 32-bit-only device.
+        assertFalse(
+            VelaUpdateChecker.isUpdateAvailable(
+                "0.9.0-rc.10",
+                68,
+                arm64Release,
+                deviceSdk = 28,
+                supportedAbis = listOf("armeabi-v7a")
+            )
+        )
+
+        // 3. Unsupported ABI (e.g. x86-only or empty list) refuses cleanly.
+        assertNull(VelaUpdateChecker.parseReleaseManifest(dualAbiJson, supportedAbis = listOf("x86")))
+        assertNull(VelaUpdateChecker.parseReleaseManifest(dualAbiJson, supportedAbis = emptyList()))
+
+        // 4. Legacy manifest without `abis` works for arm64-v8a but refuses 32-bit-only devices.
+        val legacyArm64OnlyJson = """
+            {
+              "version": "0.9.0-rc.10",
+              "version_code": 68,
+              "url": "https://github.com/Surfire/Vela/releases/download/v0.9.0-rc.10/Vela-android-arm64.apk",
+              "sha256": "$arm64Sha",
+              "notes": "Legacy arm64-only release",
+              "min_sdk": 28
+            }
+        """.trimIndent()
+        val legacyArm64 = VelaUpdateChecker.parseReleaseManifest(
+            legacyArm64OnlyJson,
+            supportedAbis = listOf("arm64-v8a", "armeabi-v7a")
+        )
+        assertNotNull(legacyArm64)
+        assertEquals("arm64-v8a", legacyArm64!!.abi)
+        assertNull(
+            "32-bit-only device must NEVER fall back to arm64-v8a on a legacy manifest",
+            VelaUpdateChecker.parseReleaseManifest(
+                legacyArm64OnlyJson,
+                supportedAbis = listOf("armeabi-v7a", "armeabi")
+            )
+        )
+
+        // 5. Untrusted URL or bad sha256 inside selected `abis` entry fails closed.
+        val evilArmv7Json = dualAbiJson.replace(armv7Url, "https://evil.example.com/Vela-android-armv7.apk")
+        assertNull(
+            VelaUpdateChecker.parseReleaseManifest(
+                evilArmv7Json,
+                supportedAbis = listOf("armeabi-v7a")
+            )
+        )
+    }
+
+    @Test
+    fun checkForUpdateSelectsArmv7AndGracefullySkipsArm64OnlyReleaseOn32BitDevice() {
+        val arm64Sha = "a".repeat(64)
+        val armv7Sha = "b".repeat(64)
+        val arm64Url = "https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-android-arm64.apk"
+        val armv7Url = "https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-android-armv7.apk"
+        val dualManifestBytes = """
+            {
+              "version": "0.9.0",
+              "version_code": 69,
+              "url": "$arm64Url",
+              "sha256": "$arm64Sha",
+              "notes": "Dual-ABI GA",
+              "min_sdk": 28,
+              "abis": {
+                "arm64-v8a": { "url": "$arm64Url", "sha256": "$arm64Sha" },
+                "armeabi-v7a": { "url": "$armv7Url", "sha256": "$armv7Sha" }
+              }
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val arm64OnlyManifestBytes = """
+            {
+              "version": "0.9.0",
+              "version_code": 69,
+              "url": "$arm64Url",
+              "sha256": "$arm64Sha",
+              "notes": "arm64-only release",
+              "min_sdk": 28,
+              "abis": {
+                "arm64-v8a": { "url": "$arm64Url", "sha256": "$arm64Sha" }
+              }
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val sigBytes = "valid-abi-sig".toByteArray(Charsets.UTF_8)
+
+        // 1. 32-bit device gets the signed armeabi-v7a APK from Tier-1 Direct.
+        val armv7Result = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.STABLE,
+                currentVersion = "0.9.0-rc.10",
+                currentVersionCode = 68,
+                deviceSdk = 28,
+                supportedAbis = listOf("armeabi-v7a", "armeabi"),
+                fetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, _ ->
+                    when (url) {
+                        VelaUpdateChecker.STABLE_MANIFEST_URL -> dualManifestBytes
+                        "${VelaUpdateChecker.STABLE_MANIFEST_URL}.sig" -> sigBytes
+                        else -> null
+                    }
+                },
+                nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "valid-abi-sig" }
+            )
+        }
+        assertTrue(armv7Result.isSuccess)
+        val release = armv7Result.getOrNull()
+        assertNotNull(release)
+        assertEquals("armeabi-v7a", release!!.abi)
+        assertEquals(armv7Url, release.url)
+        assertEquals(armv7Sha, release.sha256)
+
+        // 2. 32-bit device on a validly signed arm64-only manifest returns Result.success(null) gracefully.
+        val gracefulSkip = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.STABLE,
+                currentVersion = "0.9.0-rc.10",
+                currentVersionCode = 68,
+                deviceSdk = 28,
+                supportedAbis = listOf("armeabi-v7a"),
+                fetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, _ ->
+                    when (url) {
+                        VelaUpdateChecker.STABLE_MANIFEST_URL -> arm64OnlyManifestBytes
+                        "${VelaUpdateChecker.STABLE_MANIFEST_URL}.sig" -> sigBytes
+                        else -> null
+                    }
+                },
+                nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "valid-abi-sig" }
+            )
+        }
+        assertTrue("Validly signed arm64-only manifest should resolve gracefully without error", gracefulSkip.isSuccess)
+        assertNull("32-bit device must receive null update when armeabi-v7a APK is unavailable", gracefulSkip.getOrNull())
+
+        // 3. Invalid signature on arm64-only manifest STILL fails closed with SecurityException!
+        val badSigOnUnsupported = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.STABLE,
+                currentVersion = "0.9.0-rc.10",
+                currentVersionCode = 68,
+                deviceSdk = 28,
+                supportedAbis = listOf("armeabi-v7a"),
+                fetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, _ ->
+                    when (url) {
+                        VelaUpdateChecker.STABLE_MANIFEST_URL -> arm64OnlyManifestBytes
+                        "${VelaUpdateChecker.STABLE_MANIFEST_URL}.sig" -> "forged-sig".toByteArray(Charsets.UTF_8)
+                        else -> null
+                    }
+                },
+                nativeVerifier = { _, _, _ -> false }
+            )
+        }
+        assertTrue(badSigOnUnsupported.isFailure)
+        assertTrue(badSigOnUnsupported.exceptionOrNull() is SecurityException)
+    }
 }

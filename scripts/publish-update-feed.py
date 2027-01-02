@@ -799,15 +799,22 @@ def _write_test_assets(
             encoding="utf-8",
         )
     if "android" in platforms:
+        arm64_url = f"https://github.com/Surfire/Vela/releases/download/v{version}/Vela-android-arm64.apk"
+        armv7_url = f"https://github.com/Surfire/Vela/releases/download/v{version}/Vela-android-armv7.apk"
+        armv7_sha = "b" * 64
         (assets_dir / "vela-update-android.json").write_text(
             json.dumps(
                 {
                     "version": version,
                     "version_code": 8,
-                    "url": f"https://github.com/Surfire/Vela/releases/download/v{version}/Vela-android-arm64.apk",
+                    "url": arm64_url,
                     "sha256": sha,
                     "notes": f"Android {version}",
                     "min_sdk": 28,
+                    "abis": {
+                        "arm64-v8a": {"url": arm64_url, "sha256": sha},
+                        "armeabi-v7a": {"url": armv7_url, "sha256": armv7_sha},
+                    },
                 },
                 indent=2,
             )
@@ -964,6 +971,9 @@ def run_self_test() -> None:
         for p in ("macos", "windows", "android"):
             assert read_manifest_version((feed_050 / f"{p}-stable.json").read_bytes(), p).normalized == "0.5.0"
             assert read_manifest_version((feed_050 / f"{p}-prerelease.json").read_bytes(), p).normalized == "0.5.0"
+        android_feed_obj = json.loads((feed_050 / "android-stable.json").read_text(encoding="utf-8"))
+        assert android_feed_obj["abis"]["arm64-v8a"]["url"].endswith("/Vela-android-arm64.apk")
+        assert android_feed_obj["abis"]["armeabi-v7a"]["url"].endswith("/Vela-android-armv7.apk")
 
         # 5. Next prerelease 0.6.0-rc.1 preserves 0.5.0 stable and advances prerelease.
         assets_060rc = root / "assets-060rc1"
