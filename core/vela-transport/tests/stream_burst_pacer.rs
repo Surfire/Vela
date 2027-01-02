@@ -94,6 +94,26 @@ fn stream_burst_pacer_zero_tax_on_small_frames_and_audio_chunk_bounds() {
     let p_120 = compute_stream_burst_pacer_plan(200 * 1024, false, false, 45_000, 120);
     assert!(p_120.is_paced());
     assert!(p_120.total_spread <= Duration::from_micros(3_800));
+
+    // 5. Oversized 300–593 KB scene-change P-frames at 120Hz (e.g. GTA VI high-motion spikes):
+    //    MUST NOT crush into 3.75ms (640–1,265 Mbps Wi-Fi tail-drop blast!); dynamically spreads
+    //    up to 30ms at <= 160 Mbps in 16 KiB audio-safe chunks.
+    for p_bytes in [300 * 1024usize, 500 * 1024, 593 * 1024] {
+        let mega_p = compute_stream_burst_pacer_plan(p_bytes, false, true, 50_000, 120);
+        assert!(mega_p.is_paced());
+        assert_eq!(mega_p.chunk_bytes, STREAM_BURST_AUDIO_CHUNK_BYTES);
+        assert!(
+            mega_p.total_spread >= Duration::from_millis(14)
+                && mega_p.total_spread <= Duration::from_millis(30),
+            "oversized {p_bytes}B P-frame spread {:?} must pace smoothly in 14..=30ms",
+            mega_p.total_spread
+        );
+        let eff_kbps = (p_bytes as u128 * 8_000) / mega_p.total_spread.as_micros().max(1);
+        assert!(
+            eff_kbps <= 165_000,
+            "oversized {p_bytes}B P-frame peak wire rate {eff_kbps} kbps exceeded 165 Mbps bound"
+        );
+    }
 }
 
 #[tokio::test]

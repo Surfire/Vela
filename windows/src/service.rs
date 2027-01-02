@@ -852,8 +852,10 @@ pub fn elevate_realtime_io_thread_priority() {
 
 /// RAII thread-priority guard for the real-time DXGI capture & NVENC encoding thread.
 ///
-/// Registers the thread with Windows MMCSS (`"Capture"` via `AvSetMmThreadCharacteristicsW`,
-/// reverting on `Drop`), falling back to `THREAD_PRIORITY_ABOVE_NORMAL` when MMCSS is unavailable.
+/// Registers the thread with Windows MMCSS (`"Games"` first for higher Windows 11 scheduling
+/// priority under 3D game load, falling back to `"Capture"`, and promoting to `AVRT_PRIORITY_HIGH`
+/// via `AvSetMmThreadPriority`, reverting on `Drop`), falling back to `THREAD_PRIORITY_ABOVE_NORMAL`
+/// when MMCSS is unavailable.
 pub struct CaptureThreadPriorityGuard {
     #[cfg(windows)]
     mmcss_handle: Option<windows::Win32::Foundation::HANDLE>,
@@ -865,6 +867,24 @@ impl CaptureThreadPriorityGuard {
         {
             Self {
                 mmcss_handle: windows_impl::enter_capture_thread_priority_win32(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    /// Registers a real-time audio/media thread with Windows MMCSS `"Pro Audio"` +
+    /// `AVRT_PRIORITY_HIGH`, falling back to `THREAD_PRIORITY_ABOVE_NORMAL`.
+    pub fn enter_pro_audio() -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                mmcss_handle: windows_impl::enter_mmcss_thread_priority_win32(&[
+                    "Pro Audio",
+                    "Audio",
+                ]),
             }
         }
         #[cfg(not(windows))]
@@ -1359,14 +1379,15 @@ mod windows_impl {
         SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     };
     use windows::Win32::System::Threading::{
-        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CREATE_NEW_PROCESS_GROUP,
-        CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, GetCurrentProcess,
-        GetCurrentProcessId, GetCurrentThread, GetExitCodeProcess, HIGH_PRIORITY_CLASS,
-        OpenProcessToken, PROCESS_INFORMATION, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, ResetEvent, STARTUPINFOW, SetEvent,
-        SetPriorityClass, SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-        TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+        AVRT_PRIORITY_HIGH, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+        AvSetMmThreadPriority, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateEventW,
+        CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread,
+        GetExitCodeProcess, HIGH_PRIORITY_CLASS, OpenProcessToken, PROCESS_INFORMATION,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, ResetEvent, STARTUPINFOW, SetEvent, SetPriorityClass,
+        SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, TerminateProcess,
+        WaitForMultipleObjects, WaitForSingleObject,
     };
     use windows::core::{HRESULT, PCWSTR, PWSTR};
 
@@ -1686,9 +1707,16 @@ mod windows_impl {
             (eco_ok, false)
         };
 
-        info!(
-            "Host process scheduling configured (high_priority={high_ok}, eco_qos_disabled={eco_disabled}, timer_throttling_disabled={timer_throttle_disabled})"
-        );
+        static LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
+        if !LOGGED_ONCE.swap(true, Ordering::Relaxed) {
+            info!(
+                "Host process scheduling configured (high_priority={high_ok}, eco_qos_disabled={eco_disabled}, timer_throttling_disabled={timer_throttle_disabled})"
+            );
+        } else {
+            tracing::debug!(
+                "Host process scheduling re-confirmed (high_priority={high_ok}, eco_qos_disabled={eco_disabled}, timer_throttling_disabled={timer_throttle_disabled})"
+            );
+        }
     }
 
     pub fn elevate_realtime_io_thread_priority_win32() {
@@ -1697,20 +1725,32 @@ mod windows_impl {
         }
     }
 
-    pub fn enter_capture_thread_priority_win32() -> Option<HANDLE> {
-        let task_name = to_wide_null("Capture");
-        let mut task_index: u32 = 0;
-        if let Ok(handle) = unsafe {
-            AvSetMmThreadCharacteristicsW(PCWSTR::from_raw(task_name.as_ptr()), &mut task_index)
-        } && !handle.is_invalid()
-        {
-            return Some(handle);
+    pub fn enter_mmcss_thread_priority_win32(task_names: &[&str]) -> Option<HANDLE> {
+        for &task in task_names {
+            let task_name = to_wide_null(task);
+            let mut task_index: u32 = 0;
+            if let Ok(handle) = unsafe {
+                AvSetMmThreadCharacteristicsW(PCWSTR::from_raw(task_name.as_ptr()), &mut task_index)
+            } && !handle.is_invalid()
+            {
+                unsafe {
+                    let _ = AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH);
+                }
+                return Some(handle);
+            }
         }
         // Fallback when MMCSS (`avrt.dll`) is unavailable (e.g. headless Windows Server).
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         }
         None
+    }
+
+    pub fn enter_capture_thread_priority_win32() -> Option<HANDLE> {
+        // Prefer MMCSS "Games" (Scheduling Category: High, GPU Priority: 8) over "Capture"
+        // (Scheduling Category: Medium) so DXGI capture + NVENC encoding stay scheduled smoothly
+        // alongside CPU/GPU-saturated 3D games, falling back cleanly to "Capture".
+        enter_mmcss_thread_priority_win32(&["Games", "Capture"])
     }
 
     pub fn leave_capture_thread_priority_win32(handle: HANDLE) {
@@ -3087,6 +3127,7 @@ mod windows_impl {
         };
 
         SERVICE_STATUS_HANDLE_RAW.store(status_handle.0 as isize, Ordering::SeqCst);
+        elevate_host_process_priority_win32();
         report_service_status(status_handle, SERVICE_START_PENDING, NO_ERROR.0, 3000);
 
         let exe_path = match std::env::current_exe() {
