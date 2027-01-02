@@ -5,6 +5,52 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0-rc.11] - 2027-01-02
+
+> **Vela v0.9.0-rc.11 候选版：全端（Android / macOS / Windows）UI 与交互架构深度重构、低延迟局域网/Wi-Fi 串流抗抖动与编码性能全面升级，并首次原生支持 32 位 Android（`armeabi-v7a`）双 APK 发布与 ABI 安全自动更新**
+
+### Added
+
+- **32 位 Android（`armeabi-v7a`）一等原生构建、双 APK 打包与 ABI 安全自动更新**
+  - 新增 `armeabi-v7a` Rust/NDK 原生编译目标与双 ABI 打包流程（同时产出 `Vela-android-arm64.apk` 与 `Vela-android-armv7.apk`），老款 32 位手机与电视盒子（如 S905X3）可直接安装使用。
+  - `VelaUpdateChecker` 支持按设备 ABI 列表精准匹配更新清单（64 位优先 `arm64-v8a`，纯 32 位设备仅选 `armeabi-v7a`，绝不误下不兼容的 64 位安装包）。
+- **Android 键盘单行快捷键工具栏与双向黏滞修饰键**
+  - 软键盘上方新增贴合无死区的单行 IME 快捷键栏，按被控主机系统（macOS / Windows）自动切换键帽标签，支持 `Ctrl` / `Alt` 双向黏滞修饰键与自定义快捷键，并自动在收起键盘、切换输入所有权或切机/断连时清零。
+- **Android 跨端共享组件与控制中心两级导航**
+  - 新增两级任务导向控制中心（`电脑与屏幕` / `显示与声音` / `输入与手势` / `连接与诊断`）、4 格高频快捷操作区与防误触下拉关闭手势；`SessionInputOwner` 与 `SessionBackGuard` 统一管理画布、弹窗与返回键所有权栈。
+
+### Changed
+
+- **Android 首页、底部 Dock 与手势设置全面重构**
+  - 底部 Dock 采用基于真实可用宽度的布局预算，并将实际溢出项（`dockOverflowSlots`）作为唯一真相源直传控制中心，彻底消除重复按钮与小屏拥挤；折叠手柄支持边缘吸附持久化，并在手势速查卡中实时同步当前方向吸附边缘。
+  - 长按键盘键暂停自动弹键盘严格限定为当前会话范围，不再静默覆写全局设置；新装设备默认启用防 ROM 三指手势冲突的安全触控板预设，直触模式下打开手势设置直接提供一键切回触控板横幅；自定义快捷键编辑器与锁屏界面完整适配 `hostOs`（macOS / Windows）。
+- **macOS 菜单栏精简与设置/Viewer 交互统一**
+  - 菜单栏弹窗重构为精简三层结构，设置窗口收口为单一权威更新入口，并统一内置 Desktop Viewer 工具栏与全屏浮动 HUD 体验与扩展注册点（`VelaMenuBarExtensionRegistry`）。
+- **Windows 宿主控制面板与 Win32 Viewer 工具栏升级**
+  - 「驱动与健康」改为 4 行任务就绪清单并折叠底层驱动细节；「设置」重排为「基础偏好 / 网络与安全 / 诊断」三组；全面统一跨端术语（`此电脑` / `其他电脑` / `配对信息` / `粘贴并连接` / `一次性验证码`），提升深浅色 WCAG AA 对比度；Win32 Desktop Viewer 工具栏升级为响应式溢出菜单布局。
+
+### Fixed
+
+- **低延迟局域网 / Wi-Fi 串流拥塞控制与播放稳定性全面加固**
+  - 传输层对低 RTT 局域网/Wi-Fi 实施 BDP 对齐的 QUIC 拥塞窗口（`cwnd`）封顶、扩大 UDP 收发缓冲至 `4 MiB` 并增加 P 帧微突发铺平，消除高码率局域网排队膨胀与突发抖动。
+  - 新增反锯齿 ABR 码率天花板记忆，避免弱网与无线环境下的周期性码率拉锯；持续丢包 Wi-Fi 链路自动升级至受 FEC/NACK 保护的 `vela-rtc` 通道。
+  - 强化 Android `AAudio` 音频流异常恢复机制；Windows 宿主启用 `HIGH_PRIORITY_CLASS` + MMCSS 实时调度并复用硬件 MFT 激活缓存以消除切换卡顿。
+  - Android 建连后前 `1500ms` 启用 `400ms` 方向稳定防抖窗口，防止刚连接时的握持姿态微晃触发多次宿主机虚拟屏与 MFT 编码器重建。
+- **Android 刷新率反馈诚实化与 Windows 过期二维码提示**
+  - 刷新率切换提示严格区分「主机已收到请求」与超时未响应状态，不再在收到 Pong 时误报已确认目标刷新率；修复新装机首次启动误判为升级导致安全手势预设未生效的问题。
+  - Windows 空闲配对页在验证码过期时展示明确的过期卡片与「刷新一次性验证码」主按钮（替代空白白框），并隐藏未连接状态下的占位延迟胶囊。
+
+### Highlights (English)
+
+- **Full-Platform UI/UX Redesign (Android, macOS & Windows)**:
+  - **Android**: Real width-budget bottom Dock propagating single-source `dockOverflowSlots` to the redesigned 2-level Control Center, zero-dead-gap IME shortcut accessory bar with two-way sticky `Ctrl`/`Alt` modifiers and session-scoped auto-IME pause, safe fresh-install touchpad defaults with live `collapsedHandleEdge` cheat-sheet and direct-touch notice banner, host-OS-aware shortcut editor/lock UI, honest refresh-rate request feedback, and unified `SessionInputOwner` + `SessionBackGuard` ownership.
+  - **macOS**: Lean 3-layer menu bar popover, single canonical Settings updater source, unified Desktop Viewer toolbar/HUD parity, and `VelaMenuBarExtensionRegistry`.
+  - **Windows**: Task-oriented 4-row Drivers & Health checklist, grouped Settings, unified cross-platform terminology, explicit expired-QR state with WCAG AA contrast fixes, and responsive Win32 Desktop Viewer toolbar.
+- **Low-RTT LAN/Wi-Fi Streaming & Host Performance**: BDP-aligned QUIC `cwnd` bounding + `4 MiB` UDP socket buffers + P-frame burst spreading, anti-sawtooth ABR ceiling memory, chronic-loss Wi-Fi automatic `vela-rtc` escalation, AAudio recovery, Windows `HIGH_PRIORITY_CLASS`/MMCSS + hardware MFT activation cache, and a 1.5s post-connect Android orientation settle window (400ms debounce) preventing repeated host VDD/MFT rebuilds.
+- **First-Class 32-Bit Android (`armeabi-v7a`) Support**: Adds `armeabi-v7a` Rust/NDK builds, dual-APK (`Vela-android-arm64.apk` + `Vela-android-armv7.apk`) packaging/CI/release pipelines, and ABI-safe auto-updater matching in `VelaUpdateChecker`.
+
+---
+
 ## [0.9.0-rc.10] - 2027-01-01
 
 > **Vela v0.9.0-rc.10 候选版（build 68）：彻底修复 macOS 全屏浮动条浅色模式下拉菜单不可读问题、双端（macOS + Android）新增虚拟屏固定游戏分辨率预设与自定义 `W×H` 分辨率锁定、Windows 宿主新增可选且崩溃自愈的「串流时临时将虚拟屏设为主屏」以根除低刷物理主屏劫持游戏 V-Sync（同时覆盖 Mac 与手机）、修复 Windows `VelaHostService` 自动静默更新遇临时网络异常死等 6 小时的退避与 Prerelease 轮询机制，并彻底修复安卓 OLED 端因硬编码宽色域窗口导致的 SDR 画面发暗发灰问题**
