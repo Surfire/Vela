@@ -2572,6 +2572,9 @@ async fn handle_session_with_endpoints(
     host_port: u16,
     direct_endpoints_provider: Option<DirectEndpointsProvider>,
 ) -> Result<()> {
+    // Ensure the active streaming host process retains `HIGH_PRIORITY_CLASS` with Windows 11
+    // EcoQoS/timer throttling disabled (including after auto-update relaunches or sleep/wake).
+    crate::service::elevate_host_process_priority();
     // Keep Windows system timer resolution at 1ms for the entire connected streaming session so
     // `tokio::time::sleep_until` and the `vela-rtc` pacer wake at 1ms instead of 15.625ms.
     let _high_res_timer = crate::service::HighResolutionTimerGuard::acquire_1ms();

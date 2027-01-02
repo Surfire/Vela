@@ -161,6 +161,29 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
             self.assertIn('lto = "thin"', release_section)
             self.assertNotIn("codegen-units = 1\n", release_section)
 
+    def test_android_armv7_targets_packaging_and_metadata_gates(self) -> None:
+        ci_text = RELEASE_YML.with_name("ci.yml").read_text(encoding="utf-8")
+        rel_text = RELEASE_YML.read_text(encoding="utf-8")
+
+        self.assertIn("targets: aarch64-linux-android, armv7-linux-androideabi", ci_text)
+        self.assertIn("--target armv7-linux-androideabi -- -D warnings", ci_text)
+        self.assertIn("--expected-abi armeabi-v7a", ci_text)
+
+        self.assertIn("targets: aarch64-linux-android, armv7-linux-androideabi", rel_text)
+        self.assertIn('VELA_ANDROID_ABIS="arm64-v8a,armeabi-v7a" ./scripts/build-rust-android.sh', rel_text)
+        self.assertIn("VELA_INCLUDE_ARMV7=1 scripts/package-android-release.sh", rel_text)
+        self.assertIn("--apk android-dist/Vela-android-armv7.apk", rel_text)
+        self.assertIn("--expected-abi armeabi-v7a", rel_text)
+        self.assertIn("--manifest android-dist/vela-update-android.json", rel_text)
+
+        for script_name in ("build-rust-android.sh", "package-android-release.sh"):
+            proc = subprocess.run(
+                ["bash", "-n", str(REPO_ROOT / "scripts" / script_name)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_package_macos_script_syntax_and_hdiutil_retry(self) -> None:
         proc = subprocess.run(
             ["sh", "-n", str(PACKAGE_MACOS_SH)],

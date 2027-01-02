@@ -13,10 +13,12 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
@@ -25,6 +27,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -40,6 +43,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -51,18 +55,20 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * Redesigned Collapsed Dock Handle implementing A2 choreography + Mission Control CoverFlow:
+ * Redesigned Collapsed Dock Handle implementing conflict-free gesture choreography + Quick Switcher:
  * 1. Auto-Dim (Ghost Mode): dims to `0.26f` alpha & slim `3.dp` indicator after 3s untouched;
  *    any touch immediately wakes it to full opacity.
  * 2. Draggable Edge Snap: long-press (`450ms`, `<12dp`) enters reposition drag with haptic tick
- *    and snaps to nearest edge safe zone (`Bottom`/`Top` `0.15..0.85`, `Left`/`Right` `0.20..0.75`),
- *    persisted separately for Portrait & Landscape. Never applies `systemGestureExclusion()` on
- *    side edges so Android 10+ horizontal edge-Back gestures remain 100% conflict-free.
- * 3. Tap (`<12dp`, `<400ms`): expands the Liquid Glass bottom dock.
+ *    and snaps to nearest edge safe zone respecting real `WindowInsets.systemGestures`, persisted
+ *    separately for Portrait & Landscape. Never applies `systemGestureExclusion()` on the canvas
+ *    so Android 10+ horizontal edge-Back gestures remain 100% conflict-free.
+ * 3. Tap (any release before entering drag with movement `<12dp`): expands the Liquid Glass bottom
+ *    dock with zero 400..450ms dead zone.
  * 4. Along-edge swipe (`>36dp`): switches desktop Space (`onSwitchSpace`).
  * 5. Inward swipe on horizontal edges (`Bottom`/`Top`) + 1:1 relative horizontal thumb scrub + release:
- *    reveals the full-screen [QuickSwitcherOverlay] anchored at the active screen, gliding 1:1 with
- *    finger displacement in both Portrait and Landscape; sliding back toward the edge cancels cleanly.
+ *    uniquely opens the full-screen [QuickSwitcherOverlay] using a frozen snapshot (`hostId + displayId +
+ *    generation`) captured at gesture start; release verifies target still exists in live items so
+ *    disconnects/reorders mid-scrub never switch to an adjacent host.
  */
 @Composable
 fun CollapsedDockHandleLayer(
@@ -75,6 +81,7 @@ fun CollapsedDockHandleLayer(
     onExpandDock: () -> Unit,
     onSwitchSpace: (direction: Int) -> Unit,
     onSelectSwitcherItem: (QuickSwitcherItem) -> Unit,
+    @Suppress("UNUSED_PARAMETER")
     oneHandedCapsulePreset: Boolean = false,
     onMissionControlTrigger: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -82,6 +89,7 @@ fun CollapsedDockHandleLayer(
     if (!visible) return
 
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val composeView = LocalView.current
     val scope = rememberCoroutineScope()
 
@@ -101,9 +109,21 @@ fun CollapsedDockHandleLayer(
     var dragCenterXPx by remember { mutableFloatStateOf(0f) }
     var dragCenterYPx by remember { mutableFloatStateOf(0f) }
     var showQuickSwitcher by remember { mutableStateOf(false) }
+    var activeSwitcherSnapshot by remember { mutableStateOf(QuickSwitcherGestureSnapshot.EMPTY) }
+    var switcherGestureGeneration by remember { mutableLongStateOf(0L) }
     var scrubContinuousIndex by remember { mutableFloatStateOf(0f) }
     var scrubSelectedIndex by remember { mutableStateOf<Int?>(null) }
     var scrubInCancelZone by remember { mutableStateOf(false) }
+
+    // Real system gesture safe zones (never calls systemGestureExclusion() on canvas)
+    val sysGestures = WindowInsets.systemGestures
+    val safeInsetsPx = HandleEdgeSafeInsetsPx(
+        left = sysGestures.getLeft(density, layoutDirection).toFloat(),
+        top = sysGestures.getTop(density).toFloat(),
+        right = sysGestures.getRight(density, layoutDirection).toFloat(),
+        bottom = sysGestures.getBottom(density).toFloat()
+    )
+    val latestSafeInsetsPx by rememberUpdatedState(safeInsetsPx)
 
     // Auto-Dim timer (3s idle -> Ghost Mode)
     LaunchedEffect(interactionToken, visible, isInteracting) {
@@ -150,31 +170,30 @@ fun CollapsedDockHandleLayer(
         val hitHPx = with(density) { hitH.toPx() }
         val edgeInsetPx = with(density) { 4.dp.toPx() }
 
-        val dockedCenterX = when (latestAnchor.edge) {
-            DockHandleEdge.BOTTOM, DockHandleEdge.TOP ->
-                (containerW * latestAnchor.ratio).coerceIn(hitWPx * 0.5f, (containerW - hitWPx * 0.5f).coerceAtLeast(hitWPx * 0.5f))
-            DockHandleEdge.LEFT -> edgeInsetPx + hitWPx * 0.5f
-            DockHandleEdge.RIGHT -> (containerW - edgeInsetPx - hitWPx * 0.5f).coerceAtLeast(hitWPx * 0.5f)
-        }
-        val dockedCenterY = when (latestAnchor.edge) {
-            DockHandleEdge.BOTTOM -> (containerH - edgeInsetPx - hitHPx * 0.5f).coerceAtLeast(hitHPx * 0.5f)
-            DockHandleEdge.TOP -> edgeInsetPx + hitHPx * 0.5f
-            DockHandleEdge.LEFT, DockHandleEdge.RIGHT ->
-                (containerH * latestAnchor.ratio).coerceIn(hitHPx * 0.5f, (containerH - hitHPx * 0.5f).coerceAtLeast(hitHPx * 0.5f))
-        }
+        val (dockedCenterX, dockedCenterY) = computeDockedHandleCenter(
+            anchor = latestAnchor,
+            containerWidthPx = containerW,
+            containerHeightPx = containerH,
+            hitWidthPx = hitWPx,
+            hitHeightPx = hitHPx,
+            minEdgeMarginPx = edgeInsetPx,
+            safeInsetsPx = safeInsetsPx
+        )
 
         val activeCenterX = if (isDraggingReposition) dragCenterXPx else dockedCenterX
         val activeCenterY = if (isDraggingReposition) dragCenterYPx else dockedCenterY
 
-        // Full-Screen Mission Control CoverFlow Preview Carousel
+        // Full-Screen Quick Switcher CoverFlow Preview Carousel rendered strictly from the frozen
+        // gesture snapshot so cards never shift under the thumb mid-scrub.
+        val overlayItems = activeSwitcherSnapshot.items
         AnimatedVisibility(
-            visible = showQuickSwitcher && latestItems.isNotEmpty(),
+            visible = showQuickSwitcher && overlayItems.isNotEmpty(),
             enter = fadeIn(tween(130)),
             exit = fadeOut(tween(150)),
             modifier = Modifier.fillMaxSize()
         ) {
             QuickSwitcherOverlay(
-                items = latestItems,
+                items = overlayItems,
                 continuousIndex = scrubContinuousIndex,
                 selectedIndex = scrubSelectedIndex,
                 inCancelZone = scrubInCancelZone,
@@ -189,11 +208,13 @@ fun CollapsedDockHandleLayer(
         val thresholds = remember(density.density) {
             CollapsedHandleGestureThresholds.forDensity(density.density)
         }
-        val gestureStateMachine = remember(thresholds, oneHandedCapsulePreset) {
+        val gestureStateMachine = remember(thresholds) {
+            // Inward swipe on Top/Bottom edges uniquely opens Quick Switcher (no <220ms speed fork).
             CollapsedHandleGestureStateMachine(
                 thresholds = thresholds,
-                allowMissionControlFallback = oneHandedCapsulePreset,
-                quickFlickMissionControlEnabled = oneHandedCapsulePreset
+                inwardActionMode = CollapsedHandleInwardActionMode.QUICK_SWITCHER,
+                allowMissionControlFallback = false,
+                quickFlickMissionControlEnabled = false
             )
         }
         val scrubStepPx = thresholds.scrubStepPx(isLandscape)
@@ -224,6 +245,14 @@ fun CollapsedDockHandleLayer(
                         val downContainerX = laidOutOriginX + down.position.x
                         val downContainerY = laidOutOriginY + down.position.y
                         val downTime = SystemClock.uptimeMillis()
+
+                        // Freeze target snapshot (hostId + displayId + generation) at gesture start
+                        switcherGestureGeneration += 1L
+                        val frozenSnapshot = QuickSwitcherGestureSnapshot(
+                            generation = switcherGestureGeneration,
+                            items = latestItems.toList()
+                        )
+                        activeSwitcherSnapshot = frozenSnapshot
 
                         isInteracting = true
                         isDimmed = false
@@ -267,7 +296,8 @@ fun CollapsedDockHandleLayer(
                                     y = containerY,
                                     timeMs = SystemClock.uptimeMillis(),
                                     containerWidth = containerW,
-                                    containerHeight = containerH
+                                    containerHeight = containerH,
+                                    safeInsetsPx = latestSafeInsetsPx
                                 )
                                 when (upEvent) {
                                     is CollapsedHandleGestureEvent.TapExpandDock -> {
@@ -279,7 +309,11 @@ fun CollapsedDockHandleLayer(
                                         latestOnAnchorCommitted(upEvent.anchor)
                                     }
                                     is CollapsedHandleGestureEvent.SwitcherCommitted -> {
-                                        val picked = latestItems.getOrNull(upEvent.selectedIndex)
+                                        // Validate frozen target identity still exists in live items
+                                        val picked = frozenSnapshot.resolveCommittedTarget(
+                                            selectedIndex = upEvent.selectedIndex,
+                                            liveItems = latestItems
+                                        )
                                         if (picked != null) {
                                             VelaHaptics.confirm(composeView)
                                             latestOnSelectSwitcherItem(picked)
@@ -295,13 +329,12 @@ fun CollapsedDockHandleLayer(
                                 break
                             }
 
-                            val currentItems = latestItems
                             val moveEvent = gestureStateMachine.onPointerMove(
                                 x = containerX,
                                 y = containerY,
-                                initialIndex = activeQuickSwitcherIndex(currentItems),
+                                initialIndex = frozenSnapshot.initialActiveIndex,
                                 stepPx = scrubStepPx,
-                                itemCount = currentItems.size,
+                                itemCount = frozenSnapshot.items.size,
                                 containerWidth = containerW,
                                 containerHeight = containerH
                             )
@@ -351,6 +384,7 @@ fun CollapsedDockHandleLayer(
                         }
                         isDraggingReposition = false
                         showQuickSwitcher = false
+                        activeSwitcherSnapshot = QuickSwitcherGestureSnapshot.EMPTY
                         scrubSelectedIndex = null
                         scrubInCancelZone = false
                         isInteracting = false

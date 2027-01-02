@@ -30,15 +30,76 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.video.VideoViewportRect
 
 /**
- * Pure-OLED Remote Lock-Screen Unlock & Live Apple RFB Screen Sharing overlay.
- * - Pre-auth: crisp centered card (adaptive width for Phone / Foldable / Tablet) with pre-filled
- *   Mac username, password field (never persisted to disk), and 1-tap Apple RFB unlock CTA.
- * - Live RFB view: renders live Lock Screen frames (`BitmapOverlay` parity) with direct tap
- *   forwarding, quick password submit, keyboard input toggle, and automatic dismissal the instant
- *   macOS unlocks and resumes the 60fps QUIC virtual display.
+ * Pure JVM-testable OS-generalized copy for [VelaLockUnlockOverlay] so Windows and generic hosts
+ * never display hardcoded `"Mac"` labels, hints, or buttons.
+ */
+data class LockUnlockOverlayCopy(
+    val osDisplayLabel: String,
+    val liveImageDescription: String,
+    val loadingLiveHint: String,
+    val liveStatusLocked: String,
+    val liveStatusUnlocked: String,
+    val cardTitle: String,
+    val cardSubtitle: String,
+    val usernameLabel: String,
+    val passwordLabel: String,
+    val primaryUnlockButtonLabel: String
+)
+
+fun resolveLockUnlockOverlayCopy(
+    hostOs: String,
+    hostName: String,
+    isLocked: Boolean,
+    isPreLogon: Boolean,
+    screenSharingAvailable: Boolean,
+    isQuicMode: Boolean
+): LockUnlockOverlayCopy {
+    val normalized = hostOs.trim().lowercase()
+    val isWindows = WindowsLockUnlockPolicy.isWindowsHost(normalized)
+    val isMac = normalized == "macos" || normalized == "mac"
+    val osLabel = when {
+        isWindows -> "Windows"
+        isMac -> "Mac"
+        else -> "电脑"
+    }
+    val safeName = hostName.trim().ifEmpty { osLabel }
+    val title = when {
+        isPreLogon -> "$safeName 登录界面"
+        isLocked -> "$safeName 已锁屏"
+        else -> "远程解锁 $safeName"
+    }
+    val subtitle = when {
+        !screenSharingAvailable && isMac ->
+            "请先在 Mac「系统设置 → 通用 → 共享」中开启「屏幕共享」"
+        !screenSharingAvailable && isWindows ->
+            "请确认 Windows 端 Vela 系统服务已运行，以便通过安全通道远程解锁"
+        !screenSharingAvailable ->
+            "请确认电脑端已启用远程解锁能力后重试"
+        isQuicMode ->
+            "输入 $osLabel 登录凭据，通过加密 QUIC 隧道远程解锁后自动恢复工作画面"
+        else ->
+            "输入 $osLabel 登录凭据，通过远程解锁通道一键解锁后自动恢复工作画面"
+    }
+    return LockUnlockOverlayCopy(
+        osDisplayLabel = osLabel,
+        liveImageDescription = "$osLabel 锁屏实时画面",
+        loadingLiveHint = "正在获取 $osLabel 锁屏画面…",
+        liveStatusLocked = "正在远程解锁 · 解锁后自动切回工作画面",
+        liveStatusUnlocked = "$osLabel 远程屏幕共享模式",
+        cardTitle = title,
+        cardSubtitle = subtitle,
+        usernameLabel = if (isWindows) "Windows 用户名" else if (isMac) "Mac 用户名" else "系统用户名",
+        passwordLabel = if (isWindows) "Windows 密码 / PIN" else if (isMac) "Mac 登录密码" else "登录密码",
+        primaryUnlockButtonLabel = "解锁 $osLabel"
+    )
+}
+
+/**
+ * Pure-OLED Remote Lock-Screen Unlock & Live Screen Sharing overlay adapted by [hostOs].
  */
 @Composable
 fun VelaLockUnlockOverlay(
@@ -54,6 +115,7 @@ fun VelaLockUnlockOverlay(
     hasSavedBiometricCredential: Boolean = false,
     isQuicMode: Boolean = false,
     isPreLogon: Boolean = false,
+    hostOs: String = "macos",
     onStartUnlock: (username: String, password: String, autoType: Boolean, rememberBiometric: Boolean) -> Unit,
     onBiometricUnlockClick: () -> Unit = {},
     onClearSavedCredential: () -> Unit = {},
@@ -64,6 +126,16 @@ fun VelaLockUnlockOverlay(
     onDisconnectRfb: () -> Unit,
     onCloseSession: () -> Unit
 ) {
+    val copy = remember(hostOs, hostName, isMacLocked, isPreLogon, screenSharingAvailable, isQuicMode) {
+        resolveLockUnlockOverlayCopy(
+            hostOs = hostOs,
+            hostName = hostName,
+            isLocked = isMacLocked,
+            isPreLogon = isPreLogon,
+            screenSharingAvailable = screenSharingAvailable,
+            isQuicMode = isQuicMode
+        )
+    }
     var username by remember(initialUsername) { mutableStateOf(initialUsername) }
     var password by remember { mutableStateOf("") }
     var rememberBiometric by remember(hasSavedBiometricCredential) { mutableStateOf(false) }
@@ -106,7 +178,7 @@ fun VelaLockUnlockOverlay(
                 if (rfbFrame != null) {
                     Image(
                         bitmap = rfbFrame,
-                        contentDescription = "Mac 锁屏实时画面",
+                        contentDescription = copy.liveImageDescription,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
@@ -123,7 +195,7 @@ fun VelaLockUnlockOverlay(
                             modifier = Modifier.size(28.dp)
                         )
                         Text(
-                            text = "正在获取 Mac 锁屏画面…",
+                            text = copy.loadingLiveHint,
                             fontSize = 14.sp,
                             color = VelaColors.TextSecondary
                         )
@@ -151,7 +223,7 @@ fun VelaLockUnlockOverlay(
                             .background(VelaColors.ConnectedGreen, CircleShape)
                     )
                     Text(
-                        text = if (isMacLocked) "正在通过屏幕共享解锁 · 解锁后自动切回副屏" else "Mac 屏幕共享模式",
+                        text = if (isMacLocked) copy.liveStatusLocked else copy.liveStatusUnlocked,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextPrimary
@@ -292,11 +364,7 @@ fun VelaLockUnlockOverlay(
                     }
 
                     Text(
-                        text = when {
-                            isPreLogon -> "$hostName 登录界面"
-                            isMacLocked -> "$hostName 已锁屏"
-                            else -> "远程解锁 $hostName"
-                        },
+                        text = copy.cardTitle,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.TextPrimary,
@@ -304,14 +372,7 @@ fun VelaLockUnlockOverlay(
                     )
 
                     Text(
-                        text = when {
-                            !screenSharingAvailable ->
-                                "请先在 Mac「系统设置 → 通用 → 共享」中开启「屏幕共享」"
-                            isQuicMode ->
-                                "输入 Mac 登录密码，通过加密 QUIC 隧道远程解锁后自动切回副屏"
-                            else ->
-                                "输入 Mac 登录密码，通过系统屏幕共享一键解锁后自动切回副屏"
-                        },
+                        text = copy.cardSubtitle,
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         color = VelaColors.TextSecondary,
@@ -372,7 +433,7 @@ fun VelaLockUnlockOverlay(
                     OutlinedTextField(
                         value = username,
                         onValueChange = { username = it },
-                        label = { Text("Mac 用户名", fontSize = 13.sp) },
+                        label = { Text(copy.usernameLabel, fontSize = 13.sp) },
                         singleLine = true,
                         enabled = !isConnecting,
                         shape = RoundedCornerShape(14.dp),
@@ -390,7 +451,7 @@ fun VelaLockUnlockOverlay(
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it },
-                        label = { Text("Mac 登录密码", fontSize = 13.sp) },
+                        label = { Text(copy.passwordLabel, fontSize = 13.sp) },
                         singleLine = true,
                         enabled = !isConnecting,
                         visualTransformation = PasswordVisualTransformation(),
@@ -493,7 +554,7 @@ fun VelaLockUnlockOverlay(
                             Text("正在验证并解锁…", color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold)
                         } else {
                             Text(
-                                text = if (manualCtaPrimary) "解锁 Mac" else "使用手动密码解锁",
+                                text = if (manualCtaPrimary) copy.primaryUnlockButtonLabel else "使用手动密码解锁",
                                 color = if (manualCtaPrimary) VelaColors.OnAccent else VelaColors.TextPrimary,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold

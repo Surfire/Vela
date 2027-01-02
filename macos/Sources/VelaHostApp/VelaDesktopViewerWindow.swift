@@ -58,6 +58,125 @@ private struct SlotFileTransferState {
 
 // MARK: - Viewer View Model
 
+// MARK: - Unified Viewer Action Registry & Responsive Layout Policy
+
+/// Secondary viewer toolbar actions shared by both windowed `connectedToolbar` and `fullScreenFloatingHud`.
+/// Rendered inline when available width permits, and moved cleanly (without duplication) into the shared
+/// `More` menu when width tightens or multiple host tabs are open.
+enum VelaViewerSecondaryAction: String, CaseIterable, Identifiable, Equatable {
+    case clipboard
+    case rawMouse
+    case sendFile
+    case displayMode
+    case refreshRate
+
+    var id: String { rawValue }
+}
+
+struct VelaViewerToolbarLayoutPlan: Equatable {
+    let inlineSecondary: [VelaViewerSecondaryAction]
+    let overflowSecondary: [VelaViewerSecondaryAction]
+    let showInlineTelemetry: Bool
+
+    func isInline(_ action: VelaViewerSecondaryAction) -> Bool {
+        inlineSecondary.contains(action)
+    }
+}
+
+enum VelaViewerToolbarLayoutPolicy {
+    /// Computes deterministic inline vs overflow placement shared by windowed `connectedToolbar`
+    /// and `fullScreenFloatingHud`.
+    /// Primary (always inline): Host tabs | Display target | Audio | Fullscreen | More | Disconnect.
+    /// Secondary priority: Clipboard -> FPS Relative Mouse -> Send File -> Display Mode -> Refresh Rate.
+    /// Tertiary: Telemetry pill (inline only when breathing room remains; otherwise surfaced inside More).
+    static func plan(
+        availableWidth: CGFloat,
+        compact: Bool,
+        hostTabCount: Int,
+        hasDisplayTarget: Bool,
+        supportsDisplayMode: Bool,
+        hasTelemetry: Bool,
+        hasGamepadPill: Bool
+    ) -> VelaViewerToolbarLayoutPlan {
+        let baseChrome: CGFloat = compact ? 148 : 156
+        let perTabWidth: CGFloat = compact ? 116 : 128
+        let addTabWidth: CGFloat = hostTabCount < VelaViewerSessionPool.maxConcurrentHosts ? 30 : 0
+        let tabsWidth = CGFloat(max(1, hostTabCount)) * perTabWidth + addTabWidth
+        let displayTargetWidth: CGFloat = hasDisplayTarget ? (compact ? 88 : 104) : 0
+        let primaryActionsWidth: CGFloat = compact ? 234 : 182 // Audio + Fullscreen + More + Disconnect
+        let gamepadWidth: CGFloat = hasGamepadPill ? 104 : 0
+
+        var remaining = availableWidth - (baseChrome + tabsWidth + displayTargetWidth + primaryActionsWidth + gamepadWidth)
+
+        let candidates: [(action: VelaViewerSecondaryAction, cost: CGFloat)] = [
+            (.clipboard, compact ? 34 : 36),
+            (.rawMouse, compact ? 34 : 36),
+            (.sendFile, compact ? 34 : 36),
+            (.displayMode, compact ? 88 : 96),
+            (.refreshRate, compact ? 74 : 84),
+        ].filter { entry in
+            entry.action != .displayMode || supportsDisplayMode
+        }
+
+        var inlineSecondary: [VelaViewerSecondaryAction] = []
+        var overflowSecondary: [VelaViewerSecondaryAction] = []
+
+        for candidate in candidates {
+            if remaining >= candidate.cost {
+                inlineSecondary.append(candidate.action)
+                remaining -= candidate.cost
+            } else {
+                overflowSecondary.append(candidate.action)
+            }
+        }
+
+        let telemetryCost: CGFloat = compact ? 144 : 162
+        let showInlineTelemetry = hasTelemetry && remaining >= telemetryCost
+
+        return VelaViewerToolbarLayoutPlan(
+            inlineSecondary: inlineSecondary,
+            overflowSecondary: overflowSecondary,
+            showInlineTelemetry: showInlineTelemetry
+        )
+    }
+}
+
+/// Locally intercepted shortcuts that users can explicitly forward to the active remote computer
+/// via the Viewer's "发送到远程" submenu while preserving bare `Esc` direct hardware passthrough.
+/// Labels adapt to the active remote OS (`MacAdaptive` on Windows translates Command -> Ctrl).
+struct VelaRemoteShortcutPreset: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let shortcutBadge: String
+    let keyCode: UInt16
+    let modifiers: UInt32
+
+    static let macOSInterceptedLocalShortcuts: [VelaRemoteShortcutPreset] = [
+        VelaRemoteShortcutPreset(id: "cmd_1", title: "发送 ⌘1", shortcutBadge: "⌘1", keyCode: 18, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "cmd_2", title: "发送 ⌘2", shortcutBadge: "⌘2", keyCode: 19, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "cmd_3", title: "发送 ⌘3", shortcutBadge: "⌘3", keyCode: 20, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "cmd_4", title: "发送 ⌘4", shortcutBadge: "⌘4", keyCode: 21, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "ctrl_tab", title: "发送 ⌃Tab", shortcutBadge: "⌃Tab", keyCode: 48, modifiers: 0x02),
+        VelaRemoteShortcutPreset(id: "ctrl_shift_tab", title: "发送 ⌃⇧Tab", shortcutBadge: "⌃⇧Tab", keyCode: 48, modifiers: 0x02 | 0x01),
+        VelaRemoteShortcutPreset(id: "ctrl_cmd_f", title: "发送 ⌃⌘F（远程全屏）", shortcutBadge: "⌃⌘F", keyCode: 3, modifiers: 0x02 | 0x08),
+    ]
+
+    /// On Windows remotes (`KeyTranslationMode::MacAdaptive`), `0x08` (Command) translates to `Ctrl`,
+    /// while `Ctrl+Command+F` would become `Ctrl+Win+F` instead of fullscreen, so `⌃⌘F` is omitted.
+    static let windowsInterceptedLocalShortcuts: [VelaRemoteShortcutPreset] = [
+        VelaRemoteShortcutPreset(id: "win_ctrl_1", title: "发送 Ctrl+1", shortcutBadge: "Ctrl+1", keyCode: 18, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "win_ctrl_2", title: "发送 Ctrl+2", shortcutBadge: "Ctrl+2", keyCode: 19, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "win_ctrl_3", title: "发送 Ctrl+3", shortcutBadge: "Ctrl+3", keyCode: 20, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "win_ctrl_4", title: "发送 Ctrl+4", shortcutBadge: "Ctrl+4", keyCode: 21, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "win_ctrl_tab", title: "发送 Ctrl+Tab", shortcutBadge: "Ctrl+Tab", keyCode: 48, modifiers: 0x02),
+        VelaRemoteShortcutPreset(id: "win_ctrl_shift_tab", title: "发送 Ctrl+Shift+Tab", shortcutBadge: "Ctrl+Shift+Tab", keyCode: 48, modifiers: 0x02 | 0x01),
+    ]
+
+    static func presets(forHostOs hostOs: String) -> [VelaRemoteShortcutPreset] {
+        hostOs.lowercased() == "windows" ? windowsInterceptedLocalShortcuts : macOSInterceptedLocalShortcuts
+    }
+}
+
 @MainActor
 final class VelaDesktopViewerViewModel: ObservableObject {
     // Quick-connect / editing fields
@@ -84,7 +203,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @Published var activeFailureMessage: String?
     @Published var activeHostName: String = ""
     @Published var activeHostOs: String = "unknown"
-    @Published var statusText: String = "选择已保存电脑、局域网设备，或粘贴配对码一键连接"
+    @Published var statusText: String = "选择已保存电脑、局域网设备，或粘贴配对信息一键连接"
     @Published var remoteResolutionText: String = ""
     @Published var liveFps: Int = 0
     @Published var liveRttMs: Int?
@@ -271,6 +390,80 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
         wireVideoPipeline()
         wireCanvasInputs()
+    }
+
+    /// Side-effect-free preview initializer for deterministic offscreen toolbar & fullscreen HUD snapshots.
+    private init(previewHostsStore: VelaSavedHostsStore) {
+        self.hostsStore = previewHostsStore
+        self.inputLifecycleCoordinator = VelaViewerInputLifecycleCoordinator(
+            pool: sessionPool,
+            heldInputs: canvasView.heldInputs
+        )
+        self.videoPipeline = VelaViewerVideoPipeline(hdrDisplayLayer: canvasView.hdrDisplayLayer)
+    }
+
+    static func makePreview(
+        hostNames: [(name: String, os: String)] = [("Studio-Win11", "windows")],
+        isFullScreen: Bool = false,
+        isRawMouseModeEnabled: Bool = false,
+        clipboardSyncEnabled: Bool = true,
+        audioEnabled: Bool = true
+    ) -> VelaDesktopViewerViewModel {
+        let previewURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-viewer-preview-\(UUID().uuidString).json")
+        let vm = VelaDesktopViewerViewModel(previewHostsStore: VelaSavedHostsStore(fileURL: previewURL))
+        let syntheticFp = String(repeating: "ab", count: 32)
+        var slots: [VelaViewerHostSlotState] = []
+        for (idx, item) in hostNames.enumerated() {
+            let saved = VelaSavedHost(
+                id: "preview-slot-\(idx)",
+                name: item.name,
+                hostOs: item.os,
+                lanIp: "192.168.1.\(60 + idx)",
+                port: 47890,
+                fingerprint: syntheticFp,
+                displayMode: .qhd1440p,
+                preferredRefreshHz: 120,
+                audioEnabled: audioEnabled
+            )
+            var slot = VelaViewerHostSlotState(savedHost: saved, connectionEpoch: UInt64(idx + 1))
+            slot.isConnecting = false
+            slot.isTransportConnected = true
+            slot.isConnected = true
+            slot.isStandby = idx > 0
+            slot.supportsDisplayTargetAndPause = true
+            slot.virtualSupported = true
+            slot.activeDisplayId = "virtual"
+            slot.displays = [
+                VelaHostDisplayInfo(id: "virtual", name: "虚拟副屏", width: 2560, height: 1440, scale: 1, isPrimary: false, isVirtual: true),
+                VelaHostDisplayInfo(id: "primary", name: "主显示器", width: 3840, height: 2160, scale: 2, isPrimary: true, isVirtual: false),
+            ]
+            slot.liveFps = 120
+            slot.liveRttMs = 4
+            slot.remoteResolutionText = "2560×1440 · HEVC"
+            slots.append(slot)
+        }
+        vm.connectedSlots = slots
+        vm.activeHostId = slots.first?.id
+        vm.activeHostName = slots.first?.hostName ?? ""
+        vm.activeHostOs = slots.first?.hostOs ?? "windows"
+        vm.isConnected = true
+        vm.isConnecting = false
+        vm.activeHostDisplays = slots.first?.displays ?? []
+        vm.activeDisplayTargetId = "virtual"
+        vm.activeHostVirtualSupported = true
+        vm.activeSlotSupportsDisplayTarget = true
+        vm.displayMode = .qhd1440p
+        vm.preferredRefreshHz = 120
+        vm.audioEnabled = audioEnabled
+        vm.clipboardSyncEnabled = clipboardSyncEnabled
+        vm.isRawMouseModeEnabled = isRawMouseModeEnabled
+        vm.liveFps = 120
+        vm.liveRttMs = 4
+        vm.remoteResolutionText = "2560×1440 · HEVC"
+        vm.isFullScreen = isFullScreen
+        vm.showFullScreenHud = isFullScreen
+        return vm
     }
 
     deinit {
@@ -480,7 +673,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     func saveCurrentFormWithoutConnecting() {
         let draft = buildDraftHostFromForm()
         guard draft.candidatesCSV != nil || !draft.p2pEndpointId.isEmpty else {
-            statusText = "请先填写目标电脑 IP:端口 或粘贴配对码"
+            statusText = "请先填写目标电脑 IP:端口 或粘贴配对信息"
             return
         }
         let saved = hostsStore.upsert(draft)
@@ -527,7 +720,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     func pastePairingFromClipboard() {
         guard let raw = NSPasteboard.general.string(forType: .string),
               let info = VelaPairingInfo.parseQRJSON(raw) else {
-            statusText = "剪贴板中未检测到有效的 Vela 配对码 JSON"
+            statusText = "剪贴板中未检测到有效的 Vela 配对信息"
             return
         }
 
@@ -570,7 +763,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         let trimmedAddr = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedP2P = p2pEndpointId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAddr.isEmpty || !trimmedP2P.isEmpty else {
-            statusText = "请输入目标电脑 IP:端口 或粘贴配对码"
+            statusText = "请输入目标电脑 IP:端口 或粘贴配对信息"
             return
         }
         let draft = buildDraftHostFromForm()
@@ -586,7 +779,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         let candidatesCSV = dialHost.candidatesCSV
         let trimmedP2P = dialHost.p2pEndpointId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard candidatesCSV != nil || !trimmedP2P.isEmpty else {
-            statusText = "请输入目标电脑 IP:端口 或粘贴配对码"
+            statusText = "请输入目标电脑 IP:端口 或粘贴配对信息"
             return
         }
 
@@ -951,6 +1144,20 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         unlockForm.setStatus("已发送 Ctrl+Alt+Del")
     }
 
+    /// Synthesizes a key-down + key-up chord directly to the active remote computer for shortcuts
+    /// locally intercepted by the macOS Viewer (`⌘1..4`, `⌃Tab`, `⌃⌘F`) while preserving bare `Esc` passthrough.
+    func sendRemoteShortcut(_ preset: VelaRemoteShortcutPreset) {
+        guard let bridge = activeBridge, isConnected else { return }
+        videoPipeline.recordUserInput()
+        if let down = ProtocolCodec.keyInput(macKeycode: preset.keyCode, modifiers: preset.modifiers, down: true) {
+            _ = bridge.sendControlJSON(down)
+        }
+        if let up = ProtocolCodec.keyInput(macKeycode: preset.keyCode, modifiers: preset.modifiers, down: false) {
+            _ = bridge.sendControlJSON(up)
+        }
+        restoreCanvasFocusIfNeeded()
+    }
+
     private func sendReleasedInput(_ release: VelaViewerReleasedInput, toSlotId slotId: String) {
         guard let bridge = bridges[slotId] else { return }
         switch release.kind {
@@ -1064,7 +1271,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         bridges.removeAll()
         resetSharedDecoderAndCanvas(removingDisplayedImage: true)
         syncPublishedFromPool()
-        statusText = "选择已保存电脑、局域网设备，或粘贴配对码一键连接"
+        statusText = "选择已保存电脑、局域网设备，或粘贴配对信息一键连接"
     }
 
     func restoreCanvasFocusIfNeeded() {
@@ -2982,32 +3189,71 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
 // MARK: - SwiftUI Desktop Viewer Root View
 
+enum VelaDesktopViewerPreviewMode {
+    case fullWorkspace
+    case connectedToolbarOnly
+    case fullScreenHudOnly
+}
+
 struct VelaDesktopViewerView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: VelaDesktopViewerViewModel
+    var previewWidthOverride: CGFloat? = nil
+    var previewRenderMode: VelaDesktopViewerPreviewMode = .fullWorkspace
+    @State private var measuredWorkspaceWidth: CGFloat = 1200
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
+    private var effectiveToolbarWidth: CGFloat {
+        previewWidthOverride ?? max(640, measuredWorkspaceWidth)
+    }
+
+    private var effectiveHudWidth: CGFloat {
+        if let previewWidthOverride {
+            return max(640, previewWidthOverride)
+        }
+        return max(640, min(measuredWorkspaceWidth - 48, 1280))
+    }
+
+    private func toolbarLayoutPlan(compact: Bool) -> VelaViewerToolbarLayoutPlan {
+        VelaViewerToolbarLayoutPolicy.plan(
+            availableWidth: compact ? effectiveHudWidth : effectiveToolbarWidth,
+            compact: compact,
+            hostTabCount: max(1, model.connectedSlots.count),
+            hasDisplayTarget: model.activeSlotSupportsDisplayTarget && !model.activeHostDisplays.isEmpty,
+            supportsDisplayMode: !model.activeSlotSupportsDisplayTarget || model.activeDisplayTargetId == "virtual",
+            hasTelemetry: !telemetrySummaryText.isEmpty,
+            hasGamepadPill: model.gamepadSummary.hasAnyActivity
+        )
+    }
+
     var body: some View {
-        ZStack(alignment: .top) {
-            if model.hasAnyOpenSlot {
-                connectedWorkspace
-            } else {
-                computersHubView
+        switch previewRenderMode {
+        case .connectedToolbarOnly:
+            connectedToolbar
+        case .fullScreenHudOnly:
+            fullScreenFloatingHud
+        case .fullWorkspace:
+            ZStack(alignment: .top) {
+                if model.hasAnyOpenSlot {
+                    connectedWorkspace
+                } else {
+                    computersHubView
+                }
             }
-        }
-        .frame(minWidth: 920, minHeight: 600)
-        .background(model.hasAnyOpenSlot ? Color.black : palette.canvasBg)
-        .sheet(item: $model.renameTargetHost) { target in
-            renameHostSheet(target: target)
-        }
-        .sheet(isPresented: $model.showAddHostSheet) {
-            addHostSheet
-        }
-        .sheet(isPresented: $model.showCustomResolutionSheet, onDismiss: {
-            model.restoreCanvasFocusIfNeeded()
-        }) {
-            customResolutionSheet
+            .frame(minWidth: 920, minHeight: 600)
+            .background(model.hasAnyOpenSlot ? Color.black : palette.canvasBg)
+            .sheet(item: $model.renameTargetHost) { target in
+                renameHostSheet(target: target)
+            }
+            .sheet(isPresented: $model.showAddHostSheet) {
+                addHostSheet
+            }
+            .sheet(isPresented: $model.showCustomResolutionSheet, onDismiss: {
+                model.restoreCanvasFocusIfNeeded()
+            }) {
+                customResolutionSheet
+            }
         }
     }
 
@@ -3377,15 +3623,31 @@ struct VelaDesktopViewerView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        if proxy.size.width > 0 {
+                            measuredWorkspaceWidth = proxy.size.width
+                        }
+                    }
+                    .onChange(of: proxy.size.width) { _, newWidth in
+                        if newWidth > 0 {
+                            measuredWorkspaceWidth = newWidth
+                        }
+                    }
+            }
+        )
     }
 
-    private var connectedToolbar: some View {
-        HStack(spacing: 8) {
+    fileprivate var connectedToolbar: some View {
+        let plan = toolbarLayoutPlan(compact: false)
+        return HStack(spacing: 8) {
             VelaEmblemView(size: 20)
 
             connectedHostTabStrip(compact: false)
 
-            if !telemetrySummaryText.isEmpty {
+            if plan.showInlineTelemetry {
                 VelaStatusPill(text: telemetrySummaryText, tone: .accent)
             }
 
@@ -3398,10 +3660,12 @@ struct VelaDesktopViewerView: View {
             if model.activeSlotSupportsDisplayTarget && !model.activeHostDisplays.isEmpty {
                 displayTargetMenu(compact: false)
             }
-            if !model.activeSlotSupportsDisplayTarget || model.activeDisplayTargetId == "virtual" {
+            if plan.isInline(.displayMode) {
                 displayModeMenu(compact: false)
             }
-            refreshRateMenu(compact: false)
+            if plan.isInline(.refreshRate) {
+                refreshRateMenu(compact: false)
+            }
 
             toolbarIconButton(
                 icon: model.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
@@ -3411,28 +3675,36 @@ struct VelaDesktopViewerView: View {
                 model.toggleAudio()
             }
 
-            toolbarIconButton(
-                icon: "doc.on.clipboard",
-                active: model.clipboardSyncEnabled,
-                help: model.clipboardSyncEnabled ? "双向剪贴板已开启" : "双向剪贴板已暂停"
-            ) {
-                model.toggleClipboardSync()
+            if plan.isInline(.clipboard) {
+                toolbarIconButton(
+                    icon: "doc.on.clipboard",
+                    active: model.clipboardSyncEnabled,
+                    help: model.clipboardSyncEnabled ? "双向剪贴板已开启（点击暂停）" : "双向剪贴板已暂停（点击开启）"
+                ) {
+                    model.toggleClipboardSync()
+                }
             }
 
-            toolbarIconButton(
-                icon: "scope",
-                active: model.isRawMouseModeEnabled,
-                help: model.isRawMouseModeEnabled ? "关闭原始 FPS 鼠标锁定 (⌃⌥G)" : "开启原始 FPS 鼠标锁定 (⌃⌥G 释放)"
-            ) {
-                model.toggleRawMouseMode()
+            if plan.isInline(.rawMouse) {
+                toolbarIconButton(
+                    icon: "scope",
+                    active: model.isRawMouseModeEnabled,
+                    help: model.isRawMouseModeEnabled
+                        ? "关闭 FPS 相对鼠标锁定（⌃⌥G 或 ⌥Esc 释放）"
+                        : "开启 FPS 相对鼠标锁定（⌃⌥G 切换，⌥Esc 释放）"
+                ) {
+                    model.toggleRawMouseMode()
+                }
             }
 
-            toolbarIconButton(
-                icon: "arrow.up.doc",
-                active: model.activeFileTransfer != nil || model.pendingIncomingFileOffer != nil,
-                help: "发送文件到远程主机（也支持直接拖入窗口）"
-            ) {
-                model.presentSendFilePanel()
+            if plan.isInline(.sendFile) {
+                toolbarIconButton(
+                    icon: "arrow.up.doc",
+                    active: model.activeFileTransfer != nil || model.pendingIncomingFileOffer != nil,
+                    help: "发送文件到远程电脑（也支持直接拖入窗口）"
+                ) {
+                    model.presentSendFilePanel()
+                }
             }
 
             toolbarIconButton(
@@ -3442,6 +3714,8 @@ struct VelaDesktopViewerView: View {
             ) {
                 model.onRequestToggleFullScreen?()
             }
+
+            viewerMoreMenu(compact: false, plan: plan)
 
             Button {
                 if let activeId = model.activeHostId {
@@ -3589,12 +3863,13 @@ struct VelaDesktopViewerView: View {
     }
 
     private var fullScreenFloatingHud: some View {
-        HStack(spacing: 10) {
+        let plan = toolbarLayoutPlan(compact: true)
+        return HStack(spacing: 8) {
             VelaEmblemView(size: 18)
 
             connectedHostTabStrip(compact: true)
 
-            if !telemetrySummaryText.isEmpty {
+            if plan.showInlineTelemetry {
                 Text(telemetrySummaryText)
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(Color(hex: 0x7AF0FA))
@@ -3611,36 +3886,52 @@ struct VelaDesktopViewerView: View {
             if model.activeSlotSupportsDisplayTarget && !model.activeHostDisplays.isEmpty {
                 displayTargetMenu(compact: true)
             }
-            if !model.activeSlotSupportsDisplayTarget || model.activeDisplayTargetId == "virtual" {
+            if plan.isInline(.displayMode) {
                 displayModeMenu(compact: true)
             }
-            refreshRateMenu(compact: true)
+            if plan.isInline(.refreshRate) {
+                refreshRateMenu(compact: true)
+            }
 
-            Button {
+            compactHudIconButton(
+                icon: model.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                active: model.audioEnabled,
+                help: model.audioEnabled ? "静音远程声音" : "开启远程声音"
+            ) {
                 model.toggleAudio()
-            } label: {
-                Image(systemName: model.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(model.audioEnabled ? Color(hex: 0x7AF0FA) : .white.opacity(0.55))
-                    .frame(width: 24, height: 24)
             }
-            .buttonStyle(.plain)
-            .help(model.audioEnabled ? "静音远程声音" : "开启远程声音")
 
-            Button {
-                model.presentSendFilePanel()
-            } label: {
-                Image(systemName: "arrow.up.doc")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(
-                        (model.activeFileTransfer != nil || model.pendingIncomingFileOffer != nil)
-                            ? Color(hex: 0x7AF0FA)
-                            : .white.opacity(0.82)
-                    )
-                    .frame(width: 24, height: 24)
+            if plan.isInline(.clipboard) {
+                compactHudIconButton(
+                    icon: "doc.on.clipboard",
+                    active: model.clipboardSyncEnabled,
+                    help: model.clipboardSyncEnabled ? "双向剪贴板已开启（点击暂停）" : "双向剪贴板已暂停（点击开启）"
+                ) {
+                    model.toggleClipboardSync()
+                }
             }
-            .buttonStyle(.plain)
-            .help("发送文件到远程主机")
+
+            if plan.isInline(.rawMouse) {
+                compactHudIconButton(
+                    icon: "scope",
+                    active: model.isRawMouseModeEnabled,
+                    help: model.isRawMouseModeEnabled
+                        ? "关闭 FPS 相对鼠标锁定（⌃⌥G 或 ⌥Esc 释放）"
+                        : "开启 FPS 相对鼠标锁定（⌃⌥G 切换，⌥Esc 释放）"
+                ) {
+                    model.toggleRawMouseMode()
+                }
+            }
+
+            if plan.isInline(.sendFile) {
+                compactHudIconButton(
+                    icon: "arrow.up.doc",
+                    active: model.activeFileTransfer != nil || model.pendingIncomingFileOffer != nil,
+                    help: "发送文件到远程电脑"
+                ) {
+                    model.presentSendFilePanel()
+                }
+            }
 
             Button {
                 model.canvasView.releaseHeldRemoteModifiers()
@@ -3658,7 +3949,9 @@ struct VelaDesktopViewerView: View {
                 .background(Color.white.opacity(0.14), in: Capsule())
             }
             .buttonStyle(.plain)
-            .help("按 ⌃⌘F 退出全屏（Esc 键仍透传至远程主机）")
+            .help("按 ⌃⌘F 退出全屏（Esc 键仍透传至远程电脑）")
+
+            viewerMoreMenu(compact: true, plan: plan)
 
             Button {
                 if let activeId = model.activeHostId {
@@ -3781,15 +4074,19 @@ struct VelaDesktopViewerView: View {
     ) -> some View {
         let isActive = (slot.id == model.activeHostId)
         let dotColor: Color = {
-            if slot.isFailed { return palette.red }
-            if slot.isConnecting { return palette.amber }
-            if isActive { return palette.green }
+            if slot.isFailed { return compact ? Color(hex: 0xFF7A7A) : palette.red }
+            if slot.isConnecting { return compact ? Color(hex: 0xF2B645) : palette.amber }
+            if isActive { return compact ? Color(hex: 0x3FB950) : palette.green }
             return Color(hex: 0x3B82F6)
         }()
         let titleText = slot.hostName.isEmpty ? "远程桌面" : slot.hostName
         let textColor: Color = {
-            if compact { return isActive ? .white : Color.white.opacity(0.74) }
+            if compact { return isActive ? .white : Color.white.opacity(0.84) }
             return isActive ? palette.inkPrimary : palette.inkSecondary
+        }()
+        let shortcutHintColor: Color = {
+            if compact { return isActive ? Color.white.opacity(0.92) : Color.white.opacity(0.82) }
+            return palette.inkSecondary
         }()
         let fillColor: Color = {
             if compact {
@@ -3822,7 +4119,7 @@ struct VelaDesktopViewerView: View {
                     if showShortcutBadge && index < 4 {
                         Text("⌘\(index + 1)")
                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(textColor.opacity(0.7))
+                            .foregroundStyle(shortcutHintColor)
                     }
                 }
             }
@@ -3854,14 +4151,15 @@ struct VelaDesktopViewerView: View {
 
     private func displayTargetMenu(compact: Bool) -> some View {
         let activeDisplay = model.activeHostDisplays.first { $0.id == model.activeDisplayTargetId }
+        let useShortLabel = compact && !toolbarLayoutPlan(compact: true).overflowSecondary.isEmpty
         let badgeText: String = {
             guard let activeDisplay else {
                 if model.activeDisplayTargetId == "virtual" {
-                    return compact ? "虚拟屏" : "虚拟副屏"
+                    return useShortLabel ? "虚拟屏" : "虚拟副屏"
                 }
                 return "实体主屏"
             }
-            if activeDisplay.isVirtual { return compact ? "虚拟屏" : "虚拟副屏" }
+            if activeDisplay.isVirtual { return useShortLabel ? "虚拟屏" : "虚拟副屏" }
             if activeDisplay.isPrimary { return "实体主屏" }
             return activeDisplay.name
         }()
@@ -4115,6 +4413,192 @@ struct VelaDesktopViewerView: View {
         .help(help)
     }
 
+    private func compactHudIconButton(
+        icon: String,
+        active: Bool,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(active ? Color(hex: 0x7AF0FA) : Color.white.opacity(0.76))
+                .frame(width: 26, height: 24)
+                .background(
+                    active ? Color(hex: 0x2AD1E3, opacity: 0.20) : Color.white.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .strokeBorder(active ? Color(hex: 0x7AF0FA, opacity: 0.35) : Color.clear, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private func viewerMoreMenu(compact: Bool, plan: VelaViewerToolbarLayoutPlan) -> some View {
+        let hasOverflow = !plan.overflowSecondary.isEmpty
+        return Menu {
+            if !plan.showInlineTelemetry && !telemetrySummaryText.isEmpty {
+                Section("连接遥测") {
+                    Text(telemetrySummaryText)
+                }
+            }
+
+            if hasOverflow {
+                Section("更多控制") {
+                    ForEach(plan.overflowSecondary) { action in
+                        switch action {
+                        case .clipboard:
+                            Button {
+                                model.toggleClipboardSync()
+                            } label: {
+                                if model.clipboardSyncEnabled {
+                                    Label("双向剪贴板同步", systemImage: "checkmark")
+                                } else {
+                                    Text("双向剪贴板同步（已暂停）")
+                                }
+                            }
+                        case .rawMouse:
+                            Button {
+                                model.toggleRawMouseMode()
+                            } label: {
+                                if model.isRawMouseModeEnabled {
+                                    Label("FPS 相对鼠标锁定（⌃⌥G / ⌥Esc 释放）", systemImage: "checkmark")
+                                } else {
+                                    Text("FPS 相对鼠标锁定（⌃⌥G / ⌥Esc 释放）")
+                                }
+                            }
+                        case .sendFile:
+                            Button("发送文件到远程电脑…") {
+                                model.presentSendFilePanel()
+                            }
+                        case .displayMode:
+                            Menu("分辨率与缩放模式") {
+                                Section("自适应") {
+                                    ForEach(VelaViewerDisplayMode.adaptiveModes, id: \.self) { mode in
+                                        Button {
+                                            model.setDisplayMode(mode)
+                                        } label: {
+                                            if mode == model.displayMode {
+                                                Label(mode.label, systemImage: "checkmark")
+                                            } else {
+                                                Text(mode.label)
+                                            }
+                                        }
+                                    }
+                                }
+                                Section("固定分辨率预设") {
+                                    ForEach(VelaViewerDisplayMode.fixedPresetModes, id: \.self) { mode in
+                                        Button {
+                                            model.setDisplayMode(mode)
+                                        } label: {
+                                            if mode == model.displayMode {
+                                                Label(mode.label, systemImage: "checkmark")
+                                            } else {
+                                                Text(mode.label)
+                                            }
+                                        }
+                                    }
+                                }
+                                Divider()
+                                Button("自定义分辨率…") {
+                                    model.presentCustomResolutionEditor()
+                                }
+                                Button("立即适配当前窗口尺寸") {
+                                    model.applyCurrentDisplayTargetToRemote(force: true)
+                                }
+                            }
+                        case .refreshRate:
+                            Menu("目标刷新率") {
+                                Button {
+                                    model.setPreferredRefreshHz(0)
+                                } label: {
+                                    if model.preferredRefreshHz == 0 {
+                                        Label("自动（局域网高刷 / 远程 60Hz）", systemImage: "checkmark")
+                                    } else {
+                                        Text("自动（局域网高刷 / 远程 60Hz）")
+                                    }
+                                }
+                                Button {
+                                    model.setPreferredRefreshHz(60)
+                                } label: {
+                                    if model.preferredRefreshHz == 60 {
+                                        Label("60 Hz（省电稳定）", systemImage: "checkmark")
+                                    } else {
+                                        Text("60 Hz（省电稳定）")
+                                    }
+                                }
+                                Button {
+                                    model.setPreferredRefreshHz(120)
+                                } label: {
+                                    if model.preferredRefreshHz == 120 {
+                                        Label("120 Hz（极速顺滑）", systemImage: "checkmark")
+                                    } else {
+                                        Text("120 Hz（极速顺滑）")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Menu("发送到远程") {
+                let remotePresets = VelaRemoteShortcutPreset.presets(forHostOs: model.activeHostOs)
+                ForEach(remotePresets.prefix(4)) { preset in
+                    Button(preset.title) {
+                        model.sendRemoteShortcut(preset)
+                    }
+                    .disabled(!model.isConnected)
+                }
+                Divider()
+                ForEach(remotePresets.dropFirst(4)) { preset in
+                    Button(preset.title) {
+                        model.sendRemoteShortcut(preset)
+                    }
+                    .disabled(!model.isConnected)
+                }
+                if model.activeHostOs.lowercased() == "windows" {
+                    Divider()
+                    Button("发送 Ctrl+Alt+Del") {
+                        model.sendRemoteCtrlAltDel()
+                    }
+                    .disabled(!model.isConnected)
+                }
+            }
+        } label: {
+            HStack(spacing: 3.5) {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 11.5, weight: .bold))
+                if hasOverflow {
+                    Circle()
+                        .fill(compact ? Color(hex: 0x7AF0FA) : palette.accent)
+                        .frame(width: 4.5, height: 4.5)
+                }
+            }
+            .foregroundStyle(compact ? Color.white : palette.inkSecondary)
+            .frame(width: hasOverflow ? 32 : 26, height: compact ? 24 : 26)
+            .background(
+                compact ? Color.white.opacity(0.16) : palette.wellBg,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        compact ? Color.white.opacity(0.24) : palette.wellBorder,
+                        lineWidth: 1
+                    )
+            )
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("更多控制与「发送到远程」快捷键（裸 Esc 始终直通远程）")
+    }
+
     // MARK: - Disconnected Computers Hub
 
     private var computersHubView: some View {
@@ -4159,10 +4643,10 @@ struct VelaDesktopViewerView: View {
         HStack(spacing: 10) {
             VelaEmblemView(size: 24)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Vela 桌面控制")
+                Text("其他电脑")
                     .font(.system(size: 13.5, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
-                Text("支持原生全屏 (⌃⌘F) · 硬件低延迟解码 · 自动保存主机")
+                Text("支持原生全屏 (⌃⌘F) · 硬件低延迟解码 · 自动保存电脑")
                     .font(.system(size: 10.5))
                     .foregroundStyle(palette.inkTertiary)
             }
@@ -4175,7 +4659,7 @@ struct VelaDesktopViewerView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.on.clipboard")
                         .font(.system(size: 11.5, weight: .semibold))
-                    Text("粘贴配对码并连接")
+                    Text("粘贴配对信息并连接")
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .foregroundStyle(palette.primaryCtaInk)
@@ -4250,7 +4734,7 @@ struct VelaDesktopViewerView: View {
                         Text("还没有已保存的远程电脑")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(palette.inkPrimary)
-                        Text("在 Windows 或另一台 Mac 的 Vela 中点击「复制配对码」，再点右上角「粘贴配对码并连接」，连接后会自动保存。")
+                        Text("在 Windows 或另一台 Mac 的 Vela 中点击「复制配对信息」，再点右上角「粘贴配对信息并连接」，连接后会自动保存。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.inkSecondary)
                     }
@@ -4422,10 +4906,10 @@ struct VelaDesktopViewerView: View {
                 }
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("配对码（首次配对必填，已配对可留空）")
+                        Text("一次性验证码（首次配对必填，已配对可留空）")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(palette.inkTertiary)
-                        SecureField("输入目标电脑显示的配对码", text: $model.pairingToken)
+                        SecureField("输入目标电脑显示的一次性验证码", text: $model.pairingToken)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(palette.inkPrimary)
@@ -4517,7 +5001,7 @@ struct VelaDesktopViewerView: View {
                         .foregroundStyle(palette.inkSecondary)
                 }
                 Spacer()
-                Button("粘贴配对码") {
+                Button("粘贴配对信息") {
                     model.pastePairingFromClipboard()
                 }
                 .buttonStyle(.plain)
@@ -4872,7 +5356,7 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
         win.onBeforeToggleFullScreen = { [weak vm] in
             vm?.canvasView.releaseHeldRemoteModifiers()
         }
-        win.title = "Vela 桌面控制"
+        win.title = "Vela · 其他电脑"
         win.backgroundColor = NSColor.black
         win.collectionBehavior = [.fullScreenPrimary, .managed]
         win.contentViewController = hosting
@@ -5024,7 +5508,7 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
 
         // Hosts switching menu (Cmd+1..Cmd+4 & Ctrl+Tab)
         let hostsItem = NSMenuItem()
-        let hostsMenu = NSMenu(title: "主机")
+        let hostsMenu = NSMenu(title: "其他电脑")
         for idx in 1...4 {
             let sel: Selector
             switch idx {
@@ -5081,4 +5565,97 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
     @objc private func switchToHostTab4(_ sender: Any?) { _ = viewModel?.switchToShortcutTab(4) }
     @objc private func cycleNextHostTab(_ sender: Any?) { _ = viewModel?.cycleSlot(forward: true) }
     @objc private func cyclePrevHostTab(_ sender: Any?) { _ = viewModel?.cycleSlot(forward: false) }
+}
+
+// MARK: - Offscreen Toolbar & Fullscreen HUD Preview Snapshots
+
+struct VelaViewerToolbarPreviewCanvas: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let wideModel: VelaDesktopViewerViewModel
+    let narrowModel: VelaDesktopViewerViewModel
+
+    private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("WINDOWED TOOLBAR · 1200PT (ALL INLINE + MORE MENU)")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.inkTertiary)
+                VelaDesktopViewerView(
+                    model: wideModel,
+                    previewWidthOverride: 1200,
+                    previewRenderMode: .connectedToolbarOnly
+                )
+                .frame(width: 1200)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(palette.cardBorder, lineWidth: 1)
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("WINDOWED TOOLBAR · 920PT WITH 3 TABS (RESPONSIVE OVERFLOW INTO MORE)")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.inkTertiary)
+                VelaDesktopViewerView(
+                    model: narrowModel,
+                    previewWidthOverride: 920,
+                    previewRenderMode: .connectedToolbarOnly
+                )
+                .frame(width: 920)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(palette.cardBorder, lineWidth: 1)
+                )
+            }
+        }
+        .padding(20)
+        .frame(width: 1240, alignment: .leading)
+        .background(palette.canvasBg)
+    }
+}
+
+struct VelaViewerFullScreenHudPreviewCanvas: View {
+    let wideModel: VelaDesktopViewerViewModel
+    let narrowModel: VelaDesktopViewerViewModel
+    let simulatedHostScheme: ColorScheme
+
+    var body: some View {
+        VStack(alignment: .center, spacing: 24) {
+            VStack(spacing: 8) {
+                Text("FULLSCREEN HUD · 1280PT (CLIPBOARD + FPS MOUSE + MORE PARITY)")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.68))
+                VelaDesktopViewerView(
+                    model: wideModel,
+                    previewWidthOverride: 1280,
+                    previewRenderMode: .fullScreenHudOnly
+                )
+            }
+
+            VStack(spacing: 8) {
+                Text("FULLSCREEN HUD · 900PT 3 TABS (RESPONSIVE OVERFLOW + CONTRAST SAFE)")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.68))
+                VelaDesktopViewerView(
+                    model: narrowModel,
+                    previewWidthOverride: 900,
+                    previewRenderMode: .fullScreenHudOnly
+                )
+            }
+        }
+        .padding(28)
+        .frame(width: 1320)
+        .background(
+            LinearGradient(
+                colors: [Color(hex: 0x0A1016), Color(hex: 0x16222E)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+        .environment(\.colorScheme, simulatedHostScheme)
+    }
 }

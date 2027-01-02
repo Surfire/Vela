@@ -737,7 +737,6 @@ struct RawMouseCaptureController {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl RawMouseCaptureController {
-    #[cfg(test)]
     fn is_opted_in(&self) -> bool {
         self.opted_in
     }
@@ -1016,6 +1015,25 @@ pub fn is_remote_lock_live_unlock_available(
     screen_sharing_available
 }
 
+/// Builds the pair of `ControlMessage::Input(InputEvent::Key)` frames forwarding a bare `F11`
+/// keystroke to the remote host (since local bare `F11` toggles Desktop Viewer fullscreen).
+pub fn build_remote_f11_messages() -> [ControlMessage; 2] {
+    let mac_keycode =
+        crate::viewer::input_map::vk_to_mac_keycode(crate::keymap::vk::F11, false).unwrap_or(103);
+    [
+        ControlMessage::Input(InputEvent::Key {
+            mac_keycode,
+            modifiers: 0,
+            down: true,
+        }),
+        ControlMessage::Input(InputEvent::Key {
+            mac_keycode,
+            modifiers: 0,
+            down: false,
+        }),
+    ]
+}
+
 /// Builds the pair of `ControlMessage::Input(InputEvent::Key)` frames representing a one-click
 /// `Ctrl+Alt+Del` (`SendSAS`) chord for Windows hosts.
 pub fn build_ctrl_alt_del_messages() -> [ControlMessage; 2] {
@@ -1054,7 +1072,7 @@ pub fn format_remote_lock_banner_text(
             "Enable Screen Sharing on remote Mac first".to_string()
         }
     } else if zh {
-        "远程已锁屏 · 请在宿主机本地解锁".to_string()
+        "远程已锁屏 · 请在远程电脑本地解锁".to_string()
     } else {
         "Remote locked · Unlock on host".to_string()
     }
@@ -2801,28 +2819,688 @@ pub(crate) fn toolbar_pill_text_inset_x(dpi: u32) -> i32 {
 ///
 /// Mirrors `win32::paint_toolbar` so both Win32 GDI tests and cross-platform layout tests
 /// exercise the exact production arithmetic.
+#[cfg(any(windows, test))]
 pub(crate) fn toolbar_pill_width(text_w: i32, dpi: u32) -> i32 {
     (text_w.max(0) + scale_px(22, dpi)).clamp(scale_px(52, dpi), scale_px(184, dpi))
 }
 
 /// Lays out right-side toolbar pills right-to-left and returns each pill's `(left, right)` span.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn layout_right_toolbar_pills(
     client_right: i32,
     dpi: u32,
     text_widths: &[i32],
 ) -> Vec<(i32, i32)> {
+    let pill_widths: Vec<i32> = text_widths
+        .iter()
+        .map(|&tw| toolbar_pill_width(tw, dpi))
+        .collect();
+    layout_right_toolbar_pill_widths(client_right, dpi, &pill_widths)
+}
+
+/// Lays out pre-measured pill widths right-to-left starting from `client_right - pad`.
+#[cfg(any(windows, test))]
+pub(crate) fn layout_right_toolbar_pill_widths(
+    client_right: i32,
+    dpi: u32,
+    pill_widths: &[i32],
+) -> Vec<(i32, i32)> {
     let pad = scale_px(8, dpi);
     let gap = scale_px(6, dpi);
     let mut rx = client_right - pad;
-    let mut spans = Vec::with_capacity(text_widths.len());
-    for &text_w in text_widths {
-        let w = toolbar_pill_width(text_w, dpi);
+    let mut spans = Vec::with_capacity(pill_widths.len());
+    for &w in pill_widths {
         let left = rx - w;
         spans.push((left, rx));
         rx = left - gap;
     }
     spans
+}
+
+/// Canonical right-side Desktop Viewer toolbar controls shared between inline toolbar layout
+/// and the native `More (⋯)` overflow menu.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ToolbarRightControlKind {
+    // Primary controls (anchored right-to-left: Disconnect | More | Fullscreen | Audio | DisplayTarget)
+    Disconnect,
+    More,
+    ToggleFullScreen,
+    ToggleAudio,
+    DisplayTarget,
+    // Secondary controls (promoted inline on wide windows; overflowed into More menu when tight)
+    RawMouse,
+    Clipboard,
+    SendFile,
+    DisplayMode,
+    RefreshRate,
+}
+
+#[cfg(any(windows, test))]
+impl ToolbarRightControlKind {
+    /// Visual ordering right-to-left so `[Audio | Fullscreen | More ⋯ | Disconnect]` stay anchored
+    /// on the far right while `[DisplayTarget | DisplayMode | RefreshRate | SendFile | Clipboard | FPS]`
+    /// group naturally to their left without shifting primary button positions.
+    pub(crate) const fn right_to_left_rank(self) -> u8 {
+        match self {
+            Self::Disconnect => 0,
+            Self::More => 1,
+            Self::ToggleFullScreen => 2,
+            Self::ToggleAudio => 3,
+            Self::RawMouse => 4,
+            Self::Clipboard => 5,
+            Self::SendFile => 6,
+            Self::RefreshRate => 7,
+            Self::DisplayMode => 8,
+            Self::DisplayTarget => 9,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToolbarControlCandidate {
+    pub kind: ToolbarRightControlKind,
+    pub pill_width: i32,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabBadgeMode {
+    None,
+    Compact,
+    Full,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToolbarTabSpec {
+    pub index: usize,
+    pub is_active: bool,
+    pub full_width: i32,
+    pub compact_width: i32,
+    pub min_width: i32,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlannedToolbarTab {
+    pub index: usize,
+    pub left: i32,
+    pub right: i32,
+    pub badge_mode: TabBadgeMode,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlannedToolbarControl {
+    pub kind: ToolbarRightControlKind,
+    pub left: i32,
+    pub right: i32,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ViewerToolbarLayoutPlan {
+    pub visible_tabs: Vec<PlannedToolbarTab>,
+    pub overflow_tab_indices: Vec<usize>,
+    pub add_host_span: Option<(i32, i32)>,
+    pub add_host_overflowed: bool,
+    pub inline_right: Vec<PlannedToolbarControl>,
+    pub overflow_controls: Vec<ToolbarRightControlKind>,
+    pub center_span: (i32, i32),
+}
+
+/// Computes the guaranteed minimum width reserved for the center telemetry / lock status banner
+/// whenever `has_center_status` is true so 4 host tabs + high DPI never silently crush it to 0px.
+#[cfg(any(windows, test))]
+pub(crate) fn toolbar_min_center_status_width(
+    client_width: i32,
+    dpi: u32,
+    has_center_status: bool,
+) -> i32 {
+    if !has_center_status {
+        return scale_px(12, dpi);
+    }
+    let ideal = scale_px(128, dpi);
+    let floor = scale_px(76, dpi);
+    if client_width <= floor * 2 {
+        return (client_width / 4).max(1);
+    }
+    (client_width / 4).clamp(floor, ideal)
+}
+
+#[cfg(any(windows, test))]
+fn total_row_width(widths: &[i32], gap: i32) -> i32 {
+    if widths.is_empty() {
+        0
+    } else {
+        widths.iter().sum::<i32>() + gap * ((widths.len() as i32) - 1)
+    }
+}
+
+/// Pure responsive layout & overflow planner for the Windows Desktop Viewer toolbar.
+///
+/// Guarantees:
+/// 1. Primary right controls (`DisplayTarget | Audio | Fullscreen | More ⋯ | Disconnect`) stay inline
+///    across standard desktop widths while secondary controls (`RawMouse`, `Clipboard`, `SendFile`,
+///    `DisplayMode`, `RefreshRate`) promote inline when space permits and demote cleanly into `More ⋯`.
+/// 2. Connected host tabs display `Ctrl+Alt+1..4` badges (`Full` on standard widths, `Compact` `1..4`
+///    on tighter multi-tab toolbars) whenever `tabs.len() > 1`, and overflow non-active tabs into
+///    `More ⋯` on ultra-narrow high-DPI viewports rather than colliding with right controls.
+/// 3. When `has_center_status` is true, `center_span.1 - center_span.0` is strictly positive and
+///    never silently crushed to 0px across 1..4 tabs and 100%..200% DPI.
+#[cfg(any(windows, test))]
+pub(crate) fn plan_viewer_toolbar_layout(
+    client_width: i32,
+    dpi: u32,
+    tabs: &[ToolbarTabSpec],
+    show_add_host_btn: bool,
+    has_center_status: bool,
+    primary_candidates: &[ToolbarControlCandidate],
+    secondary_candidates_by_priority: &[ToolbarControlCandidate],
+) -> ViewerToolbarLayoutPlan {
+    let pad = scale_px(8, dpi);
+    let gap = scale_px(6, dpi);
+    let add_btn_w = scale_px(26, dpi);
+    let min_center_w = toolbar_min_center_status_width(client_width, dpi, has_center_status);
+    let inner_budget = (client_width - 2 * pad).max(1);
+
+    let active_tab_min_w = tabs
+        .iter()
+        .find(|t| t.is_active)
+        .or_else(|| tabs.first())
+        .map(|t| t.min_width)
+        .unwrap_or(0);
+
+    // Emergency pressure valve for pathological ultra-narrow widths (<420 logical px): keep core
+    // primary anchors (`Disconnect`, `More`, `ToggleFullScreen`) inline and overflow `DisplayTarget`
+    // then `ToggleAudio` into `More ⋯` only if keeping all 5 primary pills would collide with 1 tab + center.
+    let mut inline_primary: Vec<ToolbarControlCandidate> = primary_candidates.to_vec();
+    let mut overflow_controls: Vec<ToolbarRightControlKind> = Vec::new();
+    for demotable in [
+        ToolbarRightControlKind::DisplayTarget,
+        ToolbarRightControlKind::ToggleAudio,
+    ] {
+        let prim_widths: Vec<i32> = inline_primary.iter().map(|c| c.pill_width).collect();
+        let prim_total = total_row_width(&prim_widths, gap);
+        let min_left_needed = if active_tab_min_w > 0 {
+            active_tab_min_w
+        } else if show_add_host_btn {
+            add_btn_w
+        } else {
+            0
+        };
+        if min_left_needed + min_center_w + prim_total <= inner_budget {
+            break;
+        }
+        if let Some(pos) = inline_primary.iter().position(|c| c.kind == demotable) {
+            let removed = inline_primary.remove(pos);
+            overflow_controls.push(removed.kind);
+        }
+    }
+
+    let prim_widths: Vec<i32> = inline_primary.iter().map(|c| c.pill_width).collect();
+    let primary_right_w = total_row_width(&prim_widths, gap);
+    let max_left_w = (inner_budget - primary_right_w - min_center_w)
+        .max(active_tab_min_w.min((inner_budget - primary_right_w - scale_px(48, dpi)).max(0)));
+
+    let multi_tabs = tabs.len() > 1;
+    let mut chosen_tabs: Vec<(usize, i32, TabBadgeMode)> = Vec::new();
+    let mut overflow_tab_indices: Vec<usize> = Vec::new();
+    let mut inline_add_host = false;
+    let mut add_host_overflowed = false;
+
+    if tabs.is_empty() {
+        if show_add_host_btn {
+            if add_btn_w <= max_left_w {
+                inline_add_host = true;
+            } else {
+                add_host_overflowed = true;
+            }
+        }
+    } else {
+        let add_extra = if show_add_host_btn {
+            add_btn_w + gap
+        } else {
+            0
+        };
+        let full_widths: Vec<i32> = tabs.iter().map(|t| t.full_width).collect();
+        let compact_widths: Vec<i32> = tabs.iter().map(|t| t.compact_width).collect();
+        let min_widths: Vec<i32> = tabs.iter().map(|t| t.min_width).collect();
+
+        let full_total = total_row_width(&full_widths, gap);
+        let compact_total = total_row_width(&compact_widths, gap);
+        let min_total = total_row_width(&min_widths, gap);
+
+        if full_total + add_extra <= max_left_w {
+            let mode = if multi_tabs {
+                TabBadgeMode::Full
+            } else {
+                TabBadgeMode::None
+            };
+            for t in tabs {
+                chosen_tabs.push((t.index, t.full_width, mode));
+            }
+            inline_add_host = show_add_host_btn;
+        } else if compact_total + add_extra <= max_left_w {
+            let mode = if multi_tabs {
+                TabBadgeMode::Compact
+            } else {
+                TabBadgeMode::None
+            };
+            let slack = max_left_w - (compact_total + add_extra);
+            let bonus_each = slack / (tabs.len() as i32);
+            for t in tabs {
+                let w = (t.compact_width + bonus_each).min(t.full_width);
+                let item_mode = if multi_tabs && w >= t.full_width {
+                    TabBadgeMode::Full
+                } else {
+                    mode
+                };
+                chosen_tabs.push((t.index, w, item_mode));
+            }
+            inline_add_host = show_add_host_btn;
+        } else if min_total <= max_left_w {
+            if show_add_host_btn && min_total + add_extra <= max_left_w {
+                inline_add_host = true;
+            } else if show_add_host_btn {
+                add_host_overflowed = true;
+            }
+            let used_add = if inline_add_host { add_extra } else { 0 };
+            let slack = (max_left_w - (min_total + used_add)).max(0);
+            let bonus_each = slack / (tabs.len() as i32);
+            for t in tabs {
+                let w = (t.min_width + bonus_each).min(t.compact_width);
+                let mode = if multi_tabs && w >= t.compact_width {
+                    TabBadgeMode::Compact
+                } else {
+                    TabBadgeMode::None
+                };
+                chosen_tabs.push((t.index, w, mode));
+            }
+        } else {
+            // Ultra-tight viewport (e.g. 4 tabs @ 150%-200% DPI in narrow window): keep active tab
+            // + fitting neighbors inline and overflow remaining tabs into `More ⋯` so center status
+            // banner is NEVER crushed to 0px.
+            if show_add_host_btn {
+                add_host_overflowed = true;
+            }
+            let active_pos = tabs.iter().position(|t| t.is_active).unwrap_or(0);
+            let mut keep_flags = vec![false; tabs.len()];
+            keep_flags[active_pos] = true;
+            let mut used_w = tabs[active_pos].min_width;
+
+            for pos in 0..tabs.len() {
+                if pos == active_pos {
+                    continue;
+                }
+                let next_w = tabs[pos].min_width + gap;
+                if used_w + next_w <= max_left_w {
+                    keep_flags[pos] = true;
+                    used_w += next_w;
+                }
+            }
+
+            let kept_count = keep_flags.iter().filter(|&&k| k).count().max(1) as i32;
+            let slack = (max_left_w - used_w).max(0);
+            let bonus_each = slack / kept_count;
+
+            for (pos, t) in tabs.iter().enumerate() {
+                if keep_flags[pos] {
+                    let w = (t.min_width + bonus_each).min(t.full_width);
+                    let mode = if !multi_tabs {
+                        TabBadgeMode::None
+                    } else if w >= t.full_width {
+                        TabBadgeMode::Full
+                    } else if w >= t.compact_width {
+                        TabBadgeMode::Compact
+                    } else {
+                        TabBadgeMode::None
+                    };
+                    chosen_tabs.push((t.index, w, mode));
+                } else {
+                    overflow_tab_indices.push(t.index);
+                }
+            }
+        }
+    }
+
+    let mut x = pad;
+    let mut visible_tabs = Vec::with_capacity(chosen_tabs.len());
+    for (index, w, badge_mode) in chosen_tabs {
+        let left = x;
+        let right = x + w;
+        visible_tabs.push(PlannedToolbarTab {
+            index,
+            left,
+            right,
+            badge_mode,
+        });
+        x = right + gap;
+    }
+
+    let add_host_span = if inline_add_host {
+        let left = x;
+        let right = x + add_btn_w;
+        x = right + gap;
+        Some((left, right))
+    } else {
+        None
+    };
+
+    let left_end = if visible_tabs.is_empty() && add_host_span.is_none() {
+        pad
+    } else {
+        x - gap
+    };
+
+    // Promote secondary right controls in priority order whenever slack beyond `min_center_w` allows.
+    let mut chosen_right = inline_primary;
+    let mut cur_right_w = primary_right_w;
+    for cand in secondary_candidates_by_priority {
+        let add_w = if chosen_right.is_empty() {
+            cand.pill_width
+        } else {
+            cand.pill_width + gap
+        };
+        let available_between = (client_width - pad) - left_end - (cur_right_w + add_w);
+        if overflow_controls.is_empty() && available_between >= min_center_w {
+            chosen_right.push(*cand);
+            cur_right_w += add_w;
+        } else {
+            overflow_controls.push(cand.kind);
+        }
+    }
+
+    chosen_right.sort_by_key(|c| c.kind.right_to_left_rank());
+    let right_widths: Vec<i32> = chosen_right.iter().map(|c| c.pill_width).collect();
+    let right_spans = layout_right_toolbar_pill_widths(client_width, dpi, &right_widths);
+    let inline_right: Vec<PlannedToolbarControl> = chosen_right
+        .iter()
+        .zip(right_spans.iter())
+        .map(|(c, &(left, right))| PlannedToolbarControl {
+            kind: c.kind,
+            left,
+            right,
+        })
+        .collect();
+
+    let right_start = inline_right
+        .last()
+        .map(|c| c.left)
+        .unwrap_or(client_width - pad);
+
+    ViewerToolbarLayoutPlan {
+        visible_tabs,
+        overflow_tab_indices,
+        add_host_span,
+        add_host_overflowed,
+        inline_right,
+        overflow_controls,
+        center_span: (left_end, right_start),
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_TOGGLE_RAW_MOUSE: u32 = 4301;
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_TOGGLE_CLIPBOARD: u32 = 4302;
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_SEND_FILE: u32 = 4303;
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_DISPLAY_TARGET: u32 = 4304;
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_DISPLAY_MODE: u32 = 4305;
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_REFRESH_RATE: u32 = 4306;
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_TOGGLE_AUDIO: u32 = 4307;
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_TOGGLE_FULLSCREEN: u32 = 4308;
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_SEND_REMOTE_F11: u32 = 4310;
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_SEND_REMOTE_CAD: u32 = 4311;
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_ADD_HOST: u32 = 4312;
+#[cfg(any(windows, test))]
+pub(crate) const ID_MORE_SWITCH_TAB_BASE: u32 = 4320;
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ViewerMoreMenuTabItem {
+    pub label: String,
+    pub is_active: bool,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug)]
+pub(crate) struct ViewerMoreMenuContext<'a> {
+    pub zh: bool,
+    pub tabs: &'a [ViewerMoreMenuTabItem],
+    pub has_overflow_tabs: bool,
+    pub add_host_overflowed: bool,
+    pub overflow_controls: &'a [ToolbarRightControlKind],
+    pub has_active_slot: bool,
+    pub is_connected: bool,
+    pub is_fullscreen: bool,
+    pub raw_mouse_opted_in: bool,
+    pub raw_mouse_active: bool,
+    pub clipboard_sync_enabled: bool,
+    pub audio_enabled: bool,
+    pub has_display_targets: bool,
+    pub display_target_label: &'a str,
+    pub display_mode_label: &'a str,
+    pub refresh_rate_label: &'a str,
+    pub remote_host_os: &'a str,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ViewerMoreMenuEntry {
+    Separator,
+    Item {
+        id: u32,
+        label: String,
+        enabled: bool,
+        checked: bool,
+    },
+}
+
+/// Builds the native `More (⋯)` popup menu entries, combining overflowed secondary controls,
+/// multi-host tab switchers (when tabs overflow or as shortcut hints), fullscreen hotkey clarity
+/// (`F11 / Ctrl+Alt+F`), and "Send to Remote" (`F11` / `Ctrl+Alt+Del`).
+#[cfg(any(windows, test))]
+pub(crate) fn build_viewer_more_menu_items(
+    ctx: &ViewerMoreMenuContext<'_>,
+) -> Vec<ViewerMoreMenuEntry> {
+    use crate::viewer::input_map::{
+        FULLSCREEN_SHORTCUT_HINT, HOST_SWITCH_CYCLE_HINT, RAW_MOUSE_SHORTCUT_HINT,
+        host_tab_shortcut_label,
+    };
+
+    let zh = ctx.zh;
+    let pick = |z: &str, e: &str| if zh { z } else { e }.to_string();
+    let mut items = Vec::new();
+
+    // 1. Overflowed host tabs (clickable with Ctrl+Alt+1..4 accelerator hints)
+    if ctx.has_overflow_tabs || ctx.add_host_overflowed {
+        for (idx, tab) in ctx.tabs.iter().enumerate() {
+            let label = match host_tab_shortcut_label(idx, ctx.tabs.len(), false) {
+                Some(sc) => format!("{}\t{sc}", tab.label),
+                None => tab.label.clone(),
+            };
+            items.push(ViewerMoreMenuEntry::Item {
+                id: ID_MORE_SWITCH_TAB_BASE + (idx as u32),
+                label,
+                enabled: true,
+                checked: tab.is_active,
+            });
+        }
+        if ctx.add_host_overflowed {
+            items.push(ViewerMoreMenuEntry::Item {
+                id: ID_MORE_ADD_HOST,
+                label: pick("+ 其他电脑…", "+ Other Computers…"),
+                enabled: true,
+                checked: false,
+            });
+        }
+    }
+
+    // 2. Overflowed secondary (and any emergency-overflowed primary) controls
+    if !ctx.overflow_controls.is_empty() {
+        if !items.is_empty() {
+            items.push(ViewerMoreMenuEntry::Separator);
+        }
+        for &kind in ctx.overflow_controls {
+            match kind {
+                ToolbarRightControlKind::RawMouse => {
+                    let base = if ctx.raw_mouse_active {
+                        if zh {
+                            "释放 FPS 相对鼠标"
+                        } else {
+                            "Release FPS Relative Mouse"
+                        }
+                    } else if zh {
+                        "FPS 相对鼠标"
+                    } else {
+                        "FPS Relative Mouse"
+                    };
+                    items.push(ViewerMoreMenuEntry::Item {
+                        id: ID_MORE_TOGGLE_RAW_MOUSE,
+                        label: format!("{base}\t{RAW_MOUSE_SHORTCUT_HINT}"),
+                        enabled: ctx.has_active_slot && ctx.is_connected,
+                        checked: ctx.raw_mouse_opted_in || ctx.raw_mouse_active,
+                    });
+                }
+                ToolbarRightControlKind::Clipboard => {
+                    items.push(ViewerMoreMenuEntry::Item {
+                        id: ID_MORE_TOGGLE_CLIPBOARD,
+                        label: pick("双向剪贴板同步", "Clipboard Sync"),
+                        enabled: true,
+                        checked: ctx.clipboard_sync_enabled,
+                    });
+                }
+                ToolbarRightControlKind::SendFile => {
+                    items.push(ViewerMoreMenuEntry::Item {
+                        id: ID_MORE_SEND_FILE,
+                        label: pick("发送文件到远程…", "Send File to Remote…"),
+                        enabled: ctx.has_active_slot && ctx.is_connected,
+                        checked: false,
+                    });
+                }
+                ToolbarRightControlKind::DisplayTarget => {
+                    items.push(ViewerMoreMenuEntry::Item {
+                        id: ID_MORE_DISPLAY_TARGET,
+                        label: if zh {
+                            format!("切换屏幕（{}）…", ctx.display_target_label)
+                        } else {
+                            format!("Display Target ({})…", ctx.display_target_label)
+                        },
+                        enabled: ctx.has_active_slot && ctx.has_display_targets,
+                        checked: false,
+                    });
+                }
+                ToolbarRightControlKind::DisplayMode => {
+                    items.push(ViewerMoreMenuEntry::Item {
+                        id: ID_MORE_DISPLAY_MODE,
+                        label: if zh {
+                            format!("画质与分辨率（{}）…", ctx.display_mode_label)
+                        } else {
+                            format!("Display Mode ({})…", ctx.display_mode_label)
+                        },
+                        enabled: ctx.has_active_slot,
+                        checked: false,
+                    });
+                }
+                ToolbarRightControlKind::RefreshRate => {
+                    items.push(ViewerMoreMenuEntry::Item {
+                        id: ID_MORE_REFRESH_RATE,
+                        label: if zh {
+                            format!("刷新率（{}）…", ctx.refresh_rate_label)
+                        } else {
+                            format!("Refresh Rate ({})…", ctx.refresh_rate_label)
+                        },
+                        enabled: ctx.has_active_slot,
+                        checked: false,
+                    });
+                }
+                ToolbarRightControlKind::ToggleAudio => {
+                    items.push(ViewerMoreMenuEntry::Item {
+                        id: ID_MORE_TOGGLE_AUDIO,
+                        label: pick("远程声音", "Remote Audio"),
+                        enabled: ctx.has_active_slot,
+                        checked: ctx.audio_enabled,
+                    });
+                }
+                ToolbarRightControlKind::Disconnect
+                | ToolbarRightControlKind::More
+                | ToolbarRightControlKind::ToggleFullScreen => {}
+            }
+        }
+    }
+
+    // 3. Window & Local Shortcuts (always surfaces both F11 and Ctrl+Alt+F clearly)
+    if !items.is_empty() {
+        items.push(ViewerMoreMenuEntry::Separator);
+    }
+    let fs_base = if ctx.is_fullscreen {
+        if zh {
+            "退出全屏"
+        } else {
+            "Exit Fullscreen"
+        }
+    } else if zh {
+        "全屏显示"
+    } else {
+        "Fullscreen"
+    };
+    items.push(ViewerMoreMenuEntry::Item {
+        id: ID_MORE_TOGGLE_FULLSCREEN,
+        label: format!("{fs_base}\t{FULLSCREEN_SHORTCUT_HINT}"),
+        enabled: true,
+        checked: ctx.is_fullscreen,
+    });
+    if ctx.tabs.len() > 1 && !ctx.has_overflow_tabs {
+        let max_n = ctx.tabs.len().min(4);
+        let hint_label = if zh {
+            format!("切换电脑标签\tCtrl+Alt+1..{max_n} / {HOST_SWITCH_CYCLE_HINT}")
+        } else {
+            format!("Switch Computer Tabs\tCtrl+Alt+1..{max_n} / {HOST_SWITCH_CYCLE_HINT}")
+        };
+        items.push(ViewerMoreMenuEntry::Item {
+            id: 0,
+            label: hint_label,
+            enabled: false,
+            checked: false,
+        });
+    }
+
+    // 4. Send Shortcut to Remote (F11 + Windows Ctrl+Alt+Del)
+    items.push(ViewerMoreMenuEntry::Separator);
+    items.push(ViewerMoreMenuEntry::Item {
+        id: 0,
+        label: pick("发送到远程", "Send to Remote"),
+        enabled: false,
+        checked: false,
+    });
+    items.push(ViewerMoreMenuEntry::Item {
+        id: ID_MORE_SEND_REMOTE_F11,
+        label: pick("发送 F11 到远程", "Send F11 to Remote"),
+        enabled: ctx.has_active_slot && ctx.is_connected,
+        checked: false,
+    });
+    if !ctx.remote_host_os.trim().eq_ignore_ascii_case("macos") {
+        items.push(ViewerMoreMenuEntry::Item {
+            id: ID_MORE_SEND_REMOTE_CAD,
+            label: pick("发送 Ctrl+Alt+Del 到远程", "Send Ctrl+Alt+Del to Remote"),
+            enabled: ctx.has_active_slot && ctx.is_connected,
+            checked: false,
+        });
+    }
+
+    items
 }
 
 #[cfg(test)]
@@ -2833,6 +3511,11 @@ const PRODUCTION_TOOLBAR_PILL_LABELS: &[&str] = &[
     "声音关",
     "静音",
     "剪贴板",
+    "FPS鼠标",
+    "FPS鼠标开",
+    "释放鼠标 Ctrl+Alt+M",
+    "更多 ⋯",
+    "⋯",
     "传文件",
     "Send",
     "窗口",
@@ -2851,7 +3534,13 @@ const PRODUCTION_TOOLBAR_PILL_LABELS: &[&str] = &[
     "Audio",
     "Muted",
     "Clip",
+    "FPS Mouse",
+    "FPS Mouse On",
+    "Release Ctrl+Alt+M",
+    "More ⋯",
+    "Full",
     "Full F11",
+    "Exit FS",
     "Exit FS F11",
     "End",
     "Reconnect",
@@ -2870,16 +3559,22 @@ const PRODUCTION_TOOLBAR_PILL_LABELS: &[&str] = &[
 #[cfg(windows)]
 mod win32 {
     use super::{
-        FileTransferDirection, HeldRemoteInputState, MediaPushOutcome, MediaStatsMsg,
-        MediaWorkerState, OnDemandPointerTimer, PointerTimerAction, RawMouseCaptureController,
-        RawMouseTransition, SCROLL_IDLE_END_MS, ScrollPhaseTracker, ShortcutDispatch,
-        UnlockBarFocusField, ViewerActiveSlotSummary, ViewerControlMsg, ViewerFileTransferState,
-        ViewerLockUiState, ViewerMediaCmd, ViewerMediaQueue, ViewerPlayoutAction,
-        ViewerSessionCoordinator, build_ctrl_alt_del_messages, evaluate_viewer_playout_step,
+        FileTransferDirection, HeldRemoteInputState, ID_MORE_ADD_HOST, ID_MORE_DISPLAY_MODE,
+        ID_MORE_DISPLAY_TARGET, ID_MORE_REFRESH_RATE, ID_MORE_SEND_FILE, ID_MORE_SEND_REMOTE_CAD,
+        ID_MORE_SEND_REMOTE_F11, ID_MORE_SWITCH_TAB_BASE, ID_MORE_TOGGLE_AUDIO,
+        ID_MORE_TOGGLE_CLIPBOARD, ID_MORE_TOGGLE_FULLSCREEN, ID_MORE_TOGGLE_RAW_MOUSE,
+        MediaPushOutcome, MediaStatsMsg, MediaWorkerState, OnDemandPointerTimer,
+        PointerTimerAction, RawMouseCaptureController, RawMouseTransition, SCROLL_IDLE_END_MS,
+        ScrollPhaseTracker, ShortcutDispatch, TabBadgeMode, ToolbarControlCandidate,
+        ToolbarRightControlKind, ToolbarTabSpec, UnlockBarFocusField, ViewerActiveSlotSummary,
+        ViewerControlMsg, ViewerFileTransferState, ViewerLockUiState, ViewerMediaCmd,
+        ViewerMediaQueue, ViewerMoreMenuContext, ViewerMoreMenuEntry, ViewerMoreMenuTabItem,
+        ViewerPlayoutAction, ViewerSessionCoordinator, build_ctrl_alt_del_messages,
+        build_remote_f11_messages, build_viewer_more_menu_items, evaluate_viewer_playout_step,
         flush_held_input_to_outgoing_slot, format_file_size, format_remote_lock_banner_text,
         handle_viewer_lock_or_file_control_i18n, is_raw_mouse_toggle_shortcut,
-        is_remote_lock_live_unlock_available, scale_px, should_show_viewer_canvas,
-        toolbar_pill_text_inset_x, toolbar_pill_width,
+        is_remote_lock_live_unlock_available, plan_viewer_toolbar_layout, scale_px,
+        should_show_viewer_canvas, toolbar_pill_text_inset_x, toolbar_pill_width,
     };
     use crate::clipboard;
     use crate::viewer::audio_player::ViewerAudioPlayer;
@@ -2891,8 +3586,9 @@ mod win32 {
         recommended_auto_refresh_hz,
     };
     use crate::viewer::input_map::{
-        PointerCoalescer, VideoDestRect, ViewerShortcut, build_vela_modifiers,
-        normalize_wheel_delta, vk_to_mac_keycode,
+        FULLSCREEN_SHORTCUT_HINT, PointerCoalescer, RAW_MOUSE_SHORTCUT_HINT, VideoDestRect,
+        ViewerShortcut, build_vela_modifiers, host_tab_shortcut_label, normalize_wheel_delta,
+        vk_to_mac_keycode,
     };
     use crate::viewer::renderer::win32::{
         D3d11ViewerRenderer, RemoteCursorCache, decode_image_to_bgra,
@@ -2956,9 +3652,9 @@ mod win32 {
         DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect,
         GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
         HCURSOR, HMENU, IDC_ARROW, IsIconic, KillTimer, LoadCursorW, MF_CHECKED, MF_GRAYED,
-        MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE,
-        SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor,
-        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+        MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
+        SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
         SetWindowTextW, ShowCursor, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
         TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
         WM_ACTIVATEAPP, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
@@ -3051,8 +3747,10 @@ mod win32 {
         DisplayTargetMenu(RECT),
         DisplayModeMenu(RECT),
         RefreshMenu(RECT),
+        MoreMenu(RECT),
         ToggleAudio,
         ToggleClipboard,
+        ToggleRawMouse,
         SendFile,
         ToggleFullScreen,
         DisconnectActive,
@@ -3070,6 +3768,7 @@ mod win32 {
     struct ToolbarHitBox {
         rect: RECT,
         action: ToolbarHitAction,
+        hover_hint: Option<String>,
     }
 
     struct PendingCursorMsg {
@@ -3414,6 +4113,10 @@ mod win32 {
         saved_window_ex_style: RefCell<i32>,
         saved_window_rect: RefCell<RECT>,
         hit_boxes: RefCell<Vec<ToolbarHitBox>>,
+        hovered_toolbar_hint: RefCell<Option<String>>,
+        overflow_toolbar_controls: RefCell<Vec<ToolbarRightControlKind>>,
+        has_overflow_toolbar_tabs: Cell<bool>,
+        add_host_toolbar_overflowed: Cell<bool>,
         last_disconnected_host: RefCell<Option<SavedHost>>,
     }
 
@@ -3621,11 +4324,17 @@ mod win32 {
         }
 
         fn repaint_toolbar(&self) {
+            let zh = self.is_zh();
+            let base = if zh {
+                "Vela · 其他电脑"
+            } else {
+                "Vela · Other Computers"
+            };
             let title = match self.pool.active_slot() {
                 Some(slot) if !slot.host_name.is_empty() => {
-                    format!("Vela 桌面控制 · {}", slot.host_name)
+                    format!("{base} · {}", slot.host_name)
                 }
-                _ => "Vela 桌面控制".to_string(),
+                _ => base.to_string(),
             };
             unsafe {
                 let _ = SetWindowTextW(self.root_hwnd, &HSTRING::from(title.as_str()));
@@ -3813,11 +4522,18 @@ mod win32 {
             let can_capture = self.can_capture_raw_mouse();
             let tr = self.raw_mouse.borrow_mut().toggle_opt_in(can_capture);
             self.apply_raw_mouse_transition(tr);
+            self.repaint_toolbar();
         }
 
         fn release_raw_mouse_capture(&self, clear_opt_in: bool) {
+            let was_opted_in = self.raw_mouse.borrow().is_opted_in();
             let tr = self.raw_mouse.borrow_mut().force_release(clear_opt_in);
+            let changed =
+                !matches!(tr, RawMouseTransition::NoChange) || (clear_opt_in && was_opted_in);
             self.apply_raw_mouse_transition(tr);
+            if changed {
+                self.repaint_toolbar();
+            }
         }
 
         /// Flushes held remote keys and mouse buttons strictly to `slot_id` (BEFORE any active
@@ -4469,6 +5185,17 @@ mod win32 {
             };
             if let Some(h) = self.slots.borrow().get(&slot.id) {
                 for msg in build_ctrl_alt_del_messages() {
+                    h.send_control(msg);
+                }
+            }
+        }
+
+        fn send_active_remote_f11(&self) {
+            let Some(slot) = self.pool.active_slot() else {
+                return;
+            };
+            if let Some(h) = self.slots.borrow().get(&slot.id) {
+                for msg in build_remote_f11_messages() {
                     h.send_control(msg);
                 }
             }
@@ -5674,6 +6401,270 @@ mod win32 {
             }
         }
 
+        fn update_toolbar_hover_hint(&self, x_in_root: i32, y_in_root: i32) {
+            let next_hint = self
+                .hit_boxes
+                .borrow()
+                .iter()
+                .find(|b| is_in_rect(b.rect, x_in_root, y_in_root))
+                .and_then(|b| b.hover_hint.clone());
+            let changed = {
+                let mut cur = self.hovered_toolbar_hint.borrow_mut();
+                if *cur != next_hint {
+                    *cur = next_hint;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.repaint_toolbar();
+            }
+        }
+
+        fn clear_toolbar_hover_hint(&self) {
+            let was_some = self.hovered_toolbar_hint.borrow_mut().take().is_some();
+            if was_some {
+                self.repaint_toolbar();
+            }
+        }
+
+        fn toggle_active_audio(&self) {
+            if let Some(slot) = self.pool.active_slot() {
+                let next = !slot.audio_enabled;
+                self.pool.update_slot(&slot.id, |s| {
+                    s.audio_enabled = next;
+                    s.saved_host.audio_enabled = next;
+                });
+                let _ = self.saved_store.update_preferences(
+                    &slot.saved_host.id,
+                    None,
+                    None,
+                    Some(next),
+                    None,
+                );
+                self.apply_local_audio_state();
+                if let Some(h) = self.slots.borrow().get(&slot.id) {
+                    h.send_control(ControlMessage::AudioControl { enabled: next });
+                }
+                self.repaint_toolbar();
+            }
+        }
+
+        fn toggle_clipboard_sync(&self) {
+            let mut c = self.clipboard_sync_enabled.borrow_mut();
+            *c = !*c;
+            drop(c);
+            self.repaint_toolbar();
+        }
+
+        fn show_more_menu(&self, anchor: RECT) {
+            let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+                return;
+            };
+            let zh = self.is_zh();
+            let ordered = self.pool.ordered_slots();
+            let active_id = self.pool.active_slot_id();
+            let active_slot = self.pool.active_slot();
+
+            let menu_tabs: Vec<ViewerMoreMenuTabItem> = ordered
+                .iter()
+                .map(|s| {
+                    let os_tag = match s.host_os.as_str() {
+                        "macos" => "Mac",
+                        "windows" => "Win",
+                        _ => "PC",
+                    };
+                    ViewerMoreMenuTabItem {
+                        label: format!("{os_tag} · {}", s.host_name),
+                        is_active: active_id.as_deref() == Some(s.id.as_str()),
+                    }
+                })
+                .collect();
+
+            let (raw_opted_in, raw_active) = {
+                let rm = self.raw_mouse.borrow();
+                (rm.is_opted_in(), rm.is_active())
+            };
+            let display_target_label = active_slot
+                .as_ref()
+                .and_then(|slot| {
+                    slot.displays
+                        .iter()
+                        .find(|d| d.id == slot.active_display_id)
+                        .map(|d| {
+                            if d.is_virtual {
+                                if zh {
+                                    "虚拟副屏".to_string()
+                                } else {
+                                    "Virtual".to_string()
+                                }
+                            } else if d.is_primary {
+                                if zh {
+                                    "实体主屏".to_string()
+                                } else {
+                                    "Primary".to_string()
+                                }
+                            } else {
+                                d.name.clone()
+                            }
+                        })
+                })
+                .unwrap_or_else(|| {
+                    if zh {
+                        "实体主屏".to_string()
+                    } else {
+                        "Primary".to_string()
+                    }
+                });
+            let display_mode_label = active_slot
+                .as_ref()
+                .map(|s| s.display_mode.short_badge(zh).to_string())
+                .unwrap_or_default();
+            let refresh_rate_label = active_slot
+                .as_ref()
+                .map(|slot| {
+                    if slot.preferred_refresh_hz == 0 {
+                        let eff = self.effective_refresh_hz(
+                            0,
+                            slot.live_rtt_ms,
+                            slot.is_likely_wan_route,
+                        );
+                        if zh {
+                            format!("自动 {eff}Hz")
+                        } else {
+                            format!("Auto {eff}Hz")
+                        }
+                    } else {
+                        format!("{}Hz", slot.preferred_refresh_hz)
+                    }
+                })
+                .unwrap_or_default();
+            let remote_host_os = active_slot
+                .as_ref()
+                .map(|s| s.host_os.clone())
+                .unwrap_or_default();
+            let overflow_snapshot = self.overflow_toolbar_controls.borrow().clone();
+
+            let ctx = ViewerMoreMenuContext {
+                zh,
+                tabs: &menu_tabs,
+                has_overflow_tabs: self.has_overflow_toolbar_tabs.get(),
+                add_host_overflowed: self.add_host_toolbar_overflowed.get(),
+                overflow_controls: &overflow_snapshot,
+                has_active_slot: active_slot.is_some(),
+                is_connected: active_slot.as_ref().is_some_and(|s| s.is_connected),
+                is_fullscreen: self.is_fullscreen(),
+                raw_mouse_opted_in: raw_opted_in,
+                raw_mouse_active: raw_active,
+                clipboard_sync_enabled: *self.clipboard_sync_enabled.borrow(),
+                audio_enabled: active_slot.as_ref().is_some_and(|s| s.audio_enabled),
+                has_display_targets: active_slot
+                    .as_ref()
+                    .is_some_and(|s| s.supports_display_target_and_pause && !s.displays.is_empty()),
+                display_target_label: &display_target_label,
+                display_mode_label: &display_mode_label,
+                refresh_rate_label: &refresh_rate_label,
+                remote_host_os: &remote_host_os,
+            };
+
+            let items = build_viewer_more_menu_items(&ctx);
+            unsafe {
+                for entry in &items {
+                    match entry {
+                        ViewerMoreMenuEntry::Separator => {
+                            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                        }
+                        ViewerMoreMenuEntry::Item {
+                            id,
+                            label,
+                            enabled,
+                            checked,
+                        } => {
+                            let mut flags = MF_STRING;
+                            if !*enabled {
+                                flags |= MF_GRAYED;
+                            }
+                            if *checked {
+                                flags |= MF_CHECKED;
+                            }
+                            let wide: Vec<u16> =
+                                label.encode_utf16().chain(std::iter::once(0)).collect();
+                            let _ = AppendMenuW(
+                                menu,
+                                flags,
+                                *id as usize,
+                                PCWSTR::from_raw(wide.as_ptr()),
+                            );
+                        }
+                    }
+                }
+            }
+
+            let selected = self.track_popup(menu, anchor);
+            unsafe {
+                let _ = DestroyMenu(menu);
+            }
+
+            match selected {
+                ID_MORE_TOGGLE_RAW_MOUSE => {
+                    self.release_held_input_to_active_slot(false);
+                    self.toggle_raw_mouse_opt_in();
+                    self.restore_focus_for_active_tab();
+                }
+                ID_MORE_TOGGLE_CLIPBOARD => {
+                    self.toggle_clipboard_sync();
+                    self.restore_focus_for_active_tab();
+                }
+                ID_MORE_SEND_FILE => {
+                    self.open_send_file_dialog();
+                    self.restore_focus_for_active_tab();
+                }
+                ID_MORE_DISPLAY_TARGET => {
+                    self.show_display_target_menu(anchor);
+                    self.restore_focus_for_active_tab();
+                }
+                ID_MORE_DISPLAY_MODE => {
+                    self.show_display_mode_menu(anchor);
+                    self.restore_focus_for_active_tab();
+                }
+                ID_MORE_REFRESH_RATE => {
+                    self.show_refresh_menu(anchor);
+                    self.restore_focus_for_active_tab();
+                }
+                ID_MORE_TOGGLE_AUDIO => {
+                    self.toggle_active_audio();
+                    self.restore_focus_for_active_tab();
+                }
+                ID_MORE_TOGGLE_FULLSCREEN => {
+                    let next = !self.is_fullscreen();
+                    self.set_fullscreen(next);
+                }
+                ID_MORE_SEND_REMOTE_F11 => {
+                    self.send_active_remote_f11();
+                    self.restore_focus_for_active_tab();
+                }
+                ID_MORE_SEND_REMOTE_CAD => {
+                    self.send_active_ctrl_alt_del();
+                    self.restore_focus_for_active_tab();
+                }
+                ID_MORE_ADD_HOST => {
+                    (self.on_request_add_host)();
+                }
+                id if id >= ID_MORE_SWITCH_TAB_BASE
+                    && (id - ID_MORE_SWITCH_TAB_BASE) < (ordered.len() as u32) =>
+                {
+                    let idx = (id - ID_MORE_SWITCH_TAB_BASE) as usize;
+                    if let Some(target_slot) = ordered.get(idx) {
+                        self.switch_slot(&target_slot.id);
+                    }
+                }
+                _ => {
+                    self.restore_focus_for_active_tab();
+                }
+            }
+        }
+
         fn track_popup(&self, menu: HMENU, anchor: RECT) -> u32 {
             let mut win_rc = RECT::default();
             unsafe {
@@ -5763,15 +6754,101 @@ mod win32 {
             let pad = scale_px(8, dpi);
             let btn_h = scale_px(26, dpi);
             let btn_y = (tb_h - btn_h) / 2;
-            let gap = scale_px(6, dpi);
             let zh = self.is_zh();
-
-            // Left side: Connected Host Tabs + "+" Add Host + Telemetry
-            let mut x = pad;
             let ordered = self.pool.ordered_slots();
             let active_id = self.pool.active_slot_id();
+            let active_slot = self.pool.active_slot();
+            let total_tabs = ordered.len();
+            let show_add_host = total_tabs < MAX_CONCURRENT_HOSTS;
+            let client_width = (client_rc.right - client_rc.left).max(1);
 
-            for slot in &ordered {
+            let (raw_opted_in, raw_active) = {
+                let rm = self.raw_mouse.borrow();
+                (rm.is_opted_in(), rm.is_active())
+            };
+
+            // Build center status / telemetry summary upfront so layout planner guarantees space for it.
+            let mut center_summary = String::new();
+            let mut center_color = rgb(0x7A, 0xF0, 0xFA);
+            let mut center_click_focus_borrow = false;
+
+            if let Some(ref slot) = active_slot {
+                let slot_lock_state = self
+                    .slot_lock_states
+                    .borrow()
+                    .get(&slot.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let remote_lock_unlock_available = is_remote_lock_live_unlock_available(
+                    &slot.host_os,
+                    slot_lock_state.screen_sharing_available,
+                );
+                let mut parts: Vec<String> = Vec::new();
+                if slot.is_handoff_reconnecting || slot.is_disconnected {
+                    parts.push(slot.status_text.clone());
+                } else if slot.is_connecting {
+                    parts.push(if zh {
+                        "正在握手验证…".into()
+                    } else {
+                        "Handshaking…".into()
+                    });
+                } else if let Some(lock_banner) = slot_lock_state.status_banner(&slot.host_os, zh) {
+                    parts.push(lock_banner);
+                } else if !slot.has_received_first_frame {
+                    parts.push(if zh {
+                        "已连接 · 等待首帧…".into()
+                    } else {
+                        "Connected · Waiting for frame…".into()
+                    });
+                } else if slot.focus_notice_text.is_some() {
+                    parts.push(if zh {
+                        "点击接管焦点".into()
+                    } else {
+                        "Click to borrow".into()
+                    });
+                    center_click_focus_borrow = !slot.is_disconnected;
+                } else if let Some(ref hover_hint) = *self.hovered_toolbar_hint.borrow() {
+                    parts.push(hover_hint.clone());
+                } else if raw_active {
+                    parts.push(if zh {
+                        format!("FPS 鼠标已锁定（按 {RAW_MOUSE_SHORTCUT_HINT} 释放）")
+                    } else {
+                        format!("FPS Mouse Locked ({RAW_MOUSE_SHORTCUT_HINT} to release)")
+                    });
+                } else {
+                    if slot.live_fps > 0 {
+                        parts.push(format!("{} FPS", slot.live_fps));
+                    }
+                    if let Some(rtt) = slot.live_rtt_ms {
+                        parts.push(format!("{rtt} ms"));
+                    }
+                    if !slot.remote_resolution_text.is_empty() {
+                        parts.push(slot.remote_resolution_text.clone());
+                    }
+                }
+
+                if !parts.is_empty() {
+                    center_summary = parts.join(" · ");
+                    center_color = if slot.is_disconnected || slot_lock_state.feedback_is_error {
+                        rgb(0xFF, 0x8A, 0x80)
+                    } else if slot.is_handoff_reconnecting
+                        || slot.is_connecting
+                        || slot.focus_notice_text.is_some()
+                        || slot_lock_state.is_secure_prompt()
+                        || slot_lock_state.is_access_denied()
+                        || (slot.remote_screen_locked && !remote_lock_unlock_available)
+                    {
+                        rgb(0xFB, 0xBF, 0x24)
+                    } else {
+                        rgb(0x7A, 0xF0, 0xFA)
+                    };
+                }
+            }
+
+            // Measure connected host tabs + optional Ctrl+Alt+1..4 shortcut badges with GDI font metrics.
+            let mut tab_labels = Vec::with_capacity(total_tabs);
+            let mut tab_specs = Vec::with_capacity(total_tabs);
+            for (idx, slot) in ordered.iter().enumerate() {
                 let is_active = active_id.as_deref() == Some(slot.id.as_str());
                 let os_tag = match slot.host_os.as_str() {
                     "macos" => "Mac",
@@ -5779,13 +6856,457 @@ mod win32 {
                     _ => "PC",
                 };
                 let label = format!("{os_tag} · {}", slot.host_name);
-                let tab_w = (scale_px(38, dpi)
-                    + (label.chars().count().min(18) as i32) * scale_px(7, dpi))
-                .clamp(scale_px(96, dpi), scale_px(185, dpi));
+                unsafe {
+                    SelectObject(hdc, HGDIOBJ(font.0));
+                }
+                let label_w = measure_text_width(hdc, &label);
+                let base_chrome = scale_px(8 + 7 + 6 + 20 + 6, dpi); // dot + gaps + close '×'
+                let no_badge_pref =
+                    (base_chrome + label_w).clamp(scale_px(88, dpi), scale_px(185, dpi));
+
+                let (full_badge_extra, compact_badge_extra) = if total_tabs > 1 && idx < 4 {
+                    unsafe {
+                        SelectObject(hdc, HGDIOBJ(font_small.0));
+                    }
+                    let full_sc = host_tab_shortcut_label(idx, total_tabs, false).unwrap_or("");
+                    let comp_sc = host_tab_shortcut_label(idx, total_tabs, true).unwrap_or("");
+                    let fw = measure_text_width(hdc, full_sc) + scale_px(14, dpi);
+                    let cw = measure_text_width(hdc, comp_sc) + scale_px(12, dpi);
+                    (fw, cw)
+                } else {
+                    (0, 0)
+                };
+                let full_w = if full_badge_extra > 0 {
+                    (base_chrome + label_w + full_badge_extra)
+                        .clamp(scale_px(132, dpi), scale_px(216, dpi))
+                } else {
+                    no_badge_pref
+                };
+                let compact_w = if compact_badge_extra > 0 {
+                    (scale_px(76, dpi) + compact_badge_extra).min(full_w)
+                } else {
+                    scale_px(76, dpi).min(full_w)
+                };
+                let min_w = scale_px(68, dpi).min(compact_w);
+
+                tab_labels.push(label);
+                tab_specs.push(ToolbarTabSpec {
+                    index: idx,
+                    is_active,
+                    full_width: full_w,
+                    compact_width: compact_w,
+                    min_width: min_w,
+                });
+            }
+            unsafe {
+                SelectObject(hdc, HGDIOBJ(font.0));
+            }
+
+            // Prepare right-side toolbar control descriptors & measure GDI pill widths.
+            struct ControlRenderSpec {
+                kind: ToolbarRightControlKind,
+                label: String,
+                pill_width: i32,
+                fill: COLORREF,
+                border: COLORREF,
+                fg: COLORREF,
+                action: ToolbarHitAction,
+                hover_hint: String,
+            }
+
+            let tight_logical = client_width < scale_px(820, dpi);
+            let is_fs = self.is_fullscreen();
+            let clip_on = *self.clipboard_sync_enabled.borrow();
+            let audio_on = active_slot.as_ref().is_some_and(|s| s.audio_enabled);
+
+            let make_spec = |kind: ToolbarRightControlKind,
+                             label: String,
+                             fill: COLORREF,
+                             border: COLORREF,
+                             fg: COLORREF,
+                             action: ToolbarHitAction,
+                             hover_hint: String|
+             -> ControlRenderSpec {
+                let text_w = measure_text_width(hdc, &label);
+                let pill_width = toolbar_pill_width(text_w, dpi);
+                ControlRenderSpec {
+                    kind,
+                    label,
+                    pill_width,
+                    fill,
+                    border,
+                    fg,
+                    action,
+                    hover_hint,
+                }
+            };
+
+            let mut specs_by_kind: Vec<ControlRenderSpec> = Vec::with_capacity(10);
+            let mut primary_candidates: Vec<ToolbarControlCandidate> = Vec::with_capacity(5);
+            let mut secondary_candidates: Vec<ToolbarControlCandidate> = Vec::with_capacity(5);
+
+            // Primary 1: Disconnect
+            let disc_spec = make_spec(
+                ToolbarRightControlKind::Disconnect,
+                if zh { "断开" } else { "End" }.into(),
+                rgb(0x3E, 0x1E, 0x22),
+                rgb(0x7F, 0x2D, 0x34),
+                rgb(0xFF, 0x8A, 0x80),
+                ToolbarHitAction::DisconnectActive,
+                if zh {
+                    "断开当前电脑连接".into()
+                } else {
+                    "Disconnect current computer".into()
+                },
+            );
+            primary_candidates.push(ToolbarControlCandidate {
+                kind: disc_spec.kind,
+                pill_width: disc_spec.pill_width,
+            });
+            specs_by_kind.push(disc_spec);
+
+            // Primary 2: More (⋯)
+            let more_active = raw_active || raw_opted_in;
+            let more_label = if tight_logical {
+                "⋯".to_string()
+            } else if zh {
+                "更多 ⋯".to_string()
+            } else {
+                "More ⋯".to_string()
+            };
+            let more_spec = make_spec(
+                ToolbarRightControlKind::More,
+                more_label,
+                if more_active {
+                    rgb(0x13, 0x2B, 0x35)
+                } else {
+                    rgb(0x1E, 0x22, 0x2B)
+                },
+                if more_active {
+                    rgb(0x17, 0xC2, 0xD6)
+                } else {
+                    rgb(0x32, 0x37, 0x45)
+                },
+                rgb(0xE2, 0xE8, 0xF0),
+                ToolbarHitAction::MoreMenu(RECT::default()),
+                if zh {
+                    "更多操作 · 发送 F11 / Ctrl+Alt+Del 到远程".into()
+                } else {
+                    "More controls · Send F11 / Ctrl+Alt+Del to remote".into()
+                },
+            );
+            primary_candidates.push(ToolbarControlCandidate {
+                kind: more_spec.kind,
+                pill_width: more_spec.pill_width,
+            });
+            specs_by_kind.push(more_spec);
+
+            // Primary 3: Fullscreen (F11 / Ctrl+Alt+F)
+            let fs_label = if is_fs {
+                if tight_logical {
+                    if zh { "退出全屏" } else { "Exit FS" }
+                } else if zh {
+                    "退出全屏 F11"
+                } else {
+                    "Exit FS F11"
+                }
+            } else if tight_logical {
+                if zh { "全屏" } else { "Full" }
+            } else if zh {
+                "全屏 F11"
+            } else {
+                "Full F11"
+            };
+            let fs_spec = make_spec(
+                ToolbarRightControlKind::ToggleFullScreen,
+                fs_label.into(),
+                rgb(0x1E, 0x22, 0x2B),
+                rgb(0x32, 0x37, 0x45),
+                rgb(0xE2, 0xE8, 0xF0),
+                ToolbarHitAction::ToggleFullScreen,
+                if is_fs {
+                    if zh {
+                        format!("退出全屏 ({FULLSCREEN_SHORTCUT_HINT})")
+                    } else {
+                        format!("Exit Fullscreen ({FULLSCREEN_SHORTCUT_HINT})")
+                    }
+                } else if zh {
+                    format!("全屏显示 ({FULLSCREEN_SHORTCUT_HINT})")
+                } else {
+                    format!("Fullscreen ({FULLSCREEN_SHORTCUT_HINT})")
+                },
+            );
+            primary_candidates.push(ToolbarControlCandidate {
+                kind: fs_spec.kind,
+                pill_width: fs_spec.pill_width,
+            });
+            specs_by_kind.push(fs_spec);
+
+            // Primary 4: Audio
+            let audio_spec = make_spec(
+                ToolbarRightControlKind::ToggleAudio,
+                if audio_on {
+                    if zh { "声音开" } else { "Audio" }
+                } else if zh {
+                    "静音"
+                } else {
+                    "Muted"
+                }
+                .into(),
+                if audio_on {
+                    rgb(0x10, 0x2E, 0x38)
+                } else {
+                    rgb(0x1E, 0x22, 0x2B)
+                },
+                if audio_on {
+                    rgb(0x17, 0xC2, 0xD6)
+                } else {
+                    rgb(0x32, 0x37, 0x45)
+                },
+                if audio_on {
+                    rgb(0x7A, 0xF0, 0xFA)
+                } else {
+                    rgb(0x94, 0xA3, 0xB8)
+                },
+                ToolbarHitAction::ToggleAudio,
+                if zh {
+                    "切换远程声音开关".into()
+                } else {
+                    "Toggle remote audio".into()
+                },
+            );
+            primary_candidates.push(ToolbarControlCandidate {
+                kind: audio_spec.kind,
+                pill_width: audio_spec.pill_width,
+            });
+            specs_by_kind.push(audio_spec);
+
+            // Primary 5: Display target (when host supports display switching)
+            if let Some(ref slot) = active_slot
+                && slot.supports_display_target_and_pause
+                && !slot.displays.is_empty()
+            {
+                let badge = slot
+                    .displays
+                    .iter()
+                    .find(|d| d.id == slot.active_display_id)
+                    .map(|d| {
+                        if d.is_virtual {
+                            if zh { "虚拟副屏" } else { "Virtual" }
+                        } else if d.is_primary {
+                            if zh { "实体主屏" } else { "Primary" }
+                        } else {
+                            d.name.as_str()
+                        }
+                    })
+                    .unwrap_or(if zh { "实体主屏" } else { "Primary" });
+                let dt_spec = make_spec(
+                    ToolbarRightControlKind::DisplayTarget,
+                    badge.into(),
+                    rgb(0x10, 0x2E, 0x38),
+                    rgb(0x17, 0xC2, 0xD6),
+                    rgb(0x7A, 0xF0, 0xFA),
+                    ToolbarHitAction::DisplayTargetMenu(RECT::default()),
+                    if zh {
+                        "切换远程屏幕".into()
+                    } else {
+                        "Switch remote display".into()
+                    },
+                );
+                primary_candidates.push(ToolbarControlCandidate {
+                    kind: dt_spec.kind,
+                    pill_width: dt_spec.pill_width,
+                });
+                specs_by_kind.push(dt_spec);
+            }
+
+            // Secondary 1: FPS Relative Mouse (`Ctrl+Alt+M`) with active/release state
+            if active_slot.as_ref().is_some_and(|s| s.is_connected) {
+                let raw_label = if raw_active {
+                    if zh {
+                        "释放鼠标 Ctrl+Alt+M"
+                    } else {
+                        "Release Ctrl+Alt+M"
+                    }
+                } else if raw_opted_in {
+                    if zh { "FPS鼠标开" } else { "FPS Mouse On" }
+                } else if zh {
+                    "FPS鼠标"
+                } else {
+                    "FPS Mouse"
+                };
+                let raw_on = raw_active || raw_opted_in;
+                let raw_spec = make_spec(
+                    ToolbarRightControlKind::RawMouse,
+                    raw_label.into(),
+                    if raw_on {
+                        rgb(0x10, 0x2E, 0x38)
+                    } else {
+                        rgb(0x1E, 0x22, 0x2B)
+                    },
+                    if raw_on {
+                        rgb(0x17, 0xC2, 0xD6)
+                    } else {
+                        rgb(0x32, 0x37, 0x45)
+                    },
+                    if raw_on {
+                        rgb(0x7A, 0xF0, 0xFA)
+                    } else {
+                        rgb(0x94, 0xA3, 0xB8)
+                    },
+                    ToolbarHitAction::ToggleRawMouse,
+                    if raw_on {
+                        if zh {
+                            format!("释放 FPS 相对鼠标捕获 ({RAW_MOUSE_SHORTCUT_HINT})")
+                        } else {
+                            format!("Release FPS Relative Mouse ({RAW_MOUSE_SHORTCUT_HINT})")
+                        }
+                    } else if zh {
+                        format!("开启 FPS 相对鼠标捕获 ({RAW_MOUSE_SHORTCUT_HINT})")
+                    } else {
+                        format!("Enable FPS Relative Mouse ({RAW_MOUSE_SHORTCUT_HINT})")
+                    },
+                );
+                secondary_candidates.push(ToolbarControlCandidate {
+                    kind: raw_spec.kind,
+                    pill_width: raw_spec.pill_width,
+                });
+                specs_by_kind.push(raw_spec);
+            }
+
+            // Secondary 2: Clipboard Sync
+            let clip_spec = make_spec(
+                ToolbarRightControlKind::Clipboard,
+                if zh { "剪贴板" } else { "Clip" }.into(),
+                if clip_on {
+                    rgb(0x10, 0x2E, 0x38)
+                } else {
+                    rgb(0x1E, 0x22, 0x2B)
+                },
+                if clip_on {
+                    rgb(0x17, 0xC2, 0xD6)
+                } else {
+                    rgb(0x32, 0x37, 0x45)
+                },
+                if clip_on {
+                    rgb(0x7A, 0xF0, 0xFA)
+                } else {
+                    rgb(0x94, 0xA3, 0xB8)
+                },
+                ToolbarHitAction::ToggleClipboard,
+                if zh {
+                    "双向剪贴板同步".into()
+                } else {
+                    "Bidirectional clipboard sync".into()
+                },
+            );
+            secondary_candidates.push(ToolbarControlCandidate {
+                kind: clip_spec.kind,
+                pill_width: clip_spec.pill_width,
+            });
+            specs_by_kind.push(clip_spec);
+
+            // Secondary 3: Send File
+            if active_slot.as_ref().is_some_and(|s| s.is_connected) {
+                let send_spec = make_spec(
+                    ToolbarRightControlKind::SendFile,
+                    if zh { "传文件" } else { "Send" }.into(),
+                    rgb(0x1E, 0x22, 0x2B),
+                    rgb(0x32, 0x37, 0x45),
+                    rgb(0xE2, 0xE8, 0xF0),
+                    ToolbarHitAction::SendFile,
+                    if zh {
+                        "发送文件到远程电脑（支持拖拽）".into()
+                    } else {
+                        "Send file to remote computer (or drag & drop)".into()
+                    },
+                );
+                secondary_candidates.push(ToolbarControlCandidate {
+                    kind: send_spec.kind,
+                    pill_width: send_spec.pill_width,
+                });
+                specs_by_kind.push(send_spec);
+            }
+
+            // Secondary 4 & 5: Display Mode + Refresh Rate
+            if let Some(ref slot) = active_slot {
+                if !slot.supports_display_target_and_pause || slot.active_display_id == "virtual" {
+                    let mode_spec = make_spec(
+                        ToolbarRightControlKind::DisplayMode,
+                        slot.display_mode.short_badge(zh).into(),
+                        rgb(0x1E, 0x22, 0x2B),
+                        rgb(0x32, 0x37, 0x45),
+                        rgb(0xD5, 0xDC, 0xE8),
+                        ToolbarHitAction::DisplayModeMenu(RECT::default()),
+                        if zh {
+                            "调整虚拟副屏画质与分辨率".into()
+                        } else {
+                            "Virtual display resolution & scale".into()
+                        },
+                    );
+                    secondary_candidates.push(ToolbarControlCandidate {
+                        kind: mode_spec.kind,
+                        pill_width: mode_spec.pill_width,
+                    });
+                    specs_by_kind.push(mode_spec);
+                }
+
+                let hz_label = if slot.preferred_refresh_hz == 0 {
+                    let eff =
+                        self.effective_refresh_hz(0, slot.live_rtt_ms, slot.is_likely_wan_route);
+                    if zh {
+                        format!("自动 {eff}Hz")
+                    } else {
+                        format!("Auto {eff}Hz")
+                    }
+                } else {
+                    format!("{}Hz", slot.preferred_refresh_hz)
+                };
+                let hz_spec = make_spec(
+                    ToolbarRightControlKind::RefreshRate,
+                    hz_label,
+                    rgb(0x1E, 0x22, 0x2B),
+                    rgb(0x32, 0x37, 0x45),
+                    rgb(0xD5, 0xDC, 0xE8),
+                    ToolbarHitAction::RefreshMenu(RECT::default()),
+                    if zh {
+                        "调整目标刷新率 (60Hz / 120Hz)".into()
+                    } else {
+                        "Target refresh rate (60Hz / 120Hz)".into()
+                    },
+                );
+                secondary_candidates.push(ToolbarControlCandidate {
+                    kind: hz_spec.kind,
+                    pill_width: hz_spec.pill_width,
+                });
+                specs_by_kind.push(hz_spec);
+            }
+
+            let plan = plan_viewer_toolbar_layout(
+                client_width,
+                dpi,
+                &tab_specs,
+                show_add_host,
+                !center_summary.is_empty(),
+                &primary_candidates,
+                &secondary_candidates,
+            );
+
+            *self.overflow_toolbar_controls.borrow_mut() = plan.overflow_controls.clone();
+            self.has_overflow_toolbar_tabs
+                .set(!plan.overflow_tab_indices.is_empty());
+            self.add_host_toolbar_overflowed
+                .set(plan.add_host_overflowed);
+
+            // Draw planned left-side host tabs + Ctrl+Alt+1..4 shortcut badges
+            for ptab in &plan.visible_tabs {
+                let slot = &ordered[ptab.index];
+                let label = &tab_labels[ptab.index];
+                let is_active = active_id.as_deref() == Some(slot.id.as_str());
                 let tab_rc = RECT {
-                    left: x,
+                    left: ptab.left,
                     top: btn_y,
-                    right: x + tab_w,
+                    right: ptab.right,
                     bottom: btn_y + btn_h,
                 };
                 let fill = if is_active {
@@ -5800,7 +7321,6 @@ mod win32 {
                 };
                 draw_pill(hdc, tab_rc, fill, border, scale_px(7, dpi));
 
-                // Status dot
                 let dot_color = if slot.is_disconnected {
                     rgb(0xEF, 0x44, 0x44)
                 } else if slot.is_connecting {
@@ -5820,15 +7340,69 @@ mod win32 {
                 draw_pill(hdc, dot_rc, dot_color, dot_color, dot_sz);
 
                 let close_w = scale_px(20, dpi);
+                let close_rc = RECT {
+                    left: tab_rc.right - close_w,
+                    top: tab_rc.top,
+                    right: tab_rc.right,
+                    bottom: tab_rc.bottom,
+                };
+
+                let badge_str = match ptab.badge_mode {
+                    TabBadgeMode::Full => host_tab_shortcut_label(ptab.index, total_tabs, false),
+                    TabBadgeMode::Compact => host_tab_shortcut_label(ptab.index, total_tabs, true),
+                    TabBadgeMode::None => None,
+                };
+                let mut text_right = close_rc.left;
+                if let Some(btxt) = badge_str {
+                    unsafe {
+                        SelectObject(hdc, HGDIOBJ(font_small.0));
+                    }
+                    let bw = measure_text_width(hdc, btxt) + scale_px(10, dpi);
+                    let badge_rc = RECT {
+                        left: close_rc.left - scale_px(2, dpi) - bw,
+                        top: tab_rc.top + scale_px(4, dpi),
+                        right: close_rc.left - scale_px(2, dpi),
+                        bottom: tab_rc.bottom - scale_px(4, dpi),
+                    };
+                    if badge_rc.left > dot_rc.right + scale_px(28, dpi) {
+                        let b_fill = if is_active {
+                            rgb(0x13, 0x33, 0x40)
+                        } else {
+                            rgb(0x25, 0x28, 0x33)
+                        };
+                        let b_border = if is_active {
+                            rgb(0x17, 0xC2, 0xD6)
+                        } else {
+                            rgb(0x38, 0x3D, 0x4D)
+                        };
+                        draw_pill(hdc, badge_rc, b_fill, b_border, scale_px(4, dpi));
+                        draw_text_aligned(
+                            hdc,
+                            btxt,
+                            badge_rc,
+                            if is_active {
+                                rgb(0x7A, 0xF0, 0xFA)
+                            } else {
+                                rgb(0xC8, 0xD0, 0xDF)
+                            },
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                        text_right = badge_rc.left - scale_px(4, dpi);
+                    }
+                    unsafe {
+                        SelectObject(hdc, HGDIOBJ(font.0));
+                    }
+                }
+
                 let text_rc = RECT {
                     left: dot_rc.right + scale_px(6, dpi),
                     top: tab_rc.top,
-                    right: tab_rc.right - close_w,
+                    right: text_right.max(dot_rc.right + scale_px(8, dpi)),
                     bottom: tab_rc.bottom,
                 };
                 draw_text_aligned(
                     hdc,
-                    &label,
+                    label,
                     text_rc,
                     if is_active {
                         rgb(0xF5, 0xF7, 0xFA)
@@ -5837,13 +7411,6 @@ mod win32 {
                     },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
-
-                let close_rc = RECT {
-                    left: tab_rc.right - close_w,
-                    top: tab_rc.top,
-                    right: tab_rc.right,
-                    bottom: tab_rc.bottom,
-                };
                 draw_text_aligned(
                     hdc,
                     "×",
@@ -5852,6 +7419,16 @@ mod win32 {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
 
+                let tab_hint = match host_tab_shortcut_label(ptab.index, total_tabs, false) {
+                    Some(sc) => {
+                        if zh {
+                            Some(format!("切换到 {label} ({sc})"))
+                        } else {
+                            Some(format!("Switch to {label} ({sc})"))
+                        }
+                    }
+                    None => None,
+                };
                 let switch_rc = RECT {
                     left: tab_rc.left,
                     top: tab_rc.top,
@@ -5861,19 +7438,24 @@ mod win32 {
                 hit_boxes.push(ToolbarHitBox {
                     rect: switch_rc,
                     action: ToolbarHitAction::SwitchSlot(slot.id.clone()),
+                    hover_hint: tab_hint,
                 });
                 hit_boxes.push(ToolbarHitBox {
                     rect: close_rc,
                     action: ToolbarHitAction::CloseSlot(slot.id.clone()),
+                    hover_hint: Some(if zh {
+                        format!("关闭 {label}")
+                    } else {
+                        format!("Close {label}")
+                    }),
                 });
-                x = tab_rc.right + gap;
             }
 
-            if ordered.len() < MAX_CONCURRENT_HOSTS {
+            if let Some((add_left, add_right)) = plan.add_host_span {
                 let add_rc = RECT {
-                    left: x,
+                    left: add_left,
                     top: btn_y,
-                    right: x + btn_h,
+                    right: add_right,
                     bottom: btn_y + btn_h,
                 };
                 draw_pill(
@@ -5893,31 +7475,27 @@ mod win32 {
                 hit_boxes.push(ToolbarHitBox {
                     rect: add_rc,
                     action: ToolbarHitAction::AddHost,
+                    hover_hint: Some(if zh {
+                        "打开其他电脑列表".into()
+                    } else {
+                        "Other Computers".into()
+                    }),
                 });
-                x = add_rc.right + gap;
             }
 
-            // Right side controls (drawn right-to-left so they never clip)
-            let mut rx = client_rc.right - pad;
-            let active_slot = self.pool.active_slot();
-
-            let mut add_right_btn = |label: &str,
-                                     fill: COLORREF,
-                                     border: COLORREF,
-                                     fg: COLORREF,
-                                     action: ToolbarHitAction| {
-                // Measure real GDI glyph width so CJK labels (e.g. `实体主屏`, `声音开`, `剪贴板`)
-                // never overflow or collide with pill borders at any DPI (Issue #19).
-                let text_w = measure_text_width(hdc, label);
-                let w = toolbar_pill_width(text_w, dpi);
-                let inset_x = toolbar_pill_text_inset_x(dpi);
+            // Draw planned right-side pills
+            let inset_x = toolbar_pill_text_inset_x(dpi);
+            for pctrl in &plan.inline_right {
+                let Some(spec) = specs_by_kind.iter().find(|s| s.kind == pctrl.kind) else {
+                    continue;
+                };
                 let rc = RECT {
-                    left: rx - w,
+                    left: pctrl.left,
                     top: btn_y,
-                    right: rx,
+                    right: pctrl.right,
                     bottom: btn_y + btn_h,
                 };
-                draw_pill(hdc, rc, fill, border, scale_px(7, dpi));
+                draw_pill(hdc, rc, spec.fill, spec.border, scale_px(7, dpi));
                 let text_rc = RECT {
                     left: rc.left + inset_x,
                     top: rc.top,
@@ -5926,251 +7504,55 @@ mod win32 {
                 };
                 draw_text_aligned(
                     hdc,
-                    label,
+                    &spec.label,
                     text_rc,
-                    fg,
+                    spec.fg,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
-                let final_action = match action {
+                let final_action = match spec.action.clone() {
                     ToolbarHitAction::DisplayTargetMenu(_) => {
                         ToolbarHitAction::DisplayTargetMenu(rc)
                     }
                     ToolbarHitAction::DisplayModeMenu(_) => ToolbarHitAction::DisplayModeMenu(rc),
                     ToolbarHitAction::RefreshMenu(_) => ToolbarHitAction::RefreshMenu(rc),
+                    ToolbarHitAction::MoreMenu(_) => ToolbarHitAction::MoreMenu(rc),
                     other => other,
                 };
                 hit_boxes.push(ToolbarHitBox {
                     rect: rc,
                     action: final_action,
+                    hover_hint: Some(spec.hover_hint.clone()),
                 });
-                rx = rc.left - gap;
-            };
-
-            add_right_btn(
-                if zh { "断开" } else { "End" },
-                rgb(0x3E, 0x1E, 0x22),
-                rgb(0x7F, 0x2D, 0x34),
-                rgb(0xFF, 0x8A, 0x80),
-                ToolbarHitAction::DisconnectActive,
-            );
-
-            let is_fs = self.is_fullscreen();
-            add_right_btn(
-                if is_fs {
-                    if zh {
-                        "退出全屏 F11"
-                    } else {
-                        "Exit FS F11"
-                    }
-                } else if zh {
-                    "全屏 F11"
-                } else {
-                    "Full F11"
-                },
-                rgb(0x1E, 0x22, 0x2B),
-                rgb(0x32, 0x37, 0x45),
-                rgb(0xE2, 0xE8, 0xF0),
-                ToolbarHitAction::ToggleFullScreen,
-            );
-
-            let clip_on = *self.clipboard_sync_enabled.borrow();
-            add_right_btn(
-                if zh { "剪贴板" } else { "Clip" },
-                if clip_on {
-                    rgb(0x10, 0x2E, 0x38)
-                } else {
-                    rgb(0x1E, 0x22, 0x2B)
-                },
-                if clip_on {
-                    rgb(0x17, 0xC2, 0xD6)
-                } else {
-                    rgb(0x32, 0x37, 0x45)
-                },
-                if clip_on {
-                    rgb(0x7A, 0xF0, 0xFA)
-                } else {
-                    rgb(0x94, 0xA3, 0xB8)
-                },
-                ToolbarHitAction::ToggleClipboard,
-            );
-
-            if active_slot.as_ref().is_some_and(|s| s.is_connected) {
-                add_right_btn(
-                    if zh { "传文件" } else { "Send" },
-                    rgb(0x1E, 0x22, 0x2B),
-                    rgb(0x32, 0x37, 0x45),
-                    rgb(0xE2, 0xE8, 0xF0),
-                    ToolbarHitAction::SendFile,
-                );
             }
 
-            let audio_on = active_slot.as_ref().is_some_and(|s| s.audio_enabled);
-            add_right_btn(
-                if audio_on {
-                    if zh { "声音开" } else { "Audio" }
-                } else if zh {
-                    "静音"
-                } else {
-                    "Muted"
-                },
-                if audio_on {
-                    rgb(0x10, 0x2E, 0x38)
-                } else {
-                    rgb(0x1E, 0x22, 0x2B)
-                },
-                if audio_on {
-                    rgb(0x17, 0xC2, 0xD6)
-                } else {
-                    rgb(0x32, 0x37, 0x45)
-                },
-                if audio_on {
-                    rgb(0x7A, 0xF0, 0xFA)
-                } else {
-                    rgb(0x94, 0xA3, 0xB8)
-                },
-                ToolbarHitAction::ToggleAudio,
-            );
-
-            if let Some(ref slot) = active_slot {
-                let hz_label = if slot.preferred_refresh_hz == 0 {
-                    let eff =
-                        self.effective_refresh_hz(0, slot.live_rtt_ms, slot.is_likely_wan_route);
-                    if zh {
-                        format!("自动 {eff}Hz")
-                    } else {
-                        format!("Auto {eff}Hz")
-                    }
-                } else {
-                    format!("{}Hz", slot.preferred_refresh_hz)
+            // Draw center telemetry / lock status / hover shortcut hint in guaranteed center_span
+            let (center_left, center_right) = plan.center_span;
+            if !center_summary.is_empty() && center_right - center_left >= scale_px(48, dpi) {
+                unsafe {
+                    SelectObject(hdc, HGDIOBJ(font_small.0));
+                }
+                let tel_rc = RECT {
+                    left: center_left + scale_px(6, dpi),
+                    top: btn_y,
+                    right: (center_right - scale_px(6, dpi)).max(center_left + scale_px(8, dpi)),
+                    bottom: btn_y + btn_h,
                 };
-                add_right_btn(
-                    &hz_label,
-                    rgb(0x1E, 0x22, 0x2B),
-                    rgb(0x32, 0x37, 0x45),
-                    rgb(0xD5, 0xDC, 0xE8),
-                    ToolbarHitAction::RefreshMenu(RECT::default()),
+                draw_text_aligned(
+                    hdc,
+                    &center_summary,
+                    tel_rc,
+                    center_color,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
-
-                if !slot.supports_display_target_and_pause || slot.active_display_id == "virtual" {
-                    add_right_btn(
-                        slot.display_mode.short_badge(zh),
-                        rgb(0x1E, 0x22, 0x2B),
-                        rgb(0x32, 0x37, 0x45),
-                        rgb(0xD5, 0xDC, 0xE8),
-                        ToolbarHitAction::DisplayModeMenu(RECT::default()),
-                    );
+                if center_click_focus_borrow {
+                    hit_boxes.push(ToolbarHitBox {
+                        rect: tel_rc,
+                        action: ToolbarHitAction::ConfirmFocusBorrow,
+                        hover_hint: None,
+                    });
                 }
-
-                if slot.supports_display_target_and_pause && !slot.displays.is_empty() {
-                    let badge = slot
-                        .displays
-                        .iter()
-                        .find(|d| d.id == slot.active_display_id)
-                        .map(|d| {
-                            if d.is_virtual {
-                                if zh { "虚拟副屏" } else { "Virtual" }
-                            } else if d.is_primary {
-                                if zh { "实体主屏" } else { "Primary" }
-                            } else {
-                                d.name.as_str()
-                            }
-                        })
-                        .unwrap_or(if zh { "实体主屏" } else { "Primary" });
-                    add_right_btn(
-                        badge,
-                        rgb(0x10, 0x2E, 0x38),
-                        rgb(0x17, 0xC2, 0xD6),
-                        rgb(0x7A, 0xF0, 0xFA),
-                        ToolbarHitAction::DisplayTargetMenu(RECT::default()),
-                    );
-                }
-
-                // Telemetry badge in remaining middle space
-                if rx - x > scale_px(100, dpi) {
-                    unsafe {
-                        SelectObject(hdc, HGDIOBJ(font_small.0));
-                    }
-                    let slot_lock_state = self
-                        .slot_lock_states
-                        .borrow()
-                        .get(&slot.id)
-                        .cloned()
-                        .unwrap_or_default();
-                    let remote_lock_unlock_available = is_remote_lock_live_unlock_available(
-                        &slot.host_os,
-                        slot_lock_state.screen_sharing_available,
-                    );
-                    let mut parts: Vec<String> = Vec::new();
-                    if slot.is_handoff_reconnecting || slot.is_disconnected {
-                        parts.push(slot.status_text.clone());
-                    } else if slot.is_connecting {
-                        parts.push(if zh {
-                            "正在握手验证…".into()
-                        } else {
-                            "Handshaking…".into()
-                        });
-                    } else if let Some(lock_banner) =
-                        slot_lock_state.status_banner(&slot.host_os, zh)
-                    {
-                        parts.push(lock_banner);
-                    } else if !slot.has_received_first_frame {
-                        parts.push(if zh {
-                            "已连接 · 等待首帧…".into()
-                        } else {
-                            "Connected · Waiting for frame…".into()
-                        });
-                    } else if slot.focus_notice_text.is_some() {
-                        parts.push(if zh {
-                            "点击接管焦点".into()
-                        } else {
-                            "Click to borrow".into()
-                        });
-                    } else {
-                        if slot.live_fps > 0 {
-                            parts.push(format!("{} FPS", slot.live_fps));
-                        }
-                        if let Some(rtt) = slot.live_rtt_ms {
-                            parts.push(format!("{rtt} ms"));
-                        }
-                        if !slot.remote_resolution_text.is_empty() {
-                            parts.push(slot.remote_resolution_text.clone());
-                        }
-                    }
-                    if !parts.is_empty() {
-                        let summary = parts.join(" · ");
-                        let tel_rc = RECT {
-                            left: x + scale_px(4, dpi),
-                            top: btn_y,
-                            right: rx - scale_px(4, dpi),
-                            bottom: btn_y + btn_h,
-                        };
-                        let color = if slot.is_disconnected || slot_lock_state.feedback_is_error {
-                            rgb(0xFF, 0x8A, 0x80)
-                        } else if slot.is_handoff_reconnecting
-                            || slot.is_connecting
-                            || slot.focus_notice_text.is_some()
-                            || slot_lock_state.is_secure_prompt()
-                            || slot_lock_state.is_access_denied()
-                            || (slot.remote_screen_locked && !remote_lock_unlock_available)
-                        {
-                            rgb(0xFB, 0xBF, 0x24)
-                        } else {
-                            rgb(0x7A, 0xF0, 0xFA)
-                        };
-                        draw_text_aligned(
-                            hdc,
-                            &summary,
-                            tel_rc,
-                            color,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                        );
-                        if slot.focus_notice_text.is_some() && !slot.is_disconnected {
-                            hit_boxes.push(ToolbarHitBox {
-                                rect: tel_rc,
-                                action: ToolbarHitAction::ConfirmFocusBorrow,
-                            });
-                        }
-                    }
+                unsafe {
+                    SelectObject(hdc, HGDIOBJ(font.0));
                 }
             }
 
@@ -6181,6 +7563,7 @@ mod win32 {
             if ub_h > 0
                 && let Some(ref slot) = active_slot
             {
+                let gap = scale_px(6, dpi);
                 let ub_top = tb_h.max(0);
                 let ub_rc = RECT {
                     left: 0,
@@ -6279,6 +7662,7 @@ mod win32 {
                     hit_boxes.push(ToolbarHitBox {
                         rect: user_rc,
                         action: ToolbarHitAction::FocusUnlockUsername,
+                        hover_hint: None,
                     });
                     ux = user_rc.right + gap;
 
@@ -6324,6 +7708,7 @@ mod win32 {
                     hit_boxes.push(ToolbarHitBox {
                         rect: pass_rc,
                         action: ToolbarHitAction::FocusUnlockPassword,
+                        hover_hint: None,
                     });
                     ux = pass_rc.right + gap;
 
@@ -6358,6 +7743,7 @@ mod win32 {
                     hit_boxes.push(ToolbarHitBox {
                         rect: submit_rc,
                         action: ToolbarHitAction::SubmitRemoteUnlock,
+                        hover_hint: None,
                     });
                     ux = submit_rc.right + gap;
                 }
@@ -6388,6 +7774,7 @@ mod win32 {
                     hit_boxes.push(ToolbarHitBox {
                         rect: sas_rc,
                         action: ToolbarHitAction::SendCtrlAltDel,
+                        hover_hint: None,
                     });
                     ux = sas_rc.right + gap;
                 }
@@ -6475,7 +7862,11 @@ mod win32 {
                             fg,
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                         );
-                        hit_boxes.push(ToolbarHitBox { rect: rc, action });
+                        hit_boxes.push(ToolbarHitBox {
+                            rect: rc,
+                            action,
+                            hover_hint: None,
+                        });
                         frx = left - scale_px(6, dpi);
                     };
 
@@ -6754,7 +8145,7 @@ mod win32 {
                                 "Enable Screen Sharing in System Settings → General → Sharing on the remote Mac to unlock remotely.".to_string()
                             }
                         } else if zh {
-                            "当前宿主机未启用后台解锁服务，请在远程电脑本地解锁后自动恢复画面。"
+                            "该电脑未启用后台解锁服务，请在远程电脑本地解锁后自动恢复画面。"
                                 .to_string()
                         } else {
                             "Host unlock service is unavailable; unlock the remote PC locally to resume."
@@ -6807,9 +8198,9 @@ mod win32 {
                         } else {
                             Some((
                                 if zh {
-                                    "+ 连接其他电脑"
+                                    "+ 其他电脑"
                                 } else {
-                                    "+ Connect PC"
+                                    "+ Other Computers"
                                 }
                                 .to_string(),
                                 ToolbarHitAction::AddHost,
@@ -6904,6 +8295,7 @@ mod win32 {
                     hit_boxes.push(ToolbarHitBox {
                         rect: b_rc,
                         action: btn_action,
+                        hover_hint: None,
                     });
                 }
             }
@@ -6940,38 +8332,35 @@ mod win32 {
                     }
                 }
                 ToolbarHitAction::AddHost => (self.on_request_add_host)(),
-                ToolbarHitAction::DisplayTargetMenu(rc) => self.show_display_target_menu(rc),
-                ToolbarHitAction::DisplayModeMenu(rc) => self.show_display_mode_menu(rc),
-                ToolbarHitAction::RefreshMenu(rc) => self.show_refresh_menu(rc),
+                ToolbarHitAction::DisplayTargetMenu(rc) => {
+                    self.show_display_target_menu(rc);
+                    self.restore_focus_for_active_tab();
+                }
+                ToolbarHitAction::DisplayModeMenu(rc) => {
+                    self.show_display_mode_menu(rc);
+                    self.restore_focus_for_active_tab();
+                }
+                ToolbarHitAction::RefreshMenu(rc) => {
+                    self.show_refresh_menu(rc);
+                    self.restore_focus_for_active_tab();
+                }
+                ToolbarHitAction::MoreMenu(rc) => self.show_more_menu(rc),
                 ToolbarHitAction::ToggleAudio => {
-                    if let Some(slot) = self.pool.active_slot() {
-                        let next = !slot.audio_enabled;
-                        self.pool.update_slot(&slot.id, |s| {
-                            s.audio_enabled = next;
-                            s.saved_host.audio_enabled = next;
-                        });
-                        let _ = self.saved_store.update_preferences(
-                            &slot.saved_host.id,
-                            None,
-                            None,
-                            Some(next),
-                            None,
-                        );
-                        self.apply_local_audio_state();
-                        if let Some(h) = self.slots.borrow().get(&slot.id) {
-                            h.send_control(ControlMessage::AudioControl { enabled: next });
-                        }
-                        self.repaint_toolbar();
-                    }
+                    self.toggle_active_audio();
+                    self.restore_focus_for_active_tab();
                 }
                 ToolbarHitAction::ToggleClipboard => {
-                    let mut c = self.clipboard_sync_enabled.borrow_mut();
-                    *c = !*c;
-                    drop(c);
-                    self.repaint_toolbar();
+                    self.toggle_clipboard_sync();
+                    self.restore_focus_for_active_tab();
+                }
+                ToolbarHitAction::ToggleRawMouse => {
+                    self.release_held_input_to_active_slot(false);
+                    self.toggle_raw_mouse_opt_in();
+                    self.restore_focus_for_active_tab();
                 }
                 ToolbarHitAction::SendFile => {
                     self.open_send_file_dialog();
+                    self.restore_focus_for_active_tab();
                 }
                 ToolbarHitAction::AcceptIncomingFile(transfer_id) => {
                     if let Some(slot_id) = self.pool.active_slot_id() {
@@ -7401,7 +8790,7 @@ mod win32 {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("VelaDesktopViewerRoot"),
-                w!("Vela 桌面控制"),
+                w!("Vela · 其他电脑"),
                 WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0),
                 120,
                 80,
@@ -7516,6 +8905,10 @@ mod win32 {
             saved_window_ex_style: RefCell::new(0),
             saved_window_rect: RefCell::new(RECT::default()),
             hit_boxes: RefCell::new(Vec::new()),
+            hovered_toolbar_hint: RefCell::new(None),
+            overflow_toolbar_controls: RefCell::new(Vec::new()),
+            has_overflow_toolbar_tabs: Cell::new(false),
+            add_host_toolbar_overflowed: Cell::new(false),
             last_disconnected_host: RefCell::new(None),
         });
 
@@ -7772,8 +9165,10 @@ mod win32 {
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 state.handle_fullscreen_top_hover(y);
+                state.update_toolbar_hover_hint(x, y);
                 LRESULT(0)
             }
             WM_SETFOCUS => {
@@ -7915,6 +9310,9 @@ mod win32 {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_MOUSEMOVE => {
+                if state.hovered_toolbar_hint.borrow().is_some() {
+                    state.clear_toolbar_hover_hint();
+                }
                 if state.raw_mouse.borrow().is_active() {
                     return LRESULT(0);
                 }
@@ -10870,5 +12268,349 @@ mod host_tests {
         assert_eq!(format_file_size(512), "512 B");
         assert_eq!(format_file_size(2048), "2.0 KB");
         assert_eq!(format_file_size(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn responsive_toolbar_layout_promotes_and_overflows_cleanly_and_never_crushes_center_banner_across_dpis()
+     {
+        let all_secondary_kinds = [
+            ToolbarRightControlKind::RawMouse,
+            ToolbarRightControlKind::Clipboard,
+            ToolbarRightControlKind::SendFile,
+            ToolbarRightControlKind::DisplayMode,
+            ToolbarRightControlKind::RefreshRate,
+        ];
+
+        for dpi in [96u32, 120, 144, 192] {
+            let pad = scale_px(8, dpi);
+            let gap = scale_px(6, dpi);
+            let primary = [
+                ToolbarControlCandidate {
+                    kind: ToolbarRightControlKind::Disconnect,
+                    pill_width: toolbar_pill_width(scale_px(28, dpi), dpi),
+                },
+                ToolbarControlCandidate {
+                    kind: ToolbarRightControlKind::More,
+                    pill_width: toolbar_pill_width(scale_px(34, dpi), dpi),
+                },
+                ToolbarControlCandidate {
+                    kind: ToolbarRightControlKind::ToggleFullScreen,
+                    pill_width: toolbar_pill_width(scale_px(56, dpi), dpi),
+                },
+                ToolbarControlCandidate {
+                    kind: ToolbarRightControlKind::ToggleAudio,
+                    pill_width: toolbar_pill_width(scale_px(38, dpi), dpi),
+                },
+                ToolbarControlCandidate {
+                    kind: ToolbarRightControlKind::DisplayTarget,
+                    pill_width: toolbar_pill_width(scale_px(50, dpi), dpi),
+                },
+            ];
+            let secondary = [
+                ToolbarControlCandidate {
+                    kind: ToolbarRightControlKind::RawMouse,
+                    pill_width: toolbar_pill_width(scale_px(54, dpi), dpi),
+                },
+                ToolbarControlCandidate {
+                    kind: ToolbarRightControlKind::Clipboard,
+                    pill_width: toolbar_pill_width(scale_px(40, dpi), dpi),
+                },
+                ToolbarControlCandidate {
+                    kind: ToolbarRightControlKind::SendFile,
+                    pill_width: toolbar_pill_width(scale_px(40, dpi), dpi),
+                },
+                ToolbarControlCandidate {
+                    kind: ToolbarRightControlKind::DisplayMode,
+                    pill_width: toolbar_pill_width(scale_px(50, dpi), dpi),
+                },
+                ToolbarControlCandidate {
+                    kind: ToolbarRightControlKind::RefreshRate,
+                    pill_width: toolbar_pill_width(scale_px(54, dpi), dpi),
+                },
+            ];
+
+            for tab_count in 1..=4usize {
+                let active_idx = tab_count - 1;
+                let tabs: Vec<ToolbarTabSpec> = (0..tab_count)
+                    .map(|idx| ToolbarTabSpec {
+                        index: idx,
+                        is_active: idx == active_idx,
+                        full_width: if tab_count > 1 {
+                            scale_px(158, dpi)
+                        } else {
+                            scale_px(136, dpi)
+                        },
+                        compact_width: scale_px(96, dpi),
+                        min_width: scale_px(68, dpi),
+                    })
+                    .collect();
+                let show_add = tab_count < 4;
+
+                // Sweep across wide (1920 logical), default (1280 logical), medium (960 logical),
+                // 1280px physical @ high DPI (e.g. 640 logical @ 200%), min restored (480 logical),
+                // and pathological ultra-narrow (340 logical).
+                for logical_w in [1920, 1440, 1280, 960, 800, 640, 480, 340] {
+                    let client_w = scale_px(logical_w, dpi);
+                    let plan = plan_viewer_toolbar_layout(
+                        client_w, dpi, &tabs, show_add, true, &primary, &secondary,
+                    );
+
+                    // 1. Active tab is ALWAYS kept visible inline.
+                    assert!(
+                        plan.visible_tabs.iter().any(|t| t.index == active_idx),
+                        "active tab {active_idx} missing at logical_w={logical_w}, dpi={dpi}"
+                    );
+                    assert_eq!(
+                        plan.visible_tabs.len() + plan.overflow_tab_indices.len(),
+                        tab_count,
+                        "tabs must partition cleanly between visible and overflow"
+                    );
+
+                    // 2. Single-host tab NEVER renders shortcut badge; multi-host renders Full on wide.
+                    if tab_count == 1 {
+                        assert_eq!(plan.visible_tabs[0].badge_mode, TabBadgeMode::None);
+                    } else if logical_w >= 1440 {
+                        assert_eq!(plan.visible_tabs.len(), tab_count);
+                        assert!(
+                            plan.visible_tabs
+                                .iter()
+                                .all(|t| t.badge_mode == TabBadgeMode::Full),
+                            "multi-host tabs on wide window must show Full Ctrl+Alt+1..4 badges"
+                        );
+                    }
+
+                    // 3. Center status / lock banner is NEVER silently crushed to 0px!
+                    let center_w = plan.center_span.1 - plan.center_span.0;
+                    assert!(
+                        center_w >= scale_px(48, dpi),
+                        "center status crushed to {center_w}px at logical_w={logical_w}, dpi={dpi}, tabs={tab_count}"
+                    );
+                    if logical_w >= 480 {
+                        assert!(
+                            center_w >= scale_px(76, dpi),
+                            "desktop viewport center status too narrow ({center_w}px) at logical_w={logical_w}, dpi={dpi}, tabs={tab_count}"
+                        );
+                    }
+
+                    // 4. Strictly non-overlapping geometry across left tabs, '+', center, and right pills.
+                    for (i, t) in plan.visible_tabs.iter().enumerate() {
+                        assert!(t.left >= pad && t.right > t.left);
+                        if i > 0 {
+                            assert_eq!(plan.visible_tabs[i - 1].right + gap, t.left);
+                        }
+                    }
+                    if let Some((al, ar)) = plan.add_host_span {
+                        assert!(ar > al);
+                        if let Some(last_tab) = plan.visible_tabs.last() {
+                            assert_eq!(last_tab.right + gap, al);
+                        }
+                        assert_eq!(ar, plan.center_span.0);
+                    } else if let Some(last_tab) = plan.visible_tabs.last() {
+                        assert_eq!(last_tab.right, plan.center_span.0);
+                    }
+
+                    assert!(!plan.inline_right.is_empty());
+                    assert_eq!(plan.inline_right[0].right, client_w - pad);
+                    assert_eq!(
+                        plan.inline_right[0].kind,
+                        ToolbarRightControlKind::Disconnect
+                    );
+                    assert_eq!(plan.inline_right[1].kind, ToolbarRightControlKind::More);
+                    assert_eq!(
+                        plan.inline_right[2].kind,
+                        ToolbarRightControlKind::ToggleFullScreen
+                    );
+                    for (i, c) in plan.inline_right.iter().enumerate() {
+                        assert!(c.right > c.left);
+                        if i > 0 {
+                            assert_eq!(c.right + gap, plan.inline_right[i - 1].left);
+                        }
+                    }
+                    assert_eq!(plan.inline_right.last().unwrap().left, plan.center_span.1);
+
+                    // 5. Partition completeness: every secondary control is inline XOR overflowed.
+                    for kind in all_secondary_kinds {
+                        let in_inline = plan.inline_right.iter().filter(|c| c.kind == kind).count();
+                        let in_overflow = plan
+                            .overflow_controls
+                            .iter()
+                            .filter(|&&k| k == kind)
+                            .count();
+                        assert_eq!(
+                            in_inline + in_overflow,
+                            1,
+                            "control {kind:?} must appear exactly once across inline+overflow (logical_w={logical_w}, dpi={dpi})"
+                        );
+                    }
+
+                    // 6. Wide 1920-logical-px toolbar promotes ALL secondary controls inline;
+                    //    tight 640-logical-px 4-tab toolbar overflows secondary controls cleanly.
+                    if logical_w == 1920 && tab_count <= 3 {
+                        assert!(
+                            plan.overflow_controls.is_empty(),
+                            "all secondary controls must promote inline on 1920px wide window"
+                        );
+                    }
+                    if logical_w == 640 && tab_count == 4 {
+                        assert_eq!(
+                            plan.overflow_controls.len(),
+                            all_secondary_kinds.len(),
+                            "all secondary controls must overflow cleanly on 640-logical-px 4-tab window"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn more_popup_menu_surfaces_overflow_controls_dual_fullscreen_hotkeys_and_send_to_remote() {
+        let tabs = vec![
+            ViewerMoreMenuTabItem {
+                label: "Win · Office".into(),
+                is_active: true,
+            },
+            ViewerMoreMenuTabItem {
+                label: "Mac · Studio".into(),
+                is_active: false,
+            },
+        ];
+        let overflow = vec![
+            ToolbarRightControlKind::RawMouse,
+            ToolbarRightControlKind::Clipboard,
+            ToolbarRightControlKind::SendFile,
+            ToolbarRightControlKind::DisplayMode,
+            ToolbarRightControlKind::RefreshRate,
+        ];
+
+        // 1. Windows remote host, FPS mouse active, tabs overflowed (Chinese).
+        let zh_items = build_viewer_more_menu_items(&ViewerMoreMenuContext {
+            zh: true,
+            tabs: &tabs,
+            has_overflow_tabs: true,
+            add_host_overflowed: true,
+            overflow_controls: &overflow,
+            has_active_slot: true,
+            is_connected: true,
+            is_fullscreen: false,
+            raw_mouse_opted_in: true,
+            raw_mouse_active: true,
+            clipboard_sync_enabled: true,
+            audio_enabled: true,
+            has_display_targets: true,
+            display_target_label: "虚拟副屏",
+            display_mode_label: "匹配本机",
+            refresh_rate_label: "自动 120Hz",
+            remote_host_os: "windows",
+        });
+
+        assert!(zh_items.iter().any(|it| matches!(
+            it,
+            ViewerMoreMenuEntry::Item { id, label, checked: true, enabled: true }
+                if *id == ID_MORE_SWITCH_TAB_BASE && label == "Win · Office\tCtrl+Alt+1"
+        )));
+        assert!(zh_items.iter().any(|it| matches!(
+            it,
+            ViewerMoreMenuEntry::Item { id, label, checked: false, enabled: true }
+                if *id == ID_MORE_SWITCH_TAB_BASE + 1 && label == "Mac · Studio\tCtrl+Alt+2"
+        )));
+        assert!(zh_items.iter().any(|it| matches!(
+            it,
+            ViewerMoreMenuEntry::Item { id: ID_MORE_ADD_HOST, label, enabled: true, .. }
+                if label.contains("其他电脑")
+        )));
+        assert!(zh_items.iter().any(|it| matches!(
+            it,
+            ViewerMoreMenuEntry::Item { id: ID_MORE_TOGGLE_RAW_MOUSE, label, checked: true, enabled: true }
+                if label.contains("释放 FPS 相对鼠标") && label.contains("Ctrl+Alt+M")
+        )));
+        assert!(zh_items.iter().any(|it| matches!(
+            it,
+            ViewerMoreMenuEntry::Item { id: ID_MORE_TOGGLE_FULLSCREEN, label, checked: false, enabled: true }
+                if label.contains("F11 / Ctrl+Alt+F")
+        )));
+        assert!(zh_items.iter().any(|it| matches!(
+            it,
+            ViewerMoreMenuEntry::Item { id: ID_MORE_SEND_REMOTE_F11, label, enabled: true, .. }
+                if label == "发送 F11 到远程"
+        )));
+        assert!(zh_items.iter().any(|it| matches!(
+            it,
+            ViewerMoreMenuEntry::Item { id: ID_MORE_SEND_REMOTE_CAD, label, enabled: true, .. }
+                if label == "发送 Ctrl+Alt+Del 到远程"
+        )));
+
+        // 2. macOS remote host, fullscreen active, zero overflowed controls (English):
+        //    Ctrl+Alt+Del is omitted for macOS, Send F11 + F11/Ctrl+Alt+F + tab shortcut hint remain.
+        let en_items = build_viewer_more_menu_items(&ViewerMoreMenuContext {
+            zh: false,
+            tabs: &tabs,
+            has_overflow_tabs: false,
+            add_host_overflowed: false,
+            overflow_controls: &[],
+            has_active_slot: true,
+            is_connected: true,
+            is_fullscreen: true,
+            raw_mouse_opted_in: false,
+            raw_mouse_active: false,
+            clipboard_sync_enabled: true,
+            audio_enabled: false,
+            has_display_targets: true,
+            display_target_label: "Primary",
+            display_mode_label: "Auto",
+            refresh_rate_label: "Auto 60Hz",
+            remote_host_os: "macos",
+        });
+
+        assert!(en_items.iter().any(|it| matches!(
+            it,
+            ViewerMoreMenuEntry::Item { id: ID_MORE_TOGGLE_FULLSCREEN, label, checked: true, enabled: true }
+                if label == "Exit Fullscreen\tF11 / Ctrl+Alt+F"
+        )));
+        assert!(en_items.iter().any(|it| matches!(
+            it,
+            ViewerMoreMenuEntry::Item { id: 0, label, enabled: false, .. }
+                if label.contains("Ctrl+Alt+1..2") && label.contains("Ctrl+Alt+Tab")
+        )));
+        assert!(en_items.iter().any(|it| matches!(
+            it,
+            ViewerMoreMenuEntry::Item { id: ID_MORE_SEND_REMOTE_F11, label, enabled: true, .. }
+                if label == "Send F11 to Remote"
+        )));
+        assert!(!en_items.iter().any(|it| matches!(
+            it,
+            ViewerMoreMenuEntry::Item {
+                id: ID_MORE_SEND_REMOTE_CAD,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn build_remote_f11_messages_roundtrips_cleanly_to_vk_f11() {
+        use crate::keymap::{mac_keycode_to_vk, vk};
+
+        let msgs = build_remote_f11_messages();
+        match (&msgs[0], &msgs[1]) {
+            (
+                ControlMessage::Input(InputEvent::Key {
+                    mac_keycode: down_code,
+                    modifiers: down_mods,
+                    down: true,
+                }),
+                ControlMessage::Input(InputEvent::Key {
+                    mac_keycode: up_code,
+                    modifiers: up_mods,
+                    down: false,
+                }),
+            ) => {
+                assert_eq!(*down_code, 103);
+                assert_eq!(*up_code, 103);
+                assert_eq!(*down_mods, 0);
+                assert_eq!(*up_mods, 0);
+                assert_eq!(mac_keycode_to_vk(*down_code), Some(vk::F11));
+            }
+            other => panic!("unexpected remote F11 messages: {other:?}"),
+        }
     }
 }

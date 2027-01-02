@@ -108,12 +108,29 @@ internal data class WindowSwitcherDisplayCopy(
     val activeScreenBadgeLabel: String,
     val pullActionDescription: String,
     val focusActionDescription: String,
+    val otherScreenFocusDescription: String,
+    val pullButtonLabel: String,
     val returnTargetLabel: String,
+    val returnAllInProgressToast: String,
     val returnAllToast: String,
     val capsuleCountLocationLabel: String
 )
 
+internal enum class WindowCardTapBehavior {
+    FOCUS_WINDOW
+}
+
 internal object WindowSwitcherDisplayPolicy {
+    /**
+     * Clicking a window card ALWAYS focuses that window without mutating its display assignment;
+     * moving a window across screens requires explicitly tapping the "移到此屏" action pill.
+     */
+    fun cardTapBehavior(@Suppress("UNUSED_PARAMETER") windowOnCurrentDisplay: Boolean): WindowCardTapBehavior =
+        WindowCardTapBehavior.FOCUS_WINDOW
+
+    fun shouldShowPullToCurrentScreenPill(windowOnCurrentDisplay: Boolean): Boolean =
+        !windowOnCurrentDisplay
+
     fun isVirtualDisplayActive(activeDisplayId: String, hostSupportsDisplaySwitch: Boolean): Boolean {
         if (!hostSupportsDisplaySwitch) return true
         return activeDisplayId.isBlank() || activeDisplayId.equals("virtual", ignoreCase = true)
@@ -144,7 +161,10 @@ internal object WindowSwitcherDisplayPolicy {
                 activeScreenBadgeLabel = "副屏",
                 pullActionDescription = "点击拉入副屏",
                 focusActionDescription = "当前在副屏，点击聚焦",
+                otherScreenFocusDescription = "点击聚焦，点「移到此屏」拉入副屏",
+                pullButtonLabel = "移到此屏",
                 returnTargetLabel = "主屏",
+                returnAllInProgressToast = "正在归位窗口…",
                 returnAllToast = "已将副屏窗口全部归位",
                 capsuleCountLocationLabel = "副屏"
             )
@@ -154,7 +174,10 @@ internal object WindowSwitcherDisplayPolicy {
                 activeScreenBadgeLabel = "当前屏",
                 pullActionDescription = "点击拉入当前屏",
                 focusActionDescription = "当前在当前屏，点击聚焦",
+                otherScreenFocusDescription = "点击聚焦，点「移到此屏」拉入当前屏",
+                pullButtonLabel = "移到此屏",
                 returnTargetLabel = "原屏",
+                returnAllInProgressToast = "正在归位窗口…",
                 returnAllToast = "已将拉取窗口全部归位",
                 capsuleCountLocationLabel = "当前屏幕"
             )
@@ -540,10 +563,8 @@ fun VelaAppSwitcherSheetContent(
                             isActive = w.onVirtual && activeAppBundleId.isNotBlank() && w.bundleId == activeAppBundleId,
                             shimmerAlpha = shimmerAlpha,
                             displayCopy = displayCopy,
-                            onCardClick = {
-                                if (w.onVirtual) onFocusWindow(w.windowId)
-                                else onPullWindow(w.windowId)
-                            },
+                            onFocusClick = { onFocusWindow(w.windowId) },
+                            onPullClick = { onPullWindow(w.windowId) },
                             onReturnClick = { onReturnWindow(w.windowId) }
                         )
                     }
@@ -561,7 +582,8 @@ private fun MissionControlWindowCard(
     isActive: Boolean,
     shimmerAlpha: Float,
     displayCopy: WindowSwitcherDisplayCopy,
-    onCardClick: () -> Unit,
+    onFocusClick: () -> Unit,
+    onPullClick: () -> Unit,
     onReturnClick: () -> Unit
 ) {
     val cardShape = RoundedCornerShape(14.dp)
@@ -579,7 +601,7 @@ private fun MissionControlWindowCard(
         }
         append(
             if (window.onVirtual) "，${displayCopy.focusActionDescription}"
-            else "，当前在屏 ${window.displayIndex}，${displayCopy.pullActionDescription}"
+            else "，当前在屏 ${window.displayIndex}，${displayCopy.otherScreenFocusDescription}"
         )
     }
 
@@ -594,7 +616,7 @@ private fun MissionControlWindowCard(
                 contentDescription = cardDescription
                 role = Role.Button
             }
-            .clickable(onClick = onCardClick)
+            .clickable(onClick = onFocusClick)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // 16:10 live window preview with subtle shimmer/icon fallback
@@ -650,7 +672,10 @@ private fun MissionControlWindowCard(
                     )
                 }
 
-                // Top-right circular "↩" return button: compact 28dp visual inside 48dp hit target
+                // Top-right explicit display-transfer action:
+                // - On current screen: circular "↩" return button (48dp hit target)
+                // - On another screen: explicit "移到此屏" pill (48dp hit target) so tapping the card
+                //   focuses without accidentally pulling windows away from the host's workspace.
                 if (window.onVirtual) {
                     Box(
                         modifier = Modifier
@@ -679,6 +704,34 @@ private fun MissionControlWindowCard(
                                     lineHeight = 12.sp
                                 )
                             }
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .semantics {
+                                contentDescription = "将 ${window.title.ifBlank { window.appName }} ${displayCopy.pullButtonLabel}"
+                                role = Role.Button
+                            }
+                            .clickable(onClick = onPullClick)
+                            .padding(6.dp),
+                        contentAlignment = Alignment.TopEnd
+                    ) {
+                        Surface(
+                            color = Color(0xD910161C),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.6f))
+                        ) {
+                            Text(
+                                text = displayCopy.pullButtonLabel,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = VelaColors.AccentCyan,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.5.dp)
+                            )
                         }
                     }
                 }
