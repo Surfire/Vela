@@ -157,7 +157,7 @@ jobs:
             python3 -B scripts/render-release-notes.py summary \
               --changelog CHANGELOG.md \
               --tag "$TAG" \
-              --fallback "Vela $TAG (macOS 15+ Apple Silicon, Windows 10/11 x64 & Android 9+ arm64)" \
+              --fallback "Vela $TAG (macOS 15+ Apple Silicon, Windows 10/11 x64 & Android 9+ arm64/armv7)" \
               --strict > /tmp/vela-notes.txt
           fi
           if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_ID" = "true" ]; then
@@ -269,7 +269,7 @@ jobs:
         run: |
           python3 -B scripts/check-verified-ci.py verify-release-ci \
             --sha "$(git rev-parse HEAD)" \
-            --require-job "verify-android=Lint Rust vela-ffi for Android arm64-v8a|Run Android unit tests, lint, and release assembly (full release check)" \
+            --require-job "verify-android=Lint Rust vela-ffi for Android arm64-v8a|Lint Rust vela-ffi for Android armeabi-v7a|Run Android unit tests, lint, and release assembly (full release check)" \
             --force-full "$FORCE_FULL_CHECKS"
 
       - name: Setup Java 17
@@ -291,7 +291,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi
 
       - name: Cache Rust workspace dependencies
         uses: Swatinem/rust-cache@v2
@@ -344,7 +344,7 @@ jobs:
             python3 -B scripts/render-release-notes.py summary \
               --changelog CHANGELOG.md \
               --tag "$TAG" \
-              --fallback "Vela $TAG (Android 9+ arm64-v8a)" \
+              --fallback "Vela $TAG (Android 9+ arm64-v8a / armeabi-v7a)" \
               --strict > /tmp/vela-notes.txt
           fi
           if [ "$HAS_KS" = "true" ] && [ "$HAS_KS_PASS" = "true" ] && [ "$HAS_KEY_ALIAS" = "true" ] && [ "$HAS_KEY_PASS" = "true" ]; then
@@ -363,7 +363,7 @@ jobs:
           chmod 600 "$KS_PATH"
           echo "VELA_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
 
-      - name: Build Rust JNI, run unit tests, and package Android APK
+      - name: Build Rust JNI, run unit tests, and package Android APKs (arm64-v8a & armeabi-v7a)
         env:
           VELA_VERSION: ${{ steps.android_meta.outputs.version }}
           VELA_VERSION_CODE: ${{ steps.android_meta.outputs.version_code }}
@@ -373,27 +373,36 @@ jobs:
           SIGNED: ${{ steps.android_meta.outputs.signed }}
           SKIP_TESTS: ${{ steps.ci_verified.outputs.skip_tests }}
         run: |
-          ./scripts/build-rust-android.sh
+          VELA_ANDROID_ABIS="arm64-v8a,armeabi-v7a" ./scripts/build-rust-android.sh
           if [ "${SKIP_TESTS:-false}" != "true" ]; then
             rm -f android/app/build/outputs/apk/release/*.apk
             (
               cd android
               VELA_VERSION_NAME="$VELA_VERSION" \
               VELA_VERSION_CODE="$VELA_VERSION_CODE" \
-              ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
+              ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease -PVELA_ANDROID_ABI=arm64-v8a -PVELA_STRICT_NATIVE_FRESHNESS=true
             )
             export VELA_SKIP_GRADLE_ASSEMBLE=1
           fi
           if [ "$SIGNED" = "true" ]; then
-            scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
+            VELA_INCLUDE_ARMV7=1 scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
           else
-            VELA_ALLOW_UNSIGNED=1 scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
+            VELA_ALLOW_UNSIGNED=1 VELA_INCLUDE_ARMV7=1 scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
           fi
           (cd android-dist && sha256sum -c SHA256SUMS.txt)
           python3 -B scripts/verify-artifact-metadata.py android \
             --apk android-dist/Vela-android-arm64.apk \
+            --expected-abi arm64-v8a \
             --expected-version "$VELA_VERSION" \
             --expected-build "$VELA_VERSION_CODE" \
+            --manifest android-dist/vela-update-android.json \
+            --require-aapt2
+          python3 -B scripts/verify-artifact-metadata.py android \
+            --apk android-dist/Vela-android-armv7.apk \
+            --expected-abi armeabi-v7a \
+            --expected-version "$VELA_VERSION" \
+            --expected-build "$VELA_VERSION_CODE" \
+            --manifest android-dist/vela-update-android.json \
             --require-aapt2
           ls -lh android-dist
 

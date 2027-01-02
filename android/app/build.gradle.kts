@@ -2,10 +2,11 @@ import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
-import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
@@ -48,30 +49,64 @@ abstract class CheckNativeLibFreshnessTask : DefaultTask() {
     @get:Input
     abstract val strictFailure: Property<Boolean>
 
-    @get:Optional
-    @get:InputFiles
-    @get:PathSensitive(PathSensitivity.RELATIVE)
-    abstract val nativeLibFile: RegularFileProperty
+    @get:Input
+    abstract val targetAbis: ListProperty<String>
+
+    @get:Internal
+    abstract val jniLibsDir: DirectoryProperty
 
     @TaskAction
     fun checkFreshness() {
-        val soFile = nativeLibFile.orNull?.asFile
+        val abis = targetAbis.get()
+        val baseDir = jniLibsDir.get().asFile
         val newestInput = cargoInputs.files.filter { it.isFile }.maxByOrNull { it.lastModified() }
-        val problem = when {
-            soFile == null || !soFile.isFile || soFile.length() == 0L ->
-                "Missing or empty Android JNI library: ${soFile?.path ?: "<unset>"}"
-            newestInput != null && newestInput.lastModified() > soFile.lastModified() ->
-                "Stale Android JNI library: ${soFile.path}; newer Cargo input: ${newestInput.path}"
-            else -> return
+        val problems = mutableListOf<String>()
+        for (abi in abis) {
+            val soFile = baseDir.resolve("$abi/libvela_ffi.so")
+            when {
+                !soFile.isFile || soFile.length() == 0L ->
+                    problems.add("Missing or empty Android JNI library: ${soFile.path}")
+                newestInput != null && newestInput.lastModified() > soFile.lastModified() ->
+                    problems.add("Stale Android JNI library: ${soFile.path}; newer Cargo input: ${newestInput.path}")
+            }
         }
+        if (problems.isEmpty()) return
 
-        val message = "$problem. Run scripts/build-rust-android.sh to rebuild it."
+        val abiList = abis.joinToString(",")
+        val rebuildCmd = if (abis == listOf("arm64-v8a")) {
+            "scripts/build-rust-android.sh"
+        } else {
+            "VELA_ANDROID_ABIS=$abiList scripts/build-rust-android.sh"
+        }
+        val message = "${problems.joinToString("; ")}. Run $rebuildCmd to rebuild it."
         if (strictFailure.get()) {
             throw GradleException(message)
         }
         logger.warn(message)
     }
 }
+
+val supportedAndroidAbis = setOf("arm64-v8a", "armeabi-v7a")
+val rawAndroidAbiSpec = ((project.findProperty("VELA_ANDROID_ABI") as String?)?.takeIf { it.isNotBlank() }
+    ?: System.getenv("VELA_ANDROID_ABI")?.takeIf { it.isNotBlank() }
+    ?: "arm64-v8a")
+val activeAndroidAbis = rawAndroidAbiSpec
+    .split(',', ' ', ';')
+    .map { it.trim() }
+    .filter { it.isNotEmpty() }
+    .distinct()
+    .also { abis ->
+        if (abis.isEmpty()) {
+            throw GradleException("VELA_ANDROID_ABI must specify at least one ABI (${supportedAndroidAbis.joinToString(", ")})")
+        }
+        val unsupported = abis.filterNot { it in supportedAndroidAbis }
+        if (unsupported.isNotEmpty()) {
+            throw GradleException(
+                "Unsupported VELA_ANDROID_ABI value(s): ${unsupported.joinToString(", ")}. " +
+                    "Supported ABIs: ${supportedAndroidAbis.joinToString(", ")}"
+            )
+        }
+    }
 
 android {
     namespace = "app.vela.android"
@@ -95,7 +130,7 @@ android {
             ?.let { versionName = it }
 
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += activeAndroidAbis
         }
     }
 
@@ -204,7 +239,8 @@ val checkNativeLibFreshness = tasks.register<CheckNativeLibFreshnessTask>("check
     listOf("vela-domain", "vela-ffi", "vela-protocol", "vela-rfb", "vela-transport").forEach { crate ->
         cargoInputs.from(fileTree(core.resolve(crate)) { include("Cargo.toml", "build.rs", "src/**", "include/**") })
     }
-    nativeLibFile.set(layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libvela_ffi.so"))
+    targetAbis.set(activeAndroidAbis)
+    jniLibsDir.set(layout.projectDirectory.dir("src/main/jniLibs"))
     strictFailure.set(
         (project.findProperty("VELA_STRICT_NATIVE_FRESHNESS") as String?)
             ?.equals("true", ignoreCase = true) == true

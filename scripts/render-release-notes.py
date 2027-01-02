@@ -205,8 +205,11 @@ def render_github_release_body(
 
     # Android section
     parts.append("")
-    parts.append("##### Android Client（Android 9+ / API 28+，`arm64-v8a`）")
-    parts.append("- **安装包 / Artifacts**：`Vela-android-arm64.apk`、`vela-update-android.json(.sig)`")
+    parts.append("##### Android Client（Android 9+ / API 28+，`arm64-v8a` / `armeabi-v7a`）")
+    parts.append(
+        "- **安装包 / Artifacts**：`Vela-android-arm64.apk`（64 位手机 / 平板，推荐）、"
+        "`Vela-android-armv7.apk`（32 位设备 / Android 9 电视盒子）、`vela-update-android.json(.sig)`"
+    )
     if not android_signed:
         parts.append(
             "> **说明 / Note**：此预发布 APK 为未签名构建，如需直接安装请使用本地签名或等待配置正式签名密钥。"
@@ -284,6 +287,8 @@ def run_self_test() -> None:
     assert "修复点击立即检查更新" in rendered
     assert "brew install --cask --no-quarantine surfire/tap/vela" in rendered
     assert "Vela-0.7.1-win64-setup.exe" in rendered
+    assert "Vela-android-arm64.apk" in rendered
+    assert "Vela-android-armv7.apk" in rendered
     assert "gh attestation verify <ARTIFACT_PATH> --repo Surfire/Vela" in rendered
 
     pre = render_github_release_body(

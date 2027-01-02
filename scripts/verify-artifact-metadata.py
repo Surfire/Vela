@@ -35,6 +35,15 @@ EXPECTED_WINDOWS_PRODUCT_NAME = "Vela Host"
 EXPECTED_WINDOWS_COPYRIGHT = "Copyright (c) 2026 Surfire"
 EXPECTED_ANDROID_PACKAGE = "app.vela.android"
 EXPECTED_ANDROID_JNI_LIB = "lib/arm64-v8a/libvela_ffi.so"
+SUPPORTED_ANDROID_ABIS: tuple[str, ...] = ("arm64-v8a", "armeabi-v7a")
+ANDROID_ABI_APK_NAME: dict[str, str] = {
+    "arm64-v8a": "Vela-android-arm64.apk",
+    "armeabi-v7a": "Vela-android-armv7.apk",
+}
+ANDROID_ABI_ELF_SPEC: dict[str, tuple[int, int]] = {
+    "arm64-v8a": (2, 183),  # ELFCLASS64, EM_AARCH64
+    "armeabi-v7a": (1, 40),  # ELFCLASS32, EM_ARM
+}
 REQUIRED_LICENSE_FILES: tuple[str, ...] = (
     "LICENSE",
     "LICENSE-MIT",
@@ -768,11 +777,152 @@ def parse_android_manifest_axml(data: bytes) -> dict[str, str]:
     return manifest_attrs
 
 
+def _verify_android_apk_abis(
+    infos: dict[str, zipfile.ZipInfo],
+    expected_abi: str,
+    source_label: str,
+    zf: zipfile.ZipFile | None = None,
+) -> None:
+    if expected_abi not in SUPPORTED_ANDROID_ABIS:
+        raise MetadataVerificationError(
+            f"{source_label}: unsupported expected Android ABI {expected_abi!r} "
+            f"(expected one of {', '.join(SUPPORTED_ANDROID_ABIS)})"
+        )
+    expected_jni_lib = f"lib/{expected_abi}/libvela_ffi.so"
+    jni_info = infos.get(expected_jni_lib)
+    if jni_info is None or jni_info.file_size == 0:
+        raise MetadataVerificationError(
+            f"{source_label}: missing or empty native library {expected_jni_lib}"
+        )
+
+    found_abis: set[str] = set()
+    for name, info in infos.items():
+        if info.is_dir():
+            continue
+        norm = name.replace("\\", "/")
+        parts = norm.split("/")
+        if len(parts) >= 3 and parts[0] == "lib" and parts[1]:
+            found_abis.add(parts[1])
+    unexpected_abis = sorted(abi for abi in found_abis if abi != expected_abi)
+    if unexpected_abis:
+        raise MetadataVerificationError(
+            f"{source_label}: unexpected native ABI(s) {', '.join(unexpected_abis)} "
+            f"in {expected_abi} APK (must contain only {expected_abi})"
+        )
+
+    if zf is not None:
+        header = zf.read(expected_jni_lib)[:20]
+        if len(header) == 20 and header[:4] == b"\x7fELF":
+            expected_class, expected_machine = ANDROID_ABI_ELF_SPEC[expected_abi]
+            actual_class = header[4]
+            actual_machine = struct.unpack_from("<H", header, 18)[0]
+            if actual_class != expected_class or actual_machine != expected_machine:
+                raise MetadataVerificationError(
+                    f"{source_label}: {expected_jni_lib} ELF header mismatch "
+                    f"(class={actual_class}, machine={actual_machine}; "
+                    f"expected class={expected_class}, machine={expected_machine} for {expected_abi})"
+                )
+
+
+def verify_android_update_manifest(
+    manifest_path: Path,
+    expected_version: str,
+    expected_build: int | None = None,
+    apk_paths_by_abi: dict[str, Path] | None = None,
+) -> None:
+    if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
+        raise MetadataVerificationError(f"Android update manifest missing or empty: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise MetadataVerificationError(f"{manifest_path}: invalid JSON: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise MetadataVerificationError(f"{manifest_path}: manifest root must be a JSON object")
+
+    ver = manifest.get("version")
+    if ver != expected_version:
+        raise MetadataVerificationError(
+            f"{manifest_path}: version={ver!r}, expected {expected_version!r}"
+        )
+    if expected_build is not None:
+        actual_code = manifest.get("version_code")
+        if actual_code != expected_build:
+            raise MetadataVerificationError(
+                f"{manifest_path}: version_code={actual_code!r}, expected {expected_build!r}"
+            )
+
+    top_url = _validate_github_release_asset_url(
+        manifest.get("url"),
+        f"{manifest_path}: url",
+        f"/{ANDROID_ABI_APK_NAME['arm64-v8a']}",
+    )
+    top_sha = manifest.get("sha256")
+    if not isinstance(top_sha, str) or not SHA256_LOWER_HEX_RE.fullmatch(top_sha):
+        raise MetadataVerificationError(f"{manifest_path}: sha256 must be 64 lowercase hex characters")
+
+    apks = apk_paths_by_abi or {}
+    if "arm64-v8a" in apks and apks["arm64-v8a"].is_file():
+        actual_arm64_sha = _sha256_file_hex(apks["arm64-v8a"])
+        if top_sha != actual_arm64_sha:
+            raise MetadataVerificationError(
+                f"{manifest_path}: sha256={top_sha} does not match arm64 APK sha256 {actual_arm64_sha}"
+            )
+
+    abis = manifest.get("abis")
+    if abis is None:
+        if any(abi != "arm64-v8a" for abi in apks):
+            raise MetadataVerificationError(
+                f"{manifest_path}: missing 'abis' map required for non-arm64 APK(s)"
+            )
+        return
+
+    if not isinstance(abis, dict) or not abis:
+        raise MetadataVerificationError(f"{manifest_path}: 'abis' must be a non-empty JSON object")
+
+    if "arm64-v8a" not in abis:
+        raise MetadataVerificationError(f"{manifest_path}: 'abis' must include 'arm64-v8a'")
+
+    for abi, entry in abis.items():
+        if abi not in SUPPORTED_ANDROID_ABIS:
+            raise MetadataVerificationError(f"{manifest_path}: unsupported ABI key {abi!r} in 'abis'")
+        if not isinstance(entry, dict):
+            raise MetadataVerificationError(f"{manifest_path}: abis[{abi!r}] must be a JSON object")
+        abi_url = _validate_github_release_asset_url(
+            entry.get("url"),
+            f"{manifest_path}: abis.{abi}.url",
+            f"/{ANDROID_ABI_APK_NAME[abi]}",
+        )
+        abi_sha = entry.get("sha256")
+        if not isinstance(abi_sha, str) or not SHA256_LOWER_HEX_RE.fullmatch(abi_sha):
+            raise MetadataVerificationError(
+                f"{manifest_path}: abis.{abi}.sha256 must be 64 lowercase hex characters"
+            )
+        if abi == "arm64-v8a":
+            if abi_url != top_url or abi_sha != top_sha:
+                raise MetadataVerificationError(
+                    f"{manifest_path}: abis.arm64-v8a url/sha256 must match top-level url/sha256"
+                )
+        if abi in apks and apks[abi].is_file():
+            actual_sha = _sha256_file_hex(apks[abi])
+            if abi_sha != actual_sha:
+                raise MetadataVerificationError(
+                    f"{manifest_path}: abis.{abi}.sha256={abi_sha} does not match {apks[abi].name} sha256 {actual_sha}"
+                )
+
+    for abi in apks:
+        if abi not in abis:
+            raise MetadataVerificationError(
+                f"{manifest_path}: 'abis' is missing entry for packaged ABI {abi!r}"
+            )
+
+
 def verify_android_apk(
     apk_path: Path,
     expected_version: str,
     expected_build: int,
     require_aapt2: bool = False,
+    expected_abi: str = "arm64-v8a",
+    manifest_path: Path | None = None,
 ) -> dict[str, str]:
     if not apk_path.is_file() or apk_path.stat().st_size == 0:
         raise MetadataVerificationError(f"Android APK missing or empty: {apk_path}")
@@ -784,11 +934,7 @@ def verify_android_apk(
 
     with zf:
         infos = {info.filename: info for info in zf.infolist()}
-        jni_info = infos.get(EXPECTED_ANDROID_JNI_LIB)
-        if jni_info is None or jni_info.file_size == 0:
-            raise MetadataVerificationError(
-                f"{apk_path}: missing or empty native library {EXPECTED_ANDROID_JNI_LIB}"
-            )
+        _verify_android_apk_abis(infos, expected_abi, source_label=str(apk_path), zf=zf)
         manifest_info = infos.get("AndroidManifest.xml")
         if manifest_info is None or manifest_info.file_size == 0:
             raise MetadataVerificationError(
@@ -851,6 +997,17 @@ def verify_android_apk(
         if actual_code != expected_build:
             errors.append(f"versionCode={actual_code}, expected {expected_build}")
 
+    if manifest_path is not None:
+        try:
+            verify_android_update_manifest(
+                manifest_path,
+                expected_version=expected_version,
+                expected_build=expected_build,
+                apk_paths_by_abi={expected_abi: apk_path},
+            )
+        except MetadataVerificationError as exc:
+            errors.append(str(exc))
+
     if errors:
         raise MetadataVerificationError(f"{apk_path}: " + "; ".join(errors))
 
@@ -858,6 +1015,7 @@ def verify_android_apk(
         "package": str(pkg_name),
         "version": str(ver_name),
         "build": str(ver_code_raw),
+        "abi": expected_abi,
         "parser": parser_used,
     }
 
@@ -925,17 +1083,31 @@ def verify_release_dir(release_dir: Path, tag: str) -> dict[str, str]:
         )
         checked.append(win_manifest.name)
 
-    android_apk = release_dir / "Vela-android-arm64.apk"
-    if android_apk.is_file():
-        with zipfile.ZipFile(android_apk, "r") as zf:
-            infos = {info.filename: info for info in zf.infolist()}
-            _verify_required_files_in_zip(
-                infos,
-                "assets/licenses/",
-                REQUIRED_LICENSE_FILES,
-                source_label=str(android_apk),
-            )
-        checked.append(android_apk.name)
+    android_apks_by_abi: dict[str, Path] = {}
+    for abi, apk_name in ANDROID_ABI_APK_NAME.items():
+        android_apk = release_dir / apk_name
+        if android_apk.is_file():
+            with zipfile.ZipFile(android_apk, "r") as zf:
+                infos = {info.filename: info for info in zf.infolist()}
+                _verify_android_apk_abis(infos, abi, source_label=str(android_apk), zf=zf)
+                _verify_required_files_in_zip(
+                    infos,
+                    "assets/licenses/",
+                    REQUIRED_LICENSE_FILES,
+                    source_label=str(android_apk),
+                )
+            android_apks_by_abi[abi] = android_apk
+            checked.append(android_apk.name)
+
+    android_manifest = release_dir / "vela-update-android.json"
+    if android_manifest.is_file():
+        expected_ver = tag[1:] if tag.startswith("v") else tag
+        verify_android_update_manifest(
+            android_manifest,
+            expected_version=expected_ver,
+            apk_paths_by_abi=android_apks_by_abi or None,
+        )
+        checked.append(android_manifest.name)
 
     return {"tag": tag, "checked": ", ".join(checked)}
 
@@ -1242,18 +1414,51 @@ def run_self_test() -> int:
             code: int,
             with_so: bool = True,
             omit_license: str | None = None,
+            abis: tuple[str, ...] = ("arm64-v8a",),
         ) -> Path:
             apk = root / name
             with zipfile.ZipFile(apk, "w") as zf:
                 zf.writestr("AndroidManifest.xml", _build_synthetic_axml(pkg, ver, code))
                 if with_so:
-                    zf.writestr(EXPECTED_ANDROID_JNI_LIB, b"\x7fELFsynthetic")
+                    for abi in abis:
+                        zf.writestr(f"lib/{abi}/libvela_ffi.so", b"\x7fELFsynthetic")
                 for lic in REQUIRED_LICENSE_FILES:
                     if lic != omit_license:
                         zf.writestr(f"assets/licenses/{lic}", f"synthetic {lic}\n")
             return apk
 
         good_apk = make_apk("Vela-android-arm64.apk", EXPECTED_ANDROID_PACKAGE, "0.8.0-rc.2", 40)
+        good_armv7_apk = make_apk(
+            "Vela-android-armv7.apk",
+            EXPECTED_ANDROID_PACKAGE,
+            "0.8.0-rc.2",
+            40,
+            abis=("armeabi-v7a",),
+        )
+        good_android_manifest = root / "vela-update-android.json"
+        good_android_manifest.write_text(
+            json.dumps(
+                {
+                    "version": "0.8.0-rc.2",
+                    "version_code": 40,
+                    "url": "https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.2/Vela-android-arm64.apk",
+                    "sha256": _sha256_file_hex(good_apk),
+                    "notes": "Android dual-ABI release",
+                    "min_sdk": 28,
+                    "abis": {
+                        "arm64-v8a": {
+                            "url": "https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.2/Vela-android-arm64.apk",
+                            "sha256": _sha256_file_hex(good_apk),
+                        },
+                        "armeabi-v7a": {
+                            "url": "https://github.com/Surfire/Vela/releases/download/v0.8.0-rc.2/Vela-android-armv7.apk",
+                            "sha256": _sha256_file_hex(good_armv7_apk),
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
         with zipfile.ZipFile(good_apk, "r") as zf:
             attrs = parse_android_manifest_axml(zf.read("AndroidManifest.xml"))
         assert attrs == {
@@ -1266,10 +1471,67 @@ def run_self_test() -> int:
         orig_find = globals()["find_aapt2"]
         try:
             globals()["find_aapt2"] = lambda: None
-            apk_res = verify_android_apk(good_apk, "0.8.0-rc.2", 40, require_aapt2=False)
+            apk_res = verify_android_apk(
+                good_apk,
+                "0.8.0-rc.2",
+                40,
+                require_aapt2=False,
+                expected_abi="arm64-v8a",
+                manifest_path=good_android_manifest,
+            )
             assert apk_res["package"] == EXPECTED_ANDROID_PACKAGE
             assert apk_res["version"] == "0.8.0-rc.2"
             assert apk_res["build"] == "40"
+            assert apk_res["abi"] == "arm64-v8a"
+
+            armv7_res = verify_android_apk(
+                good_armv7_apk,
+                "0.8.0-rc.2",
+                40,
+                require_aapt2=False,
+                expected_abi="armeabi-v7a",
+                manifest_path=good_android_manifest,
+            )
+            assert armv7_res["abi"] == "armeabi-v7a"
+
+            # Cross-ABI contamination must fail for both arm64 and armv7 APKs.
+            fat_apk = make_apk(
+                "fat-dual.apk",
+                EXPECTED_ANDROID_PACKAGE,
+                "0.8.0-rc.2",
+                40,
+                abis=("arm64-v8a", "armeabi-v7a"),
+            )
+            _expect_fail(
+                "android-arm64-contains-armv7",
+                lambda: verify_android_apk(fat_apk, "0.8.0-rc.2", 40, expected_abi="arm64-v8a"),
+            )
+            _expect_fail(
+                "android-armv7-contains-arm64",
+                lambda: verify_android_apk(fat_apk, "0.8.0-rc.2", 40, expected_abi="armeabi-v7a"),
+            )
+            _expect_fail(
+                "android-armv7-wrong-abi-apk",
+                lambda: verify_android_apk(good_apk, "0.8.0-rc.2", 40, expected_abi="armeabi-v7a"),
+            )
+
+            bad_armv7_manifest = root / "vela-update-android-bad-armv7.json"
+            bad_armv7_manifest.write_text(
+                good_android_manifest.read_text(encoding="utf-8").replace(
+                    _sha256_file_hex(good_armv7_apk), "0" * 64
+                ),
+                encoding="utf-8",
+            )
+            _expect_fail(
+                "android-manifest-bad-armv7-sha256",
+                lambda: verify_android_apk(
+                    good_armv7_apk,
+                    "0.8.0-rc.2",
+                    40,
+                    expected_abi="armeabi-v7a",
+                    manifest_path=bad_armv7_manifest,
+                ),
+            )
 
             no_so_apk = make_apk("no-so.apk", EXPECTED_ANDROID_PACKAGE, "0.8.0-rc.2", 40, with_so=False)
             _expect_fail("android-missing-jni-lib", lambda: verify_android_apk(no_so_apk, "0.8.0-rc.2", 40))
@@ -1300,6 +1562,8 @@ def run_self_test() -> int:
         shutil.copy(good_installer, rel_dir / "Vela-0.8.0-rc.2-win64-setup.exe")
         shutil.copy(good_win_manifest, rel_dir / "vela-update-windows.json")
         shutil.copy(good_apk, rel_dir / "Vela-android-arm64.apk")
+        shutil.copy(good_armv7_apk, rel_dir / "Vela-android-armv7.apk")
+        shutil.copy(good_android_manifest, rel_dir / "vela-update-android.json")
 
         src_stage = root / "src-stage" / "Vela-v0.8.0-rc.2"
         (src_stage / "core" / "vela-protocol").mkdir(parents=True)
@@ -1312,6 +1576,9 @@ def run_self_test() -> int:
 
         rel_res = verify_release_dir(rel_dir, "v0.8.0-rc.2")
         assert "Vela-v0.8.0-rc.2-src.tar.gz" in rel_res["checked"]
+        assert "Vela-android-arm64.apk" in rel_res["checked"]
+        assert "Vela-android-armv7.apk" in rel_res["checked"]
+        assert "vela-update-android.json" in rel_res["checked"]
 
         # Negative release-dir case: missing corresponding source tarball
         src_tar.unlink()
@@ -1358,6 +1625,18 @@ def build_parser() -> argparse.ArgumentParser:
     and_p.add_argument("--apk", required=True, type=Path, help="Path to Android APK.")
     and_p.add_argument("--expected-version", required=True, help="Expected android:versionName.")
     and_p.add_argument("--expected-build", required=True, type=int, help="Expected integer android:versionCode.")
+    and_p.add_argument(
+        "--expected-abi",
+        default="arm64-v8a",
+        choices=SUPPORTED_ANDROID_ABIS,
+        help="Expected single native ABI packaged in the APK (default: arm64-v8a).",
+    )
+    and_p.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional path to vela-update-android.json manifest to cross-check SHA-256 and ABI URLs.",
+    )
     and_p.add_argument(
         "--require-aapt2",
         action="store_true",
@@ -1418,10 +1697,12 @@ def main(argv: list[str] | None = None) -> int:
                 expected_version=args.expected_version,
                 expected_build=args.expected_build,
                 require_aapt2=args.require_aapt2,
+                expected_abi=args.expected_abi,
+                manifest_path=args.manifest,
             )
             print(
                 f"[vela] Android APK metadata OK ({res['parser']}): package={res['package']} "
-                f"versionName={res['version']} versionCode={res['build']}"
+                f"abi={res['abi']} versionName={res['version']} versionCode={res['build']}"
             )
             return 0
 
