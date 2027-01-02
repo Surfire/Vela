@@ -6,6 +6,236 @@ import IOSurface
 import os
 import VideoToolbox
 
+/// Resolved SMPTE ST 2086 Mastering Display Colour Volume (24B) and CTA-861.3 Content Light Level
+/// Info (4B) payloads for `CMVideoFormatDescription` HDR10 static metadata attachment.
+public struct VelaHdr10StaticMetadata: Sendable, Equatable, Hashable {
+    /// 24-byte big-endian SMPTE ST 2086 `mastering_display_colour_volume` (`mdcv`).
+    public let masteringDisplayColorVolume: Data
+    /// 4-byte big-endian CTA-861.3 `content_light_level_info` (`clli`).
+    public let contentLightLevelInfo: Data
+
+    public init(masteringDisplayColorVolume: Data, contentLightLevelInfo: Data) {
+        self.masteringDisplayColorVolume = masteringDisplayColorVolume
+        self.contentLightLevelInfo = contentLightLevelInfo
+    }
+
+    /// Standard Display P3 1000 / 0.005 nits + MaxCLL 1000 / MaxFALL 400 nits fallback used when
+    /// an HDR10 PQ stream omits HEVC Prefix SEI 137 or 144.
+    public static let defaultDisplayP3_1000Nits = VelaHdr10StaticMetadata(
+        masteringDisplayColorVolume: Data([
+            // Green (0.265, 0.690) -> 13250, 34500
+            0x33, 0xC2, 0x86, 0xC4,
+            // Blue (0.150, 0.060) -> 7500, 3000
+            0x1D, 0x4C, 0x0B, 0xB8,
+            // Red (0.680, 0.320) -> 34000, 16000
+            0x84, 0xD0, 0x3E, 0x80,
+            // White D65 (0.3127, 0.3290) -> 15635, 16450
+            0x3D, 0x13, 0x40, 0x42,
+            // Max luminance 1000.0 nits -> 10_000_000 (0.0001 cd/m^2 units)
+            0x00, 0x98, 0x96, 0x80,
+            // Min luminance 0.005 nits -> 50 (0.0001 cd/m^2 units)
+            0x00, 0x00, 0x00, 0x32,
+        ]),
+        contentLightLevelInfo: Data([
+            // MaxCLL 1000 nits, MaxFALL 400 nits
+            0x03, 0xE8, 0x01, 0x90,
+        ])
+    )
+}
+
+/// Optional HEVC Prefix SEI HDR10 payloads extracted from an incoming Annex-B IDR frame.
+public struct VelaParsedHevcHdrSei: Sendable, Equatable, Hashable {
+    public var masteringDisplayColorVolume: Data?
+    public var contentLightLevelInfo: Data?
+
+    public init(
+        masteringDisplayColorVolume: Data? = nil,
+        contentLightLevelInfo: Data? = nil
+    ) {
+        self.masteringDisplayColorVolume = masteringDisplayColorVolume
+        self.contentLightLevelInfo = contentLightLevelInfo
+    }
+
+    public var isEmpty: Bool {
+        masteringDisplayColorVolume == nil && contentLightLevelInfo == nil
+    }
+
+    public mutating func merge(_ other: VelaParsedHevcHdrSei) {
+        if let mdcv = other.masteringDisplayColorVolume {
+            masteringDisplayColorVolume = mdcv
+        }
+        if let clli = other.contentLightLevelInfo {
+            contentLightLevelInfo = clli
+        }
+    }
+
+    /// Resolves parsed payloads with Display P3 1000/0.005 nits + 1000/400 nits fallback for any
+    /// missing SEI payload.
+    public func resolvedWithFallback() -> VelaHdr10StaticMetadata {
+        let fallback = VelaHdr10StaticMetadata.defaultDisplayP3_1000Nits
+        return VelaHdr10StaticMetadata(
+            masteringDisplayColorVolume: masteringDisplayColorVolume ?? fallback.masteringDisplayColorVolume,
+            contentLightLevelInfo: contentLightLevelInfo ?? fallback.contentLightLevelInfo
+        )
+    }
+}
+
+/// Pure-Swift ITU-T H.265 HEVC Prefix SEI (`NAL type 39`) parser with RBSP emulation-prevention
+/// unescaping (`0x00 0x00 0x03`) extracting `payloadType = 137` (Mastering Display Colour Volume,
+/// 24 bytes) and `payloadType = 144` (Content Light Level Info, 4 bytes).
+public enum VelaHevcHdrSeiParser {
+    public static let hevcPrefixSeiNalType: UInt8 = 39
+    public static let payloadTypeMasteringDisplayColorVolume: Int = 137
+    public static let payloadTypeContentLightLevelInfo: Int = 144
+    public static let masteringDisplayByteLength: Int = 24
+    public static let contentLightLevelByteLength: Int = 4
+
+    /// Removes H.265 emulation-prevention `0x03` bytes immediately following `0x00 0x00`.
+    public static func unescapeRbsp(_ bytes: UnsafeBufferPointer<UInt8>) -> [UInt8] {
+        guard !bytes.isEmpty else { return [] }
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var zeroCount = 0
+        for byte in bytes {
+            if zeroCount == 2 && byte == 0x03 {
+                zeroCount = 0
+                continue
+            }
+            out.append(byte)
+            if byte == 0x00 {
+                zeroCount += 1
+            } else {
+                zeroCount = 0
+            }
+        }
+        return out
+    }
+
+    /// Removes H.265 emulation-prevention `0x03` bytes from a `Data` buffer.
+    public static func unescapeRbsp(_ data: Data) -> [UInt8] {
+        data.withUnsafeBytes { raw in
+            unescapeRbsp(raw.bindMemory(to: UInt8.self))
+        }
+    }
+
+    /// Parses a single HEVC Prefix SEI NAL unit (starting at its 2-byte HEVC NAL header, excluding
+    /// Annex-B start code) and extracts SEI payload types 137 and 144 if present.
+    public static func parsePrefixSeiNal(_ nalBytes: UnsafeBufferPointer<UInt8>) -> VelaParsedHevcHdrSei {
+        guard nalBytes.count > 2, let base = nalBytes.baseAddress else {
+            return VelaParsedHevcHdrSei()
+        }
+        let nalType = (base[0] >> 1) & 0x3F
+        guard nalType == hevcPrefixSeiNalType else {
+            return VelaParsedHevcHdrSei()
+        }
+        let payloadSlice = UnsafeBufferPointer(start: base.advanced(by: 2), count: nalBytes.count - 2)
+        let rbsp = unescapeRbsp(payloadSlice)
+        return parseSeiRbsp(rbsp)
+    }
+
+    /// Scans an Annex-B HEVC frame for all Prefix SEI (`NAL type 39`) units and merges any parsed
+    /// SEI 137 and 144 payloads.
+    public static func parseHdr10SeiFromAnnexB(_ annexB: UnsafeBufferPointer<UInt8>) -> VelaParsedHevcHdrSei {
+        let count = annexB.count
+        guard count >= 6, let base = annexB.baseAddress else {
+            return VelaParsedHevcHdrSei()
+        }
+        var result = VelaParsedHevcHdrSei()
+        var i = 0
+        var nalStart = -1
+
+        func inspectNal(_ start: Int, _ end: Int) {
+            let len = end - start
+            guard len > 2 else { return }
+            let nalType = (base[start] >> 1) & 0x3F
+            guard nalType == hevcPrefixSeiNalType else { return }
+            let slice = UnsafeBufferPointer(start: base.advanced(by: start), count: len)
+            result.merge(parsePrefixSeiNal(slice))
+        }
+
+        while i < count {
+            if base[i] != 0 {
+                i += 1
+                continue
+            }
+            let is4Byte = (i + 3 < count) && base[i + 1] == 0 && base[i + 2] == 0 && base[i + 3] == 1
+            let is3Byte = !is4Byte && (i + 2 < count) && base[i + 1] == 0 && base[i + 2] == 1
+            if is4Byte || is3Byte {
+                if nalStart >= 0 && i > nalStart {
+                    inspectNal(nalStart, i)
+                }
+                i += is4Byte ? 4 : 3
+                nalStart = i
+            } else {
+                i += 1
+            }
+        }
+        if nalStart >= 0 && nalStart < count {
+            inspectNal(nalStart, count)
+        }
+        return result
+    }
+
+    /// Convenience `Data` overload for parsing HDR10 Prefix SEI payloads from an Annex-B frame.
+    public static func parseHdr10SeiFromAnnexB(_ annexB: Data) -> VelaParsedHevcHdrSei {
+        annexB.withUnsafeBytes { raw in
+            parseHdr10SeiFromAnnexB(raw.bindMemory(to: UInt8.self))
+        }
+    }
+
+    private static func parseSeiRbsp(_ rbsp: [UInt8]) -> VelaParsedHevcHdrSei {
+        var result = VelaParsedHevcHdrSei()
+        var idx = 0
+        let count = rbsp.count
+
+        while idx < count {
+            // Stop cleanly on `rbsp_trailing_bits` (`0x80` followed by zero padding).
+            if rbsp[idx] == 0x80 {
+                var allTrailingZero = true
+                if idx + 1 < count {
+                    for k in (idx + 1)..<count where rbsp[k] != 0 {
+                        allTrailingZero = false
+                        break
+                    }
+                }
+                if allTrailingZero {
+                    break
+                }
+            }
+
+            var payloadType = 0
+            while idx < count && rbsp[idx] == 0xFF {
+                payloadType += 255
+                idx += 1
+            }
+            guard idx < count else { break }
+            payloadType += Int(rbsp[idx])
+            idx += 1
+
+            var payloadSize = 0
+            while idx < count && rbsp[idx] == 0xFF {
+                payloadSize += 255
+                idx += 1
+            }
+            guard idx < count else { break }
+            payloadSize += Int(rbsp[idx])
+            idx += 1
+
+            guard payloadSize >= 0, idx + payloadSize <= count else { break }
+            if payloadType == payloadTypeMasteringDisplayColorVolume
+                && payloadSize == masteringDisplayByteLength {
+                result.masteringDisplayColorVolume = Data(rbsp[idx..<(idx + payloadSize)])
+            } else if payloadType == payloadTypeContentLightLevelInfo
+                && payloadSize == contentLightLevelByteLength {
+                result.contentLightLevelInfo = Data(rbsp[idx..<(idx + payloadSize)])
+            }
+            idx += payloadSize
+        }
+
+        return result
+    }
+}
+
 /// Result of feeding one incoming `VelaDecodedVideoFrame` through `VelaHardwareVideoDecoder`.
 public enum VelaVideoDecodeOutcome {
     /// Successfully hardware-decoded into a zero-copy `IOSurface`-backed `CVPixelBuffer`.
@@ -101,6 +331,9 @@ public final class VelaHardwareVideoDecoder {
     public private(set) var decodedFrameCount: UInt64 = 0
     public private(set) var continuityGapCount: UInt64 = 0
     public private(set) var decodeErrorCount: UInt64 = 0
+    /// Latest HDR10 Prefix SEI (137/144) parsed from the most recent HEVC keyframe, or `nil` when
+    /// absent (cleared on reset / codec switch / SDR keyframes without SEI).
+    public private(set) var latestParsedHdrSei: VelaParsedHevcHdrSei?
 
     public init() {}
 
@@ -117,6 +350,7 @@ public final class VelaHardwareVideoDecoder {
         vps = nil
         sps = nil
         pps = nil
+        latestParsedHdrSei = nil
         hasDecodedFrame = false
         awaitingKeyframe = true
         lastDecodedGopId = 0
@@ -270,6 +504,7 @@ public final class VelaHardwareVideoDecoder {
 
         reusableVclRanges.removeAll(keepingCapacity: true)
         var paramsUpdated = false
+        var keyframeHdrSei = VelaParsedHevcHdrSei()
 
         @inline(__always)
         func paramSetEquals(_ existing: Data?, start: Int, len: Int) -> Bool {
@@ -302,6 +537,15 @@ public final class VelaHardwareVideoDecoder {
                     }
                 case 35, 36, 37, 38: // AUD, EOS, EOB, FD (Annex-B delimiters/filler)
                     break
+                case VelaHevcHdrSeiParser.hevcPrefixSeiNalType:
+                    if header.isKeyframe {
+                        let seiSlice = UnsafeBufferPointer(
+                            start: base.advanced(by: range.lowerBound),
+                            count: range.count
+                        )
+                        keyframeHdrSei.merge(VelaHevcHdrSeiParser.parsePrefixSeiNal(seiSlice))
+                    }
+                    reusableVclRanges.append(range)
                 default:
                     reusableVclRanges.append(range)
                 }
@@ -323,6 +567,13 @@ public final class VelaHardwareVideoDecoder {
                 default:
                     reusableVclRanges.append(range)
                 }
+            }
+        }
+        if header.isKeyframe {
+            if header.codec == .hevc && !keyframeHdrSei.isEmpty {
+                latestParsedHdrSei = keyframeHdrSei
+            } else {
+                latestParsedHdrSei = nil
             }
         }
 
