@@ -99,6 +99,305 @@ pub(crate) const HEVC_PROFILE_MAIN10: i32 = 2;
 pub(crate) const HEVC_PROFILE_MAIN_444_8: i32 = 0x10000;
 pub(crate) const HEVC_PROFILE_MAIN_444_10: i32 = 0x20000;
 
+/// Length in bytes of CTA-861.3 Static Metadata Descriptor Type 1 (`AMediaFormat` `"hdr-static-info"`).
+pub(crate) const CTA861_HDR_STATIC_INFO_LEN: usize = 25;
+/// ITU-T H.265 `PREFIX_SEI_NUT` NAL unit type.
+pub(crate) const HEVC_NAL_PREFIX_SEI: u8 = 39;
+/// ITU-T H.265 SEI `mastering_display_colour_volume` payloadType (SMPTE ST 2086, 24 bytes).
+pub(crate) const SEI_TYPE_MASTERING_DISPLAY_COLOUR_VOLUME: u32 = 137;
+/// ITU-T H.265 SEI `content_light_level_info` payloadType (CTA-861.3 MaxCLL/MaxFALL, 4 bytes).
+pub(crate) const SEI_TYPE_CONTENT_LIGHT_LEVEL_INFO: u32 = 144;
+
+/// SMPTE ST 2086 mastering display primaries, white point (in `0.00002` / `1/50000` CIE xy units),
+/// and max/min mastering luminance (in `0.0001 cd/m^2` units, matching H.265 SEI `payloadType = 137`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct St2086MasteringDisplay {
+    pub red_x: u16,
+    pub red_y: u16,
+    pub green_x: u16,
+    pub green_y: u16,
+    pub blue_x: u16,
+    pub blue_y: u16,
+    pub white_point_x: u16,
+    pub white_point_y: u16,
+    /// Peak mastering luminance in `0.0001 cd/m^2` units (`1000 nits` = `10_000_000`).
+    pub max_luminance_0_0001_nits: u32,
+    /// Minimum mastering luminance in `0.0001 cd/m^2` units (`0.005 nits` = `50`).
+    pub min_luminance_0_0001_nits: u32,
+}
+
+impl St2086MasteringDisplay {
+    /// Standard Display P3 primaries + D65 white point (`1000 cd/m^2` max, `0.005 cd/m^2` min).
+    pub(crate) const DEFAULT_DISPLAY_P3_1000: Self = Self {
+        red_x: 34_000,         // 0.680 * 50000
+        red_y: 16_000,         // 0.320 * 50000
+        green_x: 13_250,       // 0.265 * 50000
+        green_y: 34_500,       // 0.690 * 50000
+        blue_x: 7_500,         // 0.150 * 50000
+        blue_y: 3_000,         // 0.060 * 50000
+        white_point_x: 15_635, // 0.3127 * 50000
+        white_point_y: 16_450, // 0.3290 * 50000
+        max_luminance_0_0001_nits: 10_000_000,
+        min_luminance_0_0001_nits: 50,
+    };
+}
+
+/// Content Light Level Information (`MaxCLL` and `MaxFALL` in integer `1 cd/m^2` units,
+/// matching H.265 SEI `payloadType = 144`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContentLightLevelInfo {
+    pub max_cll_nits: u16,
+    pub max_fall_nits: u16,
+}
+
+impl ContentLightLevelInfo {
+    pub(crate) const DEFAULT_1000_400: Self = Self {
+        max_cll_nits: 1_000,
+        max_fall_nits: 400,
+    };
+}
+
+/// Raw HDR10 static SEI payloads parsed from an HEVC Annex-B access unit.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParsedHevcHdrSei {
+    pub mastering_display: Option<St2086MasteringDisplay>,
+    pub content_light_level: Option<ContentLightLevelInfo>,
+}
+
+/// Combined HDR10 static metadata capable of encoding a CTA-861.3 Static Metadata Descriptor Type 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Hdr10StaticMetadata {
+    pub mastering: St2086MasteringDisplay,
+    pub cll: ContentLightLevelInfo,
+}
+
+impl Hdr10StaticMetadata {
+    pub(crate) const DEFAULT_DISPLAY_P3_1000: Self = Self {
+        mastering: St2086MasteringDisplay::DEFAULT_DISPLAY_P3_1000,
+        cll: ContentLightLevelInfo::DEFAULT_1000_400,
+    };
+
+    /// Resolves HDR10 static metadata from an incoming HEVC Annex-B IDR payload, falling back
+    /// per-component to standard Display P3 1000/0.005 nits + 1000/400 nits when SEI is absent
+    /// or zero/unspecified.
+    pub(crate) fn from_hevc_payload_or_default(annex_b: &[u8]) -> Self {
+        let parsed = parse_hevc_prefix_sei_hdr_metadata(annex_b);
+        let mastering = parsed
+            .mastering_display
+            .filter(|m| {
+                m.max_luminance_0_0001_nits > 0 || m.red_x > 0 || m.green_x > 0 || m.blue_x > 0
+            })
+            .unwrap_or(St2086MasteringDisplay::DEFAULT_DISPLAY_P3_1000);
+        let cll = parsed
+            .content_light_level
+            .filter(|c| c.max_cll_nits > 0 || c.max_fall_nits > 0)
+            .unwrap_or(ContentLightLevelInfo::DEFAULT_1000_400);
+        Self { mastering, cll }
+    }
+
+    /// Encodes CTA-861.3 Static Metadata Descriptor Type 1 (25 bytes, little-endian) as expected
+    /// by Android `AMediaFormat_setBuffer(..., "hdr-static-info", ...)` / `MediaFormat.KEY_HDR_STATIC_INFO`:
+    /// - Byte 0: `0x00` (Static Metadata Descriptor Type 1 ID)
+    /// - Bytes 1..17: R, G, B primaries + white point (`u16` LE in `0.00002` CIE xy units;
+    ///   reordered from SMPTE ST 2086 G/B/R wire order to CTA-861.3 R/G/B order!)
+    /// - Bytes 17..19: `max_display_mastering_luminance` (`u16` LE in `1 cd/m^2` integer units,
+    ///   scaled down by `10_000` from ST 2086 `0.0001 cd/m^2` units)
+    /// - Bytes 19..21: `min_display_mastering_luminance` (`u16` LE in `0.0001 cd/m^2` units,
+    ///   matching ST 2086 `0.0001 cd/m^2` units)
+    /// - Bytes 21..23: `max_content_light_level` (`u16` LE in `1 cd/m^2` units)
+    /// - Bytes 23..25: `max_frame_average_light_level` (`u16` LE in `1 cd/m^2` units)
+    pub(crate) fn encode_cta861_3(&self) -> [u8; CTA861_HDR_STATIC_INFO_LEN] {
+        let m = &self.mastering;
+        let max_lum_cd_m2 = if m.max_luminance_0_0001_nits == 0 {
+            0u16
+        } else {
+            m.max_luminance_0_0001_nits
+                .saturating_add(5_000)
+                .div_euclid(10_000)
+                .clamp(1, u32::from(u16::MAX)) as u16
+        };
+        let min_lum_0_0001 = m.min_luminance_0_0001_nits.min(u32::from(u16::MAX)) as u16;
+
+        let mut out = [0u8; CTA861_HDR_STATIC_INFO_LEN];
+        out[0] = 0x00; // Static Metadata Descriptor Type 1
+        out[1..3].copy_from_slice(&m.red_x.to_le_bytes());
+        out[3..5].copy_from_slice(&m.red_y.to_le_bytes());
+        out[5..7].copy_from_slice(&m.green_x.to_le_bytes());
+        out[7..9].copy_from_slice(&m.green_y.to_le_bytes());
+        out[9..11].copy_from_slice(&m.blue_x.to_le_bytes());
+        out[11..13].copy_from_slice(&m.blue_y.to_le_bytes());
+        out[13..15].copy_from_slice(&m.white_point_x.to_le_bytes());
+        out[15..17].copy_from_slice(&m.white_point_y.to_le_bytes());
+        out[17..19].copy_from_slice(&max_lum_cd_m2.to_le_bytes());
+        out[19..21].copy_from_slice(&min_lum_0_0001.to_le_bytes());
+        out[21..23].copy_from_slice(&self.cll.max_cll_nits.to_le_bytes());
+        out[23..25].copy_from_slice(&self.cll.max_fall_nits.to_le_bytes());
+        out
+    }
+}
+
+/// Removes ITU-T H.265 emulation-prevention bytes (`0x00 0x00 0x03` -> `0x00 0x00`) from a NAL
+/// payload slice (excluding the 2-byte HEVC NAL unit header).
+pub(crate) fn unescape_hevc_rbsp(ebsp: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(ebsp.len());
+    let mut zero_count = 0usize;
+    for &b in ebsp {
+        if zero_count == 2 && b == 0x03 {
+            zero_count = 0;
+            continue;
+        }
+        rbsp.push(b);
+        if b == 0x00 {
+            zero_count += 1;
+        } else {
+            zero_count = 0;
+        }
+    }
+    rbsp
+}
+
+fn find_annex_b_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i + 3 <= data.len() {
+        if data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x01 {
+            let sc_begin = if i > from && data[i - 1] == 0x00 {
+                i - 1
+            } else {
+                i
+            };
+            return Some((sc_begin, i + 3));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_hevc_sei_rbsp(rbsp: &[u8], out: &mut ParsedHevcHdrSei) {
+    let mut offset = 0usize;
+    while offset < rbsp.len() {
+        // Stop at trailing RBSP stop bit (0x80 followed only by optional zero padding).
+        if rbsp[offset] == 0x80 && rbsp[offset + 1..].iter().all(|&b| b == 0x00) {
+            break;
+        }
+
+        let mut payload_type: u32 = 0;
+        while offset < rbsp.len() && rbsp[offset] == 0xFF {
+            payload_type = payload_type.saturating_add(255);
+            offset += 1;
+        }
+        if offset >= rbsp.len() {
+            break;
+        }
+        payload_type = payload_type.saturating_add(u32::from(rbsp[offset]));
+        offset += 1;
+
+        let mut payload_size: usize = 0;
+        while offset < rbsp.len() && rbsp[offset] == 0xFF {
+            payload_size = payload_size.saturating_add(255);
+            offset += 1;
+        }
+        if offset >= rbsp.len() {
+            break;
+        }
+        payload_size = payload_size.saturating_add(usize::from(rbsp[offset]));
+        offset += 1;
+
+        if offset.saturating_add(payload_size) > rbsp.len() {
+            break;
+        }
+        let payload = &rbsp[offset..offset + payload_size];
+        offset += payload_size;
+
+        match payload_type {
+            SEI_TYPE_MASTERING_DISPLAY_COLOUR_VOLUME if payload.len() >= 24 => {
+                // H.265 Annex D.2.28 / SMPTE ST 2086 wire order: c=0 Green, c=1 Blue, c=2 Red!
+                let green_x = u16::from_be_bytes([payload[0], payload[1]]);
+                let green_y = u16::from_be_bytes([payload[2], payload[3]]);
+                let blue_x = u16::from_be_bytes([payload[4], payload[5]]);
+                let blue_y = u16::from_be_bytes([payload[6], payload[7]]);
+                let red_x = u16::from_be_bytes([payload[8], payload[9]]);
+                let red_y = u16::from_be_bytes([payload[10], payload[11]]);
+                let white_point_x = u16::from_be_bytes([payload[12], payload[13]]);
+                let white_point_y = u16::from_be_bytes([payload[14], payload[15]]);
+                let max_luminance_0_0001_nits =
+                    u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                let min_luminance_0_0001_nits =
+                    u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+                out.mastering_display = Some(St2086MasteringDisplay {
+                    red_x,
+                    red_y,
+                    green_x,
+                    green_y,
+                    blue_x,
+                    blue_y,
+                    white_point_x,
+                    white_point_y,
+                    max_luminance_0_0001_nits,
+                    min_luminance_0_0001_nits,
+                });
+            }
+            SEI_TYPE_CONTENT_LIGHT_LEVEL_INFO if payload.len() >= 4 => {
+                let max_cll_nits = u16::from_be_bytes([payload[0], payload[1]]);
+                let max_fall_nits = u16::from_be_bytes([payload[2], payload[3]]);
+                out.content_light_level = Some(ContentLightLevelInfo {
+                    max_cll_nits,
+                    max_fall_nits,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Scans an HEVC Annex-B access unit up to the first VCL slice NAL (`nal_unit_type < 32`) and
+/// extracts Prefix SEI (`NAL type 39`) Mastering Display Colour Volume (`137`) and Content Light
+/// Level Info (`144`) payloads with full RBSP `0x00 0x00 0x03` unescaping.
+pub(crate) fn parse_hevc_prefix_sei_hdr_metadata(annex_b: &[u8]) -> ParsedHevcHdrSei {
+    let mut out = ParsedHevcHdrSei::default();
+    let Some((_, mut nal_start)) = find_annex_b_start_code(annex_b, 0) else {
+        return out;
+    };
+    loop {
+        let next = find_annex_b_start_code(annex_b, nal_start);
+        let nal_end = next.map_or(annex_b.len(), |(sc_begin, _)| sc_begin);
+        let nal = &annex_b[nal_start..nal_end];
+        if nal.len() >= 3 && (nal[0] & 0x80) == 0 && (nal[1] & 0x07) != 0 {
+            let nal_type = (nal[0] >> 1) & 0x3F;
+            if nal_type == HEVC_NAL_PREFIX_SEI {
+                let rbsp = unescape_hevc_rbsp(&nal[2..]);
+                parse_hevc_sei_rbsp(&rbsp, &mut out);
+            } else if nal_type < 32 {
+                // Prefix SEI NALs strictly precede the first VCL slice NAL of an access unit;
+                // stop early so we never scan megabytes of compressed IDR slice payload.
+                break;
+            }
+        }
+        match next {
+            Some((_, next_nal_start)) => nal_start = next_nal_start,
+            None => break,
+        }
+    }
+    out
+}
+
+/// Resolves the 25-byte CTA-861.3 `"hdr-static-info"` descriptor for PQ HDR10 (`COLOR_TRANSFER_ST2084`)
+/// streams, or `None` for any non-PQ transfer (`SDR`, `LINEAR`, `HLG`) to preserve SDR brightness 100%.
+pub(crate) fn resolve_hdr10_cta861_static_info(
+    codec: VideoCodec,
+    color_transfer: i32,
+    idr_payload: &[u8],
+) -> Option<[u8; CTA861_HDR_STATIC_INFO_LEN]> {
+    if color_transfer != COLOR_TRANSFER_ST2084 {
+        return None;
+    }
+    let meta = if codec == VideoCodec::Hevc && !idr_payload.is_empty() {
+        Hdr10StaticMetadata::from_hevc_payload_or_default(idr_payload)
+    } else {
+        Hdr10StaticMetadata::DEFAULT_DISPLAY_P3_1000
+    };
+    Some(meta.encode_cta861_3())
+}
+
 /// Negotiated decoder tuning parameters applied to `AMediaFormat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NdkVideoConfig {
@@ -250,10 +549,27 @@ pub(crate) struct NdkFormatSpec {
     pub color_range: Option<i32>,
     pub color_standard: i32,
     pub color_transfer: i32,
+    pub hdr_static_info: Option<[u8; CTA861_HDR_STATIC_INFO_LEN]>,
 }
 
 impl NdkFormatSpec {
+    #[cfg(test)]
     pub(crate) fn from_key(cfg: DecoderConfigKey) -> Self {
+        Self::from_key_and_payload(cfg, &[])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_key_and_payload(cfg: DecoderConfigKey, idr_payload: &[u8]) -> Self {
+        Self::from_key_with_hdr_static_info(
+            cfg,
+            resolve_hdr10_cta861_static_info(cfg.codec, cfg.color_transfer, idr_payload),
+        )
+    }
+
+    pub(crate) fn from_key_with_hdr_static_info(
+        cfg: DecoderConfigKey,
+        hdr_static_info: Option<[u8; CTA861_HDR_STATIC_INFO_LEN]>,
+    ) -> Self {
         let fps = cfg.target_fps.clamp(30, 120) as i32;
         let hevc_profile = if cfg.codec == VideoCodec::Hevc {
             if cfg.is_chroma_444 && cfg.is_ten_bit {
@@ -272,6 +588,13 @@ impl NdkFormatSpec {
             COLOR_RANGE_FULL | COLOR_RANGE_LIMITED => Some(cfg.color_range),
             _ => None, // AUTO -> let HAL follow Annex-B SPS VUI video_full_range_flag
         };
+        // CRITICAL RED LINE: Never attach hdr-static-info when color_transfer != COLOR_TRANSFER_ST2084.
+        let sanitized_hdr_static_info = if cfg.color_transfer == COLOR_TRANSFER_ST2084 {
+            hdr_static_info
+                .or_else(|| Some(Hdr10StaticMetadata::DEFAULT_DISPLAY_P3_1000.encode_cta861_3()))
+        } else {
+            None
+        };
         let (adaptive_max_w, adaptive_max_h) =
             compute_adaptive_max_dimensions(cfg.width, cfg.height);
         Self {
@@ -286,6 +609,7 @@ impl NdkFormatSpec {
             color_range,
             color_standard: cfg.color_standard,
             color_transfer: cfg.color_transfer,
+            hdr_static_info: sanitized_hdr_static_info,
         }
     }
 }
@@ -960,9 +1284,10 @@ mod imp {
     use vela_protocol::{VideoCodec, VideoFrameHeader};
 
     use super::{
-        DecoderConfigKey, FaultTracker, FeederQueue, ManagedVideoDecoder, NdkFormatSpec,
-        NdkTelemetry, NdkVideoConfig, QueuePushOutcome, SubmitOutcome,
-        is_frame_continuous_with_disposable_skips, join_thread_if_not_self,
+        COLOR_TRANSFER_ST2084, CTA861_HDR_STATIC_INFO_LEN, DecoderConfigKey, FaultTracker,
+        FeederQueue, ManagedVideoDecoder, NdkFormatSpec, NdkTelemetry, NdkVideoConfig,
+        QueuePushOutcome, SubmitOutcome, is_frame_continuous_with_disposable_skips,
+        join_thread_if_not_self, resolve_hdr10_cta861_static_info,
     };
 
     #[cfg(target_os = "android")]
@@ -1098,6 +1423,12 @@ mod imp {
         unsafe extern "C" fn(format: *mut AMediaFormat, name: *const c_char, value: *const c_char);
     pub(super) type FnFormatSetInt32 =
         unsafe extern "C" fn(format: *mut AMediaFormat, name: *const c_char, value: i32);
+    pub(super) type FnFormatSetBuffer = unsafe extern "C" fn(
+        format: *mut AMediaFormat,
+        name: *const c_char,
+        data: *const c_void,
+        size: usize,
+    );
 
     #[derive(Clone, Copy)]
     pub(super) struct NdkSymbols {
@@ -1118,6 +1449,7 @@ mod imp {
         pub(super) format_delete: FnFormatDelete,
         pub(super) format_set_string: FnFormatSetString,
         pub(super) format_set_int32: FnFormatSetInt32,
+        pub(super) format_set_buffer: Option<FnFormatSetBuffer>,
     }
 
     #[cfg(target_os = "android")]
@@ -1183,6 +1515,7 @@ mod imp {
                         format_delete: load_sym(libmediandk, b"AMediaFormat_delete\0")?,
                         format_set_string: load_sym(libmediandk, b"AMediaFormat_setString\0")?,
                         format_set_int32: load_sym(libmediandk, b"AMediaFormat_setInt32\0")?,
+                        format_set_buffer: load_sym(libmediandk, b"AMediaFormat_setBuffer\0"),
                     })
                 })
                 .as_ref()
@@ -1214,6 +1547,7 @@ mod imp {
         syms: &'static NdkSymbols,
         codec: *mut AMediaCodec,
         config: DecoderConfigKey,
+        hdr_static_info: Option<[u8; CTA861_HDR_STATIC_INFO_LEN]>,
         drain_stop: Arc<AtomicBool>,
         drain_faulted: Arc<AtomicBool>,
         output_produced: Arc<AtomicBool>,
@@ -1291,7 +1625,11 @@ mod imp {
             }
         }
 
-        fn configure_codec(&mut self, cfg: DecoderConfigKey) -> bool {
+        fn configure_codec(
+            &mut self,
+            cfg: DecoderConfigKey,
+            hdr_static_info: Option<[u8; CTA861_HDR_STATIC_INFO_LEN]>,
+        ) -> bool {
             self.active = None;
 
             let mime = match cfg.codec {
@@ -1304,7 +1642,7 @@ mod imp {
                 return false;
             }
 
-            let spec = NdkFormatSpec::from_key(cfg);
+            let spec = NdkFormatSpec::from_key_with_hdr_static_info(cfg, hdr_static_info);
             let mut adaptive_enabled = true;
             let configured = self.try_configure(codec, mime.as_ptr(), spec, true, true, true, true)
                 || self.try_configure(codec, mime.as_ptr(), spec, true, false, true, true)
@@ -1439,6 +1777,7 @@ mod imp {
                 syms: self.syms,
                 codec,
                 config: active_cfg,
+                hdr_static_info: spec.hdr_static_info,
                 drain_stop,
                 drain_faulted,
                 output_produced,
@@ -1507,6 +1846,17 @@ mod imp {
                 }
                 (self.syms.format_set_int32)(fmt, c"color-standard".as_ptr(), spec.color_standard);
                 (self.syms.format_set_int32)(fmt, c"color-transfer".as_ptr(), spec.color_transfer);
+                if spec.color_transfer == COLOR_TRANSFER_ST2084
+                    && let (Some(buf), Some(set_buffer)) =
+                        (&spec.hdr_static_info, self.syms.format_set_buffer)
+                {
+                    set_buffer(
+                        fmt,
+                        c"hdr-static-info".as_ptr(),
+                        buf.as_ptr().cast::<c_void>(),
+                        buf.len(),
+                    );
+                }
             }
 
             let status =
@@ -1549,10 +1899,15 @@ mod imp {
             }
 
             let target_cfg = DecoderConfigKey::from_header_and_config(header, video_cfg);
-            let needs_reconfig = self
-                .active
-                .as_ref()
-                .is_none_or(|act| !act.config.matches_active_codec(&target_cfg));
+            let keyframe_hdr_static_info = if header.is_keyframe() {
+                resolve_hdr10_cta861_static_info(header.codec, target_cfg.color_transfer, payload)
+            } else {
+                None
+            };
+            let needs_reconfig = self.active.as_ref().is_none_or(|act| {
+                !act.config.matches_active_codec(&target_cfg)
+                    || (header.is_keyframe() && act.hdr_static_info != keyframe_hdr_static_info)
+            });
 
             if needs_reconfig {
                 if !header.is_keyframe() {
@@ -1560,7 +1915,7 @@ mod imp {
                     self.request_keyframe_throttled();
                     return true;
                 }
-                if !self.configure_codec(target_cfg) {
+                if !self.configure_codec(target_cfg, keyframe_hdr_static_info) {
                     self.telemetry
                         .fallback_triggered
                         .store(true, Ordering::Release);
@@ -2970,6 +3325,7 @@ mod tests {
             format_delete: mock_format_delete,
             format_set_string: mock_format_set_string,
             format_set_int32: mock_format_set_int32,
+            format_set_buffer: None,
         };
 
         let make_hdr = |gop_id: u32, frame_id: u32, flags: u8| VideoFrameHeader {
@@ -3327,6 +3683,7 @@ mod tests {
             format_delete: b_format_delete,
             format_set_string: b_format_set_str,
             format_set_int32: b_format_set_i32,
+            format_set_buffer: None,
         };
 
         let state = Arc::new(BareMockState {
@@ -3398,5 +3755,489 @@ mod tests {
         assert!(keys.contains(&("vendor.qti-ext-dec-low-latency.enable", 1)));
         assert!(keys.contains(&("vendor.mtk-ext-dec-low-latency.enable", 1)));
         assert!(keys.contains(&("vendor.sec-dec-output.delay", 0)));
+    }
+
+    #[test]
+    fn hdr10_cta861_encoding_reorders_st2086_gbr_to_rgb_and_scales_luminance_units() {
+        let default_buf = Hdr10StaticMetadata::DEFAULT_DISPLAY_P3_1000.encode_cta861_3();
+        assert_eq!(default_buf.len(), CTA861_HDR_STATIC_INFO_LEN);
+        // Byte-exact CTA-861.3 Static Metadata Descriptor Type 1 for Display P3 + D65,
+        // 1000 nits max (10_000_000 * 0.0001 -> 1000 cd/m^2 = 0x03E8),
+        // 0.005 nits min (50 * 0.0001 -> 50 = 0x0032), MaxCLL 1000, MaxFALL 400.
+        let expected_p3_1000: [u8; 25] = [
+            0x00, // Descriptor ID = 0 (Type 1)
+            0xD0, 0x84, // rx = 34000 (0.680)
+            0x80, 0x3E, // ry = 16000 (0.320)
+            0xC2, 0x33, // gx = 13250 (0.265)
+            0xC4, 0x86, // gy = 34500 (0.690)
+            0x4C, 0x1D, // bx = 7500  (0.150)
+            0xB8, 0x0B, // by = 3000  (0.060)
+            0x13, 0x3D, // wx = 15635 (0.3127)
+            0x42, 0x40, // wy = 16450 (0.3290)
+            0xE8, 0x03, // max_lum = 1000 cd/m^2
+            0x32, 0x00, // min_lum = 50 (0.0050 cd/m^2)
+            0xE8, 0x03, // max_cll = 1000 cd/m^2
+            0x90, 0x01, // max_fall = 400 cd/m^2
+        ];
+        assert_eq!(default_buf, expected_p3_1000);
+
+        // Verify BT.2020 custom values (4000 nits max, 0.001 nits = 10 min, 2500 MaxCLL, 600 MaxFALL)
+        // to ensure G/B/R -> R/G/B mapping never accidentally swaps channels.
+        let custom = Hdr10StaticMetadata {
+            mastering: St2086MasteringDisplay {
+                red_x: 35_400,                         // 0.708
+                red_y: 14_600,                         // 0.292
+                green_x: 8_500,                        // 0.170
+                green_y: 39_850,                       // 0.797
+                blue_x: 6_550,                         // 0.131
+                blue_y: 2_300,                         // 0.046
+                white_point_x: 15_635,                 // 0.3127
+                white_point_y: 16_450,                 // 0.3290
+                max_luminance_0_0001_nits: 40_000_000, // 4000 nits
+                min_luminance_0_0001_nits: 10,         // 0.001 nits
+            },
+            cll: ContentLightLevelInfo {
+                max_cll_nits: 2_500,
+                max_fall_nits: 600,
+            },
+        }
+        .encode_cta861_3();
+        assert_eq!(custom[0], 0x00);
+        assert_eq!(u16::from_le_bytes([custom[1], custom[2]]), 35_400);
+        assert_eq!(u16::from_le_bytes([custom[3], custom[4]]), 14_600);
+        assert_eq!(u16::from_le_bytes([custom[5], custom[6]]), 8_500);
+        assert_eq!(u16::from_le_bytes([custom[7], custom[8]]), 39_850);
+        assert_eq!(u16::from_le_bytes([custom[9], custom[10]]), 6_550);
+        assert_eq!(u16::from_le_bytes([custom[11], custom[12]]), 2_300);
+        assert_eq!(u16::from_le_bytes([custom[13], custom[14]]), 15_635);
+        assert_eq!(u16::from_le_bytes([custom[15], custom[16]]), 16_450);
+        assert_eq!(u16::from_le_bytes([custom[17], custom[18]]), 4_000);
+        assert_eq!(u16::from_le_bytes([custom[19], custom[20]]), 10);
+        assert_eq!(u16::from_le_bytes([custom[21], custom[22]]), 2_500);
+        assert_eq!(u16::from_le_bytes([custom[23], custom[24]]), 600);
+    }
+
+    #[test]
+    fn hevc_prefix_sei_parser_unescapes_rbsp_and_parses_137_and_144_payloads() {
+        fn escape_rbsp(rbsp: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(rbsp.len() + 8);
+            let mut zeros = 0usize;
+            for &b in rbsp {
+                if zeros == 2 && b <= 0x03 {
+                    out.push(0x03);
+                    zeros = 0;
+                }
+                out.push(b);
+                if b == 0x00 {
+                    zeros += 1;
+                } else {
+                    zeros = 0;
+                }
+            }
+            out
+        }
+
+        // Build an RBSP containing:
+        // 1) A dummy 260-byte user_data_unregistered SEI (type 5, 0xFF+5 size) to test multi-byte
+        //    size continuation and multi-message Prefix SEI traversal.
+        // 2) SEI 137 (Mastering Display Colour Volume, 24 bytes BE in ST 2086 G, B, R order)
+        //    with min_luminance = 50 (0x00_00_00_32 -> forces 0x00 0x00 0x03 0x00 0x32 escaping!)
+        //    and blue_y = 0x0001 (0x00 0x01 after blue_x ending in 0x00 -> forces another 0x03 escape!).
+        // 3) SEI 144 (Content Light Level Info, 4 bytes BE: 1400 / 350).
+        let mut sei_rbsp = Vec::new();
+        sei_rbsp.push(5); // payloadType = 5
+        sei_rbsp.push(0xFF);
+        sei_rbsp.push(5); // payloadSize = 255 + 5 = 260
+        sei_rbsp.extend(std::iter::repeat_n(0xAB, 260));
+
+        // SEI 137 (24 bytes): G(13250, 34500), B(0x1D00=7424, 0x0001=1 -> triggers 00 00 03 01!),
+        // R(34000, 16000), W(15635, 16450), max_lum = 15_000_000 (1500 nits), min_lum = 50 (0.005 nits -> triggers 00 00 03 00 32!).
+        sei_rbsp.push(137);
+        sei_rbsp.push(24);
+        sei_rbsp.extend_from_slice(&13_250u16.to_be_bytes()); // Gx
+        sei_rbsp.extend_from_slice(&34_500u16.to_be_bytes()); // Gy
+        sei_rbsp.extend_from_slice(&0x1D00u16.to_be_bytes()); // Bx (ends in 0x00)
+        sei_rbsp.extend_from_slice(&0x0001u16.to_be_bytes()); // By (0x00 0x01 -> 00 00 03 01 in EBSP!)
+        sei_rbsp.extend_from_slice(&34_000u16.to_be_bytes()); // Rx
+        sei_rbsp.extend_from_slice(&16_000u16.to_be_bytes()); // Ry
+        sei_rbsp.extend_from_slice(&15_635u16.to_be_bytes()); // Wx
+        sei_rbsp.extend_from_slice(&16_450u16.to_be_bytes()); // Wy
+        sei_rbsp.extend_from_slice(&15_000_000u32.to_be_bytes()); // 1500 nits
+        sei_rbsp.extend_from_slice(&50u32.to_be_bytes()); // 0.005 nits (00 00 00 32 -> 00 00 03 00 32 in EBSP!)
+
+        // SEI 144 (4 bytes): MaxCLL = 1400, MaxFALL = 350
+        sei_rbsp.push(144);
+        sei_rbsp.push(4);
+        sei_rbsp.extend_from_slice(&1_400u16.to_be_bytes());
+        sei_rbsp.extend_from_slice(&350u16.to_be_bytes());
+        sei_rbsp.push(0x80); // rbsp_trailing_bits
+
+        let escaped = escape_rbsp(&sei_rbsp);
+        assert!(
+            escaped.len() > sei_rbsp.len(),
+            "test vector must exercise 0x00 0x00 0x03 RBSP emulation-prevention bytes"
+        );
+        assert_eq!(unescape_hevc_rbsp(&escaped), sei_rbsp);
+
+        // Assemble full Annex-B IDR access unit: VPS(32) + SPS(33) + PPS(34) + PREFIX_SEI(39) + IDR_W_RADL(19)
+        let mut annex_b = Vec::new();
+        annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 32 << 1, 0x01, 0xAA, 0xBB]);
+        annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 33 << 1, 0x01, 0xCC, 0xDD]);
+        annex_b.extend_from_slice(&[0x00, 0x00, 0x01, 34 << 1, 0x01, 0xEE]); // 3-byte start code
+        annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x4E, 0x01]); // PREFIX_SEI_NUT (39)
+        annex_b.extend_from_slice(&escaped);
+        // Trailing IDR VCL slice containing fake 0x4E 0x01 bytes that must NOT be parsed after VCL break
+        annex_b.extend_from_slice(&[
+            0x00,
+            0x00,
+            0x00,
+            0x01,
+            19 << 1,
+            0x01, // IDR_W_RADL (19 < 32)
+            0x11,
+            0x22,
+            0x33,
+            0x44,
+        ]);
+
+        let parsed = parse_hevc_prefix_sei_hdr_metadata(&annex_b);
+        let md = parsed.mastering_display.expect("SEI 137 parsed");
+        assert_eq!(md.red_x, 34_000);
+        assert_eq!(md.red_y, 16_000);
+        assert_eq!(md.green_x, 13_250);
+        assert_eq!(md.green_y, 34_500);
+        assert_eq!(md.blue_x, 0x1D00);
+        assert_eq!(md.blue_y, 0x0001);
+        assert_eq!(md.white_point_x, 15_635);
+        assert_eq!(md.white_point_y, 16_450);
+        assert_eq!(md.max_luminance_0_0001_nits, 15_000_000);
+        assert_eq!(md.min_luminance_0_0001_nits, 50);
+
+        let cll = parsed.content_light_level.expect("SEI 144 parsed");
+        assert_eq!(cll.max_cll_nits, 1_400);
+        assert_eq!(cll.max_fall_nits, 350);
+
+        let cta = Hdr10StaticMetadata::from_hevc_payload_or_default(&annex_b).encode_cta861_3();
+        assert_eq!(u16::from_le_bytes([cta[1], cta[2]]), 34_000); // R first in CTA-861.3!
+        assert_eq!(u16::from_le_bytes([cta[5], cta[6]]), 13_250); // G second
+        assert_eq!(u16::from_le_bytes([cta[9], cta[10]]), 0x1D00); // B third
+        assert_eq!(u16::from_le_bytes([cta[11], cta[12]]), 0x0001);
+        assert_eq!(u16::from_le_bytes([cta[17], cta[18]]), 1_500);
+        assert_eq!(u16::from_le_bytes([cta[19], cta[20]]), 50);
+        assert_eq!(u16::from_le_bytes([cta[21], cta[22]]), 1_400);
+        assert_eq!(u16::from_le_bytes([cta[23], cta[24]]), 350);
+    }
+
+    #[test]
+    fn hdr_static_info_attached_only_for_st2084_pq_and_never_for_sdr_or_hlg() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::ffi::{CStr, c_char, c_long, c_void};
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Pure format spec red-line checks across all transfer functions.
+        let hdr_frame = VideoFrameHeader {
+            gop_id: 1,
+            frame_id: 0,
+            pts_us: 16_667,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags: VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_TEN_BIT,
+        };
+        for sdr_or_non_pq in [
+            COLOR_TRANSFER_SDR_VIDEO,
+            COLOR_TRANSFER_LINEAR,
+            COLOR_TRANSFER_HLG,
+        ] {
+            let cfg = NdkVideoConfig::sanitized(
+                60,
+                COLOR_RANGE_FULL,
+                COLOR_STANDARD_BT709,
+                sdr_or_non_pq,
+            );
+            let key = DecoderConfigKey::from_header_and_config(hdr_frame, cfg);
+            let spec = NdkFormatSpec::from_key_and_payload(key, b"any-payload");
+            assert_eq!(
+                spec.hdr_static_info, None,
+                "transfer={sdr_or_non_pq} MUST NEVER attach hdr-static-info"
+            );
+            assert_eq!(
+                resolve_hdr10_cta861_static_info(VideoCodec::Hevc, sdr_or_non_pq, b"any-payload"),
+                None
+            );
+        }
+
+        // 2. End-to-end FeederWorker mock AMediaFormat_setBuffer capture test:
+        //    - SDR 8-bit & SDR 10-bit: 0 `hdr-static-info` buffers attached!
+        //    - PQ HDR10 without SEI: default 25-byte Display P3 1000/0.005 + 1000/400 attached!
+        //    - PQ HDR10 P-frame without SEI: reuses active codec without tearing down!
+        //    - PQ HDR10 IDR with custom SEI 144 (2200/500): reconfigures with updated 25-byte buffer!
+        //    - Switching back PQ HDR10 -> SDR: reconfigures with 0 `hdr-static-info` buffers!
+        #[derive(Default)]
+        struct HdrMockCapture {
+            configure_count: AtomicUsize,
+            configured_buffers: Mutex<Vec<HashMap<String, Vec<u8>>>>,
+        }
+
+        struct HdrMockFormat {
+            buffers: Mutex<HashMap<String, Vec<u8>>>,
+        }
+
+        struct HdrMockCodec {
+            capture: Arc<HdrMockCapture>,
+            input_buf: Box<[u8; 4096]>,
+        }
+
+        thread_local! {
+            static HDR_CAPTURE: RefCell<Option<Arc<HdrMockCapture>>> = const { RefCell::new(None) };
+        }
+
+        unsafe extern "C" fn h_win_from(_: *mut c_void, _: *mut c_void) -> *mut imp::ANativeWindow {
+            std::ptr::dangling_mut::<imp::ANativeWindow>()
+        }
+        unsafe extern "C" fn h_win_rel(_: *mut imp::ANativeWindow) {}
+        unsafe extern "C" fn h_create(_: *const c_char) -> *mut imp::AMediaCodec {
+            let capture = HDR_CAPTURE.with(|c| c.borrow().clone().unwrap());
+            Box::into_raw(Box::new(HdrMockCodec {
+                capture,
+                input_buf: Box::new([0u8; 4096]),
+            }))
+            .cast()
+        }
+        unsafe extern "C" fn h_fmt_new() -> *mut imp::AMediaFormat {
+            Box::into_raw(Box::new(HdrMockFormat {
+                buffers: Mutex::new(HashMap::new()),
+            }))
+            .cast()
+        }
+        unsafe extern "C" fn h_fmt_del(fmt: *mut imp::AMediaFormat) -> i32 {
+            if !fmt.is_null() {
+                unsafe {
+                    drop(Box::from_raw(fmt.cast::<HdrMockFormat>()));
+                }
+            }
+            imp::AMEDIA_OK
+        }
+        unsafe extern "C" fn h_fmt_str(
+            _: *mut imp::AMediaFormat,
+            _: *const c_char,
+            _: *const c_char,
+        ) {
+        }
+        unsafe extern "C" fn h_fmt_i32(_: *mut imp::AMediaFormat, _: *const c_char, _: i32) {}
+        unsafe extern "C" fn h_fmt_buf(
+            fmt: *mut imp::AMediaFormat,
+            name: *const c_char,
+            data: *const c_void,
+            size: usize,
+        ) {
+            let f = unsafe { &*(fmt.cast::<HdrMockFormat>()) };
+            let key = unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned();
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) }.to_vec();
+            f.buffers.lock().unwrap().insert(key, bytes);
+        }
+        unsafe extern "C" fn h_configure(
+            codec: *mut imp::AMediaCodec,
+            fmt: *const imp::AMediaFormat,
+            _: *mut imp::ANativeWindow,
+            _: *mut c_void,
+            _: u32,
+        ) -> i32 {
+            let inst = unsafe { &*(codec.cast::<HdrMockCodec>()) };
+            let f = unsafe { &*(fmt.cast::<HdrMockFormat>()) };
+            inst.capture.configure_count.fetch_add(1, Ordering::SeqCst);
+            inst.capture
+                .configured_buffers
+                .lock()
+                .unwrap()
+                .push(f.buffers.lock().unwrap().clone());
+            imp::AMEDIA_OK
+        }
+        unsafe extern "C" fn h_ok(_: *mut imp::AMediaCodec) -> i32 {
+            imp::AMEDIA_OK
+        }
+        unsafe extern "C" fn h_del(codec: *mut imp::AMediaCodec) -> i32 {
+            if !codec.is_null() {
+                unsafe {
+                    drop(Box::from_raw(codec.cast::<HdrMockCodec>()));
+                }
+            }
+            imp::AMEDIA_OK
+        }
+        unsafe extern "C" fn h_deq_in(_: *mut imp::AMediaCodec, _: i64) -> isize {
+            0
+        }
+        unsafe extern "C" fn h_get_in(
+            codec: *mut imp::AMediaCodec,
+            _: usize,
+            out_size: *mut usize,
+        ) -> *mut u8 {
+            let inst = unsafe { &mut *(codec.cast::<HdrMockCodec>()) };
+            unsafe {
+                *out_size = inst.input_buf.len();
+            }
+            inst.input_buf.as_mut_ptr()
+        }
+        unsafe extern "C" fn h_q_in(
+            _: *mut imp::AMediaCodec,
+            _: usize,
+            _: c_long,
+            _: usize,
+            _: u64,
+            _: u32,
+        ) -> i32 {
+            imp::AMEDIA_OK
+        }
+        unsafe extern "C" fn h_deq_out(
+            _: *mut imp::AMediaCodec,
+            _: *mut imp::AMediaCodecBufferInfo,
+            _: i64,
+        ) -> isize {
+            std::thread::sleep(Duration::from_millis(1));
+            imp::AMEDIACODEC_INFO_TRY_AGAIN_LATER
+        }
+        unsafe extern "C" fn h_rel_out(_: *mut imp::AMediaCodec, _: usize, _: bool) -> i32 {
+            imp::AMEDIA_OK
+        }
+
+        static HDR_SYMS: imp::NdkSymbols = imp::NdkSymbols {
+            window_from_surface: h_win_from,
+            window_release: h_win_rel,
+            codec_create_decoder_by_type: h_create,
+            codec_configure: h_configure,
+            codec_start: h_ok,
+            codec_stop: h_ok,
+            codec_delete: h_del,
+            codec_dequeue_input_buffer: h_deq_in,
+            codec_get_input_buffer: h_get_in,
+            codec_queue_input_buffer: h_q_in,
+            codec_dequeue_output_buffer: h_deq_out,
+            codec_release_output_buffer: h_rel_out,
+            codec_release_output_buffer_at_time: None,
+            format_new: h_fmt_new,
+            format_delete: h_fmt_del,
+            format_set_string: h_fmt_str,
+            format_set_int32: h_fmt_i32,
+            format_set_buffer: Some(h_fmt_buf),
+        };
+
+        let capture = Arc::new(HdrMockCapture::default());
+        HDR_CAPTURE.with(|c| *c.borrow_mut() = Some(capture.clone()));
+
+        let sdr_cfg = NdkVideoConfig::sanitized(
+            60,
+            COLOR_RANGE_AUTO,
+            COLOR_STANDARD_BT709,
+            COLOR_TRANSFER_SDR_VIDEO,
+        );
+        let pq_cfg = NdkVideoConfig::sanitized(
+            60,
+            COLOR_RANGE_LIMITED,
+            COLOR_STANDARD_BT2020,
+            COLOR_TRANSFER_ST2084,
+        );
+
+        let telemetry = Arc::new(NdkTelemetry::default());
+        let queue = Arc::new((Mutex::new(FeederQueue::new(sdr_cfg)), Condvar::new()));
+        let mut worker = imp::FeederWorker {
+            syms: &HDR_SYMS,
+            window: std::ptr::null_mut(),
+            queue,
+            telemetry,
+            callbacks: imp::NdkCallbacks {
+                on_needs_keyframe: Arc::new(|| {}),
+                on_first_frame: Arc::new(|_, _| {}),
+            },
+            active: None,
+            last_submitted: None,
+            skipped_disposable: BTreeSet::new(),
+            awaiting_keyframe: true,
+            last_keyframe_req: None,
+            faults: FaultTracker::default(),
+        };
+
+        // Step A: SDR 10-bit IDR -> MUST NOT set hdr-static-info!
+        assert!(worker.feed_one(hdr_frame, b"\x00\x00\x00\x01\x26\x01slice", sdr_cfg, 1));
+        assert_eq!(capture.configure_count.load(Ordering::SeqCst), 1);
+        assert!(
+            !capture.configured_buffers.lock().unwrap()[0].contains_key("hdr-static-info"),
+            "SDR stream must NEVER receive hdr-static-info"
+        );
+
+        // Step B: PQ HDR10 IDR without SEI -> sets 25-byte default Display P3 1000/0.005 CTA-861.3!
+        let pq_idr_1 = VideoFrameHeader {
+            gop_id: 2,
+            frame_id: 0,
+            ..hdr_frame
+        };
+        assert!(worker.feed_one(pq_idr_1, b"\x00\x00\x00\x01\x26\x01slice", pq_cfg, 2));
+        assert_eq!(capture.configure_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            capture.configured_buffers.lock().unwrap()[1]
+                .get("hdr-static-info")
+                .map(Vec::as_slice),
+            Some(
+                Hdr10StaticMetadata::DEFAULT_DISPLAY_P3_1000
+                    .encode_cta861_3()
+                    .as_slice()
+            )
+        );
+
+        // Step C: PQ HDR10 P-frame (no SEI) -> reuses active codec (configure_count stays 2)!
+        let pq_p1 = VideoFrameHeader {
+            gop_id: 2,
+            frame_id: 1,
+            flags: VIDEO_FLAG_TEN_BIT,
+            ..hdr_frame
+        };
+        assert!(worker.feed_one(pq_p1, b"\x00\x00\x00\x01\x02\x01pslice", pq_cfg, 3));
+        assert_eq!(capture.configure_count.load(Ordering::SeqCst), 2);
+
+        // Step D: PQ HDR10 IDR with custom SEI 144 (MaxCLL=2200, MaxFALL=500) -> reconfigures!
+        let mut custom_sei_idr = vec![0x00, 0x00, 0x00, 0x01, 0x4E, 0x01, 144, 4];
+        custom_sei_idr.extend_from_slice(&2_200u16.to_be_bytes());
+        custom_sei_idr.extend_from_slice(&500u16.to_be_bytes());
+        custom_sei_idr.push(0x80);
+        custom_sei_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x99]);
+        let pq_idr_2 = VideoFrameHeader {
+            gop_id: 3,
+            frame_id: 0,
+            ..hdr_frame
+        };
+        assert!(worker.feed_one(pq_idr_2, &custom_sei_idr, pq_cfg, 4));
+        assert_eq!(capture.configure_count.load(Ordering::SeqCst), 3);
+        let third_hdr_buf = capture.configured_buffers.lock().unwrap()[2]
+            .get("hdr-static-info")
+            .cloned()
+            .expect("hdr-static-info present");
+        assert_eq!(third_hdr_buf.len(), 25);
+        assert_eq!(
+            u16::from_le_bytes([third_hdr_buf[21], third_hdr_buf[22]]),
+            2_200
+        );
+        assert_eq!(
+            u16::from_le_bytes([third_hdr_buf[23], third_hdr_buf[24]]),
+            500
+        );
+
+        // Step E: Transition back to SDR -> reconfigures with ZERO hdr-static-info!
+        let sdr_idr_2 = VideoFrameHeader {
+            gop_id: 4,
+            frame_id: 0,
+            ..hdr_frame
+        };
+        assert!(worker.feed_one(sdr_idr_2, &custom_sei_idr, sdr_cfg, 5));
+        assert_eq!(capture.configure_count.load(Ordering::SeqCst), 4);
+        assert!(
+            !capture.configured_buffers.lock().unwrap()[3].contains_key("hdr-static-info"),
+            "Transitioning PQ -> SDR must strip hdr-static-info even if bitstream still had SEI bytes"
+        );
+
+        drop(worker);
+        HDR_CAPTURE.with(|c| *c.borrow_mut() = None);
     }
 }

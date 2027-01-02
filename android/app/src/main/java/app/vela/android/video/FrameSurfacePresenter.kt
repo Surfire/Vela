@@ -15,6 +15,7 @@ import android.view.SurfaceView
 import android.view.View
 import android.widget.ImageView
 import app.vela.android.diagnostics.VelaDiagnosticLog
+import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -169,6 +170,302 @@ internal data class VideoCodecConfigKey(
                 colorStandard = colorSpace.colorStandard,
                 colorTransfer = colorSpace.colorTransfer
             )
+    }
+}
+
+/**
+ * SMPTE ST 2086 mastering display primaries & white point (in `0.00002` / `1/50000` CIE xy units)
+ * plus max/min mastering luminance (in `0.0001 cd/m^2` units, matching H.265 SEI `payloadType = 137`).
+ */
+internal data class St2086MasteringDisplay(
+    val redX: Int,
+    val redY: Int,
+    val greenX: Int,
+    val greenY: Int,
+    val blueX: Int,
+    val blueY: Int,
+    val whitePointX: Int,
+    val whitePointY: Int,
+    val maxLuminance00001Nits: Long,
+    val minLuminance00001Nits: Long
+) {
+    companion object {
+        val DEFAULT_DISPLAY_P3_1000 = St2086MasteringDisplay(
+            redX = 34_000,         // 0.680 * 50000
+            redY = 16_000,         // 0.320 * 50000
+            greenX = 13_250,       // 0.265 * 50000
+            greenY = 34_500,       // 0.690 * 50000
+            blueX = 7_500,         // 0.150 * 50000
+            blueY = 3_000,         // 0.060 * 50000
+            whitePointX = 15_635,  // 0.3127 * 50000
+            whitePointY = 16_450,  // 0.3290 * 50000
+            maxLuminance00001Nits = 10_000_000L,
+            minLuminance00001Nits = 50L
+        )
+    }
+}
+
+/**
+ * Content Light Level Info (`MaxCLL` / `MaxFALL` in `1 cd/m^2` integer units, matching H.265 SEI `144`).
+ */
+internal data class ContentLightLevelInfo(
+    val maxCllNits: Int,
+    val maxFallNits: Int
+) {
+    companion object {
+        val DEFAULT_1000_400 = ContentLightLevelInfo(
+            maxCllNits = 1_000,
+            maxFallNits = 400
+        )
+    }
+}
+
+internal data class ParsedHevcHdrSei(
+    val masteringDisplay: St2086MasteringDisplay? = null,
+    val contentLightLevel: ContentLightLevelInfo? = null
+)
+
+/**
+ * Pure JVM-testable HEVC Prefix SEI (`NAL type 39`, payloadType `137` & `144`) parser and
+ * CTA-861.3 Static Metadata Descriptor Type 1 25-byte encoder (`MediaFormat.KEY_HDR_STATIC_INFO`),
+ * byte-for-byte aligned with `core/vela-ffi/src/android_ndk_codec.rs`.
+ */
+internal data class Hdr10Cta861StaticMetadata(
+    val mastering: St2086MasteringDisplay = St2086MasteringDisplay.DEFAULT_DISPLAY_P3_1000,
+    val cll: ContentLightLevelInfo = ContentLightLevelInfo.DEFAULT_1000_400
+) {
+    fun encodeCta861Type1(): ByteArray {
+        val maxLumCdM2 = if (mastering.maxLuminance00001Nits <= 0L) {
+            0
+        } else {
+            ((mastering.maxLuminance00001Nits + 5_000L) / 10_000L).coerceIn(1L, 0xFFFFL).toInt()
+        }
+        val minLum00001 = mastering.minLuminance00001Nits.coerceIn(0L, 0xFFFFL).toInt()
+
+        val out = ByteArray(CTA861_HDR_STATIC_INFO_LEN)
+        out[0] = 0x00 // Static Metadata Descriptor Type 1
+        putU16Le(out, 1, mastering.redX)
+        putU16Le(out, 3, mastering.redY)
+        putU16Le(out, 5, mastering.greenX)
+        putU16Le(out, 7, mastering.greenY)
+        putU16Le(out, 9, mastering.blueX)
+        putU16Le(out, 11, mastering.blueY)
+        putU16Le(out, 13, mastering.whitePointX)
+        putU16Le(out, 15, mastering.whitePointY)
+        putU16Le(out, 17, maxLumCdM2)
+        putU16Le(out, 19, minLum00001)
+        putU16Le(out, 21, cll.maxCllNits)
+        putU16Le(out, 23, cll.maxFallNits)
+        return out
+    }
+
+    companion object {
+        const val CTA861_HDR_STATIC_INFO_LEN: Int = 25
+        const val KEY_HDR_STATIC_INFO_NAME: String = "hdr-static-info"
+        private const val HEVC_CODEC_ID: Int = 2
+        private const val HEVC_NAL_PREFIX_SEI: Int = 39
+        private const val SEI_TYPE_MASTERING_DISPLAY_COLOUR_VOLUME: Int = 137
+        private const val SEI_TYPE_CONTENT_LIGHT_LEVEL_INFO: Int = 144
+
+        val DEFAULT_DISPLAY_P3_1000 = Hdr10Cta861StaticMetadata()
+
+        private fun putU16Le(dst: ByteArray, offset: Int, value: Int) {
+            dst[offset] = (value and 0xFF).toByte()
+            dst[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+        }
+
+        private fun readU16Be(src: ByteArray, offset: Int): Int =
+            ((src[offset].toInt() and 0xFF) shl 8) or (src[offset + 1].toInt() and 0xFF)
+
+        private fun readU32Be(src: ByteArray, offset: Int): Long =
+            ((src[offset].toLong() and 0xFFL) shl 24) or
+                ((src[offset + 1].toLong() and 0xFFL) shl 16) or
+                ((src[offset + 2].toLong() and 0xFFL) shl 8) or
+                (src[offset + 3].toLong() and 0xFFL)
+
+        fun unescapeHevcRbsp(ebsp: ByteArray, start: Int = 0, endExclusive: Int = ebsp.size): ByteArray {
+            val len = (endExclusive - start).coerceAtLeast(0)
+            val out = ByteArray(len)
+            var outIdx = 0
+            var zeroCount = 0
+            for (i in start until endExclusive) {
+                val b = ebsp[i].toInt() and 0xFF
+                if (zeroCount == 2 && b == 0x03) {
+                    zeroCount = 0
+                    continue
+                }
+                out[outIdx++] = b.toByte()
+                if (b == 0x00) {
+                    zeroCount += 1
+                } else {
+                    zeroCount = 0
+                }
+            }
+            return if (outIdx == out.size) out else out.copyOf(outIdx)
+        }
+
+        private fun findAnnexBStartCode(data: ByteArray, from: Int): Pair<Int, Int>? {
+            var i = from
+            while (i + 3 <= data.size) {
+                if (data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte()) {
+                    val scBegin = if (i > from && data[i - 1] == 0.toByte()) i - 1 else i
+                    return scBegin to (i + 3)
+                }
+                i += 1
+            }
+            return null
+        }
+
+        fun parseHevcPrefixSei(annexB: ByteArray): ParsedHevcHdrSei {
+            val firstSc = findAnnexBStartCode(annexB, 0) ?: return ParsedHevcHdrSei()
+            var nalStart = firstSc.second
+            var mastering: St2086MasteringDisplay? = null
+            var cll: ContentLightLevelInfo? = null
+
+            while (true) {
+                val nextSc = findAnnexBStartCode(annexB, nalStart)
+                val nalEnd = nextSc?.first ?: annexB.size
+                val nalLen = nalEnd - nalStart
+                if (nalLen >= 3) {
+                    val b0 = annexB[nalStart].toInt() and 0xFF
+                    val b1 = annexB[nalStart + 1].toInt() and 0xFF
+                    if ((b0 and 0x80) == 0 && (b1 and 0x07) != 0) {
+                        val nalType = (b0 ushr 1) and 0x3F
+                        if (nalType == HEVC_NAL_PREFIX_SEI) {
+                            val rbsp = unescapeHevcRbsp(annexB, nalStart + 2, nalEnd)
+                            val parsed = parseSeiRbsp(rbsp)
+                            if (parsed.masteringDisplay != null) mastering = parsed.masteringDisplay
+                            if (parsed.contentLightLevel != null) cll = parsed.contentLightLevel
+                        } else if (nalType < 32) {
+                            // Prefix SEI always precedes the first VCL slice NAL of an access unit.
+                            break
+                        }
+                    }
+                }
+                if (nextSc == null) break
+                nalStart = nextSc.second
+            }
+            return ParsedHevcHdrSei(masteringDisplay = mastering, contentLightLevel = cll)
+        }
+
+        private fun parseSeiRbsp(rbsp: ByteArray): ParsedHevcHdrSei {
+            var offset = 0
+            var mastering: St2086MasteringDisplay? = null
+            var cll: ContentLightLevelInfo? = null
+
+            while (offset < rbsp.size) {
+                if ((rbsp[offset].toInt() and 0xFF) == 0x80) {
+                    var allZeroPadding = true
+                    for (j in (offset + 1) until rbsp.size) {
+                        if (rbsp[j].toInt() != 0) {
+                            allZeroPadding = false
+                            break
+                        }
+                    }
+                    if (allZeroPadding) break
+                }
+
+                var payloadType = 0
+                while (offset < rbsp.size && (rbsp[offset].toInt() and 0xFF) == 0xFF) {
+                    payloadType += 255
+                    offset += 1
+                }
+                if (offset >= rbsp.size) break
+                payloadType += rbsp[offset].toInt() and 0xFF
+                offset += 1
+
+                var payloadSize = 0
+                while (offset < rbsp.size && (rbsp[offset].toInt() and 0xFF) == 0xFF) {
+                    payloadSize += 255
+                    offset += 1
+                }
+                if (offset >= rbsp.size) break
+                payloadSize += rbsp[offset].toInt() and 0xFF
+                offset += 1
+
+                if (payloadSize < 0 || offset + payloadSize > rbsp.size) break
+
+                if (payloadType == SEI_TYPE_MASTERING_DISPLAY_COLOUR_VOLUME && payloadSize >= 24) {
+                    // SMPTE ST 2086 wire order in H.265 SEI 137: Green, Blue, Red!
+                    val gx = readU16Be(rbsp, offset)
+                    val gy = readU16Be(rbsp, offset + 2)
+                    val bx = readU16Be(rbsp, offset + 4)
+                    val by = readU16Be(rbsp, offset + 6)
+                    val rx = readU16Be(rbsp, offset + 8)
+                    val ry = readU16Be(rbsp, offset + 10)
+                    val wx = readU16Be(rbsp, offset + 12)
+                    val wy = readU16Be(rbsp, offset + 14)
+                    val maxLum = readU32Be(rbsp, offset + 16)
+                    val minLum = readU32Be(rbsp, offset + 20)
+                    mastering = St2086MasteringDisplay(
+                        redX = rx,
+                        redY = ry,
+                        greenX = gx,
+                        greenY = gy,
+                        blueX = bx,
+                        blueY = by,
+                        whitePointX = wx,
+                        whitePointY = wy,
+                        maxLuminance00001Nits = maxLum,
+                        minLuminance00001Nits = minLum
+                    )
+                } else if (payloadType == SEI_TYPE_CONTENT_LIGHT_LEVEL_INFO && payloadSize >= 4) {
+                    val maxCll = readU16Be(rbsp, offset)
+                    val maxFall = readU16Be(rbsp, offset + 2)
+                    cll = ContentLightLevelInfo(maxCllNits = maxCll, maxFallNits = maxFall)
+                }
+                offset += payloadSize
+            }
+            return ParsedHevcHdrSei(masteringDisplay = mastering, contentLightLevel = cll)
+        }
+
+        fun fromHevcPayloadOrDefault(annexB: ByteArray): Hdr10Cta861StaticMetadata {
+            val parsed = parseHevcPrefixSei(annexB)
+            val mastering = parsed.masteringDisplay?.takeIf {
+                it.maxLuminance00001Nits > 0L || it.redX > 0 || it.greenX > 0 || it.blueX > 0
+            } ?: St2086MasteringDisplay.DEFAULT_DISPLAY_P3_1000
+            val cll = parsed.contentLightLevel?.takeIf {
+                it.maxCllNits > 0 || it.maxFallNits > 0
+            } ?: ContentLightLevelInfo.DEFAULT_1000_400
+            return Hdr10Cta861StaticMetadata(mastering = mastering, cll = cll)
+        }
+
+        /**
+         * Resolves the 25-byte CTA-861.3 `"hdr-static-info"` buffer strictly for PQ HDR10
+         * (`COLOR_TRANSFER_ST2084`), returning `null` for all SDR / non-PQ color transfers.
+         */
+        fun resolveForConfigKey(key: VideoCodecConfigKey, idrPayload: ByteArray?): ByteArray? {
+            if (key.colorTransfer != VideoColorSpaceSpec.COLOR_TRANSFER_ST2084) {
+                return null
+            }
+            val meta = if (key.codecId == HEVC_CODEC_ID && idrPayload != null && idrPayload.isNotEmpty()) {
+                fromHevcPayloadOrDefault(idrPayload)
+            } else {
+                DEFAULT_DISPLAY_P3_1000
+            }
+            return meta.encodeCta861Type1()
+        }
+
+        /**
+         * Attaches `KEY_HDR_STATIC_INFO` (`"hdr-static-info"`) 25-byte `ByteBuffer` ONLY when
+         * [colorTransfer] is `COLOR_TRANSFER_ST2084` (strictly omitted for SDR / HLG / Linear).
+         */
+        inline fun applyToFormatIfPq(
+            colorTransfer: Int,
+            hdrStaticInfo: ByteArray?,
+            setByteBuffer: (key: String, buffer: ByteBuffer) -> Unit
+        ): Boolean {
+            if (colorTransfer != VideoColorSpaceSpec.COLOR_TRANSFER_ST2084) {
+                return false
+            }
+            val bytes = if (hdrStaticInfo != null && hdrStaticInfo.size == CTA861_HDR_STATIC_INFO_LEN) {
+                hdrStaticInfo.copyOf()
+            } else {
+                DEFAULT_DISPLAY_P3_1000.encodeCta861Type1()
+            }
+            setByteBuffer(KEY_HDR_STATIC_INFO_NAME, ByteBuffer.wrap(bytes))
+            return true
+        }
     }
 }
 
@@ -1197,6 +1494,7 @@ internal class FrameSurfacePresenter(
     private var codec: MediaCodec? = null
     private var codecSessionId: Long = 0L
     private var configuredKey: VideoCodecConfigKey? = null
+    private var configuredHdrStaticInfo: ByteArray? = null
     private var configuredAdaptiveMaxWidth: Int = 0
     private var configuredAdaptiveMaxHeight: Int = 0
     private val continuityGate = KotlinVideoContinuityGate()
@@ -1533,7 +1831,14 @@ internal class FrameSurfacePresenter(
             val isKeyframe = (flags and VideoCodecConfigKey.VIDEO_FLAG_KEYFRAME) != 0
             val isDisposable = (flags and VideoCodecConfigKey.VIDEO_FLAG_DISPOSABLE) != 0
             val desiredKey = VideoCodecConfigKey.fromFrame(width, height, codecId, flags, negotiatedColorSpace)
+            val keyframeHdrStaticInfo = if (isKeyframe) {
+                Hdr10Cta861StaticMetadata.resolveForConfigKey(desiredKey, payload)
+            } else {
+                null
+            }
+            val hdrStaticMatches = !isKeyframe || configuredHdrStaticInfo.contentEquals(keyframeHdrStaticInfo)
             val canReuseActive = codec != null &&
+                hdrStaticMatches &&
                 configuredKey?.matchesActiveCodec(
                     desiredKey,
                     adaptiveMaxWidth = configuredAdaptiveMaxWidth,
@@ -1551,7 +1856,7 @@ internal class FrameSurfacePresenter(
                     }
                     return@post
                 }
-                if (!reconfigureCodecLocked(s, desiredKey, guard)) {
+                if (!reconfigureCodecLocked(s, desiredKey, guard, keyframeHdrStaticInfo)) {
                     return@post
                 }
             }
@@ -1871,8 +2176,18 @@ internal class FrameSurfacePresenter(
         }
     }
 
-    private fun reconfigureCodecLocked(s: Surface, key: VideoCodecConfigKey, guard: StillFrameGuard): Boolean {
+    private fun reconfigureCodecLocked(
+        s: Surface,
+        key: VideoCodecConfigKey,
+        guard: StillFrameGuard,
+        hdrStaticInfo: ByteArray? = null
+    ): Boolean {
         releaseCodecLocked()
+        val resolvedHdrStaticInfo = if (key.colorTransfer == VideoColorSpaceSpec.COLOR_TRANSFER_ST2084) {
+            hdrStaticInfo ?: Hdr10Cta861StaticMetadata.DEFAULT_DISPLAY_P3_1000.encodeCta861Type1()
+        } else {
+            null
+        }
         val mime = if (key.codecId == 2) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val sessionId = ++codecSessionId
         val targetFpsInt = targetRefreshHz.roundToInt().coerceIn(30, 120)
@@ -1926,6 +2241,12 @@ internal class FrameSurfacePresenter(
                     }
                     setInteger(MediaFormat.KEY_COLOR_STANDARD, key.colorStandard)
                     setInteger(MediaFormat.KEY_COLOR_TRANSFER, key.colorTransfer)
+                    Hdr10Cta861StaticMetadata.applyToFormatIfPq(
+                        colorTransfer = key.colorTransfer,
+                        hdrStaticInfo = resolvedHdrStaticInfo
+                    ) { formatKey, buffer ->
+                        setByteBuffer(formatKey, buffer)
+                    }
                 }
             }
         }
@@ -2149,6 +2470,7 @@ internal class FrameSurfacePresenter(
         }
         codec = startedCodec
         configuredKey = key
+        configuredHdrStaticInfo = resolvedHdrStaticInfo
         configuredAdaptiveMaxWidth = if (usedAdaptiveMax) adaptiveMaxW else 0
         configuredAdaptiveMaxHeight = if (usedAdaptiveMax) adaptiveMaxH else 0
         VelaDiagnosticLog.i(
@@ -2176,6 +2498,7 @@ internal class FrameSurfacePresenter(
         }
         codec = null
         configuredKey = null
+        configuredHdrStaticInfo = null
         configuredAdaptiveMaxWidth = 0
         configuredAdaptiveMaxHeight = 0
         appliedSurfaceFrameRateHz = -1f
