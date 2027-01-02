@@ -315,7 +315,7 @@ body.vela-hydrating .vela-shell {
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 18px 22px 22px;
+  padding: 18px 22px 42px;
 }
 
 .section-header { margin-bottom: 13px; }
@@ -341,7 +341,7 @@ body.vela-hydrating .vela-shell {
   align-items: start;
 }
 .pair-stack { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.pair-section { margin-top: 12px; }
+.pair-section { margin-top: 10px; }
 
 .session-hero {
   border-color: var(--card-border);
@@ -429,7 +429,6 @@ body.vela-hydrating .vela-shell {
   border-right: 1.8px solid var(--text-muted);
   border-bottom: 1.8px solid var(--text-muted);
   transform: rotate(-45deg);
-  transition: transform 0.15s ease;
   flex: 0 0 auto;
 }
 details[open] > .disclosure-summary .disclosure-chevron {
@@ -483,8 +482,13 @@ details[open] > .disclosure-summary .disclosure-chevron {
 .readiness-action {
   flex: 0 0 auto;
   min-height: 30px;
-  padding: 5px 11px;
+  padding: 5px 12px;
   font-size: 11.5px;
+  border-color: var(--accent-soft);
+}
+.readiness-action:hover:not(:disabled) {
+  opacity: 1;
+  border-color: var(--accent);
 }
 
 .danger-zone {
@@ -651,15 +655,51 @@ details[open] > .disclosure-summary .disclosure-chevron {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 196px;
-  transition: filter 0.2s ease;
+  min-height: 168px;
+  transition: filter 0.2s ease, background 0.16s ease;
+}
+.qr-box.is-inactive {
+  background: var(--well-bg);
+  border-style: dashed;
+}
+.qr-expired-state {
+  min-height: 168px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 5px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--well-bg);
+  border: 1px dashed var(--card-border);
+  color: var(--text);
+}
+.qr-expired-icon {
+  width: 22px;
+  height: 22px;
+  color: var(--amber);
+  flex: 0 0 auto;
+}
+.qr-expired-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+.qr-expired-sub {
+  font-size: 11px;
+  line-height: 1.36;
+  color: var(--text-secondary);
+  margin-bottom: 3px;
+  text-wrap: pretty;
 }
 .qr-box.is-shielded {
   filter: blur(11px) brightness(0.92);
   user-select: none;
   pointer-events: none;
 }
-.qr-box svg { width: 100%; max-width: 186px; height: auto; display: block; }
+.qr-box svg { width: 100%; max-width: 156px; height: auto; display: block; }
 .qr-privacy-shield {
   position: absolute;
   inset: 0;
@@ -833,14 +873,21 @@ details[open] > .disclosure-summary .disclosure-chevron {
   transition: opacity 0.14s ease, background 0.14s ease, border-color 0.14s ease;
 }
 .btn:hover:not(:disabled) { opacity: 0.9; }
-.btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
 .btn.primary { background: var(--cta-bg); color: var(--cta-ink); }
 .btn.secondary { background: var(--accent-soft); color: var(--accent); }
 .btn.danger { background: var(--red-soft); color: var(--red); }
 .btn.ghost { background: var(--well-bg); color: var(--text-secondary); border-color: var(--well-border); }
+.btn:disabled,
+.btn.primary:disabled,
+.btn.secondary:disabled,
+.btn.danger:disabled,
+.btn.ghost:disabled {
+  background: var(--well-bg);
+  color: var(--text-muted);
+  border-color: var(--well-border);
+  opacity: 1;
+  cursor: not-allowed;
+}
 
 .settings-card { display: flex; flex-direction: column; gap: 11px; }
 .toggle-row {

@@ -102,7 +102,7 @@
               <span id="hero-serving-badge" class="badge" data-zh="主显示器" data-en="Primary Display">主显示器</span>
               <span id="host-name-badge" class="badge subtle">Windows PC</span>
             </div>
-            <span id="live-rtt-badge" class="badge subtle">—</span>
+            <span id="live-rtt-badge" class="badge subtle" hidden>—</span>
           </div>
           <div class="hero-main">
             <div class="hero-copy">
@@ -145,6 +145,15 @@
                       <rect width="29" height="29" fill="#ffffff" />
                       <path fill="#1c1917" d="M2 2h7v7H2zM3 3v5h5V3zM4 4h3v3H4zM20 2h7v7h-7zM21 3v5h5V3zM22 4h3v3h-3zM2 20h7v7H2zM3 21v5h5v-5zM4 22h3v3H4zM11 2h2v2h-2zM15 2h3v1h-3zM11 5h1v3h-1zM13 4h2v2h-2zM16 5h2v2h-2zM10 9h3v2h-3zM15 9h2v3h-2zM18 10h2v2h-2zM2 11h3v2H2zM6 11h3v1H6zM3 14h2v3H3zM7 13h2v3H7zM11 13h3v3h-3zM15 14h3v2h-3zM19 13h2v3h-2zM22 11h2v3h-2zM25 12h2v2h-2zM2 18h2v1H2zM6 17h4v2H6zM12 17h2v3h-2zM16 18h3v2h-3zM20 18h5v5h-5zM21 19v3h3v-3zM22 20h1v1h-1zM26 17h1v4h-1zM11 21h2v2h-2zM14 22h3v2h-3zM11 25h4v2h-4zM17 25h2v2h-2zM21 25h3v2h-3zM25 23h2v4h-2z" />
                     </svg>
+                  </div>
+                  <div id="qr-expired-state" class="qr-expired-state" hidden>
+                    <svg class="qr-expired-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.75" />
+                      <path d="M12 7.75V12l2.75 1.75" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <div id="qr-expired-title" class="qr-expired-title" data-zh="一次性验证码已过期" data-en="One-Time Code Expired">一次性验证码已过期</div>
+                    <div id="qr-expired-sub" class="qr-expired-sub" data-zh="刷新后即可生成新的配对二维码与配对信息" data-en="Refresh to generate a new pairing QR and pairing info">刷新后即可生成新的配对二维码与配对信息</div>
+                    <button id="btn-refresh-expired-qr" class="btn primary" type="button" data-zh="刷新一次性验证码" data-en="Refresh One-Time Code">刷新一次性验证码</button>
                   </div>
                   <div id="qr-privacy-shield" class="qr-privacy-shield" hidden>
                     <div class="qr-shield-title" data-zh="配对二维码已自动保护" data-en="Pairing QR Shielded">配对二维码已自动保护</div>
@@ -213,7 +222,7 @@
             <span id="readiness-display-pill" class="badge green">主显示器 1920 × 1080</span>
             <span id="readiness-usb-pill" class="badge subtle" data-zh="未连接 USB" data-en="No USB Device">未连接 USB</span>
           </div>
-          <button id="btn-open-drivers-health" class="btn ghost readiness-action" type="button" data-zh="打开驱动与健康 →" data-en="Open Drivers &amp; Health →">打开驱动与健康 →</button>
+          <button id="btn-open-drivers-health" class="btn secondary readiness-action" type="button" data-zh="打开驱动与健康 →" data-en="Open Drivers &amp; Health →">打开驱动与健康 →</button>
         </article>
       </section>
 

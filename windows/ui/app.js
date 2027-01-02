@@ -1297,6 +1297,16 @@
     const qrBox = document.getElementById("qr-container");
     if (qrBox) {
       qrBox.innerHTML = hasValidPairing ? s.qr_svg : "";
+      qrBox.classList.toggle("is-inactive", !hasValidPairing);
+      qrBox.hidden = !hasValidPairing;
+    }
+    const qrExpiredEl = document.getElementById("qr-expired-state");
+    if (qrExpiredEl) {
+      qrExpiredEl.hidden = pairingBlocked || hasValidPairing;
+    }
+    const btnRefreshExpiredQr = document.getElementById("btn-refresh-expired-qr");
+    if (btnRefreshExpiredQr) {
+      btnRefreshExpiredQr.hidden = s.can_rotate_pairing_token === false;
     }
     const btnCopyQr = document.getElementById("btn-copy-qr");
     if (btnCopyQr) {
@@ -1413,7 +1423,7 @@
       heroServingBadge.textContent = servingLabel;
     }
 
-    if (rttBadge) rttBadge.hidden = pairingBlocked;
+    if (rttBadge) rttBadge.hidden = !isConnected || pairingBlocked;
     if (sessionHeroCard) {
       sessionHeroCard.classList.toggle("is-connected", isConnected);
     }
@@ -2352,6 +2362,12 @@
   const btnRotateToken = document.getElementById("btn-rotate-token");
   if (btnRotateToken) {
     btnRotateToken.addEventListener("click", () => {
+      postToHost({ type: "rotate_pairing_token" });
+    });
+  }
+  const btnRefreshExpiredQr = document.getElementById("btn-refresh-expired-qr");
+  if (btnRefreshExpiredQr) {
+    btnRefreshExpiredQr.addEventListener("click", () => {
       postToHost({ type: "rotate_pairing_token" });
     });
   }

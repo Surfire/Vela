@@ -1107,6 +1107,7 @@ check("Weak-network telemetry renders honest em-dash placeholders and live metri
     session: { connected: false, rtt_ms: 0, bitrate_kbps: 0 },
   }));
   assert.equal(rttBadge.textContent, "—");
+  assert.equal(rttBadge.hidden, true, "idle hero card hides latency pill");
   assert.equal(telRow.hidden, true);
   assert.equal(telPath.textContent, "—");
 });
@@ -1130,6 +1131,8 @@ check("Expired pairing token clears stale QR SVG and token text while keeping Re
     can_rotate_pairing_token: true,
   }));
   assert.equal(qrBox.innerHTML, "<svg id='active-qr'></svg>");
+  assert.equal(qrBox.hidden, false, "valid QR box stays visible");
+  assert.equal(ui.byId.get("qr-expired-state").hidden, true, "valid QR hides expired state card");
   assert.equal(kvTokenRow.hidden, false);
   assert.equal(kvToken.textContent, "live-120s-token");
   assert.equal(btnCopyQr.disabled, false);
@@ -1144,15 +1147,23 @@ check("Expired pairing token clears stale QR SVG and token text while keeping Re
     can_rotate_pairing_token: true,
   }));
   assert.equal(qrBox.innerHTML, "", "expired token must wipe stale QR SVG");
+  assert.equal(qrBox.hidden, true, "expired token hides empty white QR frame");
+  assert.ok(qrBox.classList.contains("is-inactive"), "expired QR box dims inactive container");
+  assert.equal(ui.byId.get("qr-expired-state").hidden, false, "expired QR renders explicit expired state overlay");
+  assert.match(ui.byId.get("qr-expired-title").textContent, /一次性验证码已过期/);
   assert.equal(kvToken.textContent, "", "expired token must clear stale token text");
   assert.equal(kvTokenRow.hidden, true, "expired token must hide token row");
-  assert.equal(btnCopyQr.disabled, true, "expired token must disable Copy Pairing JSON");
+  assert.equal(btnCopyQr.disabled, true, "expired token must disable Copy Pairing Info");
   assert.equal(btnRotate.hidden, false, "Refresh Code button must remain visible");
   assert.match(qrMeta.textContent, /已过期/);
 
   ui.clearPosted();
+  ui.byId.get("btn-refresh-expired-qr").click();
   btnRotate.click();
-  assert.deepEqual(ui.postedMessages, [{ type: "rotate_pairing_token" }]);
+  assert.deepEqual(ui.postedMessages, [
+    { type: "rotate_pairing_token" },
+    { type: "rotate_pairing_token" },
+  ]);
 });
 
 // 7. Windows Inno Setup installer copy, URL, default-unchecked task, skipifsilent, and bundled Licenses stay aligned.
