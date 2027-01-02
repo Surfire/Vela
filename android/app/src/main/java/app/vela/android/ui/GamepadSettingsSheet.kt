@@ -119,6 +119,45 @@ data class GamepadHostDriverStatusUi(
     val tone: GamepadDriverBadgeTone
 )
 
+/**
+ * Pure JVM-testable progressive visibility policy for [GamepadSettingsSheetContent]:
+ * - Unsupported hosts (macOS) collapse to a single concise info card with zero enabled controls.
+ * - Active virtual / hardware subsections appear progressively only when relevant.
+ */
+data class GamepadSettingsVisibility(
+    val hostSupportsGamepad: Boolean,
+    val showVirtualTuning: Boolean,
+    val showHardwareSwapOption: Boolean,
+    val showStickDeadzone: Boolean,
+    val showEmulationAndRumble: Boolean
+)
+
+fun resolveGamepadSettingsVisibility(
+    hostOs: String,
+    virtualGamepadVisible: Boolean,
+    connectedHardwareCount: Int
+): GamepadSettingsVisibility {
+    val supported = WindowsLockUnlockPolicy.isWindowsHost(hostOs)
+    if (!supported) {
+        return GamepadSettingsVisibility(
+            hostSupportsGamepad = false,
+            showVirtualTuning = false,
+            showHardwareSwapOption = false,
+            showStickDeadzone = false,
+            showEmulationAndRumble = false
+        )
+    }
+    val hasHardware = connectedHardwareCount > 0
+    val hasAnyController = virtualGamepadVisible || hasHardware
+    return GamepadSettingsVisibility(
+        hostSupportsGamepad = true,
+        showVirtualTuning = virtualGamepadVisible,
+        showHardwareSwapOption = hasHardware,
+        showStickDeadzone = hasAnyController,
+        showEmulationAndRumble = hasAnyController
+    )
+}
+
 fun gamepadEmulationModeLabel(mode: GamepadEmulationMode): String = when (mode) {
     GamepadEmulationMode.AUTO -> "自动（推荐）"
     GamepadEmulationMode.XBOX_360 -> "Xbox 360"
@@ -386,6 +425,13 @@ fun GamepadSettingsSheetContent(
     val cleanIntensity = remember(rumbleIntensity) {
         VelaAppPrefs.sanitizeGamepadRumbleIntensity(rumbleIntensity)
     }
+    val visibility = remember(hostOs, virtualGamepadVisible, connectedDevices.size) {
+        resolveGamepadSettingsVisibility(
+            hostOs = hostOs,
+            virtualGamepadVisible = virtualGamepadVisible,
+            connectedHardwareCount = connectedDevices.size
+        )
+    }
     val driverStatusUi = remember(context, hostOs, driverReady, statusMessage) {
         resolveHostDriverStatusUi(
             context = context,
@@ -436,12 +482,15 @@ fun GamepadSettingsSheetContent(
                     color = VelaColors.TextPrimary
                 )
                 Text(
-                    text = stringResource(R.string.gamepad_sheet_subtitle),
+                    text = stringResource(
+                        if (visibility.hostSupportsGamepad) R.string.gamepad_sheet_subtitle
+                        else R.string.gamepad_sheet_subtitle_unsupported
+                    ),
                     fontSize = 12.sp,
                     color = VelaColors.TextSecondary
                 )
             }
-            if (!isDefault) {
+            if (visibility.hostSupportsGamepad && !isDefault) {
                 Surface(
                     color = VelaColors.ElevatedSurface,
                     shape = RoundedCornerShape(10.dp),
@@ -546,84 +595,86 @@ fun GamepadSettingsSheetContent(
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(0.75.dp)
-                        .background(VelaColors.Divider)
-                )
+                if (visibility.hostSupportsGamepad) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(0.75.dp)
+                            .background(VelaColors.Divider)
+                    )
 
-                if (connectedDevices.isEmpty()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = GamepadVectorIcon,
-                            contentDescription = null,
-                            tint = VelaColors.TextTertiary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = stringResource(R.string.gamepad_sheet_no_hw_detected),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = VelaColors.TextSecondary
+                    if (connectedDevices.isEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = GamepadVectorIcon,
+                                contentDescription = null,
+                                tint = VelaColors.TextTertiary,
+                                modifier = Modifier.size(18.dp)
                             )
-                            Text(
-                                text = stringResource(R.string.gamepad_sheet_hw_supported_list),
-                                fontSize = 11.sp,
-                                color = VelaColors.TextTertiary
-                            )
-                        }
-                    }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        connectedDevices.forEach { item ->
-                            val vibeLabel = when {
-                                item.hasVibrator -> stringResource(R.string.gamepad_sheet_rumble_dual)
-                                phoneRumbleFallback -> stringResource(R.string.gamepad_sheet_rumble_phone)
-                                else -> stringResource(R.string.gamepad_sheet_rumble_none)
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = stringResource(R.string.gamepad_sheet_no_hw_detected),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = VelaColors.TextSecondary
+                                )
+                                Text(
+                                    text = stringResource(R.string.gamepad_sheet_hw_supported_list),
+                                    fontSize = 11.sp,
+                                    color = VelaColors.TextTertiary
+                                )
                             }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Surface(
-                                    color = VelaColors.AccentSoft,
-                                    shape = RoundedCornerShape(7.dp),
-                                    border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.5f))
-                                ) {
-                                    Text(
-                                        text = gamepadSlotLabel(item.slot),
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = VelaColors.AccentCyan,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            connectedDevices.forEach { item ->
+                                val vibeLabel = when {
+                                    item.hasVibrator -> stringResource(R.string.gamepad_sheet_rumble_dual)
+                                    phoneRumbleFallback -> stringResource(R.string.gamepad_sheet_rumble_phone)
+                                    else -> stringResource(R.string.gamepad_sheet_rumble_none)
                                 }
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text(
-                                        text = item.name,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = VelaColors.TextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "${gamepadProfileBadgeLabel(context, item.profile)} · $vibeLabel",
-                                        fontSize = 11.sp,
-                                        color = VelaColors.TextSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Surface(
+                                        color = VelaColors.AccentSoft,
+                                        shape = RoundedCornerShape(7.dp),
+                                        border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.5f))
+                                    ) {
+                                        Text(
+                                            text = gamepadSlotLabel(item.slot),
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = VelaColors.AccentCyan,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                                    ) {
+                                        Text(
+                                            text = item.name,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = VelaColors.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${gamepadProfileBadgeLabel(context, item.profile)} · $vibeLabel",
+                                            fontSize = 11.sp,
+                                            color = VelaColors.TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -632,7 +683,12 @@ fun GamepadSettingsSheetContent(
             }
         }
 
-        // 2. Virtual On-Screen Gamepad Quick Toggle & Layout Editor
+        // Unsupported hosts (e.g. macOS) stop after the single concise info card above.
+        if (!visibility.hostSupportsGamepad) {
+            return@Column
+        }
+
+        // 2. Virtual On-Screen Gamepad Quick Toggle (& Layout Editor when enabled)
         Surface(
             color = VelaColors.CardSurface,
             shape = RoundedCornerShape(16.dp),
@@ -665,33 +721,36 @@ fun GamepadSettingsSheetContent(
                         onToggleVirtualGamepad(enabled)
                     }
                 )
-                Surface(
-                    color = VelaColors.AccentSoft,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable {
-                            VelaHaptics.confirm(composeView)
-                            onCustomizeVirtualLayout()
-                        }
-                ) {
-                    Text(
-                        text = stringResource(R.string.gamepad_sheet_customize_layout),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = VelaColors.AccentCyan,
-                        textAlign = TextAlign.Center,
+                if (visibility.showVirtualTuning) {
+                    Surface(
+                        color = VelaColors.AccentSoft,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 9.dp)
-                    )
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                VelaHaptics.confirm(composeView)
+                                onCustomizeVirtualLayout()
+                            }
+                    ) {
+                        Text(
+                            text = stringResource(R.string.gamepad_sheet_customize_layout),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VelaColors.AccentCyan,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 11.dp)
+                        )
+                    }
                 }
             }
         }
 
-        // 2b. Virtual Gamepad Appearance & Control Settings
+        // 2b. Virtual Gamepad Appearance & Control Settings (shown only when virtual gamepad is active)
+        if (visibility.showVirtualTuning) {
         Surface(
             color = VelaColors.CardSurface,
             shape = RoundedCornerShape(16.dp),
@@ -822,8 +881,10 @@ fun GamepadSettingsSheetContent(
                 )
             }
         }
+        }
 
-        // 3. Host Emulation Mode Selector
+        // 3. Host Emulation Mode Selector (shown when a virtual or hardware gamepad is active)
+        if (visibility.showEmulationAndRumble) {
         Surface(
             color = VelaColors.CardSurface,
             shape = RoundedCornerShape(16.dp),
@@ -887,8 +948,10 @@ fun GamepadSettingsSheetContent(
                 )
             }
         }
+        }
 
-        // 4. Buttons & Analog Sticks
+        // 4. Buttons & Analog Sticks (progressively scoped to active hardware/virtual controllers)
+        if (visibility.showHardwareSwapOption || visibility.showStickDeadzone) {
         Surface(
             color = VelaColors.CardSurface,
             shape = RoundedCornerShape(16.dp),
@@ -905,34 +968,42 @@ fun GamepadSettingsSheetContent(
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
                 )
-                GamepadSwitchRow(
-                    label = stringResource(R.string.gamepad_sheet_swap_nintendo),
-                    subtitle = stringResource(R.string.gamepad_sheet_swap_nintendo_sub),
-                    checked = swapNintendoButtons,
-                    onCheckedChange = { enabled ->
-                        VelaHaptics.tick(composeView)
-                        onSwapNintendoButtonsChange(enabled)
+                if (visibility.showHardwareSwapOption) {
+                    GamepadSwitchRow(
+                        label = stringResource(R.string.gamepad_sheet_swap_nintendo),
+                        subtitle = stringResource(R.string.gamepad_sheet_swap_nintendo_sub),
+                        checked = swapNintendoButtons,
+                        onCheckedChange = { enabled ->
+                            VelaHaptics.tick(composeView)
+                            onSwapNintendoButtonsChange(enabled)
+                        }
+                    )
+                    if (visibility.showStickDeadzone) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(0.75.dp)
+                                .background(VelaColors.Divider)
+                        )
                     }
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(0.75.dp)
-                        .background(VelaColors.Divider)
-                )
-                GamepadSliderRow(
-                    label = stringResource(R.string.gamepad_sheet_deadzone),
-                    valueText = "${(cleanDeadzone * 100f).roundToInt()}%",
-                    value = cleanDeadzone,
-                    valueRange = HardwareGamepadConfig.MIN_STICK_DEADZONE..HardwareGamepadConfig.MAX_STICK_DEADZONE,
-                    steps = 9,
-                    enabled = true,
-                    onValueChange = { next -> onStickDeadzoneChange(snapDeadzoneStep(next)) }
-                )
+                }
+                if (visibility.showStickDeadzone) {
+                    GamepadSliderRow(
+                        label = stringResource(R.string.gamepad_sheet_deadzone),
+                        valueText = "${(cleanDeadzone * 100f).roundToInt()}%",
+                        value = cleanDeadzone,
+                        valueRange = HardwareGamepadConfig.MIN_STICK_DEADZONE..HardwareGamepadConfig.MAX_STICK_DEADZONE,
+                        steps = 9,
+                        enabled = true,
+                        onValueChange = { next -> onStickDeadzoneChange(snapDeadzoneStep(next)) }
+                    )
+                }
             }
         }
+        }
 
-        // 5. Rumble / Haptic Feedback
+        // 5. Rumble / Haptic Feedback (shown when a virtual or hardware gamepad is active)
+        if (visibility.showEmulationAndRumble) {
         Surface(
             color = VelaColors.CardSurface,
             shape = RoundedCornerShape(16.dp),
@@ -984,6 +1055,7 @@ fun GamepadSettingsSheetContent(
                     }
                 )
             }
+        }
         }
     }
 }

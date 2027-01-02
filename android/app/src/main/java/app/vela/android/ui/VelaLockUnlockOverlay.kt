@@ -32,15 +32,133 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.video.VideoViewportRect
 
 /**
- * Pure-OLED Remote Lock-Screen Unlock & Live Apple RFB Screen Sharing overlay.
- * - Pre-auth: crisp centered card (adaptive width for Phone / Foldable / Tablet) with pre-filled
- *   Mac username, password field (never persisted to disk), and 1-tap Apple RFB unlock CTA.
- * - Live RFB view: renders live Lock Screen frames (`BitmapOverlay` parity) with direct tap
- *   forwarding, quick password submit, keyboard input toggle, and automatic dismissal the instant
- *   macOS unlocks and resumes the 60fps QUIC virtual display.
+ * Pure JVM-testable OS-generalized copy for [VelaLockUnlockOverlay] so Windows and generic hosts
+ * never display hardcoded `"Mac"` labels, hints, or buttons.
+ */
+data class LockUnlockOverlayCopy(
+    val osDisplayLabel: String,
+    val liveImageDescription: String,
+    val loadingLiveHint: String,
+    val liveStatusLocked: String,
+    val liveStatusUnlocked: String,
+    val cardTitle: String,
+    val cardSubtitle: String,
+    val usernameLabel: String,
+    val passwordLabel: String,
+    val primaryUnlockButtonLabel: String
+)
+
+fun resolveLockUnlockOverlayCopy(
+    hostOs: String,
+    hostName: String,
+    isLocked: Boolean,
+    isPreLogon: Boolean,
+    screenSharingAvailable: Boolean,
+    isQuicMode: Boolean
+): LockUnlockOverlayCopy {
+    val normalized = hostOs.trim().lowercase()
+    val isWindows = WindowsLockUnlockPolicy.isWindowsHost(normalized)
+    val isMac = normalized == "macos" || normalized == "mac"
+    val osLabel = when {
+        isWindows -> "Windows"
+        isMac -> "Mac"
+        else -> "电脑"
+    }
+    val safeName = hostName.trim().ifEmpty { osLabel }
+    val title = when {
+        isPreLogon -> "$safeName 登录界面"
+        isLocked -> "$safeName 已锁屏"
+        else -> "远程解锁 $safeName"
+    }
+    val subtitle = when {
+        !screenSharingAvailable && isMac ->
+            "请先在 Mac「系统设置 → 通用 → 共享」中开启「屏幕共享」"
+        !screenSharingAvailable && isWindows ->
+            "请确认 Windows 端 Vela 系统服务已运行，以便通过安全通道远程解锁"
+        !screenSharingAvailable ->
+            "请确认电脑端已启用远程解锁能力后重试"
+        isQuicMode ->
+            "输入 $osLabel 登录凭据，通过加密 QUIC 隧道远程解锁后自动恢复工作画面"
+        else ->
+            "输入 $osLabel 登录凭据，通过远程解锁通道一键解锁后自动恢复工作画面"
+    }
+    return LockUnlockOverlayCopy(
+        osDisplayLabel = osLabel,
+        liveImageDescription = "$osLabel 锁屏实时画面",
+        loadingLiveHint = "正在获取 $osLabel 锁屏画面…",
+        liveStatusLocked = "正在远程解锁 · 解锁后自动切回工作画面",
+        liveStatusUnlocked = "$osLabel 远程屏幕共享模式",
+        cardTitle = title,
+        cardSubtitle = subtitle,
+        usernameLabel = if (isWindows) "Windows 用户名" else if (isMac) "Mac 用户名" else "系统用户名",
+        passwordLabel = if (isWindows) "Windows 密码 / PIN" else if (isMac) "Mac 登录密码" else "登录密码",
+        primaryUnlockButtonLabel = "解锁 $osLabel"
+    )
+}
+
+fun resolveLockUnlockOverlayCopy(
+    context: android.content.Context,
+    hostOs: String,
+    hostName: String,
+    isLocked: Boolean,
+    isPreLogon: Boolean,
+    screenSharingAvailable: Boolean,
+    isQuicMode: Boolean
+): LockUnlockOverlayCopy {
+    val normalized = hostOs.trim().lowercase()
+    val isWindows = WindowsLockUnlockPolicy.isWindowsHost(normalized)
+    val isMac = normalized == "macos" || normalized == "mac"
+    val osLabel = when {
+        isWindows -> "Windows"
+        isMac -> "Mac"
+        else -> context.getString(R.string.lock_os_computer)
+    }
+    val safeName = hostName.trim().ifEmpty { osLabel }
+    val title = when {
+        isPreLogon -> context.getString(R.string.lock_title_prelogon_format, safeName)
+        isLocked -> context.getString(R.string.lock_title_locked_format, safeName)
+        else -> context.getString(R.string.lock_title_remote_unlock_format, safeName)
+    }
+    val subtitle = when {
+        !screenSharingAvailable && isMac ->
+            context.getString(R.string.lock_hint_enable_mac_sharing)
+        !screenSharingAvailable && isWindows ->
+            context.getString(R.string.lock_hint_windows_service)
+        !screenSharingAvailable ->
+            context.getString(R.string.lock_hint_generic_unlock)
+        isQuicMode ->
+            context.getString(R.string.lock_hint_quic_os_format, osLabel)
+        else ->
+            context.getString(R.string.lock_hint_sharing_os_format, osLabel)
+    }
+    return LockUnlockOverlayCopy(
+        osDisplayLabel = osLabel,
+        liveImageDescription = context.getString(R.string.lock_cd_live_frame_os_format, osLabel),
+        loadingLiveHint = context.getString(R.string.lock_loading_frame_os_format, osLabel),
+        liveStatusLocked = context.getString(R.string.lock_banner_mac_unlocking),
+        liveStatusUnlocked = context.getString(R.string.lock_banner_sharing_os_format, osLabel),
+        cardTitle = title,
+        cardSubtitle = subtitle,
+        usernameLabel = when {
+            isWindows -> context.getString(R.string.lock_windows_username_label)
+            isMac -> context.getString(R.string.lock_mac_username_label)
+            else -> context.getString(R.string.lock_generic_username_label)
+        },
+        passwordLabel = when {
+            isWindows -> context.getString(R.string.lock_windows_password_label)
+            isMac -> context.getString(R.string.lock_mac_password_label)
+            else -> context.getString(R.string.lock_generic_password_label)
+        },
+        primaryUnlockButtonLabel = context.getString(R.string.lock_unlock_os_btn_format, osLabel)
+    )
+}
+
+/**
+ * Pure-OLED Remote Lock-Screen Unlock & Live Screen Sharing overlay adapted by [hostOs].
  */
 @Composable
 fun VelaLockUnlockOverlay(
@@ -56,6 +174,7 @@ fun VelaLockUnlockOverlay(
     hasSavedBiometricCredential: Boolean = false,
     isQuicMode: Boolean = false,
     isPreLogon: Boolean = false,
+    hostOs: String = "macos",
     onStartUnlock: (username: String, password: String, autoType: Boolean, rememberBiometric: Boolean) -> Unit,
     onBiometricUnlockClick: () -> Unit = {},
     onClearSavedCredential: () -> Unit = {},
@@ -66,6 +185,18 @@ fun VelaLockUnlockOverlay(
     onDisconnectRfb: () -> Unit,
     onCloseSession: () -> Unit
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val copy = remember(context, hostOs, hostName, isMacLocked, isPreLogon, screenSharingAvailable, isQuicMode) {
+        resolveLockUnlockOverlayCopy(
+            context = context,
+            hostOs = hostOs,
+            hostName = hostName,
+            isLocked = isMacLocked,
+            isPreLogon = isPreLogon,
+            screenSharingAvailable = screenSharingAvailable,
+            isQuicMode = isQuicMode
+        )
+    }
     var username by remember(initialUsername) { mutableStateOf(initialUsername) }
     var password by remember { mutableStateOf("") }
     var rememberBiometric by remember(hasSavedBiometricCredential) { mutableStateOf(false) }
@@ -108,7 +239,7 @@ fun VelaLockUnlockOverlay(
                 if (rfbFrame != null) {
                     Image(
                         bitmap = rfbFrame,
-                        contentDescription = stringResource(R.string.lock_cd_live_frame),
+                        contentDescription = copy.liveImageDescription,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
@@ -125,7 +256,7 @@ fun VelaLockUnlockOverlay(
                             modifier = Modifier.size(28.dp)
                         )
                         Text(
-                            text = stringResource(R.string.lock_loading_mac_frame),
+                            text = copy.loadingLiveHint,
                             fontSize = 14.sp,
                             color = VelaColors.TextSecondary
                         )
@@ -153,7 +284,7 @@ fun VelaLockUnlockOverlay(
                             .background(VelaColors.ConnectedGreen, CircleShape)
                     )
                     Text(
-                        text = stringResource(if (isMacLocked) R.string.lock_banner_mac_unlocking else R.string.lock_banner_mac_sharing),
+                        text = if (isMacLocked) copy.liveStatusLocked else copy.liveStatusUnlocked,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = VelaColors.TextPrimary
@@ -294,11 +425,7 @@ fun VelaLockUnlockOverlay(
                     }
 
                     Text(
-                        text = when {
-                            isPreLogon -> stringResource(R.string.lock_title_prelogon_format, hostName)
-                            isMacLocked -> stringResource(R.string.lock_title_locked_format, hostName)
-                            else -> stringResource(R.string.lock_title_remote_unlock_format, hostName)
-                        },
+                        text = copy.cardTitle,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.TextPrimary,
@@ -306,14 +433,7 @@ fun VelaLockUnlockOverlay(
                     )
 
                     Text(
-                        text = when {
-                            !screenSharingAvailable ->
-                                stringResource(R.string.lock_hint_enable_mac_sharing)
-                            isQuicMode ->
-                                stringResource(R.string.lock_hint_quic_unlock)
-                            else ->
-                                stringResource(R.string.lock_hint_sharing_unlock)
-                        },
+                        text = copy.cardSubtitle,
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         color = VelaColors.TextSecondary,
@@ -374,7 +494,7 @@ fun VelaLockUnlockOverlay(
                     OutlinedTextField(
                         value = username,
                         onValueChange = { username = it },
-                        label = { Text(stringResource(R.string.lock_mac_username_label), fontSize = 13.sp) },
+                        label = { Text(copy.usernameLabel, fontSize = 13.sp) },
                         singleLine = true,
                         enabled = !isConnecting,
                         shape = RoundedCornerShape(14.dp),
@@ -392,7 +512,7 @@ fun VelaLockUnlockOverlay(
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it },
-                        label = { Text(stringResource(R.string.lock_mac_password_label), fontSize = 13.sp) },
+                        label = { Text(copy.passwordLabel, fontSize = 13.sp) },
                         singleLine = true,
                         enabled = !isConnecting,
                         visualTransformation = PasswordVisualTransformation(),
@@ -495,7 +615,7 @@ fun VelaLockUnlockOverlay(
                             Text(stringResource(R.string.lock_verifying), color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold)
                         } else {
                             Text(
-                                text = stringResource(if (manualCtaPrimary) R.string.lock_unlock_mac_btn else R.string.lock_manual_password_btn),
+                                text = if (manualCtaPrimary) copy.primaryUnlockButtonLabel else stringResource(R.string.lock_manual_password_btn),
                                 color = if (manualCtaPrimary) VelaColors.OnAccent else VelaColors.TextPrimary,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold

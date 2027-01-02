@@ -285,4 +285,49 @@ class HomeHostStateTest {
         assertEquals(tlsFp, afterP2pConnect.fingerprint)
         assertEquals(p2pId, afterP2pConnect.p2pEndpointId)
     }
+
+    @Test
+    fun preConnectionSaveOrPasteNeverPollutesMostRecentlyConnectedOrder() {
+        val prefs = InMemoryPrefs()
+        val (_, verifiedHost) = VelaHostStore.upsertHost(
+            prefs = prefs,
+            name = "Verified Mac",
+            lanIp = "192.168.1.10",
+            remoteIp = "",
+            port = 47890,
+            fingerprint = "1".repeat(64),
+            p2pEndpointId = "",
+            hostOs = "macos",
+            markConnectedNow = false
+        )
+        // Simulate verified session handshake marking lastConnectedMs
+        VelaHostStore.updateHostMetadata(
+            prefs = prefs,
+            hostId = verifiedHost.id,
+            markConnectedNow = true
+        )
+
+        // Pre-connection paste/save of a new host that fails to connect MUST keep markConnectedNow = false
+        val (snapAfterPreConnect, failedHost) = VelaHostStore.upsertHost(
+            prefs = prefs,
+            name = "Unreachable PC",
+            lanIp = "192.168.1.99",
+            remoteIp = "",
+            port = 47890,
+            fingerprint = "2".repeat(64),
+            p2pEndpointId = "",
+            hostOs = "windows",
+            markConnectedNow = false
+        )
+        assertEquals(0L, failedHost.lastConnectedMs)
+
+        // Returning to Home (preferExplicitSelection = false) MUST keep Verified Mac as Hero!
+        val ordering = HomeHostHierarchy.orderHostsForResume(
+            hosts = snapAfterPreConnect.hosts,
+            explicitSelectedHostId = failedHost.id,
+            preferExplicitSelection = false
+        )
+        assertEquals(verifiedHost.id, ordering.heroHost?.id)
+        assertEquals(listOf(failedHost.id), ordering.remainingHosts.map { it.id })
+    }
 }

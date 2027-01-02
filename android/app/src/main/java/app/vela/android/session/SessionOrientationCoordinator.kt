@@ -441,6 +441,23 @@ class OrientationLayoutReconciler {
 
     companion object {
         const val DUPLICATE_TOAST_SUPPRESS_WINDOW_MS: Long = 1_500L
+        /**
+         * Settling debounce (`400ms`) used during initial connection handshake / rapid handheld
+         * sensor wobble so transient Portrait <-> Landscape flips do not trigger back-to-back
+         * host virtual-display & MFT encoder teardowns.
+         */
+        const val INITIAL_CONNECT_ORIENTATION_DEBOUNCE_MS: Long = 400L
+        /**
+         * Initial post-connect settling window (`1500ms`) during which rapid handheld
+         * Portrait <-> Landscape flips use [INITIAL_CONNECT_ORIENTATION_DEBOUNCE_MS] so host
+         * virtual displays and MFT encoders do not rebuild repeatedly right after connect.
+         */
+        const val INITIAL_CONNECT_ORIENTATION_SETTLE_WINDOW_MS: Long = 1_500L
+
+        fun isInitialConnectSettling(connectedAtMs: Long, nowMs: Long): Boolean =
+            connectedAtMs > 0L &&
+                nowMs >= connectedAtMs &&
+                (nowMs - connectedAtMs) < INITIAL_CONNECT_ORIENTATION_SETTLE_WINDOW_MS
 
         /**
          * Host virtual-display geometry (`SetOrientation`) must ONLY be synchronized while
@@ -459,13 +476,21 @@ class OrientationLayoutReconciler {
          * Uses the full resize debounce window (`>= 250ms`) on the first geometry check after
          * returning from background/unfocused state so brief OEM app-switch rotation animations
          * settle back to landscape before deciding whether a host `SetOrientation` is needed.
+         * During initial connect settling (`initialConnectSettling == true`), applies at least
+         * [INITIAL_CONNECT_ORIENTATION_DEBOUNCE_MS] (`400ms`) to coalesce rapid sensor wobble.
          */
         fun resolveGeometrySyncDebounceMs(
             trigger: GeometrySyncTrigger,
             orientationDebounceMs: Long,
             resizeDebounceMs: Long,
-            resumeSettleActive: Boolean
+            resumeSettleActive: Boolean,
+            initialConnectSettling: Boolean = false
         ): Long = when {
+            initialConnectSettling -> maxOf(
+                INITIAL_CONNECT_ORIENTATION_DEBOUNCE_MS,
+                orientationDebounceMs,
+                resizeDebounceMs
+            )
             resumeSettleActive -> maxOf(orientationDebounceMs, resizeDebounceMs)
             trigger == GeometrySyncTrigger.ORIENTATION_FLIP -> orientationDebounceMs
             else -> resizeDebounceMs

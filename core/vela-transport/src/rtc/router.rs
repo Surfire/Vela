@@ -59,6 +59,15 @@ pub const ROUTER_PROVEN_LAN_HOL_LOSS_MIN_RTT: Duration = Duration::from_millis(3
 pub const ROUTER_PROVEN_LAN_HOL_LOSS_TRIGGER: f64 = 0.025;
 /// Rule 1B elevated sustained duration (`>= 1.0s`) before leaving a proven LAN on packet loss.
 pub const ROUTER_PROVEN_LAN_HOL_LOSS_HOLD: Duration = Duration::from_secs(1);
+/// Rule 1C (Chronic Lossy Wi-Fi / Low-RTT Escalation): minimum RTT (`>= 2ms`, excluding 0–1ms
+/// USB-C/wired loopback) above which chronic sustained packet loss escalates to `VelaRtc` so
+/// 0-RTT RS FEC + 2ms token-bucket pacing heals persistent wireless drops.
+pub const ROUTER_CHRONIC_LAN_LOSS_MIN_RTT: Duration = Duration::from_millis(2);
+/// Rule 1C sustained packet loss threshold (`>= 2.0%`) on low-RTT wireless links.
+pub const ROUTER_CHRONIC_LAN_LOSS_TRIGGER: f64 = 0.02;
+/// Rule 1C sustained hold duration (`>= 5.0s`) so transient 1–3s Wi-Fi glitches remain 100% on
+/// zero-tax `StreamPerFrame` while chronic multi-second loss escalates cleanly to `VelaRtc`.
+pub const ROUTER_CHRONIC_LAN_LOSS_HOLD: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoTransportMode {
@@ -86,6 +95,7 @@ pub struct AdaptiveVideoRouter {
     mode: VideoTransportMode,
     wan_rtt_since: Option<Instant>,
     loss_hol_since: Option<Instant>,
+    chronic_lan_loss_since: Option<Instant>,
     clean_since: Option<Instant>,
     lan_proven: bool,
     lan_prove_since: Option<Instant>,
@@ -102,6 +112,7 @@ impl AdaptiveVideoRouter {
             mode: VideoTransportMode::StreamPerFrame,
             wan_rtt_since: None,
             loss_hol_since: None,
+            chronic_lan_loss_since: None,
             clean_since: None,
             lan_proven: false,
             lan_prove_since: None,
@@ -120,6 +131,7 @@ impl AdaptiveVideoRouter {
             self.transition_to(VideoTransportMode::StreamPerFrame);
             self.wan_rtt_since = None;
             self.loss_hol_since = None;
+            self.chronic_lan_loss_since = None;
             self.clean_since = None;
             self.proven_lan_wan_since = None;
         }
@@ -147,6 +159,7 @@ impl AdaptiveVideoRouter {
             self.transition_to(VideoTransportMode::StreamPerFrame);
             self.wan_rtt_since = None;
             self.loss_hol_since = None;
+            self.chronic_lan_loss_since = None;
             self.clean_since = None;
         }
     }
@@ -218,6 +231,7 @@ impl AdaptiveVideoRouter {
             self.transition_to(VideoTransportMode::StreamPerFrame);
             self.wan_rtt_since = None;
             self.loss_hol_since = None;
+            self.chronic_lan_loss_since = None;
             self.clean_since = None;
             self.lan_prove_since = None;
             self.proven_lan_wan_since = None;
@@ -227,6 +241,7 @@ impl AdaptiveVideoRouter {
             self.transition_to(VideoTransportMode::VelaRtc);
             self.wan_rtt_since = None;
             self.loss_hol_since = None;
+            self.chronic_lan_loss_since = None;
             self.clean_since = None;
             self.lan_prove_since = None;
             self.proven_lan_wan_since = None;
@@ -304,9 +319,28 @@ impl AdaptiveVideoRouter {
                     false
                 };
 
-                if enter_for_wan_cold_start || enter_for_wan_rtt || enter_for_hol_loss {
+                // Rule 1C (Chronic Lossy Wi-Fi / Low-RTT Escalation): clean LAN/USB and brief
+                // 1-3s wireless interference stay 100% on zero-tax `StreamPerFrame`, while
+                // chronic sustained >= 2.0% loss for >= 5.0s on >= 2ms paths escalates to
+                // `VelaRtc` so 0-RTT RS FEC + 2ms token-bucket pacing protects video and audio.
+                let enter_for_chronic_lan_loss = if rtt >= ROUTER_CHRONIC_LAN_LOSS_MIN_RTT
+                    && loss >= ROUTER_CHRONIC_LAN_LOSS_TRIGGER
+                {
+                    let start = *self.chronic_lan_loss_since.get_or_insert(now);
+                    now.saturating_duration_since(start) >= ROUTER_CHRONIC_LAN_LOSS_HOLD
+                } else {
+                    self.chronic_lan_loss_since = None;
+                    false
+                };
+
+                if enter_for_wan_cold_start
+                    || enter_for_wan_rtt
+                    || enter_for_hol_loss
+                    || enter_for_chronic_lan_loss
+                {
                     self.wan_rtt_since = None;
                     self.loss_hol_since = None;
+                    self.chronic_lan_loss_since = None;
                     self.lan_prove_since = None;
                     self.proven_lan_wan_since = None;
                     self.lan_proven = false;
@@ -316,6 +350,7 @@ impl AdaptiveVideoRouter {
             VideoTransportMode::VelaRtc => {
                 self.wan_rtt_since = None;
                 self.loss_hol_since = None;
+                self.chronic_lan_loss_since = None;
                 self.lan_prove_since = None;
                 self.proven_lan_wan_since = None;
 
@@ -338,6 +373,7 @@ impl AdaptiveVideoRouter {
     pub fn reset_on_roam(&mut self, _now: Instant) {
         self.wan_rtt_since = None;
         self.loss_hol_since = None;
+        self.chronic_lan_loss_since = None;
         self.clean_since = None;
         self.lan_proven = false;
         self.lan_prove_since = None;
@@ -1109,5 +1145,105 @@ mod tests {
             ),
             VideoTransportMode::VelaRtc
         );
+    }
+
+    #[test]
+    fn rule1c_chronic_lossy_wifi_escalates_to_vela_rtc_after_5s_and_returns_on_clean_lan() {
+        let mut router = AdaptiveVideoRouter::new(RtcRoutingPolicy::AutoPreferRtcOnWan);
+        negotiate(&mut router);
+        let t0 = Instant::now();
+
+        // 1. Clean 5ms Wi-Fi latches `lan_proven = true` and stays 100% on zero-tax StreamPerFrame.
+        for step in 0..=4u64 {
+            assert_eq!(
+                router.evaluate(
+                    t0 + Duration::from_millis(step * 250),
+                    Duration::from_millis(5),
+                    0.0,
+                    Some(1150),
+                ),
+                VideoTransportMode::StreamPerFrame
+            );
+        }
+        assert!(router.is_lan_proven());
+
+        // 2. Transient 3.0s burst of 3% Wi-Fi loss stays on StreamPerFrame (zero flapping).
+        let t_burst = t0 + Duration::from_secs(2);
+        for step in 0..=12u64 {
+            assert_eq!(
+                router.evaluate(
+                    t_burst + Duration::from_millis(step * 250),
+                    Duration::from_millis(5),
+                    0.03,
+                    Some(1150),
+                ),
+                VideoTransportMode::StreamPerFrame
+            );
+        }
+        // Clean tick resets the 5s chronic countdown.
+        assert_eq!(
+            router.evaluate(
+                t_burst + Duration::from_millis(3_250),
+                Duration::from_millis(5),
+                0.0,
+                Some(1150),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+        assert_eq!(router.mode_switches(), 0);
+
+        // 3. 1ms wired/USB loopback with loss stays on StreamPerFrame (`rtt < 2ms`).
+        let t_usb = t_burst + Duration::from_secs(4);
+        for step in 0..=24u64 {
+            assert_eq!(
+                router.evaluate(
+                    t_usb + Duration::from_millis(step * 250),
+                    Duration::from_millis(1),
+                    0.03,
+                    Some(1150),
+                ),
+                VideoTransportMode::StreamPerFrame
+            );
+        }
+        assert_eq!(router.mode_switches(), 0);
+
+        // 4. Chronic >= 2.0% loss on 5ms Wi-Fi sustained for >= 5.0s escalates cleanly to VelaRtc.
+        let t_chronic = t_usb + Duration::from_secs(7);
+        for step in 0..20u64 {
+            // 0..4.75s: still StreamPerFrame
+            assert_eq!(
+                router.evaluate(
+                    t_chronic + Duration::from_millis(step * 250),
+                    Duration::from_millis(5),
+                    0.025,
+                    Some(1150),
+                ),
+                VideoTransportMode::StreamPerFrame
+            );
+        }
+        assert_eq!(
+            router.evaluate(
+                t_chronic + Duration::from_secs(5),
+                Duration::from_millis(5),
+                0.025,
+                Some(1150),
+            ),
+            VideoTransportMode::VelaRtc
+        );
+        assert_eq!(router.mode_switches(), 1);
+
+        // 5. Once Wi-Fi clears back to 5ms / 0% loss for >= 5s, returns smoothly to StreamPerFrame.
+        let t_clean = t_chronic + Duration::from_secs(6);
+        let _ = router.evaluate(t_clean, Duration::from_millis(5), 0.0, Some(1150));
+        assert_eq!(
+            router.evaluate(
+                t_clean + ROUTER_LAN_RETURN_HOLD,
+                Duration::from_millis(5),
+                0.0,
+                Some(1150),
+            ),
+            VideoTransportMode::StreamPerFrame
+        );
+        assert_eq!(router.mode_switches(), 2);
     }
 }

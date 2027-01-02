@@ -63,9 +63,10 @@ final class VelaSettingsWindowController: NSObject, NSWindowDelegate {
         let rootView = VelaSettingsRootView(model: model, navigation: nav)
         let hosting = NSHostingController(rootView: rootView)
 
+        let defaultSize = NSSize(width: 660, height: 540)
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 660, height: 516),
-            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            contentRect: NSRect(origin: .zero, size: defaultSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
@@ -75,9 +76,9 @@ final class VelaSettingsWindowController: NSObject, NSWindowDelegate {
         win.isMovableByWindowBackground = true
         win.backgroundColor = VelaTheme.canvasNSColor
         win.contentViewController = hosting
-        win.setContentSize(NSSize(width: 660, height: 516))
-        win.minSize = NSSize(width: 660, height: 516)
-        win.maxSize = NSSize(width: 660, height: 516)
+        win.setContentSize(defaultSize)
+        win.minSize = NSSize(width: 640, height: 480)
+        win.maxSize = NSSize(width: 820, height: 900)
         win.isReleasedWhenClosed = false
         win.delegate = self
         win.center()
@@ -103,28 +104,48 @@ final class VelaSettingsNavigationState: ObservableObject {
     }
 }
 
-// MARK: - Settings Root View (660x516 Warm Sidebar + Warm Canvas)
+// MARK: - Settings Root View (Resizable Warm Sidebar + Warm Canvas, 660x540 Default)
 
 struct VelaSettingsRootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: VelaMenuBarViewModel
     @ObservedObject var navigation: VelaSettingsNavigationState
     var embedInScrollView: Bool = true
+    var fixedPreviewSize: CGSize? = nil
+    var previewWidth: CGFloat? = nil
+    var previewMinHeight: CGFloat = 540
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
     var body: some View {
-        HStack(spacing: 0) {
+        let content = HStack(spacing: 0) {
             sidebar
             Rectangle()
                 .fill(palette.hairline)
                 .frame(width: 1)
             detailCanvas
         }
-        .frame(width: 660, height: 516)
         .background(palette.canvasBg)
         .animation(VelaTheme.springSmooth, value: navigation.selectedTab)
         .animation(VelaTheme.springSmooth, value: model.connectedClient)
+
+        if let fixedPreviewSize {
+            content.frame(width: fixedPreviewSize.width, height: fixedPreviewSize.height)
+        } else if let previewWidth {
+            content
+                .frame(width: previewWidth)
+                .frame(minHeight: previewMinHeight)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            content.frame(
+                minWidth: 640,
+                idealWidth: 660,
+                maxWidth: .infinity,
+                minHeight: 480,
+                idealHeight: 540,
+                maxHeight: .infinity
+            )
+        }
     }
 
     // MARK: - Sidebar
@@ -186,7 +207,7 @@ struct VelaSettingsRootView: View {
 
     private func sidebarItem(_ tab: VelaSettingsTab) -> some View {
         let isSelected = navigation.selectedTab == tab
-        let hasUpdateDot = (tab == .about || tab == .general) && model.updateStore.hasAvailableUpdate
+        let hasUpdateDot = (tab == .about) && model.updateStore.hasAvailableUpdate
 
         return Button {
             withAnimation(VelaTheme.springSmooth) {
@@ -242,7 +263,7 @@ struct VelaSettingsRootView: View {
         switch navigation.selectedTab {
         case .general:
             scrollableCanvas {
-                VelaGeneralSettingsTab(model: model, updateStore: model.updateStore)
+                VelaGeneralSettingsTab(model: model)
             }
 
         case .network:
@@ -251,9 +272,9 @@ struct VelaSettingsRootView: View {
             }
 
         case .about:
-            VelaAboutSettingsTab(model: model, updateStore: model.updateStore)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(palette.canvasBg)
+            scrollableCanvas {
+                VelaAboutSettingsTab(model: model, updateStore: model.updateStore)
+            }
         }
     }
 
@@ -287,7 +308,6 @@ struct VelaSettingsRootView: View {
 private struct VelaGeneralSettingsTab: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: VelaMenuBarViewModel
-    @ObservedObject var updateStore: VelaUpdateStore
     @State private var showTechnicalDetails = false
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
@@ -361,122 +381,7 @@ private struct VelaGeneralSettingsTab: View {
                 }
             }
 
-            // Software Update Card
-            VelaEditorialCard(
-                title: VelaAppL10n.string("settings.updates.card_title"),
-                icon: "arrow.triangle.2.circlepath",
-                padding: 12,
-                trailing: {
-                    if updateStore.isPendingIdleInstall {
-                        VelaStatusPill(text: VelaAppL10n.string("settings.updates.pill.auto_idle"), tone: .amber, icon: "clock.arrow.circlepath")
-                    } else if let release = updateStore.availableRelease {
-                        VelaStatusPill(text: VelaAppL10n.format("settings.updates.pill.new_version_format", release.version), tone: .amber, icon: "sparkles")
-                    } else if updateStore.hasChecked && updateStore.errorMessage == nil {
-                        VelaStatusPill(text: VelaAppL10n.string("settings.updates.pill.up_to_date"), tone: .green, icon: "checkmark")
-                    }
-                }
-            ) {
-                VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(VelaAppL10n.string("settings.updates.channel"))
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(palette.inkPrimary)
-                            Text(VelaAppL10n.string("settings.updates.channel.desc"))
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.inkSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        VelaSegmentedPicker(
-                            options: VelaUpdateChannel.allCases,
-                            selection: $updateStore.channel,
-                            label: \.displayName
-                        )
-                    }
-
-                    VelaHairline()
-
-                    HStack(alignment: .center, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(VelaAppL10n.string(updateStore.isAdHocBuild ? "settings.updates.manual" : "settings.updates.auto_idle"))
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(palette.inkPrimary)
-                            Text(VelaAppL10n.string(updateStore.isAdHocBuild ? "settings.updates.manual.desc" : "settings.updates.auto_idle.desc"))
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.inkSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 8)
-                        if !updateStore.isAdHocBuild {
-                            VelaSwitch(isOn: $updateStore.autoInstallEnabled)
-                        }
-                    }
-
-                    VelaHairline()
-
-                    HStack(spacing: 10) {
-                        Button {
-                            updateStore.checkForUpdates(userInitiated: true)
-                        } label: {
-                            HStack(spacing: 5) {
-                                if updateStore.isChecking {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                }
-                                Text(updateStore.isChecking ? VelaAppL10n.string("settings.updates.checking") : VelaAppL10n.string("settings.updates.check_now"))
-                                    .font(.system(size: 11.5, weight: .semibold))
-                            }
-                            .foregroundStyle(palette.primaryCtaInk)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(updateStore.isChecking || updateStore.isInstalling)
-
-                        if let release = updateStore.availableRelease {
-                            Button {
-                                updateStore.installOrOpenDownload()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: updateStore.installableInPlace ? "arrow.down.circle.fill" : "safari")
-                                        .font(.system(size: 11))
-                                    Text(
-                                        updateStore.installableInPlace
-                                            ? VelaAppL10n.format("settings.updates.install_and_relaunch_format", release.version)
-                                            : VelaAppL10n.format("settings.updates.download_version_format", release.version)
-                                    )
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                }
-                                .foregroundStyle(palette.accent)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(updateStore.isInstalling)
-                        }
-
-                        Spacer(minLength: 4)
-
-                        if let error = updateStore.errorMessage {
-                            Text(error)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(palette.red)
-                                .lineLimit(2)
-                        } else if let status = updateStore.statusMessage {
-                            Text(status)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(palette.inkSecondary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
-
-            // Collapsible technical details (ServiceManagement / TransientType / local signing)
+            // Collapsible technical details (ServiceManagement / TransientType)
             VelaEditorialCard(padding: 11) {
                 VStack(alignment: .leading, spacing: 8) {
                     Button {
@@ -514,22 +419,6 @@ private struct VelaGeneralSettingsTab: View {
                                 label: VelaAppL10n.string("settings.tech.clipboard.label"),
                                 detail: VelaAppL10n.string("settings.tech.clipboard.detail")
                             )
-                            if updateStore.isAdHocBuild {
-                                technicalDetailRow(
-                                    label: VelaAppL10n.string("settings.tech.signing.label"),
-                                    detail: VelaAppL10n.string("settings.tech.signing.adhoc")
-                                )
-                            } else if updateStore.isLocalSignerBuild {
-                                technicalDetailRow(
-                                    label: VelaAppL10n.string("settings.tech.signing.label"),
-                                    detail: VelaAppL10n.format("settings.tech.signing.local_format", VelaUpdater.localSignerCommonName)
-                                )
-                            } else {
-                                technicalDetailRow(
-                                    label: VelaAppL10n.string("settings.tech.signing.label"),
-                                    detail: VelaAppL10n.string("settings.tech.signing.release")
-                                )
-                            }
                         }
                     }
                 }
@@ -748,11 +637,15 @@ private struct VelaNetworkSettingsTab: View {
                 )
             }
         ) {
-            HStack(alignment: .top, spacing: 14) {
-                if let qr = model.qrImage {
-                    qrShieldPreview(qr: qr, isShielded: isShielded)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 14) {
+                    if let qr = model.qrImage {
+                        qrShieldPreview(qr: qr, isShielded: isShielded)
+                    }
+                    pairingSecurityDetails
                 }
-                pairingSecurityDetails
+                VelaHairline()
+                pairingOneTimeCodeRow
             }
         }
     }
@@ -798,14 +691,31 @@ private struct VelaNetworkSettingsTab: View {
 
     private var pairingSecurityDetails: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(VelaAppL10n.string("settings.pairing.sha256_fingerprint"))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.inkTertiary)
+            HStack(spacing: 6) {
+                Text(VelaAppL10n.string("settings.pairing.sha256_fingerprint"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.inkTertiary)
+                Spacer(minLength: 4)
+                Button {
+                    model.copyFingerprint()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(VelaAppL10n.string("settings.pairing.copy_fingerprint"))
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.accent)
+                }
+                .buttonStyle(.plain)
+                .help(VelaAppL10n.string("settings.pairing.copy_fingerprint_help"))
+            }
 
             Text(model.fingerprint)
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(palette.inkPrimary)
                 .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -813,6 +723,7 @@ private struct VelaNetworkSettingsTab: View {
             Text(VelaAppL10n.string("settings.pairing.one_time_hint"))
                 .font(.system(size: 10.5))
                 .foregroundStyle(palette.amber)
+                .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
                 Button {
@@ -874,6 +785,101 @@ private struct VelaNetworkSettingsTab: View {
         }
     }
 
+    private var pairingOneTimeCodeRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("电视 / 无摄像头配对")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.inkPrimary)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 8)
+                if let tail8 = VelaMenuBarViewModel.formatFingerprintTail8(model.fingerprint) {
+                    Text("安全指纹末 8 位：\(tail8)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.accent)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+
+            if model.pairingToken.isEmpty {
+                Text("一次性验证码已过期，请点击上方「刷新一次性验证码」重新生成。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.inkSecondary)
+            } else if model.isPairingTokenRevealed {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(VelaMenuBarViewModel.formatGroupedPairingToken(model.pairingToken))
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.inkPrimary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                    HStack(spacing: 10) {
+                        Button {
+                            model.copyPairingToken()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 10))
+                                Text("复制一次性验证码")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(palette.accent)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            model.hidePairingToken()
+                        } label: {
+                            Text("隐藏验证码")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(palette.inkSecondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer(minLength: 0)
+                        Text("3 分钟后自动隐藏")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkTertiary)
+                    }
+                }
+            } else {
+                HStack(spacing: 10) {
+                    Text("已隐藏")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.inkSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    Spacer(minLength: 8)
+                    Button {
+                        model.revealPairingTokenTemporarily()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "eye")
+                                .font(.system(size: 10.5))
+                            Text("显示一次性验证码")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(palette.inkPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(palette.wellBorder, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
     private func infoRow(label: String, value: String, badge: (String, VelaStatusTone)? = nil) -> some View {
         HStack(spacing: 8) {
             Text(label)
@@ -885,9 +891,11 @@ private struct VelaNetworkSettingsTab: View {
                 .foregroundStyle(palette.inkPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .layoutPriority(1)
             Spacer(minLength: 4)
             if let badge {
                 VelaStatusPill(text: badge.0, tone: badge.1)
+                    .fixedSize()
             }
         }
     }
@@ -907,187 +915,284 @@ private struct VelaNetworkSettingsTab: View {
     }
 }
 
-// MARK: - Tab 3: 关于 Vela (About)
+// MARK: - Tab 3: 关于与更新 (About & Updates — Sole Canonical Update Panel)
 
 struct VelaAboutSettingsTab: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: VelaMenuBarViewModel
     @ObservedObject var updateStore: VelaUpdateStore
     @State private var diagnosticExportError: String?
+    @State private var showSigningDetails = false
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 16)
+        VStack(alignment: .leading, spacing: 10) {
+            VelaSectionHeader(
+                kicker: "About & Updates",
+                title: "关于与更新",
+                description: "查看版本信息、管理软件更新渠道并导出诊断日志。"
+            )
 
-            VStack(spacing: 14) {
-                VelaEmblemView(size: 72)
-                    .shadow(
-                        color: Color.black.opacity(colorScheme == .dark ? 0.38 : 0.14),
-                        radius: 12,
-                        y: 5
-                    )
+            // Compact Brand Identity Card
+            VelaEditorialCard(padding: 11) {
+                HStack(spacing: 12) {
+                    VelaEmblemView(size: 42)
+                        .shadow(
+                            color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.12),
+                            radius: 6,
+                            y: 2
+                        )
 
-                VStack(spacing: 6) {
-                    Text("Vela")
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(palette.inkPrimary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 7) {
+                            Text("Vela")
+                                .font(.system(size: 17, weight: .bold))
+                                .foregroundStyle(palette.inkPrimary)
 
-                    Text("v\(model.appVersion) (build \(model.appBuild))")
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 3.5)
-                        .background(palette.accentSoft, in: Capsule(style: .continuous))
-                }
-
-                Text(VelaAppL10n.string("settings.about.tagline"))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.inkSecondary)
-                    .multilineTextAlignment(.center)
-
-                // Inline update status badge
-                updateStatusView
-
-                // Action buttons: Check Update + GitHub + AGPL-3.0-or-later
-                HStack(spacing: 8) {
-                    Button {
-                        updateStore.checkForUpdates(userInitiated: true)
-                    } label: {
-                        HStack(spacing: 5) {
-                            if updateStore.isChecking {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            Text(updateStore.isChecking ? VelaAppL10n.string("settings.updates.checking") : VelaAppL10n.string("settings.updates.check_now"))
-                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("v\(model.appVersion) (build \(model.appBuild))")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 7.5)
+                                .padding(.vertical, 2)
+                                .background(palette.accentSoft, in: Capsule(style: .continuous))
                         }
-                        .foregroundStyle(palette.primaryCtaInk)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 6.5)
-                        .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                        Text(VelaAppL10n.string("settings.about.tagline"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.inkSecondary)
+
+                        Text("QUIC Stream-per-Frame · mTLS 1.3 · CGVirtualDisplay")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(palette.inkTertiary)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(updateStore.isChecking || updateStore.isInstalling)
 
-                    secondaryLinkButton(title: "GitHub", icon: "link", url: VelaUpdater.repositoryURL)
-                    secondaryLinkButton(title: "AGPL-3.0-or-later", icon: "doc.text", url: VelaUpdater.licenseURL)
+                    Spacer(minLength: 0)
                 }
-                .padding(.top, 2)
+            }
 
-                // Diagnostics export action
-                VStack(spacing: 6) {
-                    Button {
-                        exportDiagnosticLog()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "doc.text.magnifyingglass")
+            // Sole Canonical Software Update Card
+            VelaEditorialCard(
+                title: VelaAppL10n.string("settings.updates.card_title"),
+                icon: "arrow.triangle.2.circlepath",
+                padding: 11,
+                trailing: {
+                    if updateStore.isPendingIdleInstall {
+                        VelaStatusPill(text: VelaAppL10n.string("settings.updates.pill.auto_idle"), tone: .amber, icon: "clock.arrow.circlepath")
+                    } else if let release = updateStore.availableRelease {
+                        VelaStatusPill(text: VelaAppL10n.format("settings.updates.pill.new_version_format", release.version), tone: .amber, icon: "sparkles")
+                    } else if updateStore.hasChecked && updateStore.errorMessage == nil {
+                        VelaStatusPill(text: VelaAppL10n.string("settings.updates.pill.up_to_date"), tone: .green, icon: "checkmark")
+                    }
+                }
+            ) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(VelaAppL10n.string("settings.updates.channel"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Text(VelaAppL10n.string("settings.updates.channel.desc"))
                                 .font(.system(size: 10.5))
-                            Text(VelaAppL10n.string("settings.about.export_logs"))
-                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(palette.inkSecondary)
                         }
-                        .foregroundStyle(palette.inkPrimary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6.5)
-                        .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(palette.cardBorder, lineWidth: 1)
+                        Spacer(minLength: 6)
+                        VelaSegmentedPicker(
+                            options: VelaUpdateChannel.allCases,
+                            selection: $updateStore.channel,
+                            label: \.displayName
                         )
                     }
+
+                    VelaHairline()
+
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(VelaAppL10n.string(updateStore.isAdHocBuild ? "settings.updates.manual" : "settings.updates.auto_idle"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Text(VelaAppL10n.string(updateStore.isAdHocBuild ? "settings.updates.manual.desc" : "settings.updates.auto_idle.desc"))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        if !updateStore.isAdHocBuild {
+                            VelaSwitch(isOn: $updateStore.autoInstallEnabled)
+                        }
+                    }
+
+                    VelaHairline()
+
+                    HStack(spacing: 8) {
+                        let hasAvailableUpdate = updateStore.availableRelease != nil && !updateStore.isInstalling
+
+                        if let release = updateStore.availableRelease, !updateStore.isInstalling {
+                            Button {
+                                updateStore.installOrOpenDownload()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: updateStore.installableInPlace ? "arrow.down.circle.fill" : "safari")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(
+                                        updateStore.installableInPlace
+                                            ? "安装 v\(release.version) 并重启"
+                                            : "下载 v\(release.version)"
+                                    )
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .foregroundStyle(palette.primaryCtaInk)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5.5)
+                                .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(updateStore.isInstalling)
+                        }
+
+                        Button {
+                            updateStore.checkForUpdates(userInitiated: true)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if updateStore.isChecking {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                }
+                                Text(updateStore.isChecking ? "检查中…" : "检查更新")
+                                    .font(.system(size: 11.5, weight: hasAvailableUpdate ? .medium : .semibold))
+                            }
+                            .foregroundStyle(hasAvailableUpdate ? palette.inkPrimary : palette.primaryCtaInk)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                hasAvailableUpdate ? palette.wellBg : palette.primaryCtaFill,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(hasAvailableUpdate ? palette.wellBorder : Color.clear, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(updateStore.isChecking || updateStore.isInstalling)
+
+                        if updateStore.isInstalling {
+                            HStack(spacing: 7) {
+                                ProgressView().controlSize(.mini)
+                                Text(updateStore.statusMessage ?? "正在下载更新…")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(palette.inkPrimary)
+                                    .lineLimit(1)
+                                Button("换源") {
+                                    updateStore.switchDownloadSource()
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if let error = updateStore.errorMessage {
+                            Text(error)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.red)
+                                .lineLimit(2)
+                        } else if !updateStore.isInstalling, let status = updateStore.statusMessage {
+                            Text(status)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(palette.inkSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    VelaHairline()
+
+                    Button {
+                        withAnimation(VelaTheme.springSmooth) {
+                            showSigningDetails.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.seal")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(palette.inkTertiary)
+                            Text("代码签名与原位更新说明")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(palette.inkSecondary)
+                            Spacer(minLength: 4)
+                            Image(systemName: showSigningDetails ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(palette.inkTertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
                     .buttonStyle(.plain)
+
+                    if showSigningDetails {
+                        Text(signingSummaryText)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            // Links & Diagnostics Card
+            VelaEditorialCard(padding: 10) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 7) {
+                        secondaryLinkButton(title: "GitHub", icon: "link", url: VelaUpdater.repositoryURL)
+                        secondaryLinkButton(title: "AGPL-3.0-or-later", icon: "doc.text", url: VelaUpdater.licenseURL)
+                        Spacer(minLength: 4)
+                        Button {
+                            exportDiagnosticLog()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .font(.system(size: 10.5))
+                                Text("导出诊断日志")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(palette.inkPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(palette.wellBorder, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
 
                     if let exportError = diagnosticExportError {
                         Text(exportError)
                             .font(.system(size: 11))
                             .foregroundStyle(palette.red)
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 4.5)
-                            .background(palette.redSoft, in: Capsule(style: .continuous))
+                            .background(palette.redSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                 }
             }
-            .padding(.horizontal, 28)
-
-            Spacer(minLength: 16)
-
-            VelaHairline()
-                .padding(.horizontal, 28)
-                .padding(.bottom, 14)
 
             VelaLoveGeminiColophon()
-                .padding(.bottom, 22)
+                .padding(.top, 2)
         }
     }
 
-    @ViewBuilder
-    private var updateStatusView: some View {
-        if updateStore.isInstalling {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.mini)
-                Text(updateStore.statusMessage ?? VelaAppL10n.string("settings.updates.downloading"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.inkPrimary)
-                    .lineLimit(1)
-                Button(VelaAppL10n.string("settings.updates.switch_mirror")) {
-                    updateStore.switchDownloadSource()
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.accent)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5.5)
-            .background(palette.cardBg, in: Capsule(style: .continuous))
-        } else if let release = updateStore.availableRelease {
-            HStack(spacing: 7) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.amber)
-                Text(
-                    release.build.isEmpty
-                        ? VelaAppL10n.format("settings.updates.found_version_format", release.version)
-                        : VelaAppL10n.format("settings.updates.found_version_build_format", release.version, release.build)
-                )
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
-                Button(updateStore.installableInPlace ? VelaAppL10n.string("settings.updates.update_now") : VelaAppL10n.string("settings.updates.download")) {
-                    updateStore.installOrOpenDownload()
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(palette.accent)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5.5)
-            .background(palette.amberSoft, in: Capsule(style: .continuous))
-        } else if let error = updateStore.errorMessage {
-            Text(error)
-                .font(.system(size: 11))
-                .foregroundStyle(palette.red)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(palette.redSoft, in: Capsule(style: .continuous))
-        } else if let status = updateStore.statusMessage {
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.green)
-                Text(status)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.inkSecondary)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 5)
-            .background(palette.greenSoft, in: Capsule(style: .continuous))
-        } else {
-            Text("QUIC Stream-per-Frame · mTLS 1.3 · CGVirtualDisplay")
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(palette.inkTertiary)
+    private var signingSummaryText: String {
+        if updateStore.isAdHocBuild {
+            return VelaAppL10n.string("settings.tech.signing.adhoc")
         }
+        if updateStore.isLocalSignerBuild {
+            return VelaAppL10n.format("settings.tech.signing.local_format", VelaUpdater.localSignerCommonName)
+        }
+        return VelaAppL10n.string("settings.tech.signing.release")
     }
 
     private func exportDiagnosticLog() {
@@ -1114,11 +1219,11 @@ struct VelaAboutSettingsTab: View {
             }
             .foregroundStyle(palette.inkPrimary)
             .padding(.horizontal, 11)
-            .padding(.vertical, 6.5)
-            .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(.vertical, 6)
+            .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(palette.cardBorder, lineWidth: 1)
+                    .strokeBorder(palette.wellBorder, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)

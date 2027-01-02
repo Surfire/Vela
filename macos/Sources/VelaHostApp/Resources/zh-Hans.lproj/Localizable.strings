@@ -31,7 +31,7 @@
 "settings.tab.general.subtitle" = "启动、窗口与更新";
 "settings.tab.network.title" = "网络与配对";
 "settings.tab.network.subtitle" = "mDNS、异地与配对";
-"settings.tab.about.title" = "关于 Vela";
+"settings.tab.about.title" = "关于与更新";
 "settings.tab.about.subtitle" = "版本与开源许可";
 "settings.sidebar.client_connected" = "客户端已连接";
 
@@ -78,10 +78,10 @@
 "settings.tech.signing.release" = "当前使用发布签名。原位更新时会验证新版本的签名身份。";
 
 "settings.network.description" = "局域网通过 Bonjour mDNS 自动发现，异地网络优先 Tailscale 或公网 P2P 直连。";
-"settings.network.discovery_card_title" = "主机与网络发现";
+"settings.network.discovery_card_title" = "此电脑与网络发现";
 "settings.network.mdns_published" = "mDNS 已广播";
 "settings.network.mdns_pending" = "mDNS 待就绪";
-"settings.network.host_name" = "主机名称";
+"settings.network.host_name" = "此电脑名称";
 "settings.network.bonjour_service" = "Bonjour 服务";
 "settings.network.lan_ip" = "局域网 IP";
 "settings.network.lan_not_detected" = "未检测到物理局域网";
@@ -110,8 +110,8 @@
 "settings.pairing.click_to_reveal" = "点击显示";
 "settings.pairing.sha256_fingerprint" = "SHA-256 证书指纹";
 "settings.pairing.one_time_hint" = "一次性配对码在配对成功后自动刷新；若误将二维码截屏发群，可立即刷新配对码或撤销全部已授权设备。";
-"settings.pairing.copy_code" = "复制配对码";
-"settings.pairing.refresh_code" = "刷新配对码";
+"settings.pairing.copy_code" = "复制配对信息";
+"settings.pairing.refresh_code" = "刷新一次性验证码";
 "settings.pairing.revoke_all" = "撤销全部授权";
 
 "settings.about.tagline" = "轻量、无打扰的 macOS 虚拟副屏宿主";
@@ -173,7 +173,7 @@
 "menubar.file.send_to_phone" = "发送文件到手机…";
 
 "menubar.pairing.section_toggle" = "配对新设备与连接详情";
-"menubar.pairing.card_title" = "配对设备";
+"menubar.pairing.card_title" = "此电脑 · 配对信息";
 "menubar.pairing.lan_ready" = "局域网就绪";
 "menubar.pairing.qr_unavailable" = "二维码不可用";
 "menubar.pairing.scan_prompt" = "用手机上的 Vela 扫码";
@@ -201,12 +201,12 @@
 
 "menubar.actions.restore_windows" = "归位已拉入窗口";
 "menubar.actions.reclaim_virtual_display" = "回收虚拟副屏";
-"menubar.actions.connect_other" = "连接其他电脑…";
+"menubar.actions.connect_other" = "其他电脑…";
 "menubar.footer.settings" = "设置…";
 "menubar.preview.new_version_sample" = "发现新版本 v0.6.2";
 
 /* Desktop Viewer Window */
-"viewer.window.title" = "Vela 桌面控制";
+"viewer.window.title" = "Vela · 其他电脑";
 "viewer.status.onboarding" = "选择已保存电脑、局域网设备，或粘贴配对码一键连接";
 "viewer.status.enter_address_or_code" = "请输入目标电脑 IP:端口 或粘贴配对码";
 "viewer.status.saved_host_format" = "已保存「%1$@」";
@@ -241,8 +241,8 @@
 "viewer.toolbar.unmute_audio" = "开启远程声音";
 "viewer.toolbar.clipboard_on" = "双向剪贴板已开启";
 "viewer.toolbar.clipboard_off" = "双向剪贴板已暂停";
-"viewer.toolbar.raw_mouse_off" = "关闭原始 FPS 鼠标锁定 (⌃⌥G)";
-"viewer.toolbar.raw_mouse_on" = "开启原始 FPS 鼠标锁定 (⌃⌥G 释放)";
+"viewer.toolbar.raw_mouse_off" = "关闭 FPS 相对鼠标锁定（⌃⌥G 或 ⌥Esc 释放）";
+"viewer.toolbar.raw_mouse_on" = "开启 FPS 相对鼠标锁定（⌃⌥G 切换，⌥Esc 释放）";
 "viewer.toolbar.enter_fullscreen" = "进入全屏 (⌃⌘F)";
 "viewer.toolbar.exit_fullscreen" = "退出全屏 ⌃⌘F";
 "viewer.toolbar.exit_fullscreen_help" = "按 ⌃⌘F 退出全屏（Esc 键仍透传至远程主机）";
@@ -319,7 +319,7 @@
 "viewer.fps.help" = "目标帧率上限";
 
 "viewer.home.subtitle" = "支持原生全屏 (⌃⌘F) · 硬件低延迟解码 · 自动保存主机";
-"viewer.home.paste_and_connect" = "粘贴配对码并连接";
+"viewer.home.paste_and_connect" = "粘贴配对信息并连接";
 "viewer.home.hide_manual" = "收起手动连接";
 "viewer.home.add_manual" = "手动添加";
 "viewer.home.saved_hosts" = "已保存的电脑";
@@ -340,7 +340,7 @@
 "viewer.form.name_label" = "备注名称";
 "viewer.form.name_placeholder" = "例如：书房 Windows 台式机";
 "viewer.form.address_label" = "地址 (IP:端口)";
-"viewer.form.pairing_label" = "配对码（首次配对必填，已配对可留空）";
+"viewer.form.pairing_label" = "一次性验证码（首次配对必填，已配对可留空）";
 "viewer.form.pairing_placeholder" = "输入目标电脑显示的配对码";
 "viewer.form.p2p_label" = "P2P Endpoint ID（可选）";
 "viewer.form.p2p_placeholder" = "跨网直连 ID";
@@ -375,3 +375,12 @@
 "menu.window.title" = "窗口";
 "menu.window.close" = "关闭窗口";
 "menu.window.minimize" = "最小化";
+
+/* Added for PR #154 UI/UX Redesign */
+"menubar.feedback.pairing_token_copied" = "已复制一次性验证码";
+"menubar.actions.restore_windows_count_format" = "归位已拉入窗口 (%1$d)";
+"menubar.actions.connect_other_sub" = "连接并控制已保存或局域网电脑";
+"menubar.footer.update_available" = "有新版本";
+"menubar.footer.update_available_help" = "打开「关于与更新」查看新版本";
+"settings.pairing.copy_fingerprint" = "复制指纹";
+"settings.pairing.copy_fingerprint_help" = "复制完整 SHA-256 证书指纹";

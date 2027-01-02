@@ -224,7 +224,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi
 
       - name: Cache Rust workspace dependencies
         uses: Swatinem/rust-cache@v2
@@ -257,13 +257,24 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android28-clang"
           cargo clippy --manifest-path core/Cargo.toml -p vela-ffi --locked --target aarch64-linux-android -- -D warnings
 
-      - name: Build Rust vela-ffi for Android arm64-v8a
+      - name: Lint Rust vela-ffi for Android armeabi-v7a
+        run: |
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi28-clang"
+          export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi28-clang"
+          cargo clippy --manifest-path core/Cargo.toml -p vela-ffi --locked --target armv7-linux-androideabi -- -D warnings
+
+      - name: Build Rust vela-ffi for Android
         env:
           FULL_RELEASE_CHECK: ${{ needs.scope.outputs.full_release_check }}
         run: |
           if [ "${FULL_RELEASE_CHECK:-false}" != "true" ]; then
             export CARGO_PROFILE_RELEASE_LTO=off
             export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+            export VELA_ANDROID_ABIS="arm64-v8a"
+          else
+            export VELA_ANDROID_ABIS="arm64-v8a,armeabi-v7a"
           fi
           ./scripts/build-rust-android.sh
 
@@ -273,9 +284,9 @@ jobs:
 
       - name: Run Android unit tests, lint, and release assembly (full release check)
         if: needs.scope.outputs.full_release_check == 'true'
-        run: cd android && ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease -PVELA_STRICT_NATIVE_FRESHNESS=true
+        run: cd android && ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease -PVELA_ANDROID_ABI=arm64-v8a -PVELA_STRICT_NATIVE_FRESHNESS=true
 
-      - name: Verify Android release APK metadata
+      - name: Verify Android release APK metadata (arm64-v8a & armeabi-v7a)
         if: needs.scope.outputs.full_release_check == 'true'
         run: |
           APK_PATH="android/app/build/outputs/apk/release/app-release-unsigned.apk"
@@ -284,6 +295,17 @@ jobs:
           EXPECTED_CODE="$(python3 -c 'import pathlib, re; t = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8"); m = re.search(r"\bversionCode\s*=\s*(\d+)", t); assert m; print(m.group(1))')"
           python3 -B scripts/verify-artifact-metadata.py android \
             --apk "$APK_PATH" \
+            --expected-abi arm64-v8a \
+            --expected-version "$EXPECTED_VERSION" \
+            --expected-build "$EXPECTED_CODE" \
+            --require-aapt2
+          rm -f android/app/build/outputs/apk/release/*.apk
+          (cd android && ./gradlew :app:assembleRelease -PVELA_ANDROID_ABI=armeabi-v7a -PVELA_STRICT_NATIVE_FRESHNESS=true)
+          ARMV7_APK_PATH="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          [ -f "$ARMV7_APK_PATH" ] || ARMV7_APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          python3 -B scripts/verify-artifact-metadata.py android \
+            --apk "$ARMV7_APK_PATH" \
+            --expected-abi armeabi-v7a \
             --expected-version "$EXPECTED_VERSION" \
             --expected-build "$EXPECTED_CODE" \
             --require-aapt2

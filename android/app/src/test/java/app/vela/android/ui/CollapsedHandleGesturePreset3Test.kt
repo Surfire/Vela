@@ -98,14 +98,14 @@ class CollapsedHandleGesturePreset3Test {
     }
 
     @Test
-    fun multiItemInwardSwipePreservesQuickSwitcherScrubAndSupportsFastFlickMissionControl() {
+    fun multiItemInwardSwipeUniquelyCommitsQuickSwitcherRegardlessOfSpeed() {
         val sm = CollapsedHandleGestureStateMachine(
             thresholds = thresholds,
             allowMissionControlFallback = true,
             quickFlickMissionControlEnabled = true
         )
 
-        // 1. With itemCount > 1, inward swipe still enters Quick Switcher and scrubs cleanly
+        // 1. With itemCount > 1, inward swipe enters Quick Switcher and scrubs cleanly
         sm.onPointerDown(500f, 980f, timeMs = 1000L, edge = DockHandleEdge.BOTTOM)
         val openEv = sm.onPointerMove(500f, 945f, initialIndex = 1, stepPx = portraitStep, itemCount = 4)
         assertTrue(openEv is CollapsedHandleGestureEvent.SwitcherScrubUpdated)
@@ -118,16 +118,17 @@ class CollapsedHandleGesturePreset3Test {
             sm.onPointerUp(500f + portraitStep * 2f, 900f, timeMs = 1150L, containerWidth = 1000f, containerHeight = 1000f)
         )
 
-        // 2. Fast deep straight inward flick without horizontal card scrub triggers Mission Control on release
+        // 2. Fast deep straight inward flick (<220ms) MUST NOT speed-fork into Mission Control:
+        //    inward swipe uniquely commits Quick Switcher deterministically!
         sm.onPointerDown(500f, 980f, timeMs = 2000L, edge = DockHandleEdge.BOTTOM)
         sm.onPointerMove(500f, 945f, initialIndex = 1, stepPx = portraitStep, itemCount = 4)
-        sm.onPointerMove(504f, 895f, initialIndex = 1, stepPx = portraitStep, itemCount = 4) // 85dp inward, 4dp sideways
+        sm.onPointerMove(504f, 895f, initialIndex = 1, stepPx = portraitStep, itemCount = 4) // 85dp inward in 140ms
         assertEquals(
-            CollapsedHandleGestureEvent.TriggerMissionControl,
+            CollapsedHandleGestureEvent.SwitcherCommitted(1),
             sm.onPointerUp(504f, 895f, timeMs = 2140L, containerWidth = 1000f, containerHeight = 1000f)
         )
 
-        // 3. Slow straight inward hold (>220ms) commits current card instead of triggering Mission Control
+        // 3. Slow straight inward hold (>220ms) also commits Quick Switcher identically
         sm.onPointerDown(500f, 980f, timeMs = 3000L, edge = DockHandleEdge.BOTTOM)
         sm.onPointerMove(500f, 895f, initialIndex = 1, stepPx = portraitStep, itemCount = 4)
         assertEquals(
@@ -228,12 +229,12 @@ class CollapsedHandleGesturePreset3Test {
         assertEquals(CollapsedHandleGestureEvent.None, sm.onPointerUp(timeMs = 1120L))
         assertFalse(sm.isGestureLatched)
 
-        // 2. Multi-target fast deep upward flick triggers Mission Control on release
+        // 2. Multi-target fast deep upward flick (<220ms) does NOT speed-fork into Mission Control
         sm.onPointerDown(200f, 800f, timeMs = 2000L)
         val openEv = sm.onPointerMove(200f, 765f, initialIndex = 1, stepPx = portraitStep, itemCount = 4, containerWidth = 390f)
         assertTrue(openEv is CollapsedHandleGestureEvent.SwitcherScrubUpdated)
         sm.onPointerMove(205f, 718f, initialIndex = 1, stepPx = portraitStep, itemCount = 4, containerWidth = 390f)
-        assertEquals(CollapsedHandleGestureEvent.TriggerMissionControl, sm.onPointerUp(timeMs = 2150L))
+        assertEquals(CollapsedHandleGestureEvent.SwitcherCommitted(1), sm.onPointerUp(timeMs = 2150L))
 
         // 3. Multi-target upward swipe + horizontal scrub still switches cards cleanly
         sm.onPointerDown(200f, 800f, timeMs = 3000L)

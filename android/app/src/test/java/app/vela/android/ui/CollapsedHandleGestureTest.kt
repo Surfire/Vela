@@ -16,19 +16,110 @@ class CollapsedHandleGestureTest {
     private val thresholds = CollapsedHandleGestureThresholds.forDensity(density = 1f)
 
     @Test
-    fun quickTapExpandsDockWhileSlowOrMovedPressDoesNot() {
+    fun anyReleaseBeforeDragWithMovementBelowSlopExpandsDockWithZeroDeadZone() {
         val sm = CollapsedHandleGestureStateMachine(thresholds)
 
-        // Short clean tap (<12dp, <400ms) -> TapExpandDock
+        // Short clean tap (<12dp, 180ms) -> TapExpandDock
         sm.onPointerDown(500f, 980f, timeMs = 1000L, edge = DockHandleEdge.BOTTOM)
         val tapRes = sm.onPointerUp(504f, 978f, timeMs = 1180L, containerWidth = 1000f, containerHeight = 1000f)
         assertEquals(CollapsedHandleGestureEvent.TapExpandDock, tapRes)
         assertEquals(CollapsedHandleGestureMode.IDLE, sm.mode)
 
-        // Held >= 400ms without entering long-press -> Cancelled (not tap)
-        sm.onPointerDown(500f, 980f, timeMs = 2000L, edge = DockHandleEdge.BOTTOM)
-        val slowRes = sm.onPointerUp(501f, 980f, timeMs = 2410L, containerWidth = 1000f, containerHeight = 1000f)
-        assertEquals(CollapsedHandleGestureEvent.Cancelled, slowRes)
+        // Former 400..450ms dead zone (400ms, 410ms, 449ms before drag starts) -> MUST still emit TapExpandDock!
+        for (holdMs in listOf(400L, 410L, 449L)) {
+            sm.onPointerDown(500f, 980f, timeMs = 2000L, edge = DockHandleEdge.BOTTOM)
+            val deadZoneRes = sm.onPointerUp(
+                501f,
+                980f,
+                timeMs = 2000L + holdMs,
+                containerWidth = 1000f,
+                containerHeight = 1000f
+            )
+            assertEquals("Hold ${holdMs}ms before drag must expand dock", CollapsedHandleGestureEvent.TapExpandDock, deadZoneRes)
+            assertEquals(CollapsedHandleGestureMode.IDLE, sm.mode)
+        }
+
+        // Moving >= tapSlopPx without crossing a swipe threshold still cancels cleanly (not tap)
+        sm.onPointerDown(500f, 980f, timeMs = 3000L, edge = DockHandleEdge.BOTTOM)
+        val movedRes = sm.onPointerUp(515f, 970f, timeMs = 3100L, containerWidth = 1000f, containerHeight = 1000f)
+        assertEquals(CollapsedHandleGestureEvent.Cancelled, movedRes)
+    }
+
+    @Test
+    fun quickSwitcherSnapshotFreezesTargetIdentityAgainstMidScrubDisconnectOrReorder() {
+        val displayA1 = QuickSwitcherItem.DisplayItem("mac-1", "primary", "主屏", isActive = true, isVirtual = false, isPrimary = true)
+        val displayA2 = QuickSwitcherItem.DisplayItem("mac-1", "virtual", "虚拟副屏", isActive = false, isVirtual = true)
+        val hostB = QuickSwitcherItem.HostItem("win-1", "Windows PC", "windows", HostSlotStatus.WARM_STANDBY, isActive = false)
+        val hostC = QuickSwitcherItem.HostItem("mac-2", "Mac Studio", "macos", HostSlotStatus.SAVED, isActive = false)
+
+        val initialItems = listOf(displayA1, displayA2, hostB, hostC)
+        val snapshot = QuickSwitcherGestureSnapshot(generation = 7L, items = initialItems)
+        assertEquals(7L, snapshot.generation)
+        assertEquals(0, snapshot.initialActiveIndex)
+
+        // 1. Mid-scrub reorder / earlier item disappears: frozen index 2 (win-1) shifts to live index 1 ->
+        //    MUST still resolve exact win-1 instead of switching to adjacent mac-2!
+        val reorderedLive = listOf(displayA1, hostB, hostC)
+        val resolvedAfterShift = snapshot.resolveCommittedTarget(selectedIndex = 2, liveItems = reorderedLive)
+        assertEquals(hostB, resolvedAfterShift)
+
+        // 2. Mid-scrub disconnect: target display (mac-1:virtual) vanishes from live items ->
+        //    MUST return null (clean cancel), NEVER switch to adjacent win-1!
+        val disconnectedLive = listOf(displayA1, hostB, hostC)
+        assertNull(snapshot.resolveCommittedTarget(selectedIndex = 1, liveItems = disconnectedLive))
+
+        // 3. Target host degrades from DisplayItem("mac-1", "virtual") to HostItem("mac-1") ->
+        //    displayId mismatch returns null (clean cancel)
+        val degradedLive = listOf(
+            QuickSwitcherItem.HostItem("mac-1", "MacBook Pro", "macos", HostSlotStatus.DISCONNECTED, isActive = false),
+            hostB
+        )
+        assertNull(snapshot.resolveCommittedTarget(selectedIndex = 1, liveItems = degradedLive))
+
+        // 4. Cancel zone (selectedIndex == null) returns null
+        assertNull(snapshot.resolveCommittedTarget(selectedIndex = null, liveItems = initialItems))
+    }
+
+    @Test
+    fun dockedHandleCenterAndSnapRespectSystemGestureSafeInsetsOnSideEdges() {
+        val safeInsets = HandleEdgeSafeInsetsPx(left = 36f, top = 48f, right = 40f, bottom = 32f)
+
+        // LEFT edge handle clears 36px system edge-back strip without systemGestureExclusion()
+        val (leftX, leftY) = computeDockedHandleCenter(
+            anchor = DockHandleAnchor(DockHandleEdge.LEFT, 0.5f),
+            containerWidthPx = 400f,
+            containerHeightPx = 800f,
+            hitWidthPx = 48f,
+            hitHeightPx = 96f,
+            minEdgeMarginPx = 4f,
+            safeInsetsPx = safeInsets
+        )
+        assertEquals(36f + 24f, leftX, 0.01f)
+        assertEquals(400f, leftY, 0.01f)
+
+        // RIGHT edge handle clears 40px system edge-back strip
+        val (rightX, _) = computeDockedHandleCenter(
+            anchor = DockHandleAnchor(DockHandleEdge.RIGHT, 0.5f),
+            containerWidthPx = 400f,
+            containerHeightPx = 800f,
+            hitWidthPx = 48f,
+            hitHeightPx = 96f,
+            minEdgeMarginPx = 4f,
+            safeInsetsPx = safeInsets
+        )
+        assertEquals(400f - 40f - 24f, rightX, 0.01f)
+
+        // Snap on LEFT edge clamps Y away from large top/bottom safe insets
+        val largeVertInsets = HandleEdgeSafeInsetsPx(top = 240f, bottom = 240f)
+        val snappedLeft = snapAnchorToEdge(
+            centerX = 10f,
+            centerY = 100f,
+            containerWidth = 400f,
+            containerHeight = 800f,
+            safeInsetsPx = largeVertInsets
+        )
+        assertEquals(DockHandleEdge.LEFT, snappedLeft.edge)
+        assertEquals(0.30f, snappedLeft.ratio, 0.001f)
     }
 
     @Test

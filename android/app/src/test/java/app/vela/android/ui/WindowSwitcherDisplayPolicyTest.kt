@@ -78,5 +78,15 @@ class WindowSwitcherDisplayPolicyTest {
         assertEquals("当前屏", physicalCopy.activeScreenBadgeLabel)
         assertEquals("点击拉入当前屏", physicalCopy.pullActionDescription)
         assertEquals("已将拉取窗口全部归位", physicalCopy.returnAllToast)
+        assertEquals("移到此屏", physicalCopy.pullButtonLabel)
+        assertEquals("正在归位窗口…", physicalCopy.returnAllInProgressToast)
+    }
+
+    @Test
+    fun decouplesWindowFocusFromExplicitPullToCurrentScreen() {
+        assertEquals(WindowCardTapBehavior.FOCUS_WINDOW, WindowSwitcherDisplayPolicy.cardTapBehavior(windowOnCurrentDisplay = true))
+        assertEquals(WindowCardTapBehavior.FOCUS_WINDOW, WindowSwitcherDisplayPolicy.cardTapBehavior(windowOnCurrentDisplay = false))
+        assertFalse(WindowSwitcherDisplayPolicy.shouldShowPullToCurrentScreenPill(windowOnCurrentDisplay = true))
+        assertTrue(WindowSwitcherDisplayPolicy.shouldShowPullToCurrentScreenPill(windowOnCurrentDisplay = false))
     }
 }

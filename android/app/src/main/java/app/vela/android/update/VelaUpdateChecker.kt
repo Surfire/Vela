@@ -161,7 +161,8 @@ data class VelaAndroidRelease(
     val url: String,
     val sha256: String,
     val notes: String,
-    val minSdk: Int
+    val minSdk: Int,
+    val abi: String? = null
 )
 
 enum class ManifestSignatureResult {
@@ -347,6 +348,7 @@ object VelaUpdateChecker {
     const val RELEASES_API_URL =
         "https://api.github.com/repos/Surfire/Vela/releases?per_page=10"
     const val ANDROID_MANIFEST_ASSET_NAME = "vela-update-android.json"
+    const val DEFAULT_ANDROID_ABI = "arm64-v8a"
     const val OFFICIAL_RELEASES_URL_PREFIX = "https://github.com/Surfire/Vela/releases/"
     internal const val WATCHDOG_ACTION_CONTINUE = 0
     internal const val WATCHDOG_ACTION_STALL_ABORT = 1
@@ -440,6 +442,75 @@ object VelaUpdateChecker {
         data object Unavailable : NativeCallResult<Nothing>
     }
 
+    private sealed interface AbiResolution {
+        data class Selected(val abi: String, val url: String, val sha256: String) : AbiResolution
+        data object Unsupported : AbiResolution
+        data object Invalid : AbiResolution
+    }
+
+    private sealed interface VerifiedManifestResult {
+        data class Matched(val release: VelaAndroidRelease) : VerifiedManifestResult
+        data object UnsupportedAbi : VerifiedManifestResult
+        data object Invalid : VerifiedManifestResult
+    }
+
+    internal fun deviceSupportedAbis(): List<String> {
+        val raw = runCatching { Build.SUPPORTED_ABIS }.getOrNull()
+        val cleaned = raw
+            ?.mapNotNull { it?.trim()?.lowercase(Locale.US)?.takeIf(String::isNotEmpty) }
+            ?.distinct()
+            .orEmpty()
+        // Plain JVM unit tests (non-Robolectric) expose `Build.SUPPORTED_ABIS == null/empty`;
+        // fall back to arm64-v8a only when Android Build ABI metadata is absent.
+        return cleaned.ifEmpty { listOf(DEFAULT_ANDROID_ABI) }
+    }
+
+    private fun normalizeSupportedAbis(supportedAbis: List<String>): List<String> =
+        supportedAbis
+            .mapNotNull { it.trim().lowercase(Locale.US).takeIf(String::isNotEmpty) }
+            .distinct()
+
+    private fun resolveAbiAsset(
+        obj: JSONObject,
+        fallbackUrl: String,
+        fallbackSha256: String,
+        supportedAbis: List<String>
+    ): AbiResolution {
+        val normalizedAbis = normalizeSupportedAbis(supportedAbis)
+        if (normalizedAbis.isEmpty()) return AbiResolution.Unsupported
+
+        if (obj.has("abis") && !obj.isNull("abis")) {
+            val abisObj = obj.optJSONObject("abis") ?: return AbiResolution.Invalid
+            val entriesByAbi = LinkedHashMap<String, JSONObject>()
+            val keys = abisObj.keys()
+            while (keys.hasNext()) {
+                val rawKey = keys.next()
+                val entry = abisObj.optJSONObject(rawKey) ?: return AbiResolution.Invalid
+                val keyNorm = rawKey.trim().lowercase(Locale.US)
+                if (keyNorm.isEmpty()) return AbiResolution.Invalid
+                entriesByAbi[keyNorm] = entry
+            }
+            for (abi in normalizedAbis) {
+                val entry = entriesByAbi[abi] ?: continue
+                val abiUrl = entry.optString("url", "").trim()
+                val abiSha = entry.optString("sha256", "").trim().lowercase(Locale.US)
+                if (!isAllowedDownloadUrl(abiUrl) || !isValidSha256Hex(abiSha)) {
+                    return AbiResolution.Invalid
+                }
+                return AbiResolution.Selected(abi = abi, url = abiUrl, sha256 = abiSha)
+            }
+            return AbiResolution.Unsupported
+        }
+
+        // Legacy manifests without an `abis` map only ship `arm64-v8a`; 32-bit-only devices must
+        // refuse gracefully instead of downloading an incompatible arm64 APK.
+        return if (DEFAULT_ANDROID_ABI in normalizedAbis) {
+            AbiResolution.Selected(abi = DEFAULT_ANDROID_ABI, url = fallbackUrl, sha256 = fallbackSha256)
+        } else {
+            AbiResolution.Unsupported
+        }
+    }
+
     private fun tryPlanFeedUrlsNative(
         channel: VelaUpdateChannel,
         mirrorPrefixesJson: String?
@@ -479,8 +550,9 @@ object VelaUpdateChecker {
     private fun tryVerifyManifestNative(
         manifestJson: String,
         signatureB64: String,
-        expectedChannel: String
-    ): NativeCallResult<VelaAndroidRelease?> {
+        expectedChannel: String,
+        supportedAbis: List<String>
+    ): NativeCallResult<VerifiedManifestResult> {
         if (!nativeUpdaterLoaded) return NativeCallResult.Unavailable
         return try {
             val normalizedJson = nativeVerifyManifest(
@@ -488,35 +560,42 @@ object VelaUpdateChecker {
                 signatureB64,
                 expectedChannel,
                 "android"
-            ) ?: return NativeCallResult.Ready(null)
+            ) ?: return NativeCallResult.Ready(VerifiedManifestResult.Invalid)
             val obj = JSONObject(normalizedJson)
             val version = obj.optString("version", "").trim()
             val build = obj.optString("build", "0").trim().toIntOrNull() ?: 0
             val url = obj.optString("url", "").trim()
-            val sha256 = obj.optString("sha256", "").trim().lowercase()
+            val sha256 = obj.optString("sha256", "").trim().lowercase(Locale.US)
             val notes = obj.optString("notes", "").trim()
             val minSdk = if (obj.isNull("min_os")) {
-                29
+                28
             } else {
-                obj.optString("min_os", "29").trim().toIntOrNull()?.coerceAtLeast(1) ?: 29
+                obj.optString("min_os", "28").trim().toIntOrNull()?.coerceAtLeast(1) ?: 28
             }
             if (version.isEmpty() || url.isEmpty() || !isValidSha256Hex(sha256)) {
-                return NativeCallResult.Ready(null)
+                return NativeCallResult.Ready(VerifiedManifestResult.Invalid)
             }
-            NativeCallResult.Ready(
-                VelaAndroidRelease(
-                    version = version,
-                    versionCode = build,
-                    url = url,
-                    sha256 = sha256,
-                    notes = notes,
-                    minSdk = minSdk
+            val rawManifestObj = JSONObject(manifestJson.trim())
+            val abiResult = when (val resolved = resolveAbiAsset(rawManifestObj, url, sha256, supportedAbis)) {
+                is AbiResolution.Selected -> VerifiedManifestResult.Matched(
+                    VelaAndroidRelease(
+                        version = version,
+                        versionCode = build,
+                        url = resolved.url,
+                        sha256 = resolved.sha256,
+                        notes = notes,
+                        minSdk = minSdk,
+                        abi = resolved.abi
+                    )
                 )
-            )
+                AbiResolution.Unsupported -> VerifiedManifestResult.UnsupportedAbi
+                AbiResolution.Invalid -> VerifiedManifestResult.Invalid
+            }
+            NativeCallResult.Ready(abiResult)
         } catch (_: UnsatisfiedLinkError) {
             NativeCallResult.Unavailable
         } catch (_: Throwable) {
-            NativeCallResult.Ready(null)
+            NativeCallResult.Ready(VerifiedManifestResult.Invalid)
         }
     }
 
@@ -1030,20 +1109,36 @@ object VelaUpdateChecker {
     }
 
     /**
-     * Pure JVM-testable parser for `vela-update-android.json`.
+     * Pure JVM-testable parser for `vela-update-android.json`, selecting the highest-priority
+     * compatible APK entry for [supportedAbis] (falling back to top-level `arm64-v8a` only when
+     * the device supports `arm64-v8a` and the manifest predates the `abis` map).
      */
-    fun parseReleaseManifest(json: String): VelaAndroidRelease? {
+    fun parseReleaseManifest(
+        json: String,
+        supportedAbis: List<String> = deviceSupportedAbis()
+    ): VelaAndroidRelease? {
+        return when (val parsed = parseReleaseManifestDetailed(json, supportedAbis)) {
+            is VerifiedManifestResult.Matched -> parsed.release
+            VerifiedManifestResult.UnsupportedAbi,
+            VerifiedManifestResult.Invalid -> null
+        }
+    }
+
+    private fun parseReleaseManifestDetailed(
+        json: String,
+        supportedAbis: List<String>
+    ): VerifiedManifestResult {
         return try {
             val obj = JSONObject(json.trim())
             val version = obj.optString("version", "").trim()
-            if (VelaSemVer.parse(version) == null) return null
+            if (VelaSemVer.parse(version) == null) return VerifiedManifestResult.Invalid
 
             val versionCode = obj.optInt("version_code", 0)
             val url = obj.optString("url", "").trim()
-            if (!isAllowedDownloadUrl(url)) return null
+            if (!isAllowedDownloadUrl(url)) return VerifiedManifestResult.Invalid
 
-            val sha256 = obj.optString("sha256", "").trim().lowercase()
-            if (!isValidSha256Hex(sha256)) return null
+            val sha256 = obj.optString("sha256", "").trim().lowercase(Locale.US)
+            if (!isValidSha256Hex(sha256)) return VerifiedManifestResult.Invalid
 
             val notes = obj.optString("notes", "").trim()
             val minSdk = obj.optInt("min_sdk", 28).coerceAtLeast(1)
@@ -1053,16 +1148,23 @@ object VelaUpdateChecker {
                 version
             }
 
-            VelaAndroidRelease(
-                version = normalizedVersion,
-                versionCode = versionCode,
-                url = url,
-                sha256 = sha256,
-                notes = notes,
-                minSdk = minSdk
-            )
+            when (val resolved = resolveAbiAsset(obj, url, sha256, supportedAbis)) {
+                is AbiResolution.Selected -> VerifiedManifestResult.Matched(
+                    VelaAndroidRelease(
+                        version = normalizedVersion,
+                        versionCode = versionCode,
+                        url = resolved.url,
+                        sha256 = resolved.sha256,
+                        notes = notes,
+                        minSdk = minSdk,
+                        abi = resolved.abi
+                    )
+                )
+                AbiResolution.Unsupported -> VerifiedManifestResult.UnsupportedAbi
+                AbiResolution.Invalid -> VerifiedManifestResult.Invalid
+            }
         } catch (_: Throwable) {
-            null
+            VerifiedManifestResult.Invalid
         }
     }
 
@@ -1117,9 +1219,14 @@ object VelaUpdateChecker {
         currentVersion: String,
         currentVersionCode: Int,
         release: VelaAndroidRelease,
-        deviceSdk: Int = Build.VERSION.SDK_INT
+        deviceSdk: Int = Build.VERSION.SDK_INT,
+        supportedAbis: List<String> = deviceSupportedAbis()
     ): Boolean {
         if (deviceSdk < release.minSdk) return false
+        val releaseAbi = release.abi?.trim()?.lowercase(Locale.US)?.takeIf(String::isNotEmpty)
+        if (releaseAbi != null && releaseAbi !in normalizeSupportedAbis(supportedAbis)) {
+            return false
+        }
         val currentSemVer = VelaSemVer.parse(currentVersion) ?: return false
         val releaseSemVer = VelaSemVer.parse(release.version) ?: return false
         val cmp = releaseSemVer.compareTo(currentSemVer)
@@ -1247,14 +1354,15 @@ object VelaUpdateChecker {
         signatureUtf8: String,
         channel: VelaUpdateChannel,
         publicKeyUtf8: String,
-        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean?
-    ): VelaAndroidRelease? {
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean?,
+        supportedAbis: List<String>
+    ): VerifiedManifestResult {
         val cleanKey = publicKeyUtf8.trim()
         val manifestText = String(manifestBytes, Charsets.UTF_8)
         if (cleanKey.equals(pinnedManifestPublicKey, ignoreCase = true) &&
             nativeVerifier === defaultNativeEd25519Verifier
         ) {
-            when (val native = tryVerifyManifestNative(manifestText, signatureUtf8.trim(), channel.key)) {
+            when (val native = tryVerifyManifestNative(manifestText, signatureUtf8.trim(), channel.key, supportedAbis)) {
                 is NativeCallResult.Ready -> return native.value
                 NativeCallResult.Unavailable -> {}
             }
@@ -1265,8 +1373,8 @@ object VelaUpdateChecker {
             publicKeyUtf8 = cleanKey,
             nativeVerifier = nativeVerifier
         )
-        if (!isManifestSignatureAccepted(sigResult, cleanKey)) return null
-        return parseReleaseManifest(manifestText)
+        if (!isManifestSignatureAccepted(sigResult, cleanKey)) return VerifiedManifestResult.Invalid
+        return parseReleaseManifestDetailed(manifestText, supportedAbis)
     }
 
     private val defaultHttpBytesFetcher = UpdateHttpBytesFetcher { url, userAgent, accept, allowNotFoundAsNull, maxBytes, urlValidator ->
@@ -1322,7 +1430,7 @@ object VelaUpdateChecker {
     )
 
     private sealed interface ManifestRaceEvent {
-        data class DirectSuccess(val release: VelaAndroidRelease) : ManifestRaceEvent
+        data class DirectSuccess(val release: VelaAndroidRelease?) : ManifestRaceEvent
         data class CdnSuccess(val release: VelaAndroidRelease) : ManifestRaceEvent
         data class DirectSecurityFailure(val error: SecurityException) : ManifestRaceEvent
         data class CdnSecurityFailure(val error: SecurityException) : ManifestRaceEvent
@@ -1352,11 +1460,12 @@ object VelaUpdateChecker {
      *   the race keeps waiting for Direct GitHub and sibling nodes (capped by [staleDirectWaitMs]).
      */
     internal suspend fun raceFreshestManifest(
-        directTask: (suspend (onConn: (HttpURLConnection) -> Unit) -> VelaAndroidRelease)?,
+        directTask: (suspend (onConn: (HttpURLConnection) -> Unit) -> VelaAndroidRelease?)?,
         cdnTasks: List<suspend (onConn: (HttpURLConnection) -> Unit) -> VelaAndroidRelease?>,
         currentVersion: String,
         currentVersionCode: Int,
         deviceSdk: Int,
+        supportedAbis: List<String> = deviceSupportedAbis(),
         cdnFreshnessGraceMs: Long = CDN_FRESHNESS_GRACE_MS,
         staleDirectWaitMs: Long = STALE_CDN_DIRECT_WAIT_MS
     ): ManifestFetchOutcome? {
@@ -1440,7 +1549,12 @@ object VelaUpdateChecker {
                         is ManifestRaceEvent.CdnSecurityFailure -> throw event.error
                         is ManifestRaceEvent.DirectSuccess -> {
                             remainingDirect = 0
-                            best = pickNewerOutcome(best, ManifestFetchOutcome(event.release, viaDirect = true))
+                            if (event.release == null) {
+                                // Authoritative Direct manifest verified cleanly, but has no compatible ABI.
+                                best = null
+                            } else {
+                                best = pickNewerOutcome(best, ManifestFetchOutcome(event.release, viaDirect = true))
+                            }
                             // Direct GitHub is authoritative and uncached; finish immediately.
                             break
                         }
@@ -1456,7 +1570,8 @@ object VelaUpdateChecker {
                                 currentVersion = currentVersion,
                                 currentVersionCode = currentVersionCode,
                                 release = currentBest.release,
-                                deviceSdk = deviceSdk
+                                deviceSdk = deviceSdk,
+                                supportedAbis = supportedAbis
                             )
                             if (hasUpdate && (remainingDirect + remainingCdn) > 0) {
                                 val graceTarget = System.nanoTime() + cdnFreshnessGraceMs.coerceAtLeast(0L) * 1_000_000L
@@ -1564,12 +1679,14 @@ object VelaUpdateChecker {
         channel: VelaUpdateChannel,
         currentVersion: String,
         currentVersionCode: Int,
-        deviceSdk: Int = Build.VERSION.SDK_INT
+        deviceSdk: Int = Build.VERSION.SDK_INT,
+        supportedAbis: List<String> = deviceSupportedAbis()
     ): Result<VelaAndroidRelease?> = checkForUpdateInternal(
         channel = channel,
         currentVersion = currentVersion,
         currentVersionCode = currentVersionCode,
         deviceSdk = deviceSdk,
+        supportedAbis = supportedAbis,
         fetcher = defaultHttpBytesFetcher,
         nativeVerifier = defaultNativeEd25519Verifier,
         preferCdnRace = isChinaNetworkHint() || lastDirectCheckSucceeded == false
@@ -1585,9 +1702,11 @@ object VelaUpdateChecker {
         publicKeyUtf8: String = pinnedManifestPublicKey,
         preferCdnRace: Boolean = false,
         cdnFreshnessGraceMs: Long = CDN_FRESHNESS_GRACE_MS,
-        staleDirectWaitMs: Long = STALE_CDN_DIRECT_WAIT_MS
+        staleDirectWaitMs: Long = STALE_CDN_DIRECT_WAIT_MS,
+        supportedAbis: List<String> = deviceSupportedAbis()
     ): Result<VelaAndroidRelease?> = withContext(Dispatchers.IO) {
         val ua = "Vela-Android/$currentVersion"
+        val sawVerifiedUnsupportedAbi = java.util.concurrent.atomic.AtomicBoolean(false)
         try {
             val plannedCdnUrls = planFeedUrls(channel, "[]")
                 ?.filter(::isAllowedCdnFeedUrl)
@@ -1603,6 +1722,8 @@ object VelaUpdateChecker {
                             fetcher = fetcher,
                             nativeVerifier = nativeVerifier,
                             publicKeyUtf8 = publicKeyUtf8,
+                            supportedAbis = supportedAbis,
+                            onUnsupportedAbi = { sawVerifiedUnsupportedAbi.set(true) },
                             onConnectionOpened = onConn
                         )
                     }
@@ -1621,6 +1742,8 @@ object VelaUpdateChecker {
                                 fetcher = fetcher,
                                 nativeVerifier = nativeVerifier,
                                 publicKeyUtf8 = publicKeyUtf8,
+                                supportedAbis = supportedAbis,
+                                onUnsupportedAbi = { sawVerifiedUnsupportedAbi.set(true) },
                                 onConnectionOpened = onConn
                             )
                         },
@@ -1628,6 +1751,7 @@ object VelaUpdateChecker {
                         currentVersion = currentVersion,
                         currentVersionCode = currentVersionCode,
                         deviceSdk = deviceSdk,
+                        supportedAbis = supportedAbis,
                         cdnFreshnessGraceMs = cdnFreshnessGraceMs,
                         staleDirectWaitMs = staleDirectWaitMs
                     )
@@ -1636,7 +1760,7 @@ object VelaUpdateChecker {
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (raceErr: Throwable) {
-                    fetchSignedMirrorRelease(
+                    val mirrorRes = fetchSignedMirrorRelease(
                         channel = channel,
                         userAgent = ua,
                         fetcher = fetcher,
@@ -1645,26 +1769,31 @@ object VelaUpdateChecker {
                         currentVersion = currentVersion,
                         currentVersionCode = currentVersionCode,
                         deviceSdk = deviceSdk,
+                        supportedAbis = supportedAbis,
+                        onUnsupportedAbi = { sawVerifiedUnsupportedAbi.set(true) },
                         freshnessGraceMs = minOf(cdnFreshnessGraceMs, 600L)
-                    )?.let {
-                        ManifestFetchOutcome(it, viaDirect = false)
-                    } ?: throw raceErr
+                    )
+                    when {
+                        mirrorRes != null -> ManifestFetchOutcome(mirrorRes, viaDirect = false)
+                        sawVerifiedUnsupportedAbi.get() -> null
+                        else -> throw raceErr
+                    }
                 }
             } else {
                 // Non-CN / healthy direct route: try Direct GitHub first with tight timeouts,
                 // never bypassing a SecurityException via CDN/mirrors.
                 try {
-                    ManifestFetchOutcome(
-                        release = fetchDirectGitHubRelease(
-                            channel = channel,
-                            userAgent = ua,
-                            fetcher = fetcher,
-                            nativeVerifier = nativeVerifier,
-                            publicKeyUtf8 = publicKeyUtf8,
-                            onConnectionOpened = null
-                        ),
-                        viaDirect = true
+                    val directRelease = fetchDirectGitHubRelease(
+                        channel = channel,
+                        userAgent = ua,
+                        fetcher = fetcher,
+                        nativeVerifier = nativeVerifier,
+                        publicKeyUtf8 = publicKeyUtf8,
+                        supportedAbis = supportedAbis,
+                        onUnsupportedAbi = { sawVerifiedUnsupportedAbi.set(true) },
+                        onConnectionOpened = null
                     )
+                    directRelease?.let { ManifestFetchOutcome(release = it, viaDirect = true) }
                 } catch (directErr: Throwable) {
                     if (directErr is SecurityException) throw directErr
                     if (directErr is CancellationException) throw directErr
@@ -1675,6 +1804,7 @@ object VelaUpdateChecker {
                             currentVersion = currentVersion,
                             currentVersionCode = currentVersionCode,
                             deviceSdk = deviceSdk,
+                            supportedAbis = supportedAbis,
                             cdnFreshnessGraceMs = cdnFreshnessGraceMs,
                             staleDirectWaitMs = staleDirectWaitMs
                         )
@@ -1685,8 +1815,8 @@ object VelaUpdateChecker {
                     } catch (_: Throwable) {
                         null
                     }
-                    cdnOutcome
-                        ?: fetchSignedMirrorRelease(
+                    val mirrorRes = if (cdnOutcome == null) {
+                        fetchSignedMirrorRelease(
                             channel = channel,
                             userAgent = ua,
                             fetcher = fetcher,
@@ -1695,11 +1825,19 @@ object VelaUpdateChecker {
                             currentVersion = currentVersion,
                             currentVersionCode = currentVersionCode,
                             deviceSdk = deviceSdk,
+                            supportedAbis = supportedAbis,
+                            onUnsupportedAbi = { sawVerifiedUnsupportedAbi.set(true) },
                             freshnessGraceMs = minOf(cdnFreshnessGraceMs, 600L)
-                        )?.let {
-                            ManifestFetchOutcome(it, viaDirect = false)
-                        }
-                        ?: throw directErr
+                        )
+                    } else {
+                        null
+                    }
+                    when {
+                        cdnOutcome != null -> cdnOutcome
+                        mirrorRes != null -> ManifestFetchOutcome(mirrorRes, viaDirect = false)
+                        sawVerifiedUnsupportedAbi.get() -> null
+                        else -> throw directErr
+                    }
                 }
             }
 
@@ -1707,8 +1845,10 @@ object VelaUpdateChecker {
             // nothing or only a stale (<= current) manifest, also consult Tier-3 signed mirrors
             // (backing onto `raw.githubusercontent.com/Surfire/Vela/update-feed/`) and take the
             // highest verified SemVer.
-            val needsMirrorFreshnessCheck = outcome == null ||
-                (!outcome.viaDirect && !isUpdateAvailable(currentVersion, currentVersionCode, outcome.release, deviceSdk))
+            val needsMirrorFreshnessCheck = !sawVerifiedUnsupportedAbi.get() && (
+                outcome == null ||
+                    (!outcome.viaDirect && !isUpdateAvailable(currentVersion, currentVersionCode, outcome.release, deviceSdk, supportedAbis))
+                )
             if (needsMirrorFreshnessCheck) {
                 val mirrorRelease = fetchSignedMirrorRelease(
                     channel = channel,
@@ -1719,6 +1859,8 @@ object VelaUpdateChecker {
                     currentVersion = currentVersion,
                     currentVersionCode = currentVersionCode,
                     deviceSdk = deviceSdk,
+                    supportedAbis = supportedAbis,
+                    onUnsupportedAbi = { sawVerifiedUnsupportedAbi.set(true) },
                     freshnessGraceMs = minOf(cdnFreshnessGraceMs, 600L)
                 )
                 if (mirrorRelease != null) {
@@ -1731,7 +1873,7 @@ object VelaUpdateChecker {
             }
             val release = outcome?.release
             val update = if (release != null &&
-                isUpdateAvailable(currentVersion, currentVersionCode, release, deviceSdk)
+                isUpdateAvailable(currentVersion, currentVersionCode, release, deviceSdk, supportedAbis)
             ) {
                 release
             } else {
@@ -1739,7 +1881,7 @@ object VelaUpdateChecker {
             }
             VelaDiagnosticLog.i(
                 "Update",
-                "checkForUpdate ok channel=${channel.key} viaDirect=${outcome?.viaDirect} latest=${release?.version ?: "none"} updateAvailable=${update != null}"
+                "checkForUpdate ok channel=${channel.key} viaDirect=${outcome?.viaDirect} latest=${release?.version ?: "none"} abi=${release?.abi ?: "none"} updateAvailable=${update != null}"
             )
             Result.success(update)
         } catch (ce: CancellationException) {
@@ -1759,8 +1901,10 @@ object VelaUpdateChecker {
         fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
         nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = defaultNativeEd25519Verifier,
         publicKeyUtf8: String = pinnedManifestPublicKey,
+        supportedAbis: List<String> = deviceSupportedAbis(),
+        onUnsupportedAbi: (() -> Unit)? = null,
         onConnectionOpened: ((HttpURLConnection) -> Unit)? = null
-    ): VelaAndroidRelease {
+    ): VelaAndroidRelease? {
         val manifestUrl = when (channel) {
             VelaUpdateChannel.STABLE -> STABLE_MANIFEST_URL
             VelaUpdateChannel.PRERELEASE -> {
@@ -1797,11 +1941,16 @@ object VelaUpdateChecker {
             urlValidator = ::isAllowedDownloadUrl
         ) ?: throw IOException("直连 GitHub 更新清单返回 404")
 
-        val release = parseReleaseManifest(String(manifestBytes, Charsets.UTF_8))
-            ?: throw IOException("更新清单格式无效")
-
-        if (!isOfficialGitHubReleaseUrl(release.url)) {
-            throw SecurityException("更新包下载地址非官方 GitHub Releases 路径")
+        val manifestText = String(manifestBytes, Charsets.UTF_8)
+        val parsed = parseReleaseManifestDetailed(manifestText, supportedAbis)
+        when (parsed) {
+            is VerifiedManifestResult.Matched -> {
+                if (!isOfficialGitHubReleaseUrl(parsed.release.url)) {
+                    throw SecurityException("更新包下载地址非官方 GitHub Releases 路径")
+                }
+            }
+            VerifiedManifestResult.UnsupportedAbi -> {}
+            VerifiedManifestResult.Invalid -> throw IOException("更新清单格式无效")
         }
 
         val pinnedKey = publicKeyUtf8.trim()
@@ -1829,22 +1978,31 @@ object VelaUpdateChecker {
 
             if (detachedSigBytes != null) {
                 val sigUtf8 = String(detachedSigBytes, Charsets.UTF_8)
-                val verifiedRelease = if (pinnedKey.equals(pinnedManifestPublicKey, ignoreCase = true) &&
+                val verifiedNative = if (pinnedKey.equals(pinnedManifestPublicKey, ignoreCase = true) &&
                     nativeVerifier === defaultNativeEd25519Verifier
                 ) {
-                    when (val native = tryVerifyManifestNative(String(manifestBytes, Charsets.UTF_8), sigUtf8.trim(), channel.key)) {
+                    when (val native = tryVerifyManifestNative(manifestText, sigUtf8.trim(), channel.key, supportedAbis)) {
                         is NativeCallResult.Ready -> native.value
-                            ?: throw SecurityException("更新清单 Ed25519 签名或策略验证失败")
                         NativeCallResult.Unavailable -> null
                     }
                 } else {
                     null
                 }
-                if (verifiedRelease != null) {
-                    if (!isOfficialGitHubReleaseUrl(verifiedRelease.url)) {
-                        throw SecurityException("更新包下载地址非官方 GitHub Releases 路径")
+                if (verifiedNative != null) {
+                    return when (verifiedNative) {
+                        is VerifiedManifestResult.Matched -> {
+                            if (!isOfficialGitHubReleaseUrl(verifiedNative.release.url)) {
+                                throw SecurityException("更新包下载地址非官方 GitHub Releases 路径")
+                            }
+                            verifiedNative.release
+                        }
+                        VerifiedManifestResult.UnsupportedAbi -> {
+                            onUnsupportedAbi?.invoke()
+                            null
+                        }
+                        VerifiedManifestResult.Invalid ->
+                            throw SecurityException("更新清单 Ed25519 签名或策略验证失败")
                     }
-                    return verifiedRelease
                 }
                 val sigResult = verifyReleaseManifestSignature(
                     manifestBytes = manifestBytes,
@@ -1861,7 +2019,14 @@ object VelaUpdateChecker {
                 throw IOException("直连 GitHub 更新清单缺少可验证的 Ed25519 签名", sigFetchError)
             }
         }
-        return release
+        return when (parsed) {
+            is VerifiedManifestResult.Matched -> parsed.release
+            VerifiedManifestResult.UnsupportedAbi -> {
+                onUnsupportedAbi?.invoke()
+                null
+            }
+            VerifiedManifestResult.Invalid -> throw IOException("更新清单格式无效")
+        }
     }
 
     private fun fetchSignedCdnReleaseFromUrl(
@@ -1871,6 +2036,8 @@ object VelaUpdateChecker {
         fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
         nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = defaultNativeEd25519Verifier,
         publicKeyUtf8: String = pinnedManifestPublicKey,
+        supportedAbis: List<String> = deviceSupportedAbis(),
+        onUnsupportedAbi: (() -> Unit)? = null,
         onConnectionOpened: ((HttpURLConnection) -> Unit)? = null
     ): VelaAndroidRelease? {
         val pinnedKey = publicKeyUtf8.trim()
@@ -1904,15 +2071,24 @@ object VelaUpdateChecker {
             )
         }.getOrNull() ?: return null
 
-        val release = verifyAndParseSignedManifest(
+        val verified = verifyAndParseSignedManifest(
             manifestBytes = manifestBytes,
             signatureUtf8 = String(sigBytes, Charsets.UTF_8),
             channel = channel,
             publicKeyUtf8 = pinnedKey,
-            nativeVerifier = nativeVerifier
-        ) ?: return null
-        if (!isOfficialGitHubReleaseUrl(release.url)) return null
-        return release
+            nativeVerifier = nativeVerifier,
+            supportedAbis = supportedAbis
+        )
+        return when (verified) {
+            is VerifiedManifestResult.Matched -> {
+                if (isOfficialGitHubReleaseUrl(verified.release.url)) verified.release else null
+            }
+            VerifiedManifestResult.UnsupportedAbi -> {
+                onUnsupportedAbi?.invoke()
+                null
+            }
+            VerifiedManifestResult.Invalid -> null
+        }
     }
 
     private suspend fun resolveGitHubMirrors(
@@ -2007,6 +2183,8 @@ object VelaUpdateChecker {
         currentVersion: String = "0.0.0",
         currentVersionCode: Int = 0,
         deviceSdk: Int = Build.VERSION.SDK_INT,
+        supportedAbis: List<String> = deviceSupportedAbis(),
+        onUnsupportedAbi: (() -> Unit)? = null,
         freshnessGraceMs: Long = 600L
     ): VelaAndroidRelease? {
         val pinnedKey = publicKeyUtf8.trim()
@@ -2054,14 +2232,24 @@ object VelaUpdateChecker {
                             null
                         }
                         if (manifestBytes != null && sigBytes != null) {
-                            val release = verifyAndParseSignedManifest(
-                                manifestBytes = manifestBytes,
-                                signatureUtf8 = String(sigBytes, Charsets.UTF_8),
-                                channel = channel,
-                                publicKeyUtf8 = pinnedKey,
-                                nativeVerifier = nativeVerifier
-                            )
-                            if (release != null && isOfficialGitHubReleaseUrl(release.url)) release else null
+                            when (
+                                val verified = verifyAndParseSignedManifest(
+                                    manifestBytes = manifestBytes,
+                                    signatureUtf8 = String(sigBytes, Charsets.UTF_8),
+                                    channel = channel,
+                                    publicKeyUtf8 = pinnedKey,
+                                    nativeVerifier = nativeVerifier,
+                                    supportedAbis = supportedAbis
+                                )
+                            ) {
+                                is VerifiedManifestResult.Matched ->
+                                    if (isOfficialGitHubReleaseUrl(verified.release.url)) verified.release else null
+                                VerifiedManifestResult.UnsupportedAbi -> {
+                                    onUnsupportedAbi?.invoke()
+                                    null
+                                }
+                                VerifiedManifestResult.Invalid -> null
+                            }
                         } else {
                             null
                         }
@@ -2074,6 +2262,7 @@ object VelaUpdateChecker {
                 currentVersion = currentVersion,
                 currentVersionCode = currentVersionCode,
                 deviceSdk = deviceSdk,
+                supportedAbis = supportedAbis,
                 cdnFreshnessGraceMs = freshnessGraceMs,
                 staleDirectWaitMs = freshnessGraceMs
             )?.release

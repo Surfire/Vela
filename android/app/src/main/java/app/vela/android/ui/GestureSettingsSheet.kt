@@ -43,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,7 +58,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Pure presentation helpers for v0.7.0 Trackpad Engine 2.0 preset labels and dynamic cheat sheet.
+ * Pure presentation helpers for Trackpad Engine 2.0 preset labels and edge-accurate dynamic cheat sheet.
  */
 fun gesturePresetTitle(preset: GesturePreset): String = when (preset) {
     GesturePreset.MAC_NATIVE -> "Mac 原生多指"
@@ -72,9 +73,9 @@ fun gesturePresetShortLabel(preset: GesturePreset): String = when (preset) {
 }
 
 fun gesturePresetSubtitle(preset: GesturePreset): String = when (preset) {
-    GesturePreset.MAC_NATIVE -> "三星平板 / 原生安卓 / 已关三指截屏推荐"
-    GesturePreset.CHORDED_MODIFIER -> "国产 ROM 零冲突（任意位置按住轻震 + 另一指操作）"
-    GesturePreset.ONE_HANDED_CAPSULE -> "单手握持（1/2 指 + 悬浮胶囊快扫）"
+    GesturePreset.ONE_HANDED_CAPSULE -> "手机默认 · 无三指冲突（1/2 指触控 + 胶囊切屏）"
+    GesturePreset.CHORDED_MODIFIER -> "平板默认 · 零三指冲突（按住轻震 + 第二指操作）"
+    GesturePreset.MAC_NATIVE -> "进阶选项 · 需先在系统设置关闭三指截屏与三指分屏"
 }
 
 data class GestureCheatSheetItem(
@@ -84,7 +85,8 @@ data class GestureCheatSheetItem(
 
 fun buildGestureCheatSheetItems(
     config: TouchpadTuningConfig,
-    hostOs: String = "macos"
+    hostOs: String = "macos",
+    collapsedHandleEdge: DockHandleEdge = DockHandleEdge.BOTTOM
 ): List<GestureCheatSheetItem> {
     val isWindows = WindowsLockUnlockPolicy.isWindowsHost(hostOs)
     val missionLabel = if (isWindows) "任务视图 (Win+Tab)" else "调度中心 (Mission Control)"
@@ -184,22 +186,39 @@ fun buildGestureCheatSheetItems(
                 }
             }
             GesturePreset.ONE_HANDED_CAPSULE -> {
-                add(
-                    GestureCheatSheetItem(
-                        gesture = "底栏 / 悬浮胶囊左右扫",
-                        action = "切换桌面空间 (Space)"
+                if (collapsedHandleEdge.isHorizontalEdge) {
+                    val edgeName = if (collapsedHandleEdge == DockHandleEdge.TOP) "顶部" else "底部"
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = "底栏 / ${edgeName}悬浮胶囊左右扫",
+                            action = "切换桌面空间 (Space)"
+                        )
                     )
-                )
-                add(
-                    GestureCheatSheetItem(
-                        gesture = "底栏 / 悬浮胶囊向内快扫",
-                        action = "$missionLabel / 快速切屏"
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = "底栏 / ${edgeName}悬浮胶囊向内滑",
+                            action = "快速切换电脑与屏幕"
+                        )
                     )
-                )
+                } else {
+                    val sideName = if (collapsedHandleEdge == DockHandleEdge.LEFT) "左侧" else "右侧"
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = "${sideName}把手上下扫 / 展开底栏左右扫",
+                            action = "切换桌面空间 (Space)"
+                        )
+                    )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = "展开底栏上滑（${sideName}把手已避让系统返回）",
+                            action = "快速切换电脑与屏幕"
+                        )
+                    )
+                }
                 add(
                     GestureCheatSheetItem(
                         gesture = "长按底栏键盘图标",
-                        action = "锁定 / 解锁自动弹出键盘"
+                        action = "本次会话暂停 / 恢复自动弹键盘"
                     )
                 )
             }
@@ -209,11 +228,11 @@ fun buildGestureCheatSheetItems(
 
 internal fun formatGestureTuningSummary(
     config: TouchpadTuningConfig,
+    @Suppress("UNUSED_PARAMETER")
     relativeMouseForced: Boolean = false
 ): String {
     val clean = config.sanitized()
     val parts = buildList {
-        if (relativeMouseForced) add("相对鼠标 (FPS)")
         add("指针 ${formatSpeedMultiplier(clean.pointerSpeed)}")
         add("滚轮 ${formatSpeedMultiplier(clean.scrollSpeed)}")
         add(if (clean.naturalScroll) "自然滚动" else "传统滚动")
@@ -244,7 +263,8 @@ internal fun gesturePresetSubtitle(context: Context, preset: GesturePreset): Str
 internal fun buildGestureCheatSheetItems(
     context: Context,
     config: TouchpadTuningConfig,
-    hostOs: String
+    hostOs: String,
+    collapsedHandleEdge: DockHandleEdge = DockHandleEdge.BOTTOM
 ): List<GestureCheatSheetItem> {
     val isWindows = WindowsLockUnlockPolicy.isWindowsHost(hostOs)
     val missionLabel = if (isWindows) context.getString(R.string.gesture_cheat_mission_win) else context.getString(R.string.gesture_cheat_mission_mac)
@@ -343,18 +363,41 @@ internal fun buildGestureCheatSheetItems(
                 }
             }
             GesturePreset.ONE_HANDED_CAPSULE -> {
-                add(
-                    GestureCheatSheetItem(
-                        gesture = context.getString(R.string.gesture_cheat_capsule_lr_g),
-                        action = context.getString(R.string.gesture_cheat_spaces_a)
+                if (collapsedHandleEdge.isHorizontalEdge) {
+                    val edgeName = context.getString(
+                        if (collapsedHandleEdge == DockHandleEdge.TOP) R.string.gesture_edge_top
+                        else R.string.gesture_edge_bottom
                     )
-                )
-                add(
-                    GestureCheatSheetItem(
-                        gesture = context.getString(R.string.gesture_cheat_capsule_in_g),
-                        action = context.getString(R.string.gesture_cheat_capsule_in_a_format, missionLabel)
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_capsule_h_lr_g_format, edgeName),
+                            action = context.getString(R.string.gesture_cheat_spaces_a)
+                        )
                     )
-                )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_capsule_h_in_g_format, edgeName),
+                            action = context.getString(R.string.gesture_cheat_capsule_quick_switch_a)
+                        )
+                    )
+                } else {
+                    val sideName = context.getString(
+                        if (collapsedHandleEdge == DockHandleEdge.LEFT) R.string.gesture_edge_left
+                        else R.string.gesture_edge_right
+                    )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_capsule_v_ud_g_format, sideName),
+                            action = context.getString(R.string.gesture_cheat_spaces_a)
+                        )
+                    )
+                    add(
+                        GestureCheatSheetItem(
+                            gesture = context.getString(R.string.gesture_cheat_capsule_v_up_g_format, sideName),
+                            action = context.getString(R.string.gesture_cheat_capsule_quick_switch_a)
+                        )
+                    )
+                }
                 add(
                     GestureCheatSheetItem(
                         gesture = context.getString(R.string.gesture_cheat_kb_longpress_g),
@@ -393,6 +436,10 @@ private fun snapSpeedStep(raw: Float): Float {
 /**
  * In-session Liquid Glass Trackpad & Gesture Settings sheet (hosted inside [ImmersiveOledSheet]).
  * Strictly uses [VelaColors] tokens with zero raw hex values so `check-design-tokens.py` stays green.
+ *
+ * Note: [relativeMouseForced] and [onToggleRelativeMouseForced] are retained solely for source
+ * compatibility with older call sites; Relative Mouse (FPS) lives exclusively in unified Input
+ * settings so it is never duplicated here.
  */
 @Composable
 fun GestureSettingsSheetContent(
@@ -402,24 +449,37 @@ fun GestureSettingsSheetContent(
     onConfigChange: (TouchpadTuningConfig) -> Unit,
     onSwitchToChordedPreset: () -> Unit,
     onResetDefaults: () -> Unit = { onConfigChange(TouchpadTuningConfig.DEFAULT) },
+    @Suppress("UNUSED_PARAMETER")
     relativeMouseForced: Boolean = false,
-    onToggleRelativeMouseForced: (Boolean) -> Unit = {}
+    @Suppress("UNUSED_PARAMETER")
+    onToggleRelativeMouseForced: (Boolean) -> Unit = {},
+    directTouchMode: Boolean = false,
+    onSwitchToTrackpadMode: () -> Unit = {},
+    collapsedHandleEdge: DockHandleEdge = DockHandleEdge.BOTTOM
 ) {
     val composeView = LocalView.current
     val context = LocalContext.current
+    val smallestWidthDp = LocalConfiguration.current.smallestScreenWidthDp
+    val recommendedPreset = remember(smallestWidthDp) {
+        GesturePreset.defaultForSmallestWidthDp(smallestWidthDp)
+    }
+    val recommendedDefaultConfig = remember(smallestWidthDp) {
+        TouchpadTuningConfig.defaultForSmallestWidthDp(smallestWidthDp)
+    }
     val cleanConfig = remember(config) { config.sanitized() }
     val isWindows = remember(hostOs) { WindowsLockUnlockPolicy.isWindowsHost(hostOs) }
-    val cheatSheetItems = remember(context, cleanConfig, hostOs) {
-        buildGestureCheatSheetItems(context, cleanConfig, hostOs)
+    val cheatSheetItems = remember(context, cleanConfig, hostOs, collapsedHandleEdge) {
+        buildGestureCheatSheetItems(context, cleanConfig, hostOs, collapsedHandleEdge)
     }
+    var pendingMacNativeOptIn by remember { mutableStateOf(false) }
     var tuningExpanded by remember { mutableStateOf(false) }
     val chevronRotation by animateFloatAsState(
         targetValue = if (tuningExpanded) 180f else 0f,
         animationSpec = tween(durationMillis = 180),
         label = "gestureTuningChevron"
     )
-    val tuningSummary = remember(context, cleanConfig, relativeMouseForced) {
-        formatGestureTuningSummary(context, cleanConfig, relativeMouseForced)
+    val tuningSummary = remember(context, cleanConfig) {
+        formatGestureTuningSummary(context, cleanConfig)
     }
 
     Column(
@@ -449,7 +509,7 @@ fun GestureSettingsSheetContent(
                     color = VelaColors.TextSecondary
                 )
             }
-            if (cleanConfig != TouchpadTuningConfig.DEFAULT || relativeMouseForced) {
+            if (cleanConfig != recommendedDefaultConfig) {
                 Surface(
                     color = VelaColors.ElevatedSurface,
                     shape = RoundedCornerShape(10.dp),
@@ -458,6 +518,7 @@ fun GestureSettingsSheetContent(
                         .clip(RoundedCornerShape(10.dp))
                         .clickable {
                             VelaHaptics.tick(composeView)
+                            pendingMacNativeOptIn = false
                             onResetDefaults()
                         }
                 ) {
@@ -468,6 +529,54 @@ fun GestureSettingsSheetContent(
                         color = VelaColors.TextPrimary,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                     )
+                }
+            }
+        }
+
+        // Direct-touch mode notice banner with 1-tap switch back to Trackpad
+        AnimatedVisibility(
+            visible = directTouchMode,
+            enter = expandVertically(tween(180)) + fadeIn(tween(160)),
+            exit = shrinkVertically(tween(160)) + fadeOut(tween(120))
+        ) {
+            Surface(
+                color = VelaColors.AccentSoft,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "当前为直触模式，切回触控板后手势生效",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        color = VelaColors.AccentCyan,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                VelaHaptics.confirm(composeView)
+                                onSwitchToTrackpadMode()
+                            }
+                    ) {
+                        Text(
+                            text = "切回触控板",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VelaColors.OnAccent,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                        )
+                    }
                 }
             }
         }
@@ -521,10 +630,11 @@ fun GestureSettingsSheetContent(
             }
         }
 
-        // 1. 3 Selectable Preset Cards
+        // 1. 3 Selectable Preset Cards (safe defaults first; MAC_NATIVE requires explicit opt-in)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             GesturePreset.entries.forEach { preset ->
                 val selected = cleanConfig.preset == preset
+                val isRecommended = preset == recommendedPreset
                 Surface(
                     color = if (selected) VelaColors.AccentSoft else VelaColors.CardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -538,48 +648,142 @@ fun GestureSettingsSheetContent(
                         .clickable {
                             if (!selected) {
                                 VelaHaptics.tick(composeView)
-                                onConfigChange(cleanConfig.copy(preset = preset))
+                                if (preset == GesturePreset.MAC_NATIVE) {
+                                    pendingMacNativeOptIn = true
+                                } else {
+                                    pendingMacNativeOptIn = false
+                                    onConfigChange(cleanConfig.copy(preset = preset))
+                                }
                             }
                         }
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(18.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (selected) VelaColors.AccentCyan else VelaColors.ElevatedSurface
-                                ),
-                            contentAlignment = Alignment.Center
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            if (selected) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(VelaColors.OnAccent)
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (selected) VelaColors.AccentCyan else VelaColors.ElevatedSurface
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (selected) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(VelaColors.OnAccent)
+                                    )
+                                }
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = gesturePresetTitle(context, preset),
+                                        fontSize = 14.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = VelaColors.TextPrimary
+                                    )
+                                    if (isRecommended) {
+                                        Surface(
+                                            color = VelaColors.AccentSoft,
+                                            shape = RoundedCornerShape(6.dp),
+                                            border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.42f))
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.gesture_preset_recommended),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = VelaColors.AccentCyan,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = gesturePresetSubtitle(context, preset),
+                                    fontSize = 11.5.sp,
+                                    color = VelaColors.TextSecondary
                                 )
                             }
                         }
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                text = gesturePresetTitle(context, preset),
-                                fontSize = 14.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = VelaColors.TextPrimary
-                            )
-                            Text(
-                                text = gesturePresetSubtitle(context, preset),
-                                fontSize = 11.5.sp,
-                                color = VelaColors.TextSecondary
-                            )
+
+                        // Inline opt-in confirmation when enabling MAC_NATIVE 3-finger gestures
+                        if (preset == GesturePreset.MAC_NATIVE && pendingMacNativeOptIn && !selected) {
+                            Surface(
+                                color = VelaColors.WarningAmber.copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(0.75.dp, VelaColors.WarningAmber.copy(alpha = 0.42f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.gesture_mac_native_opt_in_notice),
+                                        fontSize = 11.5.sp,
+                                        color = VelaColors.TextSecondary
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Surface(
+                                            color = VelaColors.ElevatedSurface,
+                                            shape = RoundedCornerShape(9.dp),
+                                            border = BorderStroke(0.75.dp, VelaColors.Hairline),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .clickable {
+                                                    VelaHaptics.tick(composeView)
+                                                    pendingMacNativeOptIn = false
+                                                }
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.gesture_mac_native_opt_in_cancel),
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = VelaColors.TextSecondary,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                        Surface(
+                                            color = VelaColors.AccentCyan,
+                                            shape = RoundedCornerShape(9.dp),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .clickable {
+                                                    VelaHaptics.confirm(composeView)
+                                                    pendingMacNativeOptIn = false
+                                                    onConfigChange(cleanConfig.copy(preset = GesturePreset.MAC_NATIVE))
+                                                }
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.gesture_mac_native_opt_in_confirm),
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = VelaColors.OnAccent,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -637,7 +841,7 @@ fun GestureSettingsSheetContent(
             GesturePreset.ONE_HANDED_CAPSULE -> Unit
         }
 
-        // 3. Dynamic Interactive Gesture Cheat-Sheet Card
+        // 3. Dynamic Interactive Gesture Cheat-Sheet Card (synced with collapsedHandleEdge)
         Surface(
             color = VelaColors.CardSurface,
             shape = RoundedCornerShape(16.dp),
@@ -705,7 +909,7 @@ fun GestureSettingsSheetContent(
             }
         }
 
-        // 4. Collapsible Ergonomics & Tuning Controls
+        // 4. Collapsible Ergonomics & Tuning Controls (duplicate Relative Mouse FPS toggle removed)
         Surface(
             color = VelaColors.CardSurface,
             shape = RoundedCornerShape(16.dp),
@@ -813,16 +1017,6 @@ fun GestureSettingsSheetContent(
                             checked = cleanConfig.twoFingerBackForwardEnabled,
                             onCheckedChange = { enabled ->
                                 onConfigChange(cleanConfig.copy(twoFingerBackForwardEnabled = enabled))
-                            }
-                        )
-
-                        GestureSwitchRow(
-                            label = stringResource(R.string.overlay_adv_relative_mouse_label),
-                            subtitle = stringResource(R.string.gesture_tuning_relative_mouse_sub),
-                            checked = relativeMouseForced,
-                            onCheckedChange = { enabled ->
-                                VelaHaptics.tick(composeView)
-                                onToggleRelativeMouseForced(enabled)
                             }
                         )
                     }

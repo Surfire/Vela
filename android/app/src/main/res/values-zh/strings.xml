@@ -752,4 +752,89 @@
     <string name="toast_virtual_resolution_saved_on_virtual">已保存虚拟屏分辨率（切换至虚拟副屏后生效）</string>
     <string name="toast_virtual_resolution_auto">虚拟屏分辨率：自动 (%1$d×%2$d)</string>
     <string name="toast_virtual_resolution_fixed">虚拟屏分辨率：%1$d×%2$d (%3$d%%)</string>
+
+    <!-- Added for PR #154 UI/UX Redesign & TV Support -->
+    <string name="dock_cd_keyboard_paused">键盘（已暂停自动弹出）</string>
+    <string name="dock_cd_keyboard_unpaused">键盘</string>
+    <string name="dock_cd_keyboard_resume_action">恢复自动弹出键盘</string>
+    <string name="dock_cd_keyboard_pause_action">暂停自动弹出键盘</string>
+    <string name="dock_toast_auto_ime_paused">已暂停自动弹键盘（长按键盘按钮可恢复）</string>
+    <string name="dock_toast_auto_ime_resumed">已恢复自动弹键盘</string>
+    <string name="session_host_addr_not_configured">未配置主机地址</string>
+
+    <string name="switcher_action_other_screen_focus_virtual">点击在原屏聚焦（点「拉入」移至虚拟屏）</string>
+    <string name="switcher_action_other_screen_focus_current">点击聚焦</string>
+    <string name="switcher_pull_button_label">拉入</string>
+    <string name="switcher_return_all_in_progress_toast">正在归位已拉入窗口…</string>
+    <string name="switcher_cd_on_virtual_with_desc_format">位于虚拟屏，%1$s</string>
+    <string name="switcher_cd_on_screen_with_desc_format">位于屏幕 %1$d，%2$s</string>
+
+    <string name="shortcut_editor_keycaps_windows">当前电脑：Windows · 键帽按 Win / Alt 显示</string>
+    <string name="shortcut_editor_keycaps_macos">当前电脑：macOS · 键帽按 ⌘ / ⌥ 显示</string>
+    <string name="shortcut_editor_name_placeholder_windows_format">例如：%1$s</string>
+
+    <string name="quick_switcher_cd_close">关闭屏幕选择器</string>
+    <string name="quick_switcher_close">关闭</string>
+    <string name="quick_switcher_cd_card_active_suffix">，当前激活</string>
+
+    <string name="gesture_preset_recommended">推荐</string>
+    <string name="gesture_mac_native_opt_in_notice">macOS 原生模式会将三指左右滑动用于切换空间，从而覆盖 Vela 三指快切手势。确认开启吗？</string>
+    <string name="gesture_mac_native_opt_in_cancel">取消</string>
+    <string name="gesture_mac_native_opt_in_confirm">确认开启</string>
+    <string name="gesture_edge_top">顶部</string>
+    <string name="gesture_edge_bottom">底部</string>
+    <string name="gesture_edge_left">左侧</string>
+    <string name="gesture_edge_right">右侧</string>
+    <string name="gesture_cheat_capsule_h_lr_g_format">%1$s胶囊左右滑</string>
+    <string name="gesture_cheat_capsule_h_in_g_format">%1$s胶囊向内滑</string>
+    <string name="gesture_cheat_capsule_v_ud_g_format">%1$s胶囊上下滑</string>
+    <string name="gesture_cheat_capsule_v_up_g_format">%1$s胶囊上滑</string>
+    <string name="gesture_cheat_capsule_quick_switch_a">快切电脑 / 屏幕</string>
+
+    <string name="gamepad_sheet_subtitle_unsupported">当前电脑暂不支持虚拟手柄</string>
+    <string name="gamepad_trigger_locked_format">%1$s 已锁定</string>
+    <string name="gamepad_top_settings">设置</string>
+    <string name="gamepad_top_exit">退出</string>
+
+    <string name="lock_os_computer">电脑</string>
+    <string name="lock_hint_windows_service">Windows 主机服务已运行，输入 Windows 账户密码即可解锁并连接。</string>
+    <string name="lock_hint_generic_unlock">输入电脑登录密码即可解锁并继续会话。</string>
+    <string name="lock_hint_quic_os_format">已直连 %1$s QUIC 通道，输入密码即可解锁。</string>
+    <string name="lock_hint_sharing_os_format">已通过屏幕共享连接 %1$s 锁屏界面，输入登录密码即可解锁。</string>
+    <string name="lock_cd_live_frame_os_format">%1$s 实时锁屏画面</string>
+    <string name="lock_loading_frame_os_format">正在加载 %1$s 锁屏画面…</string>
+    <string name="lock_banner_sharing_os_format">%1$s 已锁屏 · 屏幕共享解锁模式</string>
+    <string name="lock_windows_username_label">Windows 用户名（可选）</string>
+    <string name="lock_generic_username_label">用户名（可选）</string>
+    <string name="lock_windows_password_label">Windows 登录密码</string>
+    <string name="lock_generic_password_label">登录密码</string>
+    <string name="lock_unlock_os_btn_format">解锁 %1$s</string>
+
+    <string name="overlay_more_close_gamepad">关闭手柄</string>
+    <string name="overlay_more_gamepad_short">手柄</string>
+    <string name="overlay_more_add_other_computer">添加其他电脑</string>
+    <string name="overlay_more_open_quick_switcher">打开屏幕选择器</string>
+    <string name="overlay_more_open_quick_switcher_sub">快速切换电脑与显示屏幕</string>
+    <string name="overlay_adv_remote_audio">远程音频</string>
+    <string name="overlay_adv_remote_audio_sub">将电脑声音传输到本机播放</string>
+    <string name="overlay_adv_client_cursor_sub">本地渲染指针以降低操作延迟</string>
+    <string name="overlay_adv_swap_ctrl_cmd_sub">外接键盘时交换 Ctrl 与 Command 键</string>
+    <string name="overlay_adv_telemetry_hud_sub">显示帧率、延迟、码率与解码状态</string>
+    <string name="overlay_diag_path_prefix">链路：</string>
+    <string name="overlay_diag_color_prefix">色彩：</string>
+    <string name="overlay_cd_back_control_center">返回控制中心</string>
+
+    <string name="main_pairing_parsed_connecting">已解析配对信息，正在连接…</string>
+    <string name="main_pairing_imported_list">已导入配对信息到电脑列表</string>
+    <string name="main_endpoint_empty_hint_tv">选择局域网电脑或点击右上角 + 添加</string>
+    <string name="main_lan_discovered_tv_title">附近局域网电脑 · 点击输入验证码配对</string>
+    <string name="main_pair_badge_enter_code">输入验证码配对</string>
+    <string name="main_sheet_lan_manual_title">局域网发现的电脑（点击填入地址 · 首次仍需配对）</string>
+    <string name="main_repair_computer_tv">重新配对电脑</string>
+    <string name="main_empty_hero_title_tv">把电视变成电脑的高刷大屏</string>
+    <string name="main_empty_hero_title_generic">连接你的 Mac 或 Windows</string>
+    <string name="main_empty_hero_subtitle_tv_empty">正在自动搜索同一局域网下的 Vela 电脑；也可粘贴电脑端配对信息或手动添加电脑。</string>
+    <string name="main_empty_hero_subtitle_tv_found">选择上方局域网电脑并输入电脑端显示的「一次性验证码」即可完成加密配对。</string>
+    <string name="main_manual_add_computer">手动添加电脑</string>
+    <string name="main_paste_and_connect">粘贴并连接</string>
 </resources>

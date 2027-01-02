@@ -88,6 +88,19 @@ pub const ABR_HIGH_INFLATION_MS: f64 = 45.0;
 pub const ABR_EXTREME_INFLATION_MS: f64 = 110.0;
 /// Consecutive high-inflation ticks required before executing severe `0.70x` backoff.
 pub const ABR_SUSTAINED_HIGH_INFLATION_TICKS: u32 = 2;
+/// Sliding memory window (`45s`) for detecting repeated congestion hits at the same bitrate band
+/// (anti-sawtooth ceiling memory so active gameplay stops slamming 50 Mbps every 5–10 seconds).
+pub const ABR_CONGESTION_BAND_MEMORY_WINDOW: Duration = Duration::from_secs(45);
+/// Initial soft-ceiling hold duration (`10s`) engaged on the 2nd congestion hit in the same band,
+/// doubling exponentially (`10s -> 20s -> 40s -> 60s`) on subsequent repeat hits.
+pub const ABR_SOFT_CEILING_INITIAL_HOLD: Duration = Duration::from_secs(10);
+/// Upper bound (`60s`) on exponential soft-ceiling hold duration before conservative re-probe.
+pub const ABR_SOFT_CEILING_MAX_HOLD: Duration = Duration::from_secs(60);
+/// Clean zero-loss active dwell (`20s`) above the soft ceiling required to clear anti-sawtooth memory.
+pub const ABR_SOFT_CEILING_CLEAR_CLEAN_DWELL: Duration = Duration::from_secs(20);
+/// Floor (`8 Mbps`) below which the anti-sawtooth soft ceiling never latches so low-bitrate
+/// recovery after a deep roaming dip is never trapped near `ABR_MIN_KBPS`.
+pub const ABR_SOFT_CEILING_MIN_KBPS: u32 = 8_000;
 
 pub struct AbrController {
     min_kbps: u32,
@@ -102,6 +115,14 @@ pub struct AbrController {
     last_active_cwnd: Option<(Instant, u64)>,
     last_loss_backoff_at: Option<Instant>,
     non_lan_measured_ceiling_kbps: Option<(Instant, u32)>,
+    congestion_band_kbps: Option<u32>,
+    congestion_hits_in_band: u8,
+    last_congestion_hit_at: Option<Instant>,
+    last_post_backoff_kbps: u32,
+    recovered_since_last_hit: bool,
+    soft_ceiling_kbps: Option<u32>,
+    soft_ceiling_hold_until: Option<Instant>,
+    soft_ceiling_reprobe_clean_since: Option<Instant>,
     stable_ticks: u32,
     consecutive_high_inflation_ticks: u32,
     prev_inflation_ms: f64,
@@ -133,6 +154,14 @@ impl AbrController {
             last_active_cwnd: None,
             last_loss_backoff_at: None,
             non_lan_measured_ceiling_kbps: None,
+            congestion_band_kbps: None,
+            congestion_hits_in_band: 0,
+            last_congestion_hit_at: None,
+            last_post_backoff_kbps: 0,
+            recovered_since_last_hit: false,
+            soft_ceiling_kbps: None,
+            soft_ceiling_hold_until: None,
+            soft_ceiling_reprobe_clean_since: None,
             stable_ticks: 0,
             consecutive_high_inflation_ticks: 0,
             prev_inflation_ms: 0.0,
@@ -173,6 +202,17 @@ impl AbrController {
 
     pub fn measured_ceiling_kbps(&self) -> Option<u32> {
         self.non_lan_measured_ceiling_kbps.map(|(_, c)| c)
+    }
+
+    /// Returns the active anti-sawtooth soft bitrate ceiling (if engaged after repeated congestion
+    /// hits in the same bitrate band).
+    pub fn soft_ceiling_kbps(&self) -> Option<u32> {
+        self.soft_ceiling_kbps
+    }
+
+    /// Returns the number of recent congestion hits recorded in the current bitrate band.
+    pub fn congestion_hits_in_band(&self) -> u8 {
+        self.congestion_hits_in_band
     }
 
     pub fn rtt_window_len(&self) -> usize {
@@ -223,6 +263,14 @@ impl AbrController {
         self.last_active_cwnd = None;
         self.last_loss_backoff_at = None;
         self.non_lan_measured_ceiling_kbps = None;
+        self.congestion_band_kbps = None;
+        self.congestion_hits_in_band = 0;
+        self.last_congestion_hit_at = None;
+        self.last_post_backoff_kbps = 0;
+        self.recovered_since_last_hit = false;
+        self.soft_ceiling_kbps = None;
+        self.soft_ceiling_hold_until = None;
+        self.soft_ceiling_reprobe_clean_since = None;
         self.stable_ticks = 0;
         self.consecutive_high_inflation_ticks = 0;
         self.prev_inflation_ms = 0.0;
@@ -477,6 +525,7 @@ impl AbrController {
             }
         }
 
+        let pre_backoff_kbps = self.current_kbps;
         let urgent_congestion = ref_stalled || sustained_high_inflation || extreme_inflation;
         let mut did_loss_or_congestion_backoff = false;
         if urgent_congestion || (severe_loss && !in_loss_backoff_cooldown) {
@@ -510,8 +559,31 @@ impl AbrController {
             self.in_startup_ramp = false;
             self.stable_ticks = 0;
         } else if traffic && inflation < 12.0 && zero_loss {
+            let active_soft_ceiling = self.soft_ceiling_kbps;
+            let soft_ceiling_holding = active_soft_ceiling.is_some()
+                && self
+                    .soft_ceiling_hold_until
+                    .is_some_and(|until| now < until);
+            let in_soft_reprobe = active_soft_ceiling
+                .is_some_and(|c| !soft_ceiling_holding && self.current_kbps >= c);
+            if in_soft_reprobe && !is_app_limited {
+                let since = *self.soft_ceiling_reprobe_clean_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= ABR_SOFT_CEILING_CLEAR_CLEAN_DWELL {
+                    self.soft_ceiling_kbps = None;
+                    self.soft_ceiling_hold_until = None;
+                    self.soft_ceiling_reprobe_clean_since = None;
+                    self.congestion_hits_in_band = 0;
+                    self.congestion_band_kbps = None;
+                }
+            } else if !in_soft_reprobe {
+                self.soft_ceiling_reprobe_clean_since = None;
+            }
+
             self.stable_ticks += 1;
-            let ramp_ticks = if self.in_startup_ramp && inflation < 8.0 {
+            let ramp_ticks = if self.soft_ceiling_kbps.is_some() && in_soft_reprobe {
+                // Slow conservative re-probe (+1 Mbps every 2.0s) once exponential hold expires.
+                8
+            } else if self.in_startup_ramp && inflation < 8.0 {
                 2
             } else {
                 4
@@ -544,14 +616,25 @@ impl AbrController {
                 };
                 let app_limited_guarded = app_limited_non_lan
                     || (!non_lan_path && is_app_limited && active_ceiling.is_some());
+                let soft_hold_cap = if soft_ceiling_holding {
+                    self.soft_ceiling_kbps
+                } else {
+                    None
+                };
                 if app_limited_guarded && self.current_kbps >= idle_ramp_ceiling {
                     self.in_startup_ramp = false;
+                } else if soft_hold_cap.is_some_and(|c| self.current_kbps >= c) {
+                    // Holding rock-steady at the anti-sawtooth soft ceiling until hold expires.
+                    self.in_startup_ramp = false;
                 } else {
-                    let ramp_cap = if app_limited_guarded {
+                    let mut ramp_cap = if app_limited_guarded {
                         self.max_kbps.min(idle_ramp_ceiling)
                     } else {
                         self.max_kbps
                     };
+                    if let Some(c) = soft_hold_cap {
+                        ramp_cap = ramp_cap.min(c);
+                    }
                     if self.in_startup_ramp && inflation < 8.0 {
                         // Fast multiplicative startup ramp (+25%, at least +2 Mbps) on clean zero-loss paths.
                         let mult_target = ((self.current_kbps as f64) * 1.25).round() as u32;
@@ -561,7 +644,9 @@ impl AbrController {
                             self.in_startup_ramp = false;
                         }
                     } else {
-                        let step = if !app_limited_guarded
+                        let step = if self.soft_ceiling_kbps.is_some() && in_soft_reprobe {
+                            1_000
+                        } else if !app_limited_guarded
                             && (active_ceiling.is_none() || !non_lan_path)
                             && self.max_kbps > ABR_DEFAULT_MAX_KBPS
                             && inflation < 5.0
@@ -573,6 +658,11 @@ impl AbrController {
                             1_000
                         };
                         self.current_kbps = (self.current_kbps + step).min(ramp_cap);
+                    }
+                    if self.congestion_hits_in_band > 0
+                        && self.current_kbps >= self.last_post_backoff_kbps.saturating_add(2_000)
+                    {
+                        self.recovered_since_last_hit = true;
                     }
                 }
 
@@ -677,6 +767,65 @@ impl AbrController {
                     did_cwnd_cap = true;
                 }
             }
+        }
+
+        // Anti-sawtooth repeated congestion band memory:
+        // - Tracks ONLY packet-loss/congestion-event drops (`severe_loss || mild_loss`) — never
+        //   pure RTT-baseline shifts during Wi-Fi -> 5G roaming.
+        // - 1st isolated hit (or continuous monotonic descent without intervening upward recovery)
+        //   records `congestion_band_kbps` without latching a soft ceiling so a single transient
+        //   glitch still recovers briskly (+3 Mbps/s on LAN) and roaming descents never lock low.
+        // - 2nd+ sawtooth hit AFTER recovering upward within 45s near/above the same bitrate band
+        //   latches a soft ceiling (`~0.82x` pre-backoff bitrate, >= 8 Mbps) with exponential hold
+        //   (`10s -> 20s -> 40s -> 60s`) followed by conservative `+1 Mbps / 2s` re-probing.
+        if did_loss_or_congestion_backoff && (severe_loss || mild_loss) {
+            self.soft_ceiling_reprobe_clean_since = None;
+            let recent_band = self
+                .last_congestion_hit_at
+                .filter(|&prev| {
+                    now.saturating_duration_since(prev) <= ABR_CONGESTION_BAND_MEMORY_WINDOW
+                })
+                .and(self.congestion_band_kbps);
+            let sawtooth_repeat_hit = self.recovered_since_last_hit
+                && pre_backoff_kbps >= ABR_SOFT_CEILING_MIN_KBPS
+                && recent_band.is_some_and(|band| {
+                    u64::from(pre_backoff_kbps) * 100 >= u64::from(band) * 75
+                        || self
+                            .soft_ceiling_kbps
+                            .is_some_and(|c| pre_backoff_kbps >= c)
+                });
+            if sawtooth_repeat_hit {
+                self.congestion_hits_in_band =
+                    self.congestion_hits_in_band.saturating_add(1).min(6);
+                let min_band = recent_band.map_or(pre_backoff_kbps, |b| b.min(pre_backoff_kbps));
+                self.congestion_band_kbps = Some(min_band);
+                let floor = self
+                    .current_kbps
+                    .max(ABR_SOFT_CEILING_MIN_KBPS)
+                    .min(self.max_kbps);
+                let upper = pre_backoff_kbps
+                    .saturating_sub(2_000)
+                    .max(floor)
+                    .min(self.max_kbps);
+                let candidate_ceiling =
+                    (((pre_backoff_kbps as f64) * 0.82).round() as u32).clamp(floor, upper);
+                let next_ceiling = match self.soft_ceiling_kbps {
+                    Some(prev_c) => prev_c.min(candidate_ceiling),
+                    None => candidate_ceiling,
+                };
+                self.soft_ceiling_kbps = Some(next_ceiling.clamp(floor, self.max_kbps));
+                let shift = u32::from(self.congestion_hits_in_band.saturating_sub(2)).min(3);
+                let hold = ABR_SOFT_CEILING_INITIAL_HOLD
+                    .saturating_mul(1u32 << shift)
+                    .min(ABR_SOFT_CEILING_MAX_HOLD);
+                self.soft_ceiling_hold_until = Some(now + hold);
+            } else if recent_band.is_none() || self.congestion_hits_in_band == 0 {
+                self.congestion_band_kbps = Some(pre_backoff_kbps);
+                self.congestion_hits_in_band = 1;
+            }
+            self.last_post_backoff_kbps = self.current_kbps;
+            self.recovered_since_last_hit = false;
+            self.last_congestion_hit_at = Some(now);
         }
 
         // Remember recently proven bottleneck ceilings (on BOTH non-LAN and lossy Wi-Fi) so
@@ -2429,5 +2578,113 @@ mod tests {
             );
             assert_eq!(act.target_fps, 30);
         }
+    }
+
+    #[test]
+    fn anti_sawtooth_congestion_ceiling_memory_eliminates_repeated_50mbps_lan_wall_slams() {
+        // Reproduces GTA VI 14-min Wi-Fi telemetry: repeated 50 Mbps -> 35 Mbps congestion wall
+        // slams every 5-10 seconds during active gaming (`!is_app_limited`).
+        let mut abr = AbrController::with_caps(50_000, 50_000, 120);
+        let mut t = Instant::now();
+        let clean = |send_kbps: u32| TransportStatsSample {
+            rtt: Duration::from_millis(4),
+            sent_packets_delta: 800,
+            lost_packets_delta: 0,
+            congestion_events_delta: 0,
+            cwnd_bytes: 128 * 1024,
+            actual_send_kbps: Some(send_kbps),
+        };
+        let wall_drop = |send_kbps: u32| TransportStatsSample {
+            rtt: Duration::from_millis(5),
+            sent_packets_delta: 500,
+            lost_packets_delta: 50, // 10% tail drop burst
+            congestion_events_delta: 3,
+            cwnd_bytes: 128 * 1024,
+            actual_send_kbps: Some(send_kbps),
+        };
+
+        // Warm 4ms LAN baseline at 50 Mbps.
+        for _ in 0..4 {
+            t += Duration::from_millis(250);
+            abr.on_network_sample_at(t, clean(46_000), false);
+        }
+
+        // Hit #1 at 50 Mbps -> drops to 35 Mbps, records band without locking soft ceiling so a
+        // single transient glitch still recovers briskly (+3 Mbps/s).
+        t += Duration::from_millis(250);
+        let hit1 = abr.on_network_sample_at(t, wall_drop(45_000), false);
+        assert_eq!(hit1.target_bitrate_kbps, 35_000);
+        assert_eq!(abr.congestion_hits_in_band(), 1);
+        assert_eq!(abr.soft_ceiling_kbps(), None);
+
+        // Active recovery climbs back to 50 Mbps over 5s.
+        for _ in 0..20 {
+            t += Duration::from_millis(250);
+            abr.on_network_sample_at(t, clean(38_000), false);
+        }
+        assert_eq!(abr.current_action().target_bitrate_kbps, 50_000);
+
+        // Hit #2 at 50 Mbps (within 45s) -> latches soft ceiling (~41 Mbps) with 10s hold!
+        t += Duration::from_millis(250);
+        let hit2 = abr.on_network_sample_at(t, wall_drop(45_000), false);
+        assert_eq!(hit2.target_bitrate_kbps, 35_000);
+        assert_eq!(abr.congestion_hits_in_band(), 2);
+        let ceiling = abr
+            .soft_ceiling_kbps()
+            .expect("2nd congestion hit in same band must latch soft ceiling");
+        assert!(
+            (38_000..=42_000).contains(&ceiling),
+            "soft ceiling must sit safely below 50 Mbps wall, got {ceiling}"
+        );
+
+        // During the 10s hold window, active gaming smoothly recovers up to `ceiling` and HOLDS
+        // rock-steady instead of slamming 50 Mbps again 5 seconds later!
+        for _ in 0..36 {
+            // 9.0 seconds
+            t += Duration::from_millis(250);
+            let act = abr.on_network_sample_at(t, clean(36_000), false);
+            assert!(
+                act.target_bitrate_kbps <= ceiling,
+                "bitrate {} exceeded soft ceiling {} during exponential hold",
+                act.target_bitrate_kbps,
+                ceiling
+            );
+        }
+        assert_eq!(abr.current_action().target_bitrate_kbps, ceiling);
+
+        // After the 10s hold expires, conservative re-probe advances slowly (+1 Mbps / 2s).
+        for _ in 0..16 {
+            // +4.0 seconds (now 13s after hit2)
+            t += Duration::from_millis(250);
+            abr.on_network_sample_at(t, clean(ceiling), false);
+        }
+        let probed = abr.current_action().target_bitrate_kbps;
+        assert!(
+            probed > ceiling && probed <= ceiling + 2_000,
+            "post-hold conservative re-probe should advance slowly (+1M/2s), got {probed} vs ceiling {ceiling}"
+        );
+
+        // Hit #3 near the band triggers a longer 20s hold (exponential backoff).
+        t += Duration::from_millis(250);
+        let _ = abr.on_network_sample_at(t, wall_drop(probed), false);
+        assert_eq!(abr.congestion_hits_in_band(), 3);
+        let tighter_ceiling = abr.soft_ceiling_kbps().unwrap();
+        assert!(tighter_ceiling <= ceiling);
+        for _ in 0..76 {
+            // 19.0 seconds (< 20s hold)
+            t += Duration::from_millis(250);
+            let act = abr.on_network_sample_at(t, clean(tighter_ceiling), false);
+            assert!(
+                act.target_bitrate_kbps <= tighter_ceiling,
+                "3rd hit must enforce >= 20s exponential hold (got {} > {})",
+                act.target_bitrate_kbps,
+                tighter_ceiling
+            );
+        }
+
+        // Roaming clears all anti-sawtooth ceiling memory cleanly.
+        abr.reset_stats_on_roam();
+        assert_eq!(abr.soft_ceiling_kbps(), None);
+        assert_eq!(abr.congestion_hits_in_band(), 0);
     }
 }

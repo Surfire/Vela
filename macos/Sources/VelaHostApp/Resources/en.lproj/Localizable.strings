@@ -31,7 +31,7 @@
 "settings.tab.general.subtitle" = "Startup, windows & updates";
 "settings.tab.network.title" = "Network & Pairing";
 "settings.tab.network.subtitle" = "mDNS, remote & pairing";
-"settings.tab.about.title" = "About Vela";
+"settings.tab.about.title" = "About & Updates";
 "settings.tab.about.subtitle" = "Version & open-source licenses";
 "settings.sidebar.client_connected" = "Client connected";
 
@@ -78,10 +78,10 @@
 "settings.tech.signing.release" = "Currently using release signing. In-place updates verify the new build's signing identity.";
 
 "settings.network.description" = "Auto-discovered on LAN via Bonjour mDNS; prefers Tailscale or direct P2P over remote networks.";
-"settings.network.discovery_card_title" = "Host & Network Discovery";
+"settings.network.discovery_card_title" = "This Computer & Network Discovery";
 "settings.network.mdns_published" = "mDNS Published";
 "settings.network.mdns_pending" = "mDNS Pending";
-"settings.network.host_name" = "Host Name";
+"settings.network.host_name" = "This Computer Name";
 "settings.network.bonjour_service" = "Bonjour Service";
 "settings.network.lan_ip" = "LAN IP";
 "settings.network.lan_not_detected" = "No physical LAN detected";
@@ -110,8 +110,8 @@
 "settings.pairing.click_to_reveal" = "Click to reveal";
 "settings.pairing.sha256_fingerprint" = "SHA-256 Certificate Fingerprint";
 "settings.pairing.one_time_hint" = "One-time pairing codes refresh automatically after pairing. If accidentally shared, refresh immediately or revoke all authorized devices.";
-"settings.pairing.copy_code" = "Copy Pairing Code";
-"settings.pairing.refresh_code" = "Refresh Code";
+"settings.pairing.copy_code" = "Copy Pairing Info";
+"settings.pairing.refresh_code" = "Refresh One-Time Code";
 "settings.pairing.revoke_all" = "Revoke All";
 
 "settings.about.tagline" = "Lightweight, non-intrusive macOS virtual display host";
@@ -173,7 +173,7 @@
 "menubar.file.send_to_phone" = "Send File to Phone…";
 
 "menubar.pairing.section_toggle" = "Pair New Device & Connection Details";
-"menubar.pairing.card_title" = "Pair Device";
+"menubar.pairing.card_title" = "This Computer · Pairing Info";
 "menubar.pairing.lan_ready" = "LAN Ready";
 "menubar.pairing.qr_unavailable" = "QR code unavailable";
 "menubar.pairing.scan_prompt" = "Scan with Vela on your phone";
@@ -201,12 +201,12 @@
 
 "menubar.actions.restore_windows" = "Restore Pulled Windows";
 "menubar.actions.reclaim_virtual_display" = "Reclaim Virtual Display";
-"menubar.actions.connect_other" = "Connect to Another Computer…";
+"menubar.actions.connect_other" = "Other Computers…";
 "menubar.footer.settings" = "Settings…";
 "menubar.preview.new_version_sample" = "New version v0.6.2 available";
 
 /* Desktop Viewer Window */
-"viewer.window.title" = "Vela Desktop Control";
+"viewer.window.title" = "Vela · Other Computers";
 "viewer.status.onboarding" = "Select a saved computer, LAN device, or paste a pairing code to connect";
 "viewer.status.enter_address_or_code" = "Please enter target IP:Port or paste a pairing code";
 "viewer.status.saved_host_format" = "Saved \"%1$@\"";
@@ -241,8 +241,8 @@
 "viewer.toolbar.unmute_audio" = "Enable remote audio";
 "viewer.toolbar.clipboard_on" = "Two-way clipboard enabled";
 "viewer.toolbar.clipboard_off" = "Two-way clipboard paused";
-"viewer.toolbar.raw_mouse_off" = "Disable Raw FPS Mouse Lock (⌃⌥G)";
-"viewer.toolbar.raw_mouse_on" = "Enable Raw FPS Mouse Lock (⌃⌥G to release)";
+"viewer.toolbar.raw_mouse_off" = "Disable FPS Relative Mouse Lock (⌃⌥G or ⌥Esc to release)";
+"viewer.toolbar.raw_mouse_on" = "Enable FPS Relative Mouse Lock (⌃⌥G toggle, ⌥Esc release)";
 "viewer.toolbar.enter_fullscreen" = "Enter Full Screen (⌃⌘F)";
 "viewer.toolbar.exit_fullscreen" = "Exit Full Screen ⌃⌘F";
 "viewer.toolbar.exit_fullscreen_help" = "Press ⌃⌘F to exit full screen (Esc still passes through to the remote host)";
@@ -319,7 +319,7 @@
 "viewer.fps.help" = "Target frame rate cap";
 
 "viewer.home.subtitle" = "Native full screen (⌃⌘F) · Low-latency hardware decode · Auto-saved hosts";
-"viewer.home.paste_and_connect" = "Paste Pairing Code & Connect";
+"viewer.home.paste_and_connect" = "Paste Pairing Info & Connect";
 "viewer.home.hide_manual" = "Hide Manual Form";
 "viewer.home.add_manual" = "Add Manually";
 "viewer.home.saved_hosts" = "Saved Computers";
@@ -340,7 +340,7 @@
 "viewer.form.name_label" = "Display Name";
 "viewer.form.name_placeholder" = "e.g. Office Windows Desktop";
 "viewer.form.address_label" = "Address (IP:Port)";
-"viewer.form.pairing_label" = "Pairing Code (required on first pair; optional if paired)";
+"viewer.form.pairing_label" = "One-Time Code (required on first pair; optional if paired)";
 "viewer.form.pairing_placeholder" = "Enter the pairing code shown on the target computer";
 "viewer.form.p2p_label" = "P2P Endpoint ID (Optional)";
 "viewer.form.p2p_placeholder" = "Remote direct P2P ID";
@@ -375,3 +375,12 @@
 "menu.window.title" = "Window";
 "menu.window.close" = "Close Window";
 "menu.window.minimize" = "Minimize";
+
+/* Added for PR #154 UI/UX Redesign */
+"menubar.feedback.pairing_token_copied" = "One-time verification code copied";
+"menubar.actions.restore_windows_count_format" = "Restore Pulled Windows (%1$d)";
+"menubar.actions.connect_other_sub" = "Connect and control saved or LAN computers";
+"menubar.footer.update_available" = "Update Available";
+"menubar.footer.update_available_help" = "Open About & Updates to view the new version";
+"settings.pairing.copy_fingerprint" = "Copy Fingerprint";
+"settings.pairing.copy_fingerprint_help" = "Copy full SHA-256 certificate fingerprint";

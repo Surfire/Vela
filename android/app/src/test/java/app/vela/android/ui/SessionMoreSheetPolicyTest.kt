@@ -2,9 +2,11 @@ package app.vela.android.ui
 
 import app.vela.android.input.ChordedSecondaryRole
 import app.vela.android.input.GesturePreset
+import app.vela.android.input.MacModifiers
 import app.vela.android.input.ThreeFingerRole
 import app.vela.android.input.TouchpadTuningConfig
 import app.vela.android.session.HostSlotStatus
+import app.vela.android.session.ImeStickyModifierChordResolver
 import app.vela.android.session.SessionHostSummary
 import app.vela.android.session.SessionUiState
 import org.junit.Assert.assertEquals
@@ -121,10 +123,97 @@ class SessionMoreSheetPolicyTest {
             ),
             hostOs = "windows"
         )
-        assertTrue(oneHanded.any { it.gesture.contains("悬浮胶囊") && it.action.contains("任务视图") })
+        assertTrue(oneHanded.any { it.gesture.contains("悬浮胶囊") && it.action.contains("快速切换") })
         assertFalse(oneHanded.any { it.gesture.contains("双指横向快扫") })
         assertEquals("Mac 原生多指", gesturePresetTitle(GesturePreset.MAC_NATIVE))
         assertEquals("双手修饰锚点", gesturePresetTitle(GesturePreset.CHORDED_MODIFIER))
         assertEquals("单手胶囊快扫", gesturePresetTitle(GesturePreset.ONE_HANDED_CAPSULE))
+    }
+
+    @Test
+    fun controlCenterPolicyGatesGamepadRelativeMouseOverflowAndSheetSwipeDismiss() {
+        assertTrue(shouldShowGamepadQuickTile("windows"))
+        assertFalse(shouldShowGamepadQuickTile("macos"))
+
+        assertTrue(isRelativeMouseControlEnabled(directTouchMode = false))
+        assertFalse(isRelativeMouseControlEnabled(directTouchMode = true))
+
+        // Explicit overflow slots override width fallback; zero overlap with primary slots
+        val explicit = listOf(DockActionSlot.VOICE, DockActionSlot.SHORTCUT_STRIP)
+        assertEquals(
+            explicit,
+            resolveControlCenterOverflowSlots(explicit, availableWidthDp = 600f, hasMultipleSwitcherTargets = true)
+        )
+        val fallbackSpec = DockBarLayoutPolicy.resolve(availableWidthDp = 360f, hasMultipleSwitcherTargets = true)
+        val fallbackOverflow = resolveControlCenterOverflowSlots(null, availableWidthDp = 360f, hasMultipleSwitcherTargets = true)
+        assertEquals(fallbackSpec.overflowSlots, fallbackOverflow)
+        assertTrue(fallbackOverflow.none { it in fallbackSpec.primarySlots })
+
+        // Control Center Level 1 navigation summaries stay concise and accurate
+        val state = SessionUiState(
+            hostName = "Studio Mac",
+            activeDisplayId = "virtual",
+            preferredRefreshHz = 0,
+            videoColorMode = "auto",
+            remoteAudioEnabled = true,
+            directTouchMode = false,
+            relativeMouseForced = true
+        )
+        assertTrue(formatComputersAndDisplaysSummary(state).contains("Studio Mac"))
+        assertTrue(formatDisplayAndAudioSummary(state, 120).contains("声音开"))
+        assertTrue(formatInputAndGesturesSummary(state).contains("相对鼠标"))
+        assertTrue(formatConnectionAndDiagnosticsSummary(state).contains("保活正常"))
+
+        // Swipe-down dismiss threshold
+        assertFalse(shouldDismissSheetOnDragEnd(dragOffsetPx = 40f, velocityPxPerSec = 100f, dismissDistancePx = 120f, dismissVelocityPxPerSec = 1000f))
+        assertTrue(shouldDismissSheetOnDragEnd(dragOffsetPx = 130f, velocityPxPerSec = 0f, dismissDistancePx = 120f, dismissVelocityPxPerSec = 1000f))
+        assertTrue(shouldDismissSheetOnDragEnd(dragOffsetPx = 20f, velocityPxPerSec = 1200f, dismissDistancePx = 120f, dismissVelocityPxPerSec = 1000f))
+    }
+
+    @Test
+    fun dockOverflowSingleSourceAndStickyImeModifierWiringStayConsistent() {
+        // When the Dock resolves its layout spec with real safe horizontal insets, Control Center
+        // must adopt that exact overflow list (including emptyList() on wide screens) without
+        // recomputing a conflicting width check.
+        val insetCompactSpec = DockBarLayoutPolicy.resolve(
+            availableWidthDp = 412f,
+            hasMultipleSwitcherTargets = true,
+            safeHorizontalInsetDp = 48f
+        )
+        val propagatedCompact = resolveControlCenterOverflowSlots(
+            explicitOverflowSlots = insetCompactSpec.overflowSlots,
+            availableWidthDp = 412f,
+            hasMultipleSwitcherTargets = true
+        )
+        assertEquals(insetCompactSpec.overflowSlots, propagatedCompact)
+        assertTrue(propagatedCompact.none { it in insetCompactSpec.primarySlots })
+
+        val wideSpec = DockBarLayoutPolicy.resolve(
+            availableWidthDp = 900f,
+            hasMultipleSwitcherTargets = true
+        )
+        assertTrue(wideSpec.overflowSlots.isEmpty())
+        assertEquals(
+            emptyList<DockActionSlot>(),
+            resolveControlCenterOverflowSlots(
+                explicitOverflowSlots = wideSpec.overflowSlots,
+                availableWidthDp = 320f,
+                hasMultipleSwitcherTargets = true
+            )
+        )
+
+        // Sticky IME modifier state propagates from accessory bar to chord resolution for both macOS and Windows.
+        val winCopyChord = ImeStickyModifierChordResolver.resolveTextCommit("c", MacModifiers.CONTROL)
+        assertEquals(MacModifiers.CONTROL, winCopyChord?.modifiers)
+        val macCopyChord = ImeStickyModifierChordResolver.resolveTextCommit("c", MacModifiers.COMMAND)
+        assertEquals(MacModifiers.COMMAND, macCopyChord?.modifiers)
+
+        // Gesture cheat-sheet reflects live collapsed handle edge for each orientation.
+        val leftEdgeItems = buildGestureCheatSheetItems(
+            TouchpadTuningConfig.DEFAULT,
+            hostOs = "macos",
+            collapsedHandleEdge = DockHandleEdge.LEFT
+        )
+        assertTrue(leftEdgeItems.any { it.gesture.contains("左侧") })
     }
 }

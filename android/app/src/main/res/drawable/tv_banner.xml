@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android TV Leanback Launcher Banner (320x180dp) featuring Vela's 13-facet origami sail mark & clean wordmark on #052028 abyssal teal -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- Deep Abyssal Teal Background (#052028) -->
+    <path
+        android:fillColor="#052028"
+        android:pathData="M0,0 L320,0 L320,180 L0,180 Z" />
+
+    <!-- Subtle top-right ocean sheen -->
+    <path
+        android:fillColor="#082E3A"
+        android:pathData="M180,0 L320,0 L320,180 L235,180 Z" />
+
+    <!-- Vela 13-Facet Swept Origami Wing-Sail & Foil (scaled from docs/brand/vela-favicon.svg 64x64 -> 112x112 at (36, 34)) -->
+    <group
+        android:translateX="36"
+        android:translateY="34"
+        android:scaleX="1.75"
+        android:scaleY="1.75">
+        <path android:fillColor="#17C2D6" android:pathData="M24.85,6.06 L40.70,19.73 L50.80,33.86 L42.72,44.43 L30.14,41.63 L18.17,40.54 L23.61,21.44 Z" />
+        <path android:fillColor="#0E88A1" android:pathData="M9.63,48.00 L33.71,48.78 L54.68,45.51 L47.07,53.13 L37.28,55.46 L19.26,56.08 Z" />
+        <path android:fillColor="#B4FAFF" android:pathData="M24.85,6.06 L32.47,24.23 L23.61,21.44 Z" />
+        <path android:fillColor="#50E5F2" android:pathData="M24.85,6.06 L40.70,19.73 L32.47,24.23 Z" />
+        <path android:fillColor="#7AF0FA" android:pathData="M23.61,21.44 L32.47,24.23 L18.17,40.54 Z" />
+        <path android:fillColor="#2AD1E3" android:pathData="M32.47,24.23 L35.73,34.80 L18.17,40.54 Z" />
+        <path android:fillColor="#17B5CA" android:pathData="M32.47,24.23 L40.70,19.73 L35.73,34.80 Z" />
+        <path android:fillColor="#0F91AB" android:pathData="M40.70,19.73 L50.80,33.86 L35.73,34.80 Z" />
+        <path android:fillColor="#159FB8" android:pathData="M18.17,40.54 L35.73,34.80 L30.14,41.63 Z" />
+        <path android:fillColor="#0D7991" android:pathData="M30.14,41.63 L35.73,34.80 L42.72,44.43 Z" />
+        <path android:fillColor="#085970" android:pathData="M35.73,34.80 L50.80,33.86 L42.72,44.43 Z" />
+        <path android:fillColor="#6CEBF7" android:pathData="M9.63,48.00 L33.71,48.78 L19.26,56.08 Z" />
+        <path android:fillColor="#1CB8CE" android:pathData="M33.71,48.78 L37.28,55.46 L19.26,56.08 Z" />
+        <path android:fillColor="#118CA6" android:pathData="M33.71,48.78 L54.68,45.51 L37.28,55.46 Z" />
+        <path android:fillColor="#08576E" android:pathData="M54.68,45.51 L47.07,53.13 L37.28,55.46 Z" />
+    </group>
+
+    <!-- Geometric "Vela" Wordmark (#F4F6F8) with balanced V-e optical kerning -->
+    <!-- V -->
+    <path
+        android:fillColor="#F4F6F8"
+        android:pathData="M161,64 L168.5,64 L180,98 L191.5,64 L199,64 L183.5,108 L176.5,108 Z" />
+    <!-- e -->
+    <path
+        android:fillColor="#F4F6F8"
+        android:fillType="evenOdd"
+        android:pathData="M214.5,77 C223.5,77 229,83.2 229,92 L229,94.5 L206.5,94.5 C207.1,99.4 210.4,102.6 215.6,102.6 C219.4,102.6 222.2,101.1 224.2,98.9 L228.2,103.2 C225.2,106.7 220.9,108.6 215.3,108.6 C205.5,108.6 199.5,102.2 199.5,92.8 C199.5,83.4 205.4,77 214.5,77 Z M206.6,89.4 L222.2,89.4 C221.8,84.9 218.9,82.5 214.5,82.5 C210.2,82.5 207.3,85.1 206.6,89.4 Z" />
+    <!-- l -->
+    <path
+        android:fillColor="#F4F6F8"
+        android:pathData="M235.5,62 L242.5,62 L242.5,108 L235.5,108 Z" />
+    <!-- a -->
+    <path
+        android:fillColor="#F4F6F8"
+        android:fillType="evenOdd"
+        android:pathData="M263.5,77 C272.2,77 277,81.4 277,89.4 L277,108 L270.3,108 L270.3,103.9 C268.2,106.9 264.8,108.6 260.4,108.6 C253.5,108.6 249,104.7 249,98.9 C249,93.2 253.4,89.8 261.6,89.4 L270.2,88.9 L270.2,88.1 C270.2,84.3 267.6,82.4 263.1,82.4 C259.4,82.4 256.7,83.7 254.6,85.9 L250.8,81.7 C253.9,78.6 258.2,77 263.5,77 Z M262.7,94.2 C257.9,94.5 255.8,96.1 255.8,98.7 C255.8,101.6 258.2,103.4 261.9,103.4 C266.6,103.4 270.2,100.4 270.2,96.1 L270.2,93.8 Z" />
+
+    <!-- Crisp Accent Cyan Underline Bar spanning full wordmark -->
+    <path
+        android:fillColor="#2AD1E3"
+        android:pathData="M161,120 L274,120 C275.66,120 277,121.34 277,123 C277,124.66 275.66,126 274,126 L161,126 C159.34,126 158,124.66 158,123 C158,121.34 159.34,120 161,120 Z" />
+</vector>
