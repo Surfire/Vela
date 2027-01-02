@@ -39,13 +39,9 @@ enum VelaMenuBarExtensionRegistry {
     }
 }
 
-/// Single prioritized permission recovery action surfaced in the MenuBar Popover so users
-/// always see one clear next fix instead of a tall multi-card stack.
-enum VelaMenuBarPermissionStep: Equatable {
-    case relaunchForScreenRecording
-    case grantScreenRecording
-    case grantAccessibility
+typealias VelaMenuBarPermissionStep = VelaMacPermissionStep
 
+extension VelaMacPermissionStep {
     var shortHeaderStatus: String {
         switch self {
         case .relaunchForScreenRecording: return "需重启 Vela"
@@ -117,6 +113,7 @@ final class VelaMenuBarViewModel: ObservableObject {
     @Published var hasAccessibility: Bool = false
     @Published var hasScreenSharing: Bool = false
     @Published var needsScreenRecordingRelaunch: Bool = false
+    @Published var hasOpenedScreenRecordingSettings: Bool = false
     @Published var hasActiveVirtualDisplay: Bool = false
     @Published var pulledWindowCount: Int = 0
     @Published var qrImage: NSImage?
@@ -165,7 +162,8 @@ final class VelaMenuBarViewModel: ObservableObject {
     private var lastQRPayload: String = ""
     private var feedbackTask: Task<Void, Never>?
     private var permissionPollTask: Task<Void, Never>?
-    private var initialScreenRecordingGranted: Bool = false
+    private var permissionState: VelaMacPermissionState
+    private var pollScreenSharingUntil: Date?
 
     init(
         controller: HostSessionController,
@@ -186,6 +184,23 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.appVersion = VelaUpdater.currentAppVersion()
         self.appBuild = VelaUpdater.currentAppBuild()
         self.isRunningFromAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
+
+        // Capture TCC launch baseline BEFORE any refreshStatus()/pollPermissionsOnce() call so an
+        // already-granted Screen Recording permission NEVER triggers a false relaunch loop (#158).
+        let launchScreenRecording = CGPreflightScreenCaptureAccess()
+        let launchAccessibility = AXIsProcessTrusted()
+        self.permissionState = VelaMacPermissionState(
+            initialScreenRecordingGranted: launchScreenRecording,
+            initialAccessibilityGranted: launchAccessibility
+        )
+        self.hasScreenRecording = launchScreenRecording
+        self.hasAccessibility = launchAccessibility
+        self.needsScreenRecordingRelaunch = false
+        self.hasOpenedScreenRecordingSettings = false
+        VelaDiagnosticLog.log(
+            "permissions",
+            "Launch baseline screenRecording=\(launchScreenRecording) accessibility=\(launchAccessibility) isAppBundle=\(self.isRunningFromAppBundle)"
+        )
 
         let hasPairedBefore = defaults.bool(forKey: Self.hasEverPairedKey)
         self.isQRExpanded = !hasPairedBefore
@@ -279,7 +294,6 @@ final class VelaMenuBarViewModel: ObservableObject {
         }
 
         refreshStatus()
-        initialScreenRecordingGranted = hasScreenRecording
         bonjour.start(
             hostName: hostName,
             port: port,
@@ -330,9 +344,16 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.connectedClient = connectedClient
         self.isBonjourPublished = isBonjourPublished
         self.bonjourServiceName = isBonjourPublished ? previewHostName : nil
+        self.permissionState = VelaMacPermissionState(
+            initialScreenRecordingGranted: hasScreenRecording,
+            initialAccessibilityGranted: hasAccessibility,
+            initialScreenSharingGranted: hasScreenSharing
+        )
         self.hasScreenRecording = hasScreenRecording
         self.hasAccessibility = hasAccessibility
         self.hasScreenSharing = hasScreenSharing
+        self.needsScreenRecordingRelaunch = false
+        self.hasOpenedScreenRecordingSettings = false
         self.hasActiveVirtualDisplay = hasActiveVirtualDisplay
         self.pulledWindowCount = pulledWindowCount
         self.isQRExpanded = isQRExpanded
@@ -436,7 +457,7 @@ final class VelaMenuBarViewModel: ObservableObject {
 
     /// Returns the single most critical next permission action to highlight in the popover.
     var nextCriticalPermissionStep: VelaMenuBarPermissionStep? {
-        if needsScreenRecordingRelaunch {
+        if hasScreenRecording && needsScreenRecordingRelaunch {
             return .relaunchForScreenRecording
         }
         if !hasScreenRecording {
@@ -446,6 +467,10 @@ final class VelaMenuBarViewModel: ObservableObject {
             return .grantAccessibility
         }
         return nil
+    }
+
+    var shouldOfferManualRelaunchFallback: Bool {
+        !hasScreenRecording && hasOpenedScreenRecordingSettings
     }
 
     func performPermissionStep(_ step: VelaMenuBarPermissionStep) {
@@ -533,21 +558,32 @@ final class VelaMenuBarViewModel: ObservableObject {
 
     func pollPermissionsOnce() {
         syncContextualDisplayState()
-        let prevScreenRec = hasScreenRecording
+        let prevState = permissionState
         let nowScreenRec = CGPreflightScreenCaptureAccess()
         let nowAccessibility = AXIsProcessTrusted()
+        permissionState.update(screenRecording: nowScreenRec, accessibility: nowAccessibility)
+        let nextState = permissionState
+        if nextState.hasScreenRecording != prevState.hasScreenRecording
+            || nextState.hasAccessibility != prevState.hasAccessibility
+            || nextState.needsScreenRecordingRelaunch != prevState.needsScreenRecordingRelaunch
+        {
+            VelaDiagnosticLog.log(
+                "permissions",
+                "Updated screenRecording=\(nextState.hasScreenRecording) accessibility=\(nextState.hasAccessibility) needsRelaunch=\(nextState.needsScreenRecordingRelaunch) initialScreenRecording=\(nextState.initialScreenRecordingGranted)"
+            )
+        }
         withAnimation(VelaTheme.springSmooth) {
-            hasScreenRecording = nowScreenRec
-            hasAccessibility = nowAccessibility
-            if !prevScreenRec && nowScreenRec && !initialScreenRecordingGranted {
-                needsScreenRecordingRelaunch = true
-            }
+            hasScreenRecording = nextState.hasScreenRecording
+            hasAccessibility = nextState.hasAccessibility
+            needsScreenRecordingRelaunch = nextState.needsScreenRecordingRelaunch
+            hasOpenedScreenRecordingSettings = nextState.hasOpenedScreenRecordingSettings
         }
 
         Task.detached(priority: .utility) { [weak self] in
             let available = HostSessionController.isScreenSharingAvailable()
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                self.permissionState.updateScreenSharing(available)
                 withAnimation(VelaTheme.springSmooth) {
                     self.hasScreenSharing = available
                 }
@@ -555,17 +591,28 @@ final class VelaMenuBarViewModel: ObservableObject {
         }
     }
 
-    /// Starts 1s live TCC permission polling while the menu bar popover is visible and missing permissions > 0.
+    private var shouldContinuePermissionPolling: Bool {
+        if permissionState.shouldPollCorePermissions {
+            return true
+        }
+        if let until = pollScreenSharingUntil, !hasScreenSharing, Date() < until {
+            return true
+        }
+        return false
+    }
+
+    /// Starts 1s live TCC permission polling while the menu bar popover is visible and core
+    /// permissions are missing (or briefly after the user opens Screen Sharing settings).
     func startPermissionPolling() {
         guard controller != nil else { return }
         stopPermissionPolling()
-        guard missingPermissionCount > 0 else { return }
+        guard shouldContinuePermissionPolling else { return }
         permissionPollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled, let self else { return }
                 self.pollPermissionsOnce()
-                if self.missingPermissionCount == 0 {
+                if !self.shouldContinuePermissionPolling {
                     self.permissionPollTask = nil
                     return
                 }
@@ -579,13 +626,21 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func relaunchForPermissions() {
+        guard isRunningFromAppBundle else {
+            showFeedback("请在终端重新启动 vela-host 以使屏幕录制权限生效")
+            return
+        }
+        VelaDiagnosticLog.log(
+            "permissions",
+            "User triggered relaunchForPermissions screenRecording=\(hasScreenRecording) accessibility=\(hasAccessibility) needsRelaunch=\(needsScreenRecordingRelaunch) bundle=\(Bundle.main.bundleURL.path)"
+        )
         stopPermissionPolling()
+        emergencyStopMonitor.stop()
+        VelaGuideOverlayController.shared.teardown()
         bonjour?.stop()
         controller?.stop()
-        if isRunningFromAppBundle {
-            VelaUpdater.relaunchBundle(at: Bundle.main.bundleURL)
-        } else {
-            showFeedback("请在终端重新启动 vela-host 以使屏幕录制权限生效")
+        if !VelaUpdater.relaunchBundle(at: Bundle.main.bundleURL) {
+            showFeedback("自动重启失败，请从菜单栏退出后重新打开 Vela")
         }
     }
 
@@ -719,10 +774,9 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func openScreenRecordingSettings() {
-        if !hasScreenRecording {
-            withAnimation(VelaTheme.springSmooth) {
-                needsScreenRecordingRelaunch = true
-            }
+        permissionState.markOpenedScreenRecordingSettings()
+        withAnimation(VelaTheme.springSmooth) {
+            hasOpenedScreenRecordingSettings = permissionState.hasOpenedScreenRecordingSettings
         }
         startPermissionPolling()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
@@ -738,6 +792,7 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func openScreenSharingSettings() {
+        pollScreenSharingUntil = Date().addingTimeInterval(60)
         startPermissionPolling()
         if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
             NSWorkspace.shared.open(url)
@@ -1463,10 +1518,14 @@ struct VelaMenuBarPopoverView: View {
             if let step = model.nextCriticalPermissionStep {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.shield.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.amber)
-                        Text("此电脑待完成授权")
+                        Image(
+                            systemName: step == .relaunchForScreenRecording
+                                ? "arrow.clockwise.circle.fill"
+                                : "exclamationmark.shield.fill"
+                        )
+                        .font(.system(size: 12))
+                        .foregroundStyle(step == .relaunchForScreenRecording ? palette.accent : palette.amber)
+                        Text(step == .relaunchForScreenRecording ? "授权已就绪，需重启生效" : "此电脑待完成授权")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.inkPrimary)
                         Spacer(minLength: 4)
@@ -1573,8 +1632,23 @@ struct VelaMenuBarPopoverView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 7)
                     .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             .buttonStyle(.plain)
+
+            if step == .grantScreenRecording && model.shouldOfferManualRelaunchFallback {
+                Button {
+                    model.relaunchForPermissions()
+                } label: {
+                    Text("已在系统设置中授权？重启 Vela 生效")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(palette.accent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 

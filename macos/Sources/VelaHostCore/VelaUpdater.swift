@@ -2034,8 +2034,15 @@ public final class VelaUpdater: Sendable {
         return stagedApp
     }
 
+    /// Shell script executed by [`relaunchBundle(at:)`] after spawning detached: waits for the
+    /// old PID to exit, pauses 250ms so LaunchServices flushes process registration, then opens a
+    /// fresh instance via `/usr/bin/open -n` once the old PID is gone.
+    public static let relaunchHelperScript: String =
+        "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 80 ]; do /bin/sleep 0.1; i=$((i+1)); done; /bin/sleep 0.25; if ! kill -0 \"$1\" 2>/dev/null; then /usr/bin/open -n \"$2\"; else /usr/bin/open \"$2\"; fi"
+
+    @discardableResult
     @MainActor
-    public static func relaunchBundle(at bundleURL: URL) {
+    public static func relaunchBundle(at bundleURL: URL) -> Bool {
         let targetPath: String
         if let resolved = realpath(bundleURL.path, nil) {
             targetPath = String(cString: resolved)
@@ -2044,13 +2051,16 @@ public final class VelaUpdater: Sendable {
             targetPath = bundleURL.path
         }
 
+        let pid = ProcessInfo.processInfo.processIdentifier
+        VelaDiagnosticLog.log("app", "Scheduling bundle relaunch pid=\(pid) path=\(targetPath)")
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc.arguments = [
             "-c",
-            "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 80 ]; do /bin/sleep 0.1; i=$((i+1)); done; /usr/bin/open \"$2\"",
+            Self.relaunchHelperScript,
             "_",
-            String(ProcessInfo.processInfo.processIdentifier),
+            String(pid),
             targetPath,
         ]
         proc.standardInput = FileHandle.nullDevice
@@ -2059,8 +2069,19 @@ public final class VelaUpdater: Sendable {
         do {
             try proc.run()
             NSApplication.shared.terminate(nil)
+            // Failsafe: if a transient popover/sheet prevents AppKit from completing termination,
+            // exit cleanly after 1.5s so the spawned relaunch helper never stalls waiting for PID exit.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                _exit(0)
+            }
+            return true
         } catch {
-            // Keep running if helper fails to spawn.
+            VelaDiagnosticLog.log(
+                "app",
+                level: "ERROR",
+                "Failed to spawn relaunch helper for \(targetPath): \(error.localizedDescription)"
+            )
+            return false
         }
     }
 
