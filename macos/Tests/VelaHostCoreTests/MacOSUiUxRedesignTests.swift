@@ -27,10 +27,11 @@ final class MacOSUiUxRedesignTests: XCTestCase {
         XCTAssertTrue(src.contains("controller.displayManager.displayID != nil"))
         XCTAssertTrue(src.contains("controller.inputEngine.pulledWindowIds().count"))
 
-        // 2. Single prioritized permission fix step instead of multi-card stack.
+        // 2. Single prioritized permission fix step instead of multi-card stack, reflected in header even when idle.
         XCTAssertTrue(src.contains("enum VelaMenuBarPermissionStep"))
         XCTAssertTrue(src.contains("var nextCriticalPermissionStep: VelaMenuBarPermissionStep?"))
         XCTAssertTrue(src.contains("singleCriticalPermissionBanner(step: step)"))
+        XCTAssertTrue(src.contains("return step.shortHeaderStatus"))
 
         // 3. Generic extension hook with zero `isPro` / Live leakage in open-source Vela.
         XCTAssertTrue(src.contains("struct VelaMenuBarExtensionSlot"))
@@ -136,13 +137,23 @@ final class MacOSUiUxRedesignTests: XCTestCase {
         XCTAssertTrue(hudBody.contains("viewerMoreMenu(compact: true, plan: plan)"))
         XCTAssertTrue(hudBody.contains(".environment(\\.colorScheme, .dark)"))
 
-        // 3. "发送到远程" submenu for locally intercepted shortcuts while preserving bare Esc passthrough.
+        // 3. "发送到远程" submenu adapts to remote host OS (macOS ⌘1..4/⌃Tab/⌃⌘F vs Windows Ctrl+1..4/Ctrl+Tab, omitting ⌃⌘F)
+        // while preserving bare Esc passthrough.
         XCTAssertTrue(viewerSrc.contains("Menu(\"发送到远程\")"))
         XCTAssertTrue(viewerSrc.contains("struct VelaRemoteShortcutPreset"))
+        XCTAssertTrue(viewerSrc.contains("VelaRemoteShortcutPreset.presets(forHostOs: model.activeHostOs)"))
         XCTAssertTrue(viewerSrc.contains("func sendRemoteShortcut(_ preset: VelaRemoteShortcutPreset)"))
-        for expected in ["⌘1", "⌘2", "⌘3", "⌘4", "⌃Tab", "⌃⌘F"] {
+        for expected in ["⌘1", "⌘2", "⌘3", "⌘4", "⌃Tab", "⌃⌘F", "发送 Ctrl+1", "发送 Ctrl+4", "发送 Ctrl+Tab", "发送 Ctrl+Shift+Tab"] {
             XCTAssertTrue(viewerSrc.contains(expected), "Missing remote shortcut preset \(expected)")
         }
+
+        // Toolbar preview must render through SwiftUI `body` so `@Environment(\.colorScheme)` propagates in Dark Mode.
+        XCTAssertTrue(viewerSrc.contains("previewRenderMode: .connectedToolbarOnly"))
+        XCTAssertTrue(viewerSrc.contains("previewRenderMode: .fullScreenHudOnly"))
+        XCTAssertFalse(viewerSrc.contains(".connectedToolbar\n"))
+
+        // Display target keeps full "虚拟副屏" in wide fullscreen HUD and only shortens when layout overflows.
+        XCTAssertTrue(viewerSrc.contains("let useShortLabel = compact && !toolbarLayoutPlan(compact: true).overflowSecondary.isEmpty"))
 
         // Bare Esc remains direct remote passthrough in shortcut classifier & media pipeline.
         XCTAssertEqual(

@@ -112,6 +112,8 @@ struct VelaSettingsRootView: View {
     @ObservedObject var navigation: VelaSettingsNavigationState
     var embedInScrollView: Bool = true
     var fixedPreviewSize: CGSize? = nil
+    var previewWidth: CGFloat? = nil
+    var previewMinHeight: CGFloat = 540
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
@@ -129,6 +131,11 @@ struct VelaSettingsRootView: View {
 
         if let fixedPreviewSize {
             content.frame(width: fixedPreviewSize.width, height: fixedPreviewSize.height)
+        } else if let previewWidth {
+            content
+                .frame(width: previewWidth)
+                .frame(minHeight: previewMinHeight)
+                .fixedSize(horizontal: false, vertical: true)
         } else {
             content.frame(
                 minWidth: 640,
@@ -680,14 +687,31 @@ private struct VelaNetworkSettingsTab: View {
 
     private var pairingSecurityDetails: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("SHA-256 证书指纹")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.inkTertiary)
+            HStack(spacing: 6) {
+                Text("SHA-256 证书指纹")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.inkTertiary)
+                Spacer(minLength: 4)
+                Button {
+                    model.copyFingerprint()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("复制指纹")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.accent)
+                }
+                .buttonStyle(.plain)
+                .help("复制完整 SHA-256 证书指纹")
+            }
 
             Text(model.fingerprint)
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(palette.inkPrimary)
                 .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -695,6 +719,7 @@ private struct VelaNetworkSettingsTab: View {
             Text("一次性验证码在配对成功后自动刷新；若误将配对信息二维码截屏发群，可立即刷新一次性验证码或撤销全部已授权设备。")
                 .font(.system(size: 10.5))
                 .foregroundStyle(palette.amber)
+                .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
                 Button {
@@ -767,9 +792,11 @@ private struct VelaNetworkSettingsTab: View {
                 .foregroundStyle(palette.inkPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .layoutPriority(1)
             Spacer(minLength: 4)
             if let badge {
                 VelaStatusPill(text: badge.0, tone: badge.1)
+                    .fixedSize()
             }
         }
     }
@@ -902,6 +929,31 @@ struct VelaAboutSettingsTab: View {
                     VelaHairline()
 
                     HStack(spacing: 8) {
+                        let hasAvailableUpdate = updateStore.availableRelease != nil && !updateStore.isInstalling
+
+                        if let release = updateStore.availableRelease, !updateStore.isInstalling {
+                            Button {
+                                updateStore.installOrOpenDownload()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: updateStore.installableInPlace ? "arrow.down.circle.fill" : "safari")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(
+                                        updateStore.installableInPlace
+                                            ? "安装 v\(release.version) 并重启"
+                                            : "下载 v\(release.version)"
+                                    )
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .foregroundStyle(palette.primaryCtaInk)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5.5)
+                                .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(updateStore.isInstalling)
+                        }
+
                         Button {
                             updateStore.checkForUpdates(userInitiated: true)
                         } label: {
@@ -913,12 +965,19 @@ struct VelaAboutSettingsTab: View {
                                         .font(.system(size: 10.5, weight: .semibold))
                                 }
                                 Text(updateStore.isChecking ? "检查中…" : "检查更新")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .font(.system(size: 11.5, weight: hasAvailableUpdate ? .medium : .semibold))
                             }
-                            .foregroundStyle(palette.primaryCtaInk)
+                            .foregroundStyle(hasAvailableUpdate ? palette.inkPrimary : palette.primaryCtaInk)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 5.5)
-                            .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .background(
+                                hasAvailableUpdate ? palette.wellBg : palette.primaryCtaFill,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(hasAvailableUpdate ? palette.wellBorder : Color.clear, lineWidth: 1)
+                            )
                         }
                         .buttonStyle(.plain)
                         .disabled(updateStore.isChecking || updateStore.isInstalling)
@@ -937,27 +996,6 @@ struct VelaAboutSettingsTab: View {
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(palette.accent)
                             }
-                        } else if let release = updateStore.availableRelease {
-                            Button {
-                                updateStore.installOrOpenDownload()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: updateStore.installableInPlace ? "arrow.down.circle.fill" : "safari")
-                                        .font(.system(size: 11))
-                                    Text(
-                                        updateStore.installableInPlace
-                                            ? "安装 v\(release.version) 并重启"
-                                            : "下载 v\(release.version)"
-                                    )
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                }
-                                .foregroundStyle(palette.accent)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5.5)
-                                .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(updateStore.isInstalling)
                         }
 
                         Spacer(minLength: 4)

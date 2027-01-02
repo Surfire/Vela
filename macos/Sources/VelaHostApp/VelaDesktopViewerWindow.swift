@@ -143,6 +143,7 @@ enum VelaViewerToolbarLayoutPolicy {
 
 /// Locally intercepted shortcuts that users can explicitly forward to the active remote computer
 /// via the Viewer's "发送到远程" submenu while preserving bare `Esc` direct hardware passthrough.
+/// Labels adapt to the active remote OS (`MacAdaptive` on Windows translates Command -> Ctrl).
 struct VelaRemoteShortcutPreset: Identifiable, Equatable {
     let id: String
     let title: String
@@ -150,7 +151,7 @@ struct VelaRemoteShortcutPreset: Identifiable, Equatable {
     let keyCode: UInt16
     let modifiers: UInt32
 
-    static let interceptedLocalShortcuts: [VelaRemoteShortcutPreset] = [
+    static let macOSInterceptedLocalShortcuts: [VelaRemoteShortcutPreset] = [
         VelaRemoteShortcutPreset(id: "cmd_1", title: "发送 ⌘1", shortcutBadge: "⌘1", keyCode: 18, modifiers: 0x08),
         VelaRemoteShortcutPreset(id: "cmd_2", title: "发送 ⌘2", shortcutBadge: "⌘2", keyCode: 19, modifiers: 0x08),
         VelaRemoteShortcutPreset(id: "cmd_3", title: "发送 ⌘3", shortcutBadge: "⌘3", keyCode: 20, modifiers: 0x08),
@@ -159,6 +160,21 @@ struct VelaRemoteShortcutPreset: Identifiable, Equatable {
         VelaRemoteShortcutPreset(id: "ctrl_shift_tab", title: "发送 ⌃⇧Tab", shortcutBadge: "⌃⇧Tab", keyCode: 48, modifiers: 0x02 | 0x01),
         VelaRemoteShortcutPreset(id: "ctrl_cmd_f", title: "发送 ⌃⌘F（远程全屏）", shortcutBadge: "⌃⌘F", keyCode: 3, modifiers: 0x02 | 0x08),
     ]
+
+    /// On Windows remotes (`KeyTranslationMode::MacAdaptive`), `0x08` (Command) translates to `Ctrl`,
+    /// while `Ctrl+Command+F` would become `Ctrl+Win+F` instead of fullscreen, so `⌃⌘F` is omitted.
+    static let windowsInterceptedLocalShortcuts: [VelaRemoteShortcutPreset] = [
+        VelaRemoteShortcutPreset(id: "win_ctrl_1", title: "发送 Ctrl+1", shortcutBadge: "Ctrl+1", keyCode: 18, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "win_ctrl_2", title: "发送 Ctrl+2", shortcutBadge: "Ctrl+2", keyCode: 19, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "win_ctrl_3", title: "发送 Ctrl+3", shortcutBadge: "Ctrl+3", keyCode: 20, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "win_ctrl_4", title: "发送 Ctrl+4", shortcutBadge: "Ctrl+4", keyCode: 21, modifiers: 0x08),
+        VelaRemoteShortcutPreset(id: "win_ctrl_tab", title: "发送 Ctrl+Tab", shortcutBadge: "Ctrl+Tab", keyCode: 48, modifiers: 0x02),
+        VelaRemoteShortcutPreset(id: "win_ctrl_shift_tab", title: "发送 Ctrl+Shift+Tab", shortcutBadge: "Ctrl+Shift+Tab", keyCode: 48, modifiers: 0x02 | 0x01),
+    ]
+
+    static func presets(forHostOs hostOs: String) -> [VelaRemoteShortcutPreset] {
+        hostOs.lowercased() == "windows" ? windowsInterceptedLocalShortcuts : macOSInterceptedLocalShortcuts
+    }
 }
 
 @MainActor
@@ -3173,10 +3189,17 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
 // MARK: - SwiftUI Desktop Viewer Root View
 
+enum VelaDesktopViewerPreviewMode {
+    case fullWorkspace
+    case connectedToolbarOnly
+    case fullScreenHudOnly
+}
+
 struct VelaDesktopViewerView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: VelaDesktopViewerViewModel
     var previewWidthOverride: CGFloat? = nil
+    var previewRenderMode: VelaDesktopViewerPreviewMode = .fullWorkspace
     @State private var measuredWorkspaceWidth: CGFloat = 1200
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
@@ -3205,25 +3228,32 @@ struct VelaDesktopViewerView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            if model.hasAnyOpenSlot {
-                connectedWorkspace
-            } else {
-                computersHubView
+        switch previewRenderMode {
+        case .connectedToolbarOnly:
+            connectedToolbar
+        case .fullScreenHudOnly:
+            fullScreenFloatingHud
+        case .fullWorkspace:
+            ZStack(alignment: .top) {
+                if model.hasAnyOpenSlot {
+                    connectedWorkspace
+                } else {
+                    computersHubView
+                }
             }
-        }
-        .frame(minWidth: 920, minHeight: 600)
-        .background(model.hasAnyOpenSlot ? Color.black : palette.canvasBg)
-        .sheet(item: $model.renameTargetHost) { target in
-            renameHostSheet(target: target)
-        }
-        .sheet(isPresented: $model.showAddHostSheet) {
-            addHostSheet
-        }
-        .sheet(isPresented: $model.showCustomResolutionSheet, onDismiss: {
-            model.restoreCanvasFocusIfNeeded()
-        }) {
-            customResolutionSheet
+            .frame(minWidth: 920, minHeight: 600)
+            .background(model.hasAnyOpenSlot ? Color.black : palette.canvasBg)
+            .sheet(item: $model.renameTargetHost) { target in
+                renameHostSheet(target: target)
+            }
+            .sheet(isPresented: $model.showAddHostSheet) {
+                addHostSheet
+            }
+            .sheet(isPresented: $model.showCustomResolutionSheet, onDismiss: {
+                model.restoreCanvasFocusIfNeeded()
+            }) {
+                customResolutionSheet
+            }
         }
     }
 
@@ -4044,15 +4074,19 @@ struct VelaDesktopViewerView: View {
     ) -> some View {
         let isActive = (slot.id == model.activeHostId)
         let dotColor: Color = {
-            if slot.isFailed { return palette.red }
-            if slot.isConnecting { return palette.amber }
-            if isActive { return palette.green }
+            if slot.isFailed { return compact ? Color(hex: 0xFF7A7A) : palette.red }
+            if slot.isConnecting { return compact ? Color(hex: 0xF2B645) : palette.amber }
+            if isActive { return compact ? Color(hex: 0x3FB950) : palette.green }
             return Color(hex: 0x3B82F6)
         }()
         let titleText = slot.hostName.isEmpty ? "远程桌面" : slot.hostName
         let textColor: Color = {
-            if compact { return isActive ? .white : Color.white.opacity(0.74) }
+            if compact { return isActive ? .white : Color.white.opacity(0.84) }
             return isActive ? palette.inkPrimary : palette.inkSecondary
+        }()
+        let shortcutHintColor: Color = {
+            if compact { return isActive ? Color.white.opacity(0.92) : Color.white.opacity(0.82) }
+            return palette.inkSecondary
         }()
         let fillColor: Color = {
             if compact {
@@ -4085,7 +4119,7 @@ struct VelaDesktopViewerView: View {
                     if showShortcutBadge && index < 4 {
                         Text("⌘\(index + 1)")
                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(textColor.opacity(0.7))
+                            .foregroundStyle(shortcutHintColor)
                     }
                 }
             }
@@ -4117,14 +4151,15 @@ struct VelaDesktopViewerView: View {
 
     private func displayTargetMenu(compact: Bool) -> some View {
         let activeDisplay = model.activeHostDisplays.first { $0.id == model.activeDisplayTargetId }
+        let useShortLabel = compact && !toolbarLayoutPlan(compact: true).overflowSecondary.isEmpty
         let badgeText: String = {
             guard let activeDisplay else {
                 if model.activeDisplayTargetId == "virtual" {
-                    return compact ? "虚拟屏" : "虚拟副屏"
+                    return useShortLabel ? "虚拟屏" : "虚拟副屏"
                 }
                 return "实体主屏"
             }
-            if activeDisplay.isVirtual { return compact ? "虚拟屏" : "虚拟副屏" }
+            if activeDisplay.isVirtual { return useShortLabel ? "虚拟屏" : "虚拟副屏" }
             if activeDisplay.isPrimary { return "实体主屏" }
             return activeDisplay.name
         }()
@@ -4511,14 +4546,15 @@ struct VelaDesktopViewerView: View {
             }
 
             Menu("发送到远程") {
-                ForEach(VelaRemoteShortcutPreset.interceptedLocalShortcuts.prefix(4)) { preset in
+                let remotePresets = VelaRemoteShortcutPreset.presets(forHostOs: model.activeHostOs)
+                ForEach(remotePresets.prefix(4)) { preset in
                     Button(preset.title) {
                         model.sendRemoteShortcut(preset)
                     }
                     .disabled(!model.isConnected)
                 }
                 Divider()
-                ForEach(VelaRemoteShortcutPreset.interceptedLocalShortcuts.dropFirst(4)) { preset in
+                ForEach(remotePresets.dropFirst(4)) { preset in
                     Button(preset.title) {
                         model.sendRemoteShortcut(preset)
                     }
@@ -4561,10 +4597,6 @@ struct VelaDesktopViewerView: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .help("更多控制与「发送到远程」快捷键（裸 Esc 始终直通远程）")
-    }
-
-    fileprivate var fullScreenHudPreview: some View {
-        fullScreenFloatingHud
     }
 
     // MARK: - Disconnected Computers Hub
@@ -5550,28 +5582,34 @@ struct VelaViewerToolbarPreviewCanvas: View {
                 Text("WINDOWED TOOLBAR · 1200PT (ALL INLINE + MORE MENU)")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(palette.inkTertiary)
-                VelaDesktopViewerView(model: wideModel, previewWidthOverride: 1200)
-                    .connectedToolbar
-                    .frame(width: 1200)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(palette.cardBorder, lineWidth: 1)
-                    )
+                VelaDesktopViewerView(
+                    model: wideModel,
+                    previewWidthOverride: 1200,
+                    previewRenderMode: .connectedToolbarOnly
+                )
+                .frame(width: 1200)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(palette.cardBorder, lineWidth: 1)
+                )
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("WINDOWED TOOLBAR · 920PT WITH 3 TABS (RESPONSIVE OVERFLOW INTO MORE)")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(palette.inkTertiary)
-                VelaDesktopViewerView(model: narrowModel, previewWidthOverride: 920)
-                    .connectedToolbar
-                    .frame(width: 920)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(palette.cardBorder, lineWidth: 1)
-                    )
+                VelaDesktopViewerView(
+                    model: narrowModel,
+                    previewWidthOverride: 920,
+                    previewRenderMode: .connectedToolbarOnly
+                )
+                .frame(width: 920)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(palette.cardBorder, lineWidth: 1)
+                )
             }
         }
         .padding(20)
@@ -5591,16 +5629,22 @@ struct VelaViewerFullScreenHudPreviewCanvas: View {
                 Text("FULLSCREEN HUD · 1280PT (CLIPBOARD + FPS MOUSE + MORE PARITY)")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Color.white.opacity(0.68))
-                VelaDesktopViewerView(model: wideModel, previewWidthOverride: 1280)
-                    .fullScreenHudPreview
+                VelaDesktopViewerView(
+                    model: wideModel,
+                    previewWidthOverride: 1280,
+                    previewRenderMode: .fullScreenHudOnly
+                )
             }
 
             VStack(spacing: 8) {
                 Text("FULLSCREEN HUD · 900PT 3 TABS (RESPONSIVE OVERFLOW + CONTRAST SAFE)")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Color.white.opacity(0.68))
-                VelaDesktopViewerView(model: narrowModel, previewWidthOverride: 900)
-                    .fullScreenHudPreview
+                VelaDesktopViewerView(
+                    model: narrowModel,
+                    previewWidthOverride: 900,
+                    previewRenderMode: .fullScreenHudOnly
+                )
             }
         }
         .padding(28)

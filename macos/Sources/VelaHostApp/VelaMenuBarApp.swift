@@ -46,6 +46,14 @@ enum VelaMenuBarPermissionStep: Equatable {
     case grantScreenRecording
     case grantAccessibility
 
+    var shortHeaderStatus: String {
+        switch self {
+        case .relaunchForScreenRecording: return "需重启 Vela"
+        case .grantScreenRecording: return "需开启屏幕录制"
+        case .grantAccessibility: return "需开启辅助功能"
+        }
+    }
+
     var title: String {
         switch self {
         case .relaunchForScreenRecording: return "重启 Vela 使屏幕录制生效"
@@ -980,8 +988,8 @@ struct VelaMenuBarPopoverView: View {
     }
 
     private var headerStatusDotColor: Color {
-        if model.isConnectedMissingAccessibility || (model.isConnected && !model.hasScreenRecording) {
-            return palette.amber
+        if let step = model.nextCriticalPermissionStep {
+            return step == .relaunchForScreenRecording ? palette.accent : palette.amber
         }
         if model.isConnected {
             return palette.green
@@ -990,8 +998,8 @@ struct VelaMenuBarPopoverView: View {
     }
 
     private var headerStatusTextColor: Color {
-        if model.isConnectedMissingAccessibility || (model.isConnected && !model.hasScreenRecording) {
-            return palette.amber
+        if let step = model.nextCriticalPermissionStep {
+            return step == .relaunchForScreenRecording ? palette.accent : palette.amber
         }
         if model.isConnected {
             return palette.green
@@ -1000,11 +1008,8 @@ struct VelaMenuBarPopoverView: View {
     }
 
     private var headerStatusText: String {
-        if model.isConnectedMissingAccessibility {
-            return "需开启辅助功能"
-        }
-        if model.isConnected && !model.hasScreenRecording {
-            return "需开启屏幕录制"
+        if let step = model.nextCriticalPermissionStep {
+            return step.shortHeaderStatus
         }
         if model.isConnected {
             return model.isAgentConnected
@@ -1070,10 +1075,17 @@ struct VelaMenuBarPopoverView: View {
                             Text(model.isAgentConnected ? "紧急断开" : "停止控制")
                                 .font(.system(size: 11, weight: .semibold))
                         }
-                        .foregroundStyle(palette.red)
+                        .foregroundStyle(colorScheme == .dark ? Color(hex: 0xFFA3A3) : palette.red)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
-                        .background(palette.redSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .background(
+                            colorScheme == .dark ? Color(hex: 0xFF7A7A, opacity: 0.16) : palette.redSoft,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(palette.red.opacity(colorScheme == .dark ? 0.36 : 0.22), lineWidth: 1)
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -1922,14 +1934,14 @@ enum VelaUIPreviewRenderer {
             outputURL: outputDir.appendingPathComponent("popover_missing_perm_light.png")
         )
 
-        // 4. Settings Light & Dark — General tab (660x540, clean without duplicate Software Update panel)
-        let settingsSize = CGSize(width: 660, height: 540)
+        // 4. Settings Light & Dark — General tab (660pt width, natural height >= 540pt so nothing is squashed)
         try renderSnapshot(
             view: VelaSettingsRootView(
                 model: popoverLightModel,
                 navigation: VelaSettingsNavigationState(selectedTab: .general),
                 embedInScrollView: false,
-                fixedPreviewSize: settingsSize
+                previewWidth: 660,
+                previewMinHeight: 540
             )
             .environment(\.colorScheme, .light),
             outputURL: outputDir.appendingPathComponent("settings_light.png")
@@ -1940,19 +1952,21 @@ enum VelaUIPreviewRenderer {
                 model: popoverDarkModel,
                 navigation: VelaSettingsNavigationState(selectedTab: .general),
                 embedInScrollView: false,
-                fixedPreviewSize: settingsSize
+                previewWidth: 660,
+                previewMinHeight: 540
             )
             .environment(\.colorScheme, .dark),
             outputURL: outputDir.appendingPathComponent("settings_dark.png")
         )
 
-        // 5. Settings Network & Pairing tab (Light & Dark)
+        // 5. Settings Network & Pairing tab (Light & Dark, natural unclipped height matching ScrollView)
         try renderSnapshot(
             view: VelaSettingsRootView(
                 model: popoverLightModel,
                 navigation: VelaSettingsNavigationState(selectedTab: .network),
                 embedInScrollView: false,
-                fixedPreviewSize: settingsSize
+                previewWidth: 660,
+                previewMinHeight: 540
             )
             .environment(\.colorScheme, .light),
             outputURL: outputDir.appendingPathComponent("settings_network_light.png")
@@ -1963,7 +1977,8 @@ enum VelaUIPreviewRenderer {
                 model: popoverDarkModel,
                 navigation: VelaSettingsNavigationState(selectedTab: .network),
                 embedInScrollView: false,
-                fixedPreviewSize: settingsSize
+                previewWidth: 660,
+                previewMinHeight: 540
             )
             .environment(\.colorScheme, .dark),
             outputURL: outputDir.appendingPathComponent("settings_network_dark.png")
@@ -1975,7 +1990,8 @@ enum VelaUIPreviewRenderer {
                 model: popoverLightModel,
                 navigation: VelaSettingsNavigationState(selectedTab: .about),
                 embedInScrollView: false,
-                fixedPreviewSize: settingsSize
+                previewWidth: 660,
+                previewMinHeight: 540
             )
             .environment(\.colorScheme, .light),
             outputURL: outputDir.appendingPathComponent("settings_about_light.png")
@@ -1986,7 +2002,8 @@ enum VelaUIPreviewRenderer {
                 model: popoverDarkModel,
                 navigation: VelaSettingsNavigationState(selectedTab: .about),
                 embedInScrollView: false,
-                fixedPreviewSize: settingsSize
+                previewWidth: 660,
+                previewMinHeight: 540
             )
             .environment(\.colorScheme, .dark),
             outputURL: outputDir.appendingPathComponent("settings_about_dark.png")
