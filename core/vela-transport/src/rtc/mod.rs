@@ -6247,7 +6247,7 @@ mod tests {
                     rx.commit_feedback(prep_fb.token);
                     let fb = VideoFeedbackDatagram::decode(&prep_fb.bytes).unwrap();
                     // Drop 10% of reverse 0x18 feedbacks!
-                    if fb.feedback_seq % 10 == 0 {
+                    if fb.feedback_seq.is_multiple_of(10) {
                         dropped_fb_count += 1;
                         continue;
                     }
