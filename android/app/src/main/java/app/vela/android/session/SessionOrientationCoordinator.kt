@@ -447,6 +447,17 @@ class OrientationLayoutReconciler {
          * host virtual-display & MFT encoder teardowns.
          */
         const val INITIAL_CONNECT_ORIENTATION_DEBOUNCE_MS: Long = 400L
+        /**
+         * Initial post-connect settling window (`1500ms`) during which rapid handheld
+         * Portrait <-> Landscape flips use [INITIAL_CONNECT_ORIENTATION_DEBOUNCE_MS] so host
+         * virtual displays and MFT encoders do not rebuild repeatedly right after connect.
+         */
+        const val INITIAL_CONNECT_ORIENTATION_SETTLE_WINDOW_MS: Long = 1_500L
+
+        fun isInitialConnectSettling(connectedAtMs: Long, nowMs: Long): Boolean =
+            connectedAtMs > 0L &&
+                nowMs >= connectedAtMs &&
+                (nowMs - connectedAtMs) < INITIAL_CONNECT_ORIENTATION_SETTLE_WINDOW_MS
 
         /**
          * Host virtual-display geometry (`SetOrientation`) must ONLY be synchronized while

@@ -605,5 +605,22 @@ class TabletPortraitOrientationTest {
                 resumeSettleActive = false
             )
         )
+
+        // Initial connect settling window (first 1500ms after connect) applies 400ms debounce so
+        // rapid handheld orientation flips right after connect don't rebuild host VDD/MFT repeatedly.
+        assertFalse(OrientationLayoutReconciler.isInitialConnectSettling(connectedAtMs = 0L, nowMs = 500L))
+        assertTrue(OrientationLayoutReconciler.isInitialConnectSettling(connectedAtMs = 1_000L, nowMs = 1_000L))
+        assertTrue(OrientationLayoutReconciler.isInitialConnectSettling(connectedAtMs = 1_000L, nowMs = 2_499L))
+        assertFalse(OrientationLayoutReconciler.isInitialConnectSettling(connectedAtMs = 1_000L, nowMs = 2_500L))
+        assertEquals(
+            OrientationLayoutReconciler.INITIAL_CONNECT_ORIENTATION_DEBOUNCE_MS,
+            OrientationLayoutReconciler.resolveGeometrySyncDebounceMs(
+                trigger = GeometrySyncTrigger.ORIENTATION_FLIP,
+                orientationDebounceMs = 30L,
+                resizeDebounceMs = 250L,
+                resumeSettleActive = false,
+                initialConnectSettling = true
+            )
+        )
     }
 }

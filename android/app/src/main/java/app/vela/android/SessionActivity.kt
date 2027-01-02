@@ -224,6 +224,7 @@ import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
 import app.vela.android.transport.VelaRfbCallback
 import app.vela.android.transport.VelaRfbClient
+import app.vela.android.ui.DockActionSlot
 import app.vela.android.ui.DockHandleAnchor
 import app.vela.android.ui.GamepadSettingsSheetContent
 import app.vela.android.ui.GestureSettingsSheetContent
@@ -6848,11 +6849,16 @@ class SessionActivity : FragmentActivity() {
             return
         }
 
+        val initialConnectSettling = OrientationLayoutReconciler.isInitialConnectSettling(
+            connectedAtMs = sessionHub.activeSlot?.connectedAtMs ?: 0L,
+            nowMs = SystemClock.uptimeMillis()
+        )
         val delayMs = OrientationLayoutReconciler.resolveGeometrySyncDebounceMs(
             trigger = trigger,
             orientationDebounceMs = ORIENTATION_SYNC_DEBOUNCE_MS,
             resizeDebounceMs = GEOMETRY_RESIZE_DEBOUNCE_MS,
-            resumeSettleActive = pendingResumeGeometrySettle
+            resumeSettleActive = pendingResumeGeometrySettle,
+            initialConnectSettling = initialConnectSettling
         )
         geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
         val task = Runnable {
@@ -8655,6 +8661,7 @@ class SessionActivity : FragmentActivity() {
         } else {
             collapsedHandleLandscapeAnchor
         }
+        var resolvedDockOverflowSlots by remember { mutableStateOf<List<DockActionSlot>?>(null) }
         SessionBottomDockBar(
             uiState = uiState,
             windowsList = windowsList,
@@ -8756,7 +8763,12 @@ class SessionActivity : FragmentActivity() {
             oneHandedCapsulePreset = uiState.touchpadConfig.preset == GesturePreset.ONE_HANDED_CAPSULE,
             onMissionControlTrigger = {
                 dispatchRemoteGestureAction(RemoteDesktopGestureAction.MISSION_CONTROL)
-            }
+            },
+            sessionAutoImePaused = uiState.autoImeLocked,
+            onToggleSessionAutoImePaused = { toggleAutoImeLock() },
+            onLayoutSpecResolved = { resolvedDockOverflowSlots = it.overflowSlots },
+            imeStickyModifiers = imeStickyModifiers,
+            onImeStickyModifiersChanged = { imeStickyModifiers = it }
         )
 
         // In-window Immersive OLED Bottom Sheets (never opens a separate Dialog window,
@@ -8773,6 +8785,7 @@ class SessionActivity : FragmentActivity() {
                 maxPanelRefreshHz = hardwareCapabilities.maxRefreshHz,
                 activeSubPage = uiState.controlCenterSubPage,
                 onNavigateSubPage = { subPage -> sessionStore.setControlCenterSubPage(subPage) },
+                dockOverflowSlots = resolvedDockOverflowSlots,
                 onToggleDirectTouch = {
                     val next = sessionStore.toggleDirectTouchMode()
                     if (next && sessionStore.current.relativeMouseForced) {
@@ -9135,7 +9148,8 @@ class SessionActivity : FragmentActivity() {
                 onResetDefaults = {
                     customShortcuts = VelaShortcutPrefs.reset(this@SessionActivity)
                     showToast("已恢复默认快捷键", 1400L)
-                }
+                },
+                hostOs = uiState.hostOs
             )
         }
 
@@ -9163,7 +9177,15 @@ class SessionActivity : FragmentActivity() {
                 relativeMouseForced = uiState.relativeMouseForced,
                 onToggleRelativeMouseForced = { enabled ->
                     applyRelativeMouseForced(enabled)
-                }
+                },
+                directTouchMode = uiState.directTouchMode,
+                onSwitchToTrackpadMode = {
+                    if (sessionStore.current.directTouchMode) {
+                        sessionStore.toggleDirectTouchMode()
+                        showToast("已切回触控板模式", 1400L)
+                    }
+                },
+                collapsedHandleEdge = activeHandleAnchor.edge
             )
         }
 

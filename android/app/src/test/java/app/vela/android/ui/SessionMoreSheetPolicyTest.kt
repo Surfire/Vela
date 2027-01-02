@@ -2,9 +2,11 @@ package app.vela.android.ui
 
 import app.vela.android.input.ChordedSecondaryRole
 import app.vela.android.input.GesturePreset
+import app.vela.android.input.MacModifiers
 import app.vela.android.input.ThreeFingerRole
 import app.vela.android.input.TouchpadTuningConfig
 import app.vela.android.session.HostSlotStatus
+import app.vela.android.session.ImeStickyModifierChordResolver
 import app.vela.android.session.SessionHostSummary
 import app.vela.android.session.SessionUiState
 import org.junit.Assert.assertEquals
@@ -166,5 +168,52 @@ class SessionMoreSheetPolicyTest {
         assertFalse(shouldDismissSheetOnDragEnd(dragOffsetPx = 40f, velocityPxPerSec = 100f, dismissDistancePx = 120f, dismissVelocityPxPerSec = 1000f))
         assertTrue(shouldDismissSheetOnDragEnd(dragOffsetPx = 130f, velocityPxPerSec = 0f, dismissDistancePx = 120f, dismissVelocityPxPerSec = 1000f))
         assertTrue(shouldDismissSheetOnDragEnd(dragOffsetPx = 20f, velocityPxPerSec = 1200f, dismissDistancePx = 120f, dismissVelocityPxPerSec = 1000f))
+    }
+
+    @Test
+    fun dockOverflowSingleSourceAndStickyImeModifierWiringStayConsistent() {
+        // When the Dock resolves its layout spec with real safe horizontal insets, Control Center
+        // must adopt that exact overflow list (including emptyList() on wide screens) without
+        // recomputing a conflicting width check.
+        val insetCompactSpec = DockBarLayoutPolicy.resolve(
+            availableWidthDp = 412f,
+            hasMultipleSwitcherTargets = true,
+            safeHorizontalInsetDp = 48f
+        )
+        val propagatedCompact = resolveControlCenterOverflowSlots(
+            explicitOverflowSlots = insetCompactSpec.overflowSlots,
+            availableWidthDp = 412f,
+            hasMultipleSwitcherTargets = true
+        )
+        assertEquals(insetCompactSpec.overflowSlots, propagatedCompact)
+        assertTrue(propagatedCompact.none { it in insetCompactSpec.primarySlots })
+
+        val wideSpec = DockBarLayoutPolicy.resolve(
+            availableWidthDp = 900f,
+            hasMultipleSwitcherTargets = true
+        )
+        assertTrue(wideSpec.overflowSlots.isEmpty())
+        assertEquals(
+            emptyList<DockActionSlot>(),
+            resolveControlCenterOverflowSlots(
+                explicitOverflowSlots = wideSpec.overflowSlots,
+                availableWidthDp = 320f,
+                hasMultipleSwitcherTargets = true
+            )
+        )
+
+        // Sticky IME modifier state propagates from accessory bar to chord resolution for both macOS and Windows.
+        val winCopyChord = ImeStickyModifierChordResolver.resolveTextCommit("c", MacModifiers.CONTROL)
+        assertEquals(MacModifiers.CONTROL, winCopyChord?.modifiers)
+        val macCopyChord = ImeStickyModifierChordResolver.resolveTextCommit("c", MacModifiers.COMMAND)
+        assertEquals(MacModifiers.COMMAND, macCopyChord?.modifiers)
+
+        // Gesture cheat-sheet reflects live collapsed handle edge for each orientation.
+        val leftEdgeItems = buildGestureCheatSheetItems(
+            TouchpadTuningConfig.DEFAULT,
+            hostOs = "macos",
+            collapsedHandleEdge = DockHandleEdge.LEFT
+        )
+        assertTrue(leftEdgeItems.any { it.gesture.contains("左侧") })
     }
 }
