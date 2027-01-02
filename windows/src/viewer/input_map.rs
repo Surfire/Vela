@@ -9,6 +9,40 @@
 use crate::keymap::{mac_modifiers, vk};
 use std::time::{Duration, Instant};
 
+/// Canonical shortcut hint displaying both local fullscreen hotkeys.
+pub const FULLSCREEN_SHORTCUT_HINT: &str = "F11 / Ctrl+Alt+F";
+
+/// Canonical shortcut hint for opt-in FPS raw relative mouse capture toggle/release.
+pub const RAW_MOUSE_SHORTCUT_HINT: &str = "Ctrl+Alt+M";
+
+/// Canonical shortcut hint for cycling connected host tabs.
+pub const HOST_SWITCH_CYCLE_HINT: &str = "Ctrl+Alt+Tab";
+
+/// Returns the `Ctrl+Alt+1..4` (or compact `1..4`) shortcut badge label for a connected host tab
+/// at `tab_index` (0-based) when `total_tabs > 1` (parity with macOS `⌘1..4` multi-host badges).
+///
+/// Single-host sessions (`total_tabs <= 1`) and indices `>= 4` return `None`.
+pub const fn host_tab_shortcut_label(
+    tab_index: usize,
+    total_tabs: usize,
+    compact: bool,
+) -> Option<&'static str> {
+    if total_tabs <= 1 {
+        return None;
+    }
+    match (tab_index, compact) {
+        (0, false) => Some("Ctrl+Alt+1"),
+        (1, false) => Some("Ctrl+Alt+2"),
+        (2, false) => Some("Ctrl+Alt+3"),
+        (3, false) => Some("Ctrl+Alt+4"),
+        (0, true) => Some("1"),
+        (1, true) => Some("2"),
+        (2, true) => Some("3"),
+        (3, true) => Some("4"),
+        _ => None,
+    }
+}
+
 /// Local Desktop Viewer hotkey recognized before forwarding to the remote host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerShortcut {
@@ -455,6 +489,31 @@ mod tests {
         assert_eq!(
             match_viewer_shortcut(b'2' as u16, true, true, false, false, 1),
             None
+        );
+        for (idx, vk_digit, full, compact) in [
+            (0usize, b'1' as u16, "Ctrl+Alt+1", "1"),
+            (1, b'2' as u16, "Ctrl+Alt+2", "2"),
+            (2, b'3' as u16, "Ctrl+Alt+3", "3"),
+            (3, b'4' as u16, "Ctrl+Alt+4", "4"),
+        ] {
+            assert_eq!(host_tab_shortcut_label(idx, 1, false), None);
+            assert_eq!(host_tab_shortcut_label(idx, 1, true), None);
+            assert_eq!(host_tab_shortcut_label(idx, 2, false), Some(full));
+            assert_eq!(host_tab_shortcut_label(idx, 4, true), Some(compact));
+            assert_eq!(
+                match_viewer_shortcut(vk_digit, true, true, false, false, 4),
+                Some(ViewerShortcut::SwitchHostTab(idx + 1))
+            );
+        }
+        assert_eq!(host_tab_shortcut_label(4, 5, false), None);
+        assert_eq!(host_tab_shortcut_label(4, 5, true), None);
+        assert_eq!(
+            match_viewer_shortcut(vk::TAB, true, true, false, false, 3),
+            Some(ViewerShortcut::CycleHostTab { forward: true })
+        );
+        assert_eq!(
+            match_viewer_shortcut(vk::TAB, true, true, true, false, 3),
+            Some(ViewerShortcut::CycleHostTab { forward: false })
         );
 
         let mut c = PointerCoalescer::new(Duration::from_millis(8));
