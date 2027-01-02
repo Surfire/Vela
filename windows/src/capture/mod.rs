@@ -761,6 +761,11 @@ impl EncodeResolutionLadder {
         let bh = base_height.max(2) & !1;
         let base_long = bw.max(bh);
         let mut rungs = vec![base_long];
+        // Only insert the `2560` (1440p) rung on >= 3200px (4K-class) displays so 8–17 Mbps WAN/5G
+        // HDR10 streams get crisp 1440p60 without wasting a near-no-op restart on 2600x1200 tablets.
+        if base_long >= 3_200 {
+            rungs.push(2560);
+        }
         for cand in [1920u16, 1600u16, 1280u16] {
             if cand < base_long {
                 rungs.push(cand);
@@ -956,9 +961,11 @@ pub const FOUR_K_DOWNSCALE_MIN_WIDTH: u16 = 3_000;
 pub const FOUR_K_DOWNSCALE_BITRATE_KBPS: u32 = 18_000;
 /// Active bitrate recovery threshold (`>= 24_000 kbps`) required to restore native 4K encoding.
 pub const FOUR_K_RESTORE_BITRATE_KBPS: u32 = 24_000;
-/// Target minimum bits-per-pixel (`0.10 bpp`) used when choosing between `1440p` (`2560`) and
-/// `1080p` (`1920`) downscale targets for a 4K display.
-pub const FOUR_K_TARGET_MIN_BPP: f64 = 0.10;
+/// Target minimum bits-per-pixel (`0.036 bpp` = `36 mBPP`, aligned with HEVC `BPP_DRS_TARGET_MILLIBITS`
+/// and RTX 4070 Ti SUPER 1440p60 HDR10 measurements where `2560x1440@60` tracks CBR cleanly at
+/// `>= 8.0 Mbps` = `0.0362 bpp` while hitting NVENC's MaxQP=48 floor at `<= 5.2 Mbps`) used when
+/// choosing between `1440p` (`2560`) and `1080p` (`1920`) downscale targets for a 4K display.
+pub const FOUR_K_TARGET_MIN_BPP: f64 = 0.036;
 /// Sustained low-bitrate hold (`6s`) before downscaling a 4K display.
 pub const FOUR_K_DOWNSCALE_HOLD: std::time::Duration = std::time::Duration::from_secs(6);
 /// Sustained high-bitrate hold (`8s`) before restoring a downscaled 4K display to native 4K.
@@ -1199,16 +1206,17 @@ pub fn coordinate_resolution_step(
 }
 
 /// Decoupled Layer-3 BPP DRS coordinator for `VelaRtc` sessions:
-/// - Drives [`EncodeResolutionLadder::on_bpp_sample`] strictly from true Layer-1 pixel media
-///   budget (`wire_budget_kbps - audio_kbps`, never divided by `enc_gain_ewma`).
-/// - Preserves native resolution when `is_static_text == true` and respects `four_k_guard`
-///   4K upscale ceilings while sharing [`RESOLUTION_RESTART_COOLDOWN`] (`12s`).
+/// - Drives [`EncodeResolutionLadder::on_bpp_sample`] strictly from true sustainable pixel media
+///   budget (post-audio/FEC/header goodput, never divided by `enc_gain_ewma`).
+/// - Preserves native resolution when `is_static_text == true` and enforces `four_k_guard`
+///   4K BPP downscale & `< 24 Mbps` upscale ceilings across both physical and virtual 4K displays
+///   while sharing [`RESOLUTION_RESTART_COOLDOWN`] (`12s`).
 #[allow(clippy::too_many_arguments)]
 pub fn coordinate_resolution_step_bpp(
     ladder: &mut EncodeResolutionLadder,
     four_k_guard: &mut FourKBitrateDownscaleGuard,
     now: std::time::Instant,
-    is_physical_display: bool,
+    enforce_4k_guard: bool,
     media_budget_kbps: u32,
     is_static_text: bool,
     fps: u8,
@@ -1219,7 +1227,7 @@ pub fn coordinate_resolution_step_bpp(
     }
 
     let allow_upscale = !four_k_guard.blocks_upscale(
-        is_physical_display,
+        enforce_4k_guard,
         media_budget_kbps,
         fps,
         ladder.next_upscale_long_edge(),
@@ -1232,6 +1240,20 @@ pub fn coordinate_resolution_step_bpp(
             "bpp_drs_downscale"
         } else {
             "bpp_drs_recovery"
+        };
+        return Some((new_w, new_h, reason));
+    }
+
+    if !is_static_text
+        && !ladder.is_downscaled()
+        && let Some((new_w, new_h, stepped_down)) =
+            four_k_guard.on_sample(now, enforce_4k_guard, media_budget_kbps, fps)
+    {
+        ladder.record_external_step(now);
+        let reason = if stepped_down {
+            "4k_bitrate_downscale"
+        } else {
+            "4k_bitrate_restore"
         };
         return Some((new_w, new_h, reason));
     }
@@ -6501,11 +6523,19 @@ mod tests {
         );
         assert!(!guard_30.is_downscaled());
 
-        // 4K physical display at 60fps and 15 Mbps: 1440p is 0.068 bpp (< 0.10), so selects 1080p (~0.121 bpp).
-        let mut guard_60 = FourKBitrateDownscaleGuard::new(3840, 2160);
-        assert_eq!(guard_60.on_sample(t0, true, 15_000, 60), None);
+        // 4K display at 60fps: 8–17 Mbps selects crisp 1440p (2560x1440, >= 0.036 bpp), while
+        // < 8 Mbps (e.g. 6 Mbps = 0.027 bpp at 1440p60) selects 1080p (1920x1080).
+        let mut guard_60_mid = FourKBitrateDownscaleGuard::new(3840, 2160);
+        assert_eq!(guard_60_mid.on_sample(t0, true, 9_500, 60), None);
         assert_eq!(
-            guard_60.on_sample(t0 + std::time::Duration::from_secs(6), true, 15_000, 60),
+            guard_60_mid.on_sample(t0 + std::time::Duration::from_secs(6), true, 9_500, 60),
+            Some((2560, 1440, true))
+        );
+
+        let mut guard_60_low = FourKBitrateDownscaleGuard::new(3840, 2160);
+        assert_eq!(guard_60_low.on_sample(t0, true, 6_000, 60), None);
+        assert_eq!(
+            guard_60_low.on_sample(t0 + std::time::Duration::from_secs(6), true, 6_000, 60),
             Some((1920, 1080, true))
         );
     }
@@ -6514,9 +6544,15 @@ mod tests {
     fn coordinated_resolution_step_shares_cooldown_and_blocks_sub_24mbps_4k_upscale() {
         let t0 = std::time::Instant::now();
         let mut ladder = EncodeResolutionLadder::new(3840, 2160);
+        assert_eq!(ladder.rungs(), &[3840, 2560, 1920, 1600, 1280]);
+        // 2600x1200 tablet MUST NOT insert a redundant 2560 rung.
+        assert_eq!(
+            EncodeResolutionLadder::new(2600, 1200).rungs(),
+            &[2600, 1920, 1600, 1280]
+        );
         let mut four_k = FourKBitrateDownscaleGuard::new(1920, 1080);
 
-        // 1. Ladder steps down 4K -> 1920x1080 after 15s congestion.
+        // 1. Ladder steps down 4K -> 2560x1440 after 2.5s congestion.
         assert_eq!(
             coordinate_resolution_step(
                 &mut ladder,
@@ -6544,13 +6580,12 @@ mod tests {
                 10_000,
                 60,
             ),
-            Some((1920, 1080, "congestion_resolution"))
+            Some((2560, 1440, "congestion_resolution"))
         );
-        // four_k must now be synced to 1920 ceiling & 45s cooldown.
         assert!(four_k.is_downscaled());
 
-        // 2. Congestion clears at 10 Mbps (>= 6 Mbps ladder threshold, but < 24 Mbps 4K restore threshold):
-        //    even after cooldown + upscale hold, ladder MUST NOT upscale back to 4K!
+        // 2. Congestion clears at 10 Mbps (< 24 Mbps 4K restore threshold):
+        //    even after cooldown + upscale hold, ladder MUST NOT upscale from 2560 back to 4K!
         let t2 = t1 + RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
         assert_eq!(
             coordinate_resolution_step(
@@ -6581,9 +6616,9 @@ mod tests {
             ),
             None
         );
-        assert_eq!(ladder.current_dimensions(), (1920, 1080));
+        assert_eq!(ladder.current_dimensions(), (2560, 1440));
 
-        // 3. Once bitrate recovers >= 24 Mbps for 8s, ladder restores native 4K and clears four_k.
+        // 3. Once bitrate recovers >= 24 Mbps, ladder restores native 4K and clears four_k.
         let t4 = t3 + std::time::Duration::from_secs(1);
         assert_eq!(
             coordinate_resolution_step(
@@ -6649,7 +6684,7 @@ mod tests {
         );
 
         // 5. After both shared cooldown and FOUR_K_DOWNSCALE_HOLD elapse, four_k downscales to
-        //    1080p and sets ladder's shared cooldown so ladder cannot restart immediately after.
+        //    2560x1440 at 12 Mbps and sets ladder's shared cooldown so ladder cannot restart right after.
         let t7 = (t5 + RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1))
             .max(t6 + FOUR_K_DOWNSCALE_HOLD);
         assert_eq!(
@@ -6664,7 +6699,7 @@ mod tests {
                 12_000,
                 60,
             ),
-            Some((1920, 1080, "4k_bitrate_downscale"))
+            Some((2560, 1440, "4k_bitrate_downscale"))
         );
         assert_eq!(
             coordinate_resolution_step(
@@ -6684,14 +6719,14 @@ mod tests {
     }
 
     #[test]
-    fn four_k_guard_allows_1280_to_1600_to_1920_recovery_at_20mbps_while_blocking_4k() {
+    fn four_k_guard_allows_1280_to_2560_recovery_at_20mbps_while_blocking_4k() {
         let t0 = std::time::Instant::now();
         let mut ladder = EncodeResolutionLadder::new(3840, 2160);
         let mut four_k = FourKBitrateDownscaleGuard::new(3840, 2160);
 
-        // Step ladder all the way down: 3840 -> 1920 -> 1600 -> 1280.
+        // Step ladder all the way down: 3840 -> 2560 -> 1920 -> 1600 -> 1280.
         let mut now = t0;
-        for expected_long in [1920u16, 1600u16, 1280u16] {
+        for expected_long in [2560u16, 1920u16, 1600u16, 1280u16] {
             let _ = coordinate_resolution_step(
                 &mut ladder,
                 &mut four_k,
@@ -6721,8 +6756,8 @@ mod tests {
         assert_eq!(ladder.current_long_edge(), 1280);
 
         // Congestion clears at 20 Mbps (< 24 Mbps 4K restore threshold):
-        // Ladder MUST recover 1280 -> 1600 -> 1920 cleanly!
-        for expected_long in [1600u16, 1920u16] {
+        // Ladder MUST recover 1280 -> 1600 -> 1920 -> 2560 (1440p!) cleanly!
+        for expected_long in [1600u16, 1920u16, 2560u16] {
             let _ = coordinate_resolution_step(
                 &mut ladder,
                 &mut four_k,
@@ -6749,7 +6784,7 @@ mod tests {
             assert_eq!(step.map(|(w, h, _)| w.max(h)), Some(expected_long));
             now += RESOLUTION_RESTART_COOLDOWN + std::time::Duration::from_secs(1);
         }
-        assert_eq!(ladder.current_long_edge(), 1920);
+        assert_eq!(ladder.current_long_edge(), 2560);
 
         // Next upscale rung is 3840 (4K): MUST remain blocked at 20 Mbps (< 24 Mbps)!
         let _ = coordinate_resolution_step(
@@ -6778,7 +6813,7 @@ mod tests {
             ),
             None
         );
-        assert_eq!(ladder.current_long_edge(), 1920);
+        assert_eq!(ladder.current_long_edge(), 2560);
     }
 
     #[test]
