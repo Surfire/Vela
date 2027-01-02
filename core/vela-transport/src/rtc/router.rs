@@ -19,7 +19,11 @@
 
 use std::time::{Duration, Instant};
 
-use vela_protocol::{RTC_FEC_RS_GF256, RTC_MAX_DATAGRAM_BYTES, RTC_PROTOCOL_VERSION};
+use vela_protocol::{
+    RTC_CAPS_FLAG_PROBE_PAD, RTC_CAPS_FLAG_RX_COUNTERS, RTC_FEC_CAP_PROBE_PAD,
+    RTC_FEC_CAP_RX_COUNTERS, RTC_FEC_RS_GF256, RTC_MAX_DATAGRAM_BYTES, RTC_PROTOCOL_VERSION_V1,
+    RTC_PROTOCOL_VERSION_V2, RtcCapabilitiesHeader,
+};
 
 /// Rule 1A: High-RTT WAN threshold (`>= 80ms`) triggering entry into `VelaRtc`.
 pub const ROUTER_WAN_RTT_TRIGGER: Duration = Duration::from_millis(80);
@@ -91,6 +95,9 @@ pub enum RtcRoutingPolicy {
 pub struct AdaptiveVideoRouter {
     policy: RtcRoutingPolicy,
     peer_rtc_capable: bool,
+    negotiated_protocol_version: u16,
+    peer_rx_counters_v2: bool,
+    peer_probe_pad: bool,
     negotiated_max_datagram_bytes: usize,
     mode: VideoTransportMode,
     wan_rtt_since: Option<Instant>,
@@ -108,6 +115,9 @@ impl AdaptiveVideoRouter {
         Self {
             policy,
             peer_rtc_capable: false,
+            negotiated_protocol_version: RTC_PROTOCOL_VERSION_V1,
+            peer_rx_counters_v2: false,
+            peer_probe_pad: false,
             negotiated_max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES,
             mode: VideoTransportMode::StreamPerFrame,
             wan_rtt_since: None,
@@ -148,11 +158,53 @@ impl AdaptiveVideoRouter {
         fec_schemes: u8,
         adaptive_enabled: bool,
     ) {
-        let supported = version >= RTC_PROTOCOL_VERSION
+        self.on_peer_capabilities_with_features(
+            version,
+            max_datagram_bytes,
+            fec_schemes,
+            adaptive_enabled,
+            0,
+        );
+    }
+
+    pub fn on_peer_capabilities_header(&mut self, caps: RtcCapabilitiesHeader) {
+        self.on_peer_capabilities_with_features(
+            caps.version,
+            caps.max_datagram_bytes,
+            caps.fec_schemes,
+            caps.adaptive_enabled,
+            caps.feature_flags,
+        );
+    }
+
+    pub fn on_peer_capabilities_with_features(
+        &mut self,
+        version: u16,
+        max_datagram_bytes: u16,
+        fec_schemes: u8,
+        adaptive_enabled: bool,
+        feature_flags: u8,
+    ) {
+        let supported = version >= RTC_PROTOCOL_VERSION_V1
             && usize::from(max_datagram_bytes) >= 512
             && (fec_schemes & RTC_FEC_RS_GF256) != 0
             && adaptive_enabled;
         self.peer_rtc_capable = supported;
+        let rx_counters_v2 = supported
+            && version >= RTC_PROTOCOL_VERSION_V2
+            && ((feature_flags & RTC_CAPS_FLAG_RX_COUNTERS) != 0
+                || (fec_schemes & RTC_FEC_CAP_RX_COUNTERS) != 0);
+        let probe_pad = supported
+            && version >= RTC_PROTOCOL_VERSION_V2
+            && ((feature_flags & RTC_CAPS_FLAG_PROBE_PAD) != 0
+                || (fec_schemes & RTC_FEC_CAP_PROBE_PAD) != 0);
+        self.peer_rx_counters_v2 = rx_counters_v2;
+        self.peer_probe_pad = probe_pad;
+        self.negotiated_protocol_version = if rx_counters_v2 || probe_pad {
+            RTC_PROTOCOL_VERSION_V2
+        } else {
+            RTC_PROTOCOL_VERSION_V1
+        };
         self.negotiated_max_datagram_bytes =
             usize::from(max_datagram_bytes).min(RTC_MAX_DATAGRAM_BYTES);
         if !supported {
@@ -166,6 +218,18 @@ impl AdaptiveVideoRouter {
 
     pub fn is_peer_rtc_capable(&self) -> bool {
         self.peer_rtc_capable
+    }
+
+    pub fn negotiated_protocol_version(&self) -> u16 {
+        self.negotiated_protocol_version
+    }
+
+    pub fn peer_supports_rx_counters_v2(&self) -> bool {
+        self.peer_rx_counters_v2
+    }
+
+    pub fn peer_supports_probe_pad(&self) -> bool {
+        self.peer_probe_pad
     }
 
     pub fn negotiated_max_datagram_bytes(&self) -> usize {
@@ -399,7 +463,7 @@ impl AdaptiveVideoRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vela_protocol::RTC_FEC_XOR;
+    use vela_protocol::{RTC_FEC_XOR, RTC_PROTOCOL_VERSION};
 
     fn negotiate(router: &mut AdaptiveVideoRouter) {
         router.on_peer_capabilities(

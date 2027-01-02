@@ -1211,6 +1211,9 @@ pub enum DatagramKind {
     ClientAudioFrame = 0x1A,
     InputBundle = 0x1B,
     InputAck = 0x1C,
+    /// Disposable zero-decode-cost `vela-rtc` v2 probe datagram (`0x1D`) carrying wire bytes,
+    /// TWCC arrival timing, and settled receipt/loss without touching frame reassembly/decoder.
+    RtcProbePad = 0x1D,
 }
 
 impl TryFrom<u8> for DatagramKind {
@@ -1226,13 +1229,18 @@ impl TryFrom<u8> for DatagramKind {
             0x1A => Ok(Self::ClientAudioFrame),
             0x1B => Ok(Self::InputBundle),
             0x1C => Ok(Self::InputAck),
+            0x1D => Ok(Self::RtcProbePad),
             _ => Err(ProtocolError::UnknownDatagramKind(v)),
         }
     }
 }
 
+/// Legacy `vela-rtc` v1 protocol revision (minimum supported for backward compatibility).
+pub const RTC_PROTOCOL_VERSION_V1: u16 = 1;
+/// `vela-rtc` v2 protocol revision adding negotiated settled cumulative `0x18` counters and `0x1D` probe pad.
+pub const RTC_PROTOCOL_VERSION_V2: u16 = 2;
 /// Current `vela-rtc` QUIC-Datagram media engine protocol revision.
-pub const RTC_PROTOCOL_VERSION: u16 = 1;
+pub const RTC_PROTOCOL_VERSION: u16 = RTC_PROTOCOL_VERSION_V2;
 /// Hard ceiling on total wire bytes for any `vela-rtc` QUIC datagram (`0x17` or `0x18`),
 /// keeping ample headroom inside the RFC 9000 `1200` B UDP payload floor.
 pub const RTC_MAX_DATAGRAM_BYTES: usize = 1080;
@@ -1253,9 +1261,17 @@ pub const RTC_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// `UniStreamKind::RtcCapabilities` (`0x09`).
 pub const RTC_FEC_XOR: u8 = 0x01;
 pub const RTC_FEC_RS_GF256: u8 = 0x02;
+/// Optional `vela-rtc` v2 explicit feature bits carried in `ControlMessage::RtcMediaCapabilities.fec_schemes`
+/// so Stream-0 postcard discriminant 59 stays wire-compatible with v1 peers (which only inspect bit `0x02`).
+pub const RTC_FEC_CAP_RX_COUNTERS: u8 = 0x10;
+pub const RTC_FEC_CAP_PROBE_PAD: u8 = 0x20;
 
-/// Flag bit carried in `RtcCapabilitiesHeader` wire byte 5 (`flags`).
+/// Flag bits carried in `RtcCapabilitiesHeader` wire byte 5 (`flags`).
 pub const RTC_CAPS_FLAG_ADAPTIVE_ENABLED: u8 = 0x01;
+/// Negotiates the 16-byte settled cumulative trailer in `0x18 VideoFeedbackDatagram` (flag `0x02`).
+pub const RTC_CAPS_FLAG_RX_COUNTERS: u8 = 0x02;
+/// Negotiates `0x1D RtcProbePad` disposable probe datagrams.
+pub const RTC_CAPS_FLAG_PROBE_PAD: u8 = 0x04;
 
 /// Fixed 6-byte big-endian body (after 1-byte `UniStreamKind::RtcCapabilities = 0x09`) for
 /// backward-compatible `vela-rtc` capability advertisement.
@@ -1270,10 +1286,27 @@ pub struct RtcCapabilitiesHeader {
     pub max_datagram_bytes: u16,
     pub fec_schemes: u8,
     pub adaptive_enabled: bool,
+    /// Optional v2 capability feature flags (`RTC_CAPS_FLAG_RX_COUNTERS | RTC_CAPS_FLAG_PROBE_PAD`),
+    /// packed into unused upper bits of wire byte 5 while keeping `WIRE_LEN == 6`.
+    pub feature_flags: u8,
 }
 
 impl RtcCapabilitiesHeader {
     pub const WIRE_LEN: usize = 6;
+
+    /// Returns `true` when this header positively advertises v2 settled cumulative `0x18` counters.
+    pub fn supports_rx_counters(&self) -> bool {
+        self.version >= RTC_PROTOCOL_VERSION_V2
+            && ((self.feature_flags & RTC_CAPS_FLAG_RX_COUNTERS) != 0
+                || (self.fec_schemes & RTC_FEC_CAP_RX_COUNTERS) != 0)
+    }
+
+    /// Returns `true` when this header positively advertises v2 `0x1D RtcProbePad` support.
+    pub fn supports_probe_pad(&self) -> bool {
+        self.version >= RTC_PROTOCOL_VERSION_V2
+            && ((self.feature_flags & RTC_CAPS_FLAG_PROBE_PAD) != 0
+                || (self.fec_schemes & RTC_FEC_CAP_PROBE_PAD) != 0)
+    }
 
     /// Encodes the 6-byte body WITHOUT the leading `UniStreamKind::RtcCapabilities` (`0x09`) byte.
     pub fn encode_body(&self, dst: &mut BytesMut) {
@@ -1281,11 +1314,12 @@ impl RtcCapabilitiesHeader {
         dst.put_u16(self.version);
         dst.put_u16(self.max_datagram_bytes);
         dst.put_u8(self.fec_schemes);
-        dst.put_u8(if self.adaptive_enabled {
+        let wire_flags = (if self.adaptive_enabled {
             RTC_CAPS_FLAG_ADAPTIVE_ENABLED
         } else {
             0
-        });
+        }) | (self.feature_flags & !RTC_CAPS_FLAG_ADAPTIVE_ENABLED);
+        dst.put_u8(wire_flags);
     }
 
     /// Encodes `UniStreamKind::RtcCapabilities = 0x09` + 6-byte body (7 bytes total).
@@ -1312,16 +1346,24 @@ impl RtcCapabilitiesHeader {
             max_datagram_bytes,
             fec_schemes,
             adaptive_enabled: (flags & RTC_CAPS_FLAG_ADAPTIVE_ENABLED) != 0,
+            feature_flags: flags & !RTC_CAPS_FLAG_ADAPTIVE_ENABLED,
         })
     }
 
     /// Converts this uni-stream advertisement into the equivalent `ControlMessage::RtcMediaCapabilities`
     /// payload for uniform higher-layer telemetry and host/client event callbacks.
     pub fn into_control_message(self) -> ControlMessage {
+        let mut fec_schemes = self.fec_schemes;
+        if (self.feature_flags & RTC_CAPS_FLAG_RX_COUNTERS) != 0 {
+            fec_schemes |= RTC_FEC_CAP_RX_COUNTERS;
+        }
+        if (self.feature_flags & RTC_CAPS_FLAG_PROBE_PAD) != 0 {
+            fec_schemes |= RTC_FEC_CAP_PROBE_PAD;
+        }
         ControlMessage::RtcMediaCapabilities {
             version: self.version,
             max_datagram_bytes: self.max_datagram_bytes,
-            fec_schemes: self.fec_schemes,
+            fec_schemes,
             adaptive_enabled: self.adaptive_enabled,
         }
     }
@@ -1334,6 +1376,8 @@ pub const RTC_SHARD_FLAG_RETRANSMIT: u8 = 0x04;
 
 /// Flags carried in `VideoFeedbackDatagram.flags`.
 pub const RTC_FEEDBACK_FLAG_PLI: u8 = 0x01;
+/// Gates the 16-byte `RtcFeedbackRxCountersV2` cumulative trailer appended to `0x18` feedback.
+pub const RTC_FEEDBACK_FLAG_RX_COUNTERS_V2: u8 = 0x02;
 
 /// Fixed 30-byte wire header (including leading `0x17` kind byte) for a FEC-protected `vela-rtc`
 /// video shard datagram. The FEC-protected frame payload begins with the 22-byte
@@ -1515,10 +1559,98 @@ impl ShardNackEntry {
     pub const WIRE_LEN: usize = 18;
 }
 
+/// 16-byte monotonic settled receiver counters appended to `0x18 VideoFeedbackDatagram` when
+/// `RTC_FEEDBACK_FLAG_RX_COUNTERS_V2` (`0x02`) is negotiated & set.
+///
+/// Immune to 48-sample TWCC truncation at 100+ Mbps and reverse `0x18` feedback loss:
+/// - `R_deliv = 8 * Δrx_total_wire_bytes / Δrx_now_us`
+/// - `p_loss = Δrx_settled_lost / (Δrx_settled_received + Δrx_settled_lost)`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RtcFeedbackRxCountersV2 {
+    pub rx_total_wire_bytes: u32,
+    pub rx_now_us: u32,
+    pub rx_settled_received: u32,
+    pub rx_settled_lost: u32,
+}
+
+impl RtcFeedbackRxCountersV2 {
+    pub const WIRE_LEN: usize = 16;
+}
+
+/// Disposable zero-decode-cost `0x1D RtcProbePad` datagram (`<= 1080 B`).
+///
+/// Wire layout (13-byte fixed header + `pad_len` zero-filled pad bytes):
+/// `[0x1D (1) | transport_seq (4 BE) | send_ts_us (4 BE) | probe_id (2 BE) | flags (2 BE) | 0u8 * pad_len]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtcProbePadDatagram {
+    pub transport_seq: u32,
+    pub send_ts_us: u32,
+    pub probe_id: u16,
+    pub flags: u16,
+    pub pad_len: u16,
+}
+
+impl RtcProbePadDatagram {
+    pub const HEADER_LEN: usize = 13;
+    pub const MAX_PAD_LEN: usize = RTC_MAX_DATAGRAM_BYTES - Self::HEADER_LEN;
+
+    pub fn wire_len(&self) -> usize {
+        Self::HEADER_LEN + usize::from(self.pad_len)
+    }
+
+    pub fn encode(&self, dst: &mut BytesMut) -> Result<(), ProtocolError> {
+        let total = self.wire_len();
+        if total > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "rtc probe pad datagram exceeds 1080B wire cap",
+            ));
+        }
+        dst.reserve(total);
+        dst.put_u8(DatagramKind::RtcProbePad as u8);
+        dst.put_u32(self.transport_seq);
+        dst.put_u32(self.send_ts_us);
+        dst.put_u16(self.probe_id);
+        dst.put_u16(self.flags);
+        dst.put_bytes(0u8, usize::from(self.pad_len));
+        Ok(())
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::HEADER_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::HEADER_LEN,
+                actual: src.len(),
+            });
+        }
+        if src.len() > RTC_MAX_DATAGRAM_BYTES {
+            return Err(ProtocolError::InvalidDatagram(
+                "rtc probe pad datagram exceeds 1080B wire cap",
+            ));
+        }
+        if DatagramKind::try_from(src[0])? != DatagramKind::RtcProbePad {
+            return Err(ProtocolError::UnknownDatagramKind(src[0]));
+        }
+        let mut cur = &src[1..];
+        let transport_seq = cur.get_u32();
+        let send_ts_us = cur.get_u32();
+        let probe_id = cur.get_u16();
+        let flags = cur.get_u16();
+        let pad_len = (src.len() - Self::HEADER_LEN) as u16;
+        Ok(Self {
+            transport_seq,
+            send_ts_us,
+            probe_id,
+            flags,
+            pad_len,
+        })
+    }
+}
+
 /// Compact receiver-to-sender `0x18 VideoFeedback` datagram carrying TWCC-lite arrival timings,
-/// shard-level NACK bitmaps, sliding-window loss rate, decoded watermark, and optional PLI.
-/// Maximum wire size is `30 + 48*12 + 16*18 = 894` B (`<= 1080` B).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// shard-level NACK bitmaps, sliding-window loss rate, decoded watermark, optional PLI, and
+/// (when v2 `RX_COUNTERS` is negotiated) the 16-byte `RtcFeedbackRxCountersV2` cumulative trailer.
+/// Maximum wire size is `30 + 48*12 + 16*18 = 894` B (`v1`) or `894 + 16 = 910` B (`v2`) (`<= 1080` B).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VideoFeedbackDatagram {
     pub flags: u8,
     pub feedback_seq: u32,
@@ -1530,6 +1662,7 @@ pub struct VideoFeedbackDatagram {
     pub loss_rate_q16: u16,
     pub twcc_samples: Vec<TwccArrivalSample>,
     pub nack_entries: Vec<ShardNackEntry>,
+    pub rx_counters_v2: Option<RtcFeedbackRxCountersV2>,
 }
 
 impl VideoFeedbackDatagram {
@@ -1537,6 +1670,10 @@ impl VideoFeedbackDatagram {
 
     pub fn is_pli(&self) -> bool {
         (self.flags & RTC_FEEDBACK_FLAG_PLI) != 0
+    }
+
+    pub fn has_rx_counters_v2(&self) -> bool {
+        self.rx_counters_v2.is_some()
     }
 
     pub fn loss_rate(&self) -> f64 {
@@ -1551,9 +1688,19 @@ impl VideoFeedbackDatagram {
         Self::FIXED_HEADER_LEN
             + self.twcc_samples.len() * TwccArrivalSample::WIRE_LEN
             + self.nack_entries.len() * ShardNackEntry::WIRE_LEN
+            + if self.rx_counters_v2.is_some() {
+                RtcFeedbackRxCountersV2::WIRE_LEN
+            } else {
+                0
+            }
     }
 
     pub fn encode(&self, dst: &mut BytesMut) -> Result<(), ProtocolError> {
+        if (self.flags & RTC_FEEDBACK_FLAG_RX_COUNTERS_V2) != 0 && self.rx_counters_v2.is_none() {
+            return Err(ProtocolError::InvalidDatagram(
+                "video feedback v2 counters flag set without trailer",
+            ));
+        }
         if self.twcc_samples.len() > RTC_MAX_FEEDBACK_TWCC_SAMPLES {
             return Err(ProtocolError::InvalidDatagram(
                 "video feedback twcc_samples exceeds max limit",
@@ -1570,9 +1717,14 @@ impl VideoFeedbackDatagram {
                 "video feedback datagram exceeds 1080B wire cap",
             ));
         }
+        let wire_flags = if self.rx_counters_v2.is_some() {
+            self.flags | RTC_FEEDBACK_FLAG_RX_COUNTERS_V2
+        } else {
+            self.flags
+        };
         dst.reserve(total_len);
         dst.put_u8(DatagramKind::VideoFeedback as u8);
-        dst.put_u8(self.flags);
+        dst.put_u8(wire_flags);
         dst.put_u32(self.feedback_seq);
         dst.put_u32(self.echo_send_ts_us);
         dst.put_u32(self.hold_time_us);
@@ -1593,6 +1745,12 @@ impl VideoFeedbackDatagram {
             dst.put_u8(n.block_idx);
             dst.put_u8(n.base_shard_idx);
             dst.put_u64(n.missing_bitmap);
+        }
+        if let Some(c) = self.rx_counters_v2 {
+            dst.put_u32(c.rx_total_wire_bytes);
+            dst.put_u32(c.rx_now_us);
+            dst.put_u32(c.rx_settled_received);
+            dst.put_u32(c.rx_settled_lost);
         }
         Ok(())
     }
@@ -1633,8 +1791,14 @@ impl VideoFeedbackDatagram {
                 "video feedback nack_count exceeds max limit",
             ));
         }
-        let expected_rem =
-            twcc_count * TwccArrivalSample::WIRE_LEN + nack_count * ShardNackEntry::WIRE_LEN;
+        let has_v2_counters = (flags & RTC_FEEDBACK_FLAG_RX_COUNTERS_V2) != 0;
+        let expected_rem = twcc_count * TwccArrivalSample::WIRE_LEN
+            + nack_count * ShardNackEntry::WIRE_LEN
+            + if has_v2_counters {
+                RtcFeedbackRxCountersV2::WIRE_LEN
+            } else {
+                0
+            };
         if cur.len() != expected_rem {
             return Err(ProtocolError::InvalidDatagram(
                 "video feedback wire length mismatch",
@@ -1658,6 +1822,16 @@ impl VideoFeedbackDatagram {
                 missing_bitmap: cur.get_u64(),
             });
         }
+        let rx_counters_v2 = if has_v2_counters {
+            Some(RtcFeedbackRxCountersV2 {
+                rx_total_wire_bytes: cur.get_u32(),
+                rx_now_us: cur.get_u32(),
+                rx_settled_received: cur.get_u32(),
+                rx_settled_lost: cur.get_u32(),
+            })
+        } else {
+            None
+        };
         Ok(Self {
             flags,
             feedback_seq,
@@ -1669,6 +1843,7 @@ impl VideoFeedbackDatagram {
             loss_rate_q16,
             twcc_samples,
             nack_entries,
+            rx_counters_v2,
         })
     }
 }
