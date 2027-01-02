@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,6 +41,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -171,7 +173,9 @@ sealed class ImeAccessoryKey {
 
 /**
  * Builds the canonical single-row IME shortcut accessory keys adapted to [hostOs]:
- * `Esc`, `Tab`, `Ctrl`, `⌘` (macOS) / `Win` (Windows), `←`, `↑`, `↓`, `→`, and `⋯`.
+ * - macOS: `Esc`, `Tab`, `Ctrl`, `⌘`, `←`, `↑`, `↓`, `→`, and `⋯`
+ * - Windows (`MacAdaptive` translation): `Esc`, `Tab`, `Ctrl`, `Alt` (`OPTION` bit, never a
+ *   duplicate `Ctrl` disguised as `Win`), `←`, `↑`, `↓`, `→`, and `⋯`
  */
 fun buildImeAccessoryKeys(hostOs: String = "macos"): List<ImeAccessoryKey> {
     val isWindows = WindowsLockUnlockPolicy.isWindowsHost(hostOs)
@@ -179,12 +183,21 @@ fun buildImeAccessoryKeys(hostOs: String = "macos"): List<ImeAccessoryKey> {
         ImeAccessoryKey.KeyTap("esc", "Esc", "发送 Esc", macKeycode = 53),
         ImeAccessoryKey.KeyTap("tab", "Tab", "发送 Tab", macKeycode = 48),
         ImeAccessoryKey.ModifierToggle("ctrl", "Ctrl", "切换 Ctrl 修饰键", modifierBit = MacModifiers.CONTROL),
-        ImeAccessoryKey.ModifierToggle(
-            id = "meta",
-            label = if (isWindows) "Win" else "⌘",
-            contentDescription = if (isWindows) "切换 Win 修饰键" else "切换 Command 修饰键",
-            modifierBit = MacModifiers.COMMAND
-        ),
+        if (isWindows) {
+            ImeAccessoryKey.ModifierToggle(
+                id = "alt",
+                label = "Alt",
+                contentDescription = "切换 Alt 修饰键",
+                modifierBit = MacModifiers.OPTION
+            )
+        } else {
+            ImeAccessoryKey.ModifierToggle(
+                id = "meta",
+                label = "⌘",
+                contentDescription = "切换 Command 修饰键",
+                modifierBit = MacModifiers.COMMAND
+            )
+        },
         ImeAccessoryKey.KeyTap("left", "←", "发送左方向键", macKeycode = 123),
         ImeAccessoryKey.KeyTap("up", "↑", "发送上方向键", macKeycode = 126),
         ImeAccessoryKey.KeyTap("down", "↓", "发送下方向键", macKeycode = 125),
@@ -194,9 +207,64 @@ fun buildImeAccessoryKeys(hostOs: String = "macos"): List<ImeAccessoryKey> {
 }
 
 /**
+ * Pure JVM-testable responsive width layout spec for [SessionImeShortcutAccessoryBar].
+ *
+ * Guarantees:
+ * - `⋯` expand button is ALWAYS pinned outside the base-key strip (never scrolls off-screen)
+ * - Every key cell fills the full 40dp bar height with zero dead inter-cell gaps
+ * - All 8 base keys (`Esc`, `Tab`, `Ctrl`, `⌘`/`Alt`, `←`, `↑`, `↓`, `→`) fit without scrolling
+ *   at `>= 320dp` (and comfortably at `>= 360dp`)
+ */
+data class ImeAccessoryBarLayoutSpec(
+    val barHeightDp: Float,
+    val pinnedExpandWidthDp: Float,
+    val dividerWidthDp: Float,
+    val requiresHorizontalScroll: Boolean,
+    val textKeyWidthDp: Float,
+    val arrowKeyWidthDp: Float
+)
+
+object ImeAccessoryBarLayoutPolicy {
+    const val BAR_HEIGHT_DP = 40f
+    const val PINNED_EXPAND_WIDTH_DP = 44f
+    const val DIVIDER_WIDTH_DP = 1f
+    const val MIN_NO_SCROLL_WIDTH_DP = 320f
+    const val SCROLL_FALLBACK_TEXT_KEY_WIDTH_DP = 40f
+    const val SCROLL_FALLBACK_ARROW_KEY_WIDTH_DP = 34f
+    const val TEXT_KEY_WEIGHT = 1.12f
+    const val ARROW_KEY_WEIGHT = 0.88f
+
+    fun resolve(availableWidthDp: Float): ImeAccessoryBarLayoutSpec {
+        val safeWidth = if (availableWidthDp.isFinite()) availableWidthDp.coerceAtLeast(0f) else 0f
+        val baseAreaDp = (safeWidth - PINNED_EXPAND_WIDTH_DP - DIVIDER_WIDTH_DP).coerceAtLeast(0f)
+        val requiresScroll = safeWidth < MIN_NO_SCROLL_WIDTH_DP
+        val totalWeight = 4f * TEXT_KEY_WEIGHT + 4f * ARROW_KEY_WEIGHT // 8.0f
+        val textWidth = if (requiresScroll) {
+            SCROLL_FALLBACK_TEXT_KEY_WIDTH_DP
+        } else {
+            baseAreaDp * (TEXT_KEY_WEIGHT / totalWeight)
+        }
+        val arrowWidth = if (requiresScroll) {
+            SCROLL_FALLBACK_ARROW_KEY_WIDTH_DP
+        } else {
+            baseAreaDp * (ARROW_KEY_WEIGHT / totalWeight)
+        }
+        return ImeAccessoryBarLayoutSpec(
+            barHeightDp = BAR_HEIGHT_DP,
+            pinnedExpandWidthDp = PINNED_EXPAND_WIDTH_DP,
+            dividerWidthDp = DIVIDER_WIDTH_DP,
+            requiresHorizontalScroll = requiresScroll,
+            textKeyWidthDp = textWidth,
+            arrowKeyWidthDp = arrowWidth
+        )
+    }
+}
+
+/**
  * Compact 40dp single-row OLED shortcut accessory bar docked directly above the Android soft
- * keyboard when IME is open, giving instant 1-tap access to `Esc`, `Tab`, sticky `Ctrl` / `⌘`/`Win`,
- * arrow keys (`← ↑ ↓ →`), and `⋯` to expand full custom + app-aware shortcuts.
+ * keyboard when IME is open, giving instant 1-tap access to `Esc`, `Tab`, sticky `Ctrl` / `⌘`/`Alt`,
+ * arrow keys (`← ↑ ↓ →`), and a permanently pinned `⋯` button to expand full custom + app-aware
+ * shortcuts. Every key cell spans the full 40dp height edge-to-edge with zero dead tap gaps.
  */
 @Composable
 fun SessionImeShortcutAccessoryBar(
@@ -212,6 +280,7 @@ fun SessionImeShortcutAccessoryBar(
 ) {
     val composeView = LocalView.current
     val keys = remember(hostOs) { buildImeAccessoryKeys(hostOs) }
+    val baseKeys = remember(keys) { keys.filter { it !is ImeAccessoryKey.ExpandMore } }
     val smartShortcuts = remember(activeAppBundleId, activeAppIsTerminal, customShortcuts) {
         AppAwareShortcutPresets.forApp(
             bundleId = activeAppBundleId,
@@ -220,14 +289,24 @@ fun SessionImeShortcutAccessoryBar(
         )
     }
     var localStickyModifiers by remember { mutableIntStateOf(stickyModifiers) }
+    val latestOnStickyModifiersChanged by rememberUpdatedState(onStickyModifiersChanged)
     LaunchedEffect(stickyModifiers) {
         localStickyModifiers = stickyModifiers
+    }
+    // Always clear sticky modifiers when the IME accessory bar hides/disposes so modifiers never stick
+    DisposableEffect(Unit) {
+        onDispose {
+            if (localStickyModifiers != 0) {
+                localStickyModifiers = 0
+                latestOnStickyModifiersChanged(0)
+            }
+        }
     }
     var expandedDrawer by remember { mutableStateOf(false) }
 
     fun updateSticky(next: Int) {
         localStickyModifiers = next
-        onStickyModifiersChanged(next)
+        latestOnStickyModifiersChanged(next)
     }
 
     Column(
@@ -247,23 +326,22 @@ fun SessionImeShortcutAccessoryBar(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .height(40.dp)
+                        .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(
                         modifier = Modifier
                             .weight(1f)
+                            .fillMaxHeight()
                             .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         customShortcuts.forEach { shortcut ->
                             val chipLabel = formatShortcutDisplayLabel(shortcut, hostOs)
-                            ImeAccessoryKeyChip(
+                            ImeAccessoryDrawerKeyCell(
                                 label = chipLabel,
                                 contentDescription = "发送快捷键 $chipLabel",
-                                active = false,
                                 smartIndicator = false,
                                 onClick = {
                                     VelaHaptics.tick(composeView)
@@ -275,6 +353,7 @@ fun SessionImeShortcutAccessoryBar(
                         if (customShortcuts.isNotEmpty() && smartShortcuts.isNotEmpty()) {
                             Box(
                                 modifier = Modifier
+                                    .padding(horizontal = 2.dp)
                                     .width(1.dp)
                                     .height(16.dp)
                                     .background(VelaColors.Divider)
@@ -282,10 +361,9 @@ fun SessionImeShortcutAccessoryBar(
                         }
                         smartShortcuts.forEach { shortcut ->
                             val chipLabel = formatShortcutDisplayLabel(shortcut, hostOs)
-                            ImeAccessoryKeyChip(
+                            ImeAccessoryDrawerKeyCell(
                                 label = chipLabel,
                                 contentDescription = "发送智能快捷键 $chipLabel",
-                                active = false,
                                 smartIndicator = true,
                                 onClick = {
                                     VelaHaptics.tick(composeView)
@@ -298,15 +376,12 @@ fun SessionImeShortcutAccessoryBar(
                     Box(
                         modifier = Modifier
                             .width(1.dp)
-                            .height(16.dp)
+                            .height(18.dp)
                             .background(VelaColors.Divider)
                     )
-                    Surface(
-                        color = VelaColors.AccentCyan.copy(alpha = 0.16f),
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
+                    Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .fillMaxHeight()
                             .semantics {
                                 contentDescription = "编辑自定义快捷键"
                                 role = Role.Button
@@ -316,14 +391,27 @@ fun SessionImeShortcutAccessoryBar(
                                 expandedDrawer = false
                                 onOpenShortcutEditor()
                             }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = "+ 自定义",
-                            color = VelaColors.AccentCyan,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                        )
+                        Surface(
+                            color = VelaColors.AccentCyan.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxHeight()
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "+ 自定义",
+                                    color = VelaColors.AccentCyan,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -334,106 +422,220 @@ fun SessionImeShortcutAccessoryBar(
             border = BorderStroke(0.75.dp, VelaColors.Hairline),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(40.dp)
+                .height(ImeAccessoryBarLayoutPolicy.BAR_HEIGHT_DP.dp)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                keys.forEach { key ->
-                    when (key) {
-                        is ImeAccessoryKey.KeyTap -> ImeAccessoryKeyChip(
-                            label = key.label,
-                            contentDescription = key.contentDescription,
-                            active = false,
-                            smartIndicator = false,
-                            onClick = {
-                                VelaHaptics.tick(composeView)
-                                onSendKeyTap(key.macKeycode, localStickyModifiers)
-                                if (localStickyModifiers != 0) updateSticky(0)
-                            }
-                        )
-                        is ImeAccessoryKey.ModifierToggle -> {
-                            val isActive = (localStickyModifiers and key.modifierBit) != 0
-                            ImeAccessoryKeyChip(
-                                label = key.label,
-                                contentDescription = key.contentDescription,
-                                active = isActive,
-                                smartIndicator = false,
-                                onClick = {
-                                    VelaHaptics.tick(composeView)
-                                    updateSticky(localStickyModifiers xor key.modifierBit)
-                                }
-                            )
-                        }
-                        ImeAccessoryKey.ExpandMore -> ImeAccessoryKeyChip(
-                            label = key.label,
-                            contentDescription = if (expandedDrawer) "收起更多快捷键" else key.contentDescription,
-                            active = expandedDrawer,
-                            smartIndicator = smartShortcuts.isNotEmpty() && !expandedDrawer,
-                            onClick = {
-                                VelaHaptics.tick(composeView)
-                                expandedDrawer = !expandedDrawer
-                            }
-                        )
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val barSpec = remember(maxWidth) {
+                    ImeAccessoryBarLayoutPolicy.resolve(maxWidth.value)
+                }
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Base 8 keys: full-height edge-to-edge touch cells (zero dead gaps);
+                    // all 8 fit cleanly without scrolling at >= 320dp (including 360/390/412dp).
+                    val baseRowModifier = if (barSpec.requiresHorizontalScroll) {
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .horizontalScroll(rememberScrollState())
+                    } else {
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
                     }
+                    Row(
+                        modifier = baseRowModifier,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        baseKeys.forEach { key ->
+                            val isArrow = key.id == "left" || key.id == "up" || key.id == "down" || key.id == "right"
+                            val cellModifier = if (barSpec.requiresHorizontalScroll) {
+                                Modifier
+                                    .width(
+                                        if (isArrow) barSpec.arrowKeyWidthDp.dp else barSpec.textKeyWidthDp.dp
+                                    )
+                                    .fillMaxHeight()
+                            } else {
+                                Modifier
+                                    .weight(
+                                        if (isArrow) ImeAccessoryBarLayoutPolicy.ARROW_KEY_WEIGHT
+                                        else ImeAccessoryBarLayoutPolicy.TEXT_KEY_WEIGHT
+                                    )
+                                    .fillMaxHeight()
+                            }
+                            when (key) {
+                                is ImeAccessoryKey.KeyTap -> ImeAccessoryFullHeightKeyCell(
+                                    label = key.label,
+                                    contentDescription = key.contentDescription,
+                                    active = false,
+                                    smartIndicator = false,
+                                    modifier = cellModifier,
+                                    onClick = {
+                                        VelaHaptics.tick(composeView)
+                                        onSendKeyTap(key.macKeycode, localStickyModifiers)
+                                        if (localStickyModifiers != 0) updateSticky(0)
+                                    }
+                                )
+                                is ImeAccessoryKey.ModifierToggle -> {
+                                    val isActive = (localStickyModifiers and key.modifierBit) != 0
+                                    ImeAccessoryFullHeightKeyCell(
+                                        label = key.label,
+                                        contentDescription = key.contentDescription,
+                                        active = isActive,
+                                        smartIndicator = false,
+                                        modifier = cellModifier,
+                                        onClick = {
+                                            VelaHaptics.tick(composeView)
+                                            updateSticky(localStickyModifiers xor key.modifierBit)
+                                        }
+                                    )
+                                }
+                                ImeAccessoryKey.ExpandMore -> Unit
+                            }
+                        }
+                    }
+
+                    // Hairline divider separating pinned `⋯` from base keys
+                    Box(
+                        modifier = Modifier
+                            .width(barSpec.dividerWidthDp.dp)
+                            .height(20.dp)
+                            .background(VelaColors.Divider)
+                    )
+
+                    // Permanently pinned `⋯` button (never scrolls off-screen)
+                    ImeAccessoryFullHeightKeyCell(
+                        label = ImeAccessoryKey.ExpandMore.label,
+                        contentDescription = if (expandedDrawer) "收起更多快捷键" else ImeAccessoryKey.ExpandMore.contentDescription,
+                        active = expandedDrawer,
+                        smartIndicator = smartShortcuts.isNotEmpty() && !expandedDrawer,
+                        modifier = Modifier
+                            .width(barSpec.pinnedExpandWidthDp.dp)
+                            .fillMaxHeight(),
+                        onClick = {
+                            VelaHaptics.tick(composeView)
+                            expandedDrawer = !expandedDrawer
+                        }
+                    )
                 }
             }
         }
     }
 }
 
+/**
+ * Full-height (`40dp`) edge-to-edge touch cell with zero dead inter-cell gap; visual keycap is inset
+ * inside the clickable bounds so every pixel along the bar responds reliably.
+ */
 @Composable
-private fun ImeAccessoryKeyChip(
+private fun ImeAccessoryFullHeightKeyCell(
     label: String,
     contentDescription: String,
     active: Boolean,
     smartIndicator: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    Surface(
-        color = if (active) VelaColors.AccentCyan.copy(alpha = 0.24f) else VelaColors.ElevatedSurface,
-        shape = RoundedCornerShape(8.dp),
-        border = BorderStroke(
-            width = 0.75.dp,
-            color = when {
-                active -> VelaColors.AccentCyan
-                smartIndicator -> VelaColors.AccentCyan.copy(alpha = 0.45f)
-                else -> VelaColors.Hairline
-            }
-        ),
-        modifier = Modifier
-            .sizeIn(minWidth = 36.dp, minHeight = 32.dp)
-            .clip(RoundedCornerShape(8.dp))
+    Box(
+        modifier = modifier
             .semantics {
                 this.contentDescription = contentDescription
                 role = Role.Button
             }
             .clickable(onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        Surface(
+            color = if (active) VelaColors.AccentCyan.copy(alpha = 0.24f) else VelaColors.ElevatedSurface,
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(
+                width = 0.75.dp,
+                color = when {
+                    active -> VelaColors.AccentCyan
+                    smartIndicator -> VelaColors.AccentCyan.copy(alpha = 0.45f)
+                    else -> VelaColors.Hairline
+                }
+            ),
+            modifier = Modifier.fillMaxSize()
         ) {
-            if (smartIndicator) {
-                Box(
-                    modifier = Modifier
-                        .size(4.dp)
-                        .clip(CircleShape)
-                        .background(VelaColors.AccentCyan)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                if (smartIndicator) {
+                    Box(
+                        modifier = Modifier
+                            .size(4.dp)
+                            .clip(CircleShape)
+                            .background(VelaColors.AccentCyan)
+                    )
+                }
+                Text(
+                    text = label,
+                    color = if (active) VelaColors.AccentCyan else VelaColors.TextPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1
                 )
             }
-            Text(
-                text = label,
-                color = if (active) VelaColors.AccentCyan else VelaColors.TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
-            )
+        }
+    }
+}
+
+/**
+ * Full-height (`40dp`) variable-width key cell for the horizontally scrollable custom/smart drawer.
+ */
+@Composable
+private fun ImeAccessoryDrawerKeyCell(
+    label: String,
+    contentDescription: String,
+    smartIndicator: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxHeight()
+            .semantics {
+                this.contentDescription = contentDescription
+                role = Role.Button
+            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 3.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            color = VelaColors.ElevatedSurface,
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(
+                width = 0.75.dp,
+                color = if (smartIndicator) VelaColors.AccentCyan.copy(alpha = 0.45f) else VelaColors.Hairline
+            ),
+            modifier = Modifier.fillMaxHeight()
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (smartIndicator) {
+                    Box(
+                        modifier = Modifier
+                            .size(4.dp)
+                            .clip(CircleShape)
+                            .background(VelaColors.AccentCyan)
+                    )
+                }
+                Text(
+                    text = label,
+                    color = VelaColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1
+                )
+            }
         }
     }
 }

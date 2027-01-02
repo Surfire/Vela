@@ -26,14 +26,15 @@ import app.vela.android.session.WindowsLockUnlockPolicy
 /**
  * Host-OS-aware modifier keycap options (`label -> MacModifiers wire bit`).
  *
- * The Vela wire protocol sends canonical [MacModifiers] bits (`CONTROL`, `COMMAND`, `OPTION`, `SHIFT`),
- * which Windows hosts map to `Ctrl`, `Win`, `Alt`, `Shift`. Rendering OS-native keycaps keeps
- * Windows sessions completely free of hardcoded macOS `⌘ / ⌃ / ⌥ / ⇧` glyphs.
+ * Windows hosts apply `KeyTranslationMode::MacAdaptive` (`windows/src/keymap.rs`) for Android
+ * clients: `CONTROL -> Ctrl`, `OPTION -> Alt`, `SHIFT -> Shift`, while bare `COMMAND` remaps to
+ * `Ctrl` (and only sends `Win` in special chords like `⌘Space -> Win+S` or `Ctrl+Cmd`).
+ * Therefore Windows sessions expose only the 3 honest standalone modifiers (`Ctrl`, `Alt`, `Shift`)
+ * rather than a misleading standalone `Win` pill.
  */
 fun shortcutModifierOptionsForHostOs(hostOs: String = "macos"): List<Pair<String, Int>> =
     if (WindowsLockUnlockPolicy.isWindowsHost(hostOs)) {
         listOf(
-            "Win" to MacModifiers.COMMAND,
             "Ctrl" to MacModifiers.CONTROL,
             "Alt" to MacModifiers.OPTION,
             "Shift" to MacModifiers.SHIFT
@@ -61,9 +62,18 @@ fun formatKeySpecLabelForHostOs(spec: MacKeySpec, hostOs: String = "macos"): Str
 }
 
 /**
- * Formats a shortcut combination (`modifiers` + `macKeycode`) using native keycaps for [hostOs]:
- * - macOS: `⌘⇧P`, `⌃C`, `⌥Tab`, `⌘Space`
- * - Windows: `Win+Space`, `Ctrl+C`, `Alt+←`, `Ctrl+Shift+P`
+ * Formats a shortcut combination (`modifiers` + `macKeycode`) as the EXACT chord injected on
+ * [hostOs].
+ *
+ * - macOS: native glyphs (`⌘⇧P`, `⌃C`, `⌥Tab`, `⌘Space`)
+ * - Windows (`KeyTranslationMode::MacAdaptive`, pinned to `windows/src/keymap.rs` L280-353):
+ *   - `⌘Q` -> `Alt+F4`
+ *   - `⌘Tab` / `⌘⇧Tab` -> `Alt+Tab` / `Alt+Shift+Tab`
+ *   - `⌘Space` -> `Win+S`
+ *   - `⌘←` / `⌘→` -> `Home` / `End` (preserves `Shift`)
+ *   - `⌘↑` / `⌘↓` -> `Ctrl+Home` / `Ctrl+End` (preserves `Shift`)
+ *   - Other `⌘+<key>` (without `⌃`) -> `Ctrl+[Alt+][Shift+]<key>` (e.g. `⌘C` -> `Ctrl+C`)
+ *   - Explicit `⌃` -> `Ctrl`, `⌥` -> `Alt`, `⇧` -> `Shift`, `⌃⌘+<key>` -> `Ctrl+Win+<key>`
  */
 fun formatShortcutComboForHostOs(
     modifiers: Int,
@@ -80,11 +90,36 @@ fun formatShortcutComboForHostOs(
     } else {
         "#$macKeycode"
     }
+
+    val hasShift = (modifiers and MacModifiers.SHIFT) != 0
+    val hasCtrl = (modifiers and MacModifiers.CONTROL) != 0
+    val hasOpt = (modifiers and MacModifiers.OPTION) != 0
+    val hasCmd = (modifiers and MacModifiers.COMMAND) != 0
+
+    // Mirror windows/src/keymap.rs `translate_key_chord_with_mode(..., MacAdaptive)` exactly
+    if (hasCmd && !hasCtrl) {
+        return when {
+            macKeycode == 12 && !hasShift && !hasOpt -> "Alt+F4"
+            macKeycode == 48 && !hasOpt -> if (hasShift) "Alt+Shift+Tab" else "Alt+Tab"
+            macKeycode == 49 && !hasShift && !hasOpt -> "Win+S"
+            macKeycode == 123 && !hasOpt -> if (hasShift) "Shift+Home" else "Home"
+            macKeycode == 124 && !hasOpt -> if (hasShift) "Shift+End" else "End"
+            macKeycode == 126 && !hasOpt -> if (hasShift) "Ctrl+Shift+Home" else "Ctrl+Home"
+            macKeycode == 125 && !hasOpt -> if (hasShift) "Ctrl+Shift+End" else "Ctrl+End"
+            else -> buildList {
+                add("Ctrl")
+                if (hasOpt) add("Alt")
+                if (hasShift) add("Shift")
+                add(keyLabel)
+            }.joinToString("+")
+        }
+    }
+
     val parts = buildList {
-        if ((modifiers and MacModifiers.CONTROL) != 0) add("Ctrl")
-        if ((modifiers and MacModifiers.COMMAND) != 0) add("Win")
-        if ((modifiers and MacModifiers.OPTION) != 0) add("Alt")
-        if ((modifiers and MacModifiers.SHIFT) != 0) add("Shift")
+        if (hasCtrl) add("Ctrl")
+        if (hasCmd) add("Win")
+        if (hasOpt) add("Alt")
+        if (hasShift) add("Shift")
         add(keyLabel)
     }
     return parts.joinToString("+")
@@ -155,7 +190,7 @@ fun VelaShortcutEditorSheetContent(
                     color = VelaColors.TextPrimary
                 )
                 Text(
-                    text = if (isWindows) "Windows 键帽（Win / Ctrl / Alt / Shift）" else "macOS 键帽（⌘ / ⌃ / ⌥ / ⇧）",
+                    text = if (isWindows) "Windows 键帽（Ctrl / Alt / Shift）" else "macOS 键帽（⌘ / ⌃ / ⌥ / ⇧）",
                     fontSize = 11.5.sp,
                     color = VelaColors.TextSecondary
                 )
