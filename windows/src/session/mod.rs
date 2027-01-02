@@ -2349,6 +2349,40 @@ fn resolve_active_abr_fps(latest_abr: &Mutex<AbrAction>, abr_max_fps: u8) -> u8 
     }
 }
 
+/// Synchronizes `latest_abr` and pushes an updated [`AbrAction`] into the active
+/// [`CaptureControl`] immediately (shared by the 250ms stats/DRS tick, roam resets, and the
+/// 0ms `VelaSession::subscribe_abr_action()` event-driven feedback hook).
+///
+/// Returns `true` when `action` differed from `*last_applied`.
+fn apply_abr_action_to_capture_control(
+    action: AbrAction,
+    latest_abr: &Mutex<AbrAction>,
+    shared_ctrl: &Mutex<Option<Arc<CaptureControl>>>,
+    last_applied: &mut Option<AbrAction>,
+    update_is_wan: Option<bool>,
+    request_keyframe: bool,
+) -> bool {
+    *latest_abr.lock().unwrap_or_else(|e| e.into_inner()) = action;
+    let changed = *last_applied != Some(action);
+    if changed || update_is_wan.is_some() || request_keyframe {
+        *last_applied = Some(action);
+        let guard = shared_ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctrl) = guard.as_ref() {
+            if let Some(is_wan) = update_is_wan {
+                ctrl.set_is_wan(is_wan);
+            }
+            if changed || update_is_wan.is_some() {
+                ctrl.set_target_bitrate_kbps(action.target_bitrate_kbps);
+                ctrl.set_target_fps(action.target_fps);
+            }
+            if request_keyframe {
+                ctrl.request_keyframe();
+            }
+        }
+    }
+    changed
+}
+
 /// Runs the QUIC accept loop for `server`, serving one active Android client session at a time.
 pub async fn run_server_loop(
     server: Arc<VelaServer>,
@@ -3002,18 +3036,14 @@ async fn handle_session_with_endpoints(
                     );
                     path_baseline_kbps = new_policy.initial_bitrate_kbps;
                     last_adaptation_reason = "roam_reset";
-                    if let Ok(mut slot) = latest_ref.lock() {
-                        *slot = roam_action;
-                    }
-                    if let Ok(guard) = ctrl_ref.lock()
-                        && let Some(ctrl) = guard.as_ref()
-                    {
-                        ctrl.set_is_wan(new_is_wan);
-                        ctrl.set_target_bitrate_kbps(roam_action.target_bitrate_kbps);
-                        ctrl.set_target_fps(roam_action.target_fps);
-                        ctrl.request_keyframe();
-                    }
-                    last_applied = Some(roam_action);
+                    let _ = apply_abr_action_to_capture_control(
+                        roam_action,
+                        &latest_ref,
+                        &ctrl_ref,
+                        &mut last_applied,
+                        Some(new_is_wan),
+                        true,
+                    );
                     let pk = new_policy.path_kind.as_wire().to_string();
                     let tk = coarse_transport_kind_for_identity(new_id).to_string();
                     let tm = transport_mode_wire(sess_abr.video_transport_mode()).to_string();
@@ -3201,16 +3231,14 @@ async fn handle_session_with_endpoints(
                         last_adaptation_reason,
                     );
                 }
-                let action_changed = last_applied != Some(action);
-                if action_changed {
-                    last_applied = Some(action);
-                    if let Ok(guard) = ctrl_ref.lock()
-                        && let Some(ctrl) = guard.as_ref()
-                    {
-                        ctrl.set_target_bitrate_kbps(action.target_bitrate_kbps);
-                        ctrl.set_target_fps(action.target_fps);
-                    }
-                }
+                let action_changed = apply_abr_action_to_capture_control(
+                    action,
+                    &latest_ref,
+                    &ctrl_ref,
+                    &mut last_applied,
+                    None,
+                    false,
+                );
                 let cur_path_kind = sess_abr.path_identity().kind.as_wire().to_string();
                 let cur_mode_wire = transport_mode_wire(mode).to_string();
                 ticks_since_publish = ticks_since_publish.saturating_add(1);
@@ -15293,6 +15321,59 @@ mod tests {
         .join();
         assert!(poisoned.is_poisoned());
         assert_eq!(clamped_latest_abr_bitrate_kbps(&poisoned), 1_200);
+    }
+
+    #[test]
+    fn apply_abr_action_to_capture_control_pushes_immediately_deduplicates_and_handles_roam_reset()
+    {
+        let latest_abr = Mutex::new(AbrAction {
+            target_bitrate_kbps: 6_000,
+            target_fps: 60,
+        });
+        let ctrl = CaptureControl::new(60, 6_000, false);
+        let shared_ctrl = Mutex::new(Some(Arc::clone(&ctrl)));
+        let mut last_applied: Option<AbrAction> = None;
+        let kf_gen0 = ctrl.keyframe_generation();
+
+        // 1. Initial event-driven push updates latest_abr + CaptureControl immediately.
+        let probe_up = AbrAction {
+            target_bitrate_kbps: 6_450,
+            target_fps: 60,
+        };
+        assert!(apply_abr_action_to_capture_control(
+            probe_up,
+            &latest_abr,
+            &shared_ctrl,
+            &mut last_applied,
+            None,
+            false,
+        ));
+        assert_eq!(*latest_abr.lock().unwrap(), probe_up);
+        assert_eq!(ctrl.target_bitrate_kbps(), 6_450);
+        assert_eq!(ctrl.target_fps(), 60);
+        assert_eq!(ctrl.keyframe_generation(), kf_gen0);
+
+        // 2. Identical follow-up poll is deduplicated (`false`).
+        assert!(!apply_abr_action_to_capture_control(
+            probe_up,
+            &latest_abr,
+            &shared_ctrl,
+            &mut last_applied,
+            None,
+            false,
+        ));
+
+        // 3. Roam reset updates `is_wan` and bumps keyframe generation even if action matches.
+        assert!(!apply_abr_action_to_capture_control(
+            probe_up,
+            &latest_abr,
+            &shared_ctrl,
+            &mut last_applied,
+            Some(true),
+            true,
+        ));
+        assert!(ctrl.is_wan());
+        assert_eq!(ctrl.keyframe_generation(), kf_gen0 + 1);
     }
 
     #[tokio::test]

@@ -2792,6 +2792,64 @@ pub const fn devmode_already_matches(
         && cur_orient == target_orient
 }
 
+/// Win32 `DEVMODEW::dmFields` bit constants mirrored in pure Rust so primary-promotion mode
+/// preservation is unit-tested across all host platforms and statically checked against `windows`
+/// SDK headers on Windows builds.
+pub const WIN32_DM_POSITION: u32 = 0x0000_0020;
+pub const WIN32_DM_DISPLAYORIENTATION: u32 = 0x0000_0080;
+pub const WIN32_DM_BITSPERPEL: u32 = 0x0004_0000;
+pub const WIN32_DM_PELSWIDTH: u32 = 0x0008_0000;
+pub const WIN32_DM_PELSHEIGHT: u32 = 0x0010_0000;
+pub const WIN32_DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+
+/// Computes the `DEVMODEW::dmFields` bitmask to stage during `CDS_UPDATEREGISTRY | CDS_NORESET`
+/// primary-monitor promotion/restoration so Windows preserves each monitor's live resolution,
+/// refresh rate, orientation, and color depth alongside `DM_POSITION` instead of reloading stale
+/// registry modes (e.g. reverting an active `3840x2160@60Hz` VDD back to `1920x1080@120Hz`).
+pub const fn preserved_primary_layout_dm_fields(
+    current_dm_fields: u32,
+    pels_width: u32,
+    pels_height: u32,
+    display_frequency: u32,
+    display_orientation: u32,
+    bits_per_pel: u32,
+) -> u32 {
+    let mut fields = WIN32_DM_POSITION;
+    if pels_width > 0 && pels_height > 0 {
+        fields |= WIN32_DM_PELSWIDTH | WIN32_DM_PELSHEIGHT;
+        if display_orientation <= 3
+            && ((current_dm_fields & WIN32_DM_DISPLAYORIENTATION) != 0 || display_orientation > 0)
+        {
+            fields |= WIN32_DM_DISPLAYORIENTATION;
+        }
+    }
+    if display_frequency > 0 {
+        fields |= WIN32_DM_DISPLAYFREQUENCY;
+    }
+    if bits_per_pel > 0 {
+        fields |= WIN32_DM_BITSPERPEL;
+    }
+    fields
+}
+
+/// Returns `true` when post-commit `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)` read-back
+/// confirms a monitor's active `(dmPelsWidth, dmPelsHeight, dmDisplayFrequency)` survived atomic
+/// primary-layout commit without silently reverting to a stale registry mode.
+pub const fn primary_layout_mode_survived(
+    expected_width: u32,
+    expected_height: u32,
+    expected_hz: u32,
+    actual_width: u32,
+    actual_height: u32,
+    actual_hz: u32,
+) -> bool {
+    if expected_width == 0 || expected_height == 0 {
+        return true;
+    }
+    let hz_matches = expected_hz == 0 || actual_hz == expected_hz;
+    actual_width == expected_width && actual_height == expected_height && hz_matches
+}
+
 /// Returns the remaining post-detach settle wait if a virtual display was detached less than
 /// `cooldown` before `now`.
 pub fn post_detach_remaining_cooldown(
@@ -5445,9 +5503,12 @@ mod windows_impl {
         AdvancedColorInfo, CcdVirtualPathCandidate, DISPLAY_CLASS_REGISTRY_SUBKEY,
         DisplayModeCandidate, DisplaySnapshot, SESSION_MANAGER_REGISTRY_SUBKEY,
         SUDOVDA_REGISTRY_SUBKEY, SavedMonitorPosition, VddDevnodeEvidence, VddDriverKind,
-        VddProbeEvidence, compute_relative_dpi_scale_step, decode_advanced_color_flags,
+        VddProbeEvidence, WIN32_DM_BITSPERPEL, WIN32_DM_DISPLAYFREQUENCY,
+        WIN32_DM_DISPLAYORIENTATION, WIN32_DM_PELSHEIGHT, WIN32_DM_PELSWIDTH, WIN32_DM_POSITION,
+        compute_relative_dpi_scale_step, decode_advanced_color_flags,
         decode_ccd_sdr_white_level_nits, detect_driver_kind, devmode_already_matches,
         disp_change_code_name, filter_vdd_pending_rename_entries, parse_utf16_multi_sz,
+        preserved_primary_layout_dm_fields, primary_layout_mode_survived,
         rank_ccd_virtual_path_candidates,
     };
     use crate::display::{
@@ -5482,11 +5543,20 @@ mod windows_impl {
     };
     use windows::Win32::Graphics::Gdi::{
         CDS_NORESET, CDS_SET_PRIMARY, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
-        DEVMODE_DISPLAY_ORIENTATION, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
+        DEVMODE_DISPLAY_ORIENTATION, DEVMODE_FIELD_FLAGS, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
         DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
         DM_DISPLAYORIENTATION, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, EDS_ROTATEDMODE,
         ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
         ENUM_REGISTRY_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsExW, EnumDisplaySettingsW,
+    };
+
+    const _: () = {
+        assert!(WIN32_DM_POSITION == DM_POSITION.0);
+        assert!(WIN32_DM_DISPLAYORIENTATION == DM_DISPLAYORIENTATION.0);
+        assert!(WIN32_DM_BITSPERPEL == DM_BITSPERPEL.0);
+        assert!(WIN32_DM_PELSWIDTH == DM_PELSWIDTH.0);
+        assert!(WIN32_DM_PELSHEIGHT == DM_PELSHEIGHT.0);
+        assert!(WIN32_DM_DISPLAYFREQUENCY == DM_DISPLAYFREQUENCY.0);
     };
     use windows::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ,
@@ -6304,6 +6374,9 @@ mod windows_impl {
             .filter(|t| t.is_primary)
             .chain(targets.iter().filter(|t| !t.is_primary));
 
+        let mut staged_targets: Vec<(&SavedMonitorPosition, Vec<u16>, DEVMODEW, CDS_TYPE)> =
+            Vec::with_capacity(targets.len());
+
         for target in ordered {
             let dev_w = to_wide_null(&target.device_name);
             let mut dm = DEVMODEW {
@@ -6324,11 +6397,19 @@ mod windows_impl {
                     target.device_name
                 );
             }
+            let cur_orient = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
             dm.Anonymous1.Anonymous2.dmPosition = POINTL {
                 x: target.pos_x,
                 y: target.pos_y,
             };
-            dm.dmFields = DM_POSITION;
+            dm.dmFields = DEVMODE_FIELD_FLAGS(preserved_primary_layout_dm_fields(
+                dm.dmFields.0,
+                dm.dmPelsWidth,
+                dm.dmPelsHeight,
+                dm.dmDisplayFrequency,
+                cur_orient,
+                dm.dmBitsPerPel,
+            ));
             let primary_flag = if target.is_primary {
                 CDS_SET_PRIMARY
             } else {
@@ -6354,6 +6435,7 @@ mod windows_impl {
                     disp_change_code_name(staged.0)
                 );
             }
+            staged_targets.push((target, dev_w, dm, primary_flag));
         }
 
         let committed =
@@ -6364,6 +6446,117 @@ mod windows_impl {
                 committed.0,
                 disp_change_code_name(committed.0)
             );
+        }
+
+        // Verify end-state on every staged monitor: if Windows silently reloaded a stale registry
+        // mode (e.g. reverting 3840x2160@60Hz to 1920x1080@120Hz), re-apply the expected mode once
+        // and confirm via read-back.
+        for (target, dev_w, expected_dm, primary_flag) in &staged_targets {
+            let mut actual_dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let read_ok = unsafe {
+                EnumDisplaySettingsW(
+                    PCWSTR::from_raw(dev_w.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut actual_dm,
+                )
+                .as_bool()
+            };
+            if !read_ok {
+                warn!(
+                    "Post-commit EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS) read-back failed for '{}'",
+                    target.device_name
+                );
+                continue;
+            }
+            if primary_layout_mode_survived(
+                expected_dm.dmPelsWidth,
+                expected_dm.dmPelsHeight,
+                expected_dm.dmDisplayFrequency,
+                actual_dm.dmPelsWidth,
+                actual_dm.dmPelsHeight,
+                actual_dm.dmDisplayFrequency,
+            ) {
+                continue;
+            }
+            warn!(
+                "Monitor '{}' (primary={}) silently reverted from {}x{}@{}Hz to {}x{}@{}Hz during primary layout commit; re-applying expected mode once",
+                target.device_name,
+                target.is_primary,
+                expected_dm.dmPelsWidth,
+                expected_dm.dmPelsHeight,
+                expected_dm.dmDisplayFrequency,
+                actual_dm.dmPelsWidth,
+                actual_dm.dmPelsHeight,
+                actual_dm.dmDisplayFrequency,
+            );
+            let mut reapply = unsafe {
+                ChangeDisplaySettingsExW(
+                    PCWSTR::from_raw(dev_w.as_ptr()),
+                    Some(&raw const *expected_dm),
+                    None,
+                    CDS_UPDATEREGISTRY | *primary_flag,
+                    None,
+                )
+            };
+            if reapply != DISP_CHANGE_SUCCESSFUL {
+                reapply = unsafe {
+                    ChangeDisplaySettingsExW(
+                        PCWSTR::from_raw(dev_w.as_ptr()),
+                        Some(&raw const *expected_dm),
+                        None,
+                        CDS_TYPE(0),
+                        None,
+                    )
+                };
+            }
+            let mut verify_dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let verify_ok = unsafe {
+                EnumDisplaySettingsW(
+                    PCWSTR::from_raw(dev_w.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut verify_dm,
+                )
+                .as_bool()
+            };
+            if reapply == DISP_CHANGE_SUCCESSFUL
+                && verify_ok
+                && primary_layout_mode_survived(
+                    expected_dm.dmPelsWidth,
+                    expected_dm.dmPelsHeight,
+                    expected_dm.dmDisplayFrequency,
+                    verify_dm.dmPelsWidth,
+                    verify_dm.dmPelsHeight,
+                    verify_dm.dmDisplayFrequency,
+                )
+            {
+                info!(
+                    "Re-applied and verified mode {}x{}@{}Hz on '{}' after primary layout commit",
+                    verify_dm.dmPelsWidth,
+                    verify_dm.dmPelsHeight,
+                    verify_dm.dmDisplayFrequency,
+                    target.device_name
+                );
+            } else {
+                warn!(
+                    "Re-apply of {}x{}@{}Hz on '{}' after primary layout revert did not stick (code={} {}, read_back_ok={}, actual={}x{}@{}Hz)",
+                    expected_dm.dmPelsWidth,
+                    expected_dm.dmPelsHeight,
+                    expected_dm.dmDisplayFrequency,
+                    target.device_name,
+                    reapply.0,
+                    disp_change_code_name(reapply.0),
+                    verify_ok,
+                    verify_dm.dmPelsWidth,
+                    verify_dm.dmPelsHeight,
+                    verify_dm.dmDisplayFrequency,
+                );
+            }
         }
         Ok(())
     }
@@ -10145,5 +10338,49 @@ mod tests {
         assert_eq!(mgr.active_lease().unwrap().original_hdr_enabled, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserved_primary_layout_dm_fields_keeps_active_4k_mode_and_guards_invalid_fields() {
+        let full_wddm_fields = WIN32_DM_POSITION
+            | WIN32_DM_PELSWIDTH
+            | WIN32_DM_PELSHEIGHT
+            | WIN32_DM_DISPLAYFREQUENCY
+            | WIN32_DM_DISPLAYORIENTATION
+            | WIN32_DM_BITSPERPEL;
+
+        // Active 3840x2160@60Hz landscape (DMDO_DEFAULT = 0, 32bpp) preserves all mode fields + DM_POSITION.
+        assert_eq!(
+            preserved_primary_layout_dm_fields(full_wddm_fields, 3840, 2160, 60, 0, 32),
+            full_wddm_fields
+        );
+
+        // Portrait DMDO_90 (1) preserves orientation even if driver omitted DM_DISPLAYORIENTATION in dmFields.
+        assert_eq!(
+            preserved_primary_layout_dm_fields(0, 2160, 3840, 120, 1, 32),
+            full_wddm_fields
+        );
+
+        // Zero refresh / zero bpp / garbage orientation (>3) are omitted; valid geometry + position kept.
+        assert_eq!(
+            preserved_primary_layout_dm_fields(full_wddm_fields, 3840, 2160, 0, 99, 0),
+            WIN32_DM_POSITION | WIN32_DM_PELSWIDTH | WIN32_DM_PELSHEIGHT
+        );
+
+        // Detached / 0x0 geometry NEVER sets DM_PELSWIDTH | DM_PELSHEIGHT (which would detach a monitor).
+        assert_eq!(
+            preserved_primary_layout_dm_fields(full_wddm_fields, 0, 0, 60, 0, 32),
+            WIN32_DM_POSITION | WIN32_DM_DISPLAYFREQUENCY | WIN32_DM_BITSPERPEL
+        );
+
+        // Post-commit read-back detects 4K@60Hz -> 1080p@120Hz silent registry revert.
+        assert!(primary_layout_mode_survived(3840, 2160, 60, 3840, 2160, 60));
+        assert!(!primary_layout_mode_survived(
+            3840, 2160, 60, 1920, 1080, 120
+        ));
+        assert!(!primary_layout_mode_survived(
+            3840, 2160, 60, 3840, 2160, 30
+        ));
+        assert!(primary_layout_mode_survived(3840, 2160, 0, 3840, 2160, 60));
     }
 }
