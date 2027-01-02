@@ -24,6 +24,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -64,17 +65,22 @@ import app.vela.android.transport.UsbTransportMode
 import app.vela.android.transport.VelaMdnsBrowser
 import app.vela.android.transport.VelaPairingPayload
 import app.vela.android.transport.resolveEphemeralMdnsLanHints
+import app.vela.android.ui.CameraFreePairingDialog
 import app.vela.android.ui.LocalVelaEditorialPalette
 import app.vela.android.ui.VelaBrandMark
+import app.vela.android.ui.VelaColors
+import app.vela.android.ui.VelaDeviceFormFactor
 import app.vela.android.ui.VelaEditorialPalette
 import app.vela.android.ui.VelaHaptics
 import app.vela.android.ui.VelaHomeTheme
 import app.vela.android.ui.VelaIcons
 import app.vela.android.ui.VelaLoveGeminiColophon
 import app.vela.android.ui.VelaQrScannerOverlay
+import app.vela.android.ui.VelaTvMetrics
 import app.vela.android.ui.applyVelaEdgeToEdge
 import app.vela.android.ui.gesturePresetShortLabel
 import app.vela.android.ui.gesturePresetSubtitle
+import app.vela.android.ui.velaTvFocusable
 import app.vela.android.update.VelaAndroidRelease
 import app.vela.android.update.VelaDownloadProgress
 import app.vela.android.update.VelaUpdateChannel
@@ -522,11 +528,12 @@ internal fun VelaHomeScreen(
     var showConfigSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
-    LaunchedEffect(openQrRequestNonce) {
-        if (openQrRequestNonce > 0) {
-            showQrScanner = true
-        }
-    }
+    val hardwareProfile = remember(context) { VelaDeviceFormFactor.resolve(context) }
+    val isTvMode = hardwareProfile.isTv
+    val supportsCameraQr = hardwareProfile.supportsCameraQrPairing
+    val hasTouchscreen = hardwareProfile.hasTouchscreen
+    var cameraFreePairingHost by remember { mutableStateOf<DiscoveredVelaHost?>(null) }
+    val heroPrimaryFocusRequester = remember { FocusRequester() }
     var sheetFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
     fun openAddHostSheet(expandManualForm: Boolean = false) {
@@ -541,6 +548,36 @@ internal fun VelaHomeScreen(
         sheetFeedback = null
         showManualHostForm = expandManualForm
         showConfigSheet = true
+    }
+
+    fun openPairingEntryForHost(target: SavedVelaHost? = null) {
+        if (supportsCameraQr) {
+            showQrScanner = true
+            return
+        }
+        val matchedDiscovered = target?.let { host ->
+            discoveredHosts.firstOrNull { disc ->
+                (host.fingerprint.isNotBlank() && disc.matchesSavedFingerprint(host.fingerprint)) ||
+                    (host.lanIp.isNotBlank() && disc.lanIp == host.lanIp)
+            }
+        }
+        if (matchedDiscovered != null) {
+            cameraFreePairingHost = matchedDiscovered
+        } else {
+            openAddHostSheet(expandManualForm = false)
+        }
+    }
+
+    LaunchedEffect(openQrRequestNonce) {
+        if (openQrRequestNonce > 0) {
+            openPairingEntryForHost()
+        }
+    }
+
+    LaunchedEffect(isTvMode, isInitialLoadComplete, savedHosts.isEmpty(), unpairedDiscoveredHosts.isNotEmpty()) {
+        if (isTvMode && isInitialLoadComplete && !showConfigSheet && !showSettingsSheet && cameraFreePairingHost == null) {
+            runCatching { heroPrimaryFocusRequester.requestFocus() }
+        }
     }
 
     fun openEditHostSheet(host: SavedVelaHost) {
@@ -663,7 +700,7 @@ internal fun VelaHomeScreen(
             activeRemote.isNotBlank() && activeP2p.isNotBlank() -> "远程 · P2P"
             activeRemote.isNotBlank() -> "远程 · $activeRemote"
             activeP2p.isNotBlank() -> "P2P · ${activeP2p.take(10)}…"
-            else -> "扫码或点击右上角 + 添加电脑"
+            else -> if (supportsCameraQr) "扫码或点击右上角 + 添加电脑" else "选择局域网电脑或点击右上角 + 添加"
         }
     }
 
@@ -671,16 +708,16 @@ internal fun VelaHomeScreen(
         val model = heroCardModel
         val target = selectedHost
         when {
-            target == null || model == null -> showQrScanner = true
+            target == null || model == null -> openPairingEntryForHost()
             model.primaryAction == HomeHostPrimaryAction.REPAIR_QR_SCAN -> {
                 VelaHaptics.tick(hostView)
-                showQrScanner = true
+                openPairingEntryForHost(target)
             }
             target.hasAnyEndpoint -> {
                 VelaHaptics.confirm(hostView)
                 connectSavedHost(target)
             }
-            else -> showQrScanner = true
+            else -> openPairingEntryForHost(target)
         }
     }
 
@@ -704,15 +741,17 @@ internal fun VelaHomeScreen(
             .navigationBarsPadding(),
         contentAlignment = Alignment.TopCenter
     ) {
-        // Balanced 2-pane hero on Tablets & Unfolded Foldables; centered column on tall/narrow screens.
-        val isTwoPaneLandscape = maxWidth >= 600.dp && maxHeight < maxWidth * 1.15f
-        val containerMaxWidth = if (isTwoPaneLandscape) 980.dp else 540.dp
+        // Balanced 2-pane hero on Tablets, Unfolded Foldables, and Android TV.
+        val isTwoPaneLandscape = isTvMode || (maxWidth >= 600.dp && maxHeight < maxWidth * 1.15f)
+        val containerMaxWidth = if (isTvMode) 1120.dp else if (isTwoPaneLandscape) 980.dp else 540.dp
+        val horizontalPadding = if (isTvMode) VelaTvMetrics.OVERSCAN_HORIZONTAL else 20.dp
+        val verticalPadding = if (isTvMode) VelaTvMetrics.OVERSCAN_VERTICAL else 12.dp
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = containerMaxWidth)
-                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .padding(horizontal = horizontalPadding, vertical = verticalPadding)
         ) {
             // Top minimal circular icon buttons: Settings (left) + single unified Add Computer `+` (right)
             Row(
@@ -771,14 +810,17 @@ internal fun VelaHomeScreen(
                     )
                 }
             } else if (savedHosts.isEmpty()) {
-                // First-30-Seconds Onboarding Hero: QR scan as single primary action;
-                // discovered mDNS hosts explicitly state "需要扫码配对".
+                // First-30-Seconds Onboarding Hero: QR scan on camera devices;
+                // mDNS LAN discovery + camera-free pairing front-and-center on TV / camera-less devices.
                 FirstRunOnboardingHero(
                     isTwoPaneLandscape = isTwoPaneLandscape,
+                    isTvMode = isTvMode,
+                    supportsCameraQr = supportsCameraQr,
                     discoveredHosts = unpairedDiscoveredHosts,
+                    primaryFocusRequester = if (isTvMode) heroPrimaryFocusRequester else null,
                     onScanQrClick = {
                         VelaHaptics.tick(hostView)
-                        showQrScanner = true
+                        openPairingEntryForHost()
                     },
                     onPastePairingClick = {
                         VelaHaptics.tick(hostView)
@@ -790,9 +832,13 @@ internal fun VelaHomeScreen(
                         VelaHaptics.tick(hostView)
                         openAddHostSheet(expandManualForm = true)
                     },
-                    onSelectDiscoveredNeedsQr = { _ ->
+                    onSelectDiscoveredHost = { discovered ->
                         VelaHaptics.tick(hostView)
-                        showQrScanner = true
+                        if (supportsCameraQr) {
+                            showQrScanner = true
+                        } else {
+                            cameraFreePairingHost = discovered
+                        }
                     },
                     secondarySlot = homeSecondarySlot,
                     modifier = Modifier
@@ -832,6 +878,8 @@ internal fun VelaHomeScreen(
                         )
                         HostPrimaryActionsRow(
                             model = activeModel,
+                            supportsCameraQr = supportsCameraQr,
+                            primaryFocusRequester = if (isTvMode) heroPrimaryFocusRequester else null,
                             onPrimaryClick = onPrimaryAction,
                             onConfigClick = {
                                 selectedHost?.let(::openEditHostSheet) ?: openAddHostSheet()
@@ -843,7 +891,7 @@ internal fun VelaHomeScreen(
                                 onSelectHost = onSelectSavedHost,
                                 onQuickConnectHost = { model ->
                                     if (model.primaryAction == HomeHostPrimaryAction.REPAIR_QR_SCAN) {
-                                        showQrScanner = true
+                                        openPairingEntryForHost(model.host)
                                     } else {
                                         VelaHaptics.confirm(hostView)
                                         connectSavedHost(model.host)
@@ -855,11 +903,24 @@ internal fun VelaHomeScreen(
                         if (unpairedDiscoveredHosts.isNotEmpty()) {
                             DiscoveredHostsSection(
                                 hosts = unpairedDiscoveredHosts,
-                                title = "局域网发现的新电脑 · 需要扫码配对",
+                                title = if (supportsCameraQr) {
+                                    "局域网发现的新电脑 · 需要扫码配对"
+                                } else {
+                                    "附近局域网电脑 · 点击输入验证码配对"
+                                },
                                 showRequiresPairBadge = true,
-                                onSelectHost = { _ ->
+                                pairBadgeLabel = if (supportsCameraQr) {
+                                    HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL
+                                } else {
+                                    "输入验证码配对"
+                                },
+                                onSelectHost = { discovered ->
                                     VelaHaptics.tick(hostView)
-                                    showQrScanner = true
+                                    if (supportsCameraQr) {
+                                        showQrScanner = true
+                                    } else {
+                                        cameraFreePairingHost = discovered
+                                    }
                                 }
                             )
                         }
@@ -898,6 +959,8 @@ internal fun VelaHomeScreen(
 
                     HostPrimaryActionsRow(
                         model = activeModel,
+                        supportsCameraQr = supportsCameraQr,
+                        primaryFocusRequester = if (isTvMode) heroPrimaryFocusRequester else null,
                         onPrimaryClick = onPrimaryAction,
                         onConfigClick = {
                             selectedHost?.let(::openEditHostSheet) ?: openAddHostSheet()
@@ -910,7 +973,7 @@ internal fun VelaHomeScreen(
                             onSelectHost = onSelectSavedHost,
                             onQuickConnectHost = { model ->
                                 if (model.primaryAction == HomeHostPrimaryAction.REPAIR_QR_SCAN) {
-                                    showQrScanner = true
+                                    openPairingEntryForHost(model.host)
                                 } else {
                                     VelaHaptics.confirm(hostView)
                                     connectSavedHost(model.host)
@@ -923,11 +986,24 @@ internal fun VelaHomeScreen(
                     if (unpairedDiscoveredHosts.isNotEmpty()) {
                         DiscoveredHostsSection(
                             hosts = unpairedDiscoveredHosts,
-                            title = "局域网发现的新电脑 · 需要扫码配对",
+                            title = if (supportsCameraQr) {
+                                "局域网发现的新电脑 · 需要扫码配对"
+                            } else {
+                                "附近局域网电脑 · 点击输入验证码配对"
+                            },
                             showRequiresPairBadge = true,
-                            onSelectHost = { _ ->
+                            pairBadgeLabel = if (supportsCameraQr) {
+                                HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL
+                            } else {
+                                "输入验证码配对"
+                            },
+                            onSelectHost = { discovered ->
                                 VelaHaptics.tick(hostView)
-                                showQrScanner = true
+                                if (supportsCameraQr) {
+                                    showQrScanner = true
+                                } else {
+                                    cameraFreePairingHost = discovered
+                                }
                             }
                         )
                     }
@@ -976,37 +1052,40 @@ internal fun VelaHomeScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Surface(
-                        color = palette.well,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, palette.borderStrong),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable {
-                                showConfigSheet = false
-                                showQrScanner = true
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxSize(),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
+                    if (supportsCameraQr) {
+                        Surface(
+                            color = palette.well,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, palette.borderStrong),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .velaTvFocusable(shape = RoundedCornerShape(14.dp))
+                                .clickable {
+                                    showConfigSheet = false
+                                    showQrScanner = true
+                                }
                         ) {
-                            Icon(
-                                imageVector = VelaIcons.QrCode,
-                                contentDescription = null,
-                                tint = palette.accentPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "扫码配对",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.inkPrimary
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = VelaIcons.QrCode,
+                                    contentDescription = null,
+                                    tint = palette.accentPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "扫码配对",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.inkPrimary
+                                )
+                            }
                         }
                     }
 
@@ -1018,6 +1097,7 @@ internal fun VelaHomeScreen(
                             .weight(1f)
                             .height(48.dp)
                             .clip(RoundedCornerShape(14.dp))
+                            .velaTvFocusable(shape = RoundedCornerShape(14.dp))
                             .clickable { pastePairingFromClipboard(autoConnect = false) }
                     ) {
                         Row(
@@ -1033,7 +1113,7 @@ internal fun VelaHomeScreen(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "导入配置",
+                                text = "粘贴配对信息",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = palette.inkPrimary
@@ -1054,17 +1134,26 @@ internal fun VelaHomeScreen(
                     val manualEditing = editingHostId != null || showManualHostForm
                     DiscoveredHostsSection(
                         hosts = discoveredHosts,
-                        title = if (manualEditing) {
-                            "局域网发现的电脑（点击填入地址 · 首次仍需配对）"
-                        } else {
-                            "局域网发现的电脑 · 需要扫码配对"
+                        title = when {
+                            manualEditing -> "局域网发现的电脑（点击填入地址 · 首次仍需配对）"
+                            supportsCameraQr -> "局域网发现的电脑 · 需要扫码配对"
+                            else -> "附近局域网电脑 · 点击输入验证码配对"
                         },
                         showRequiresPairBadge = !manualEditing,
+                        pairBadgeLabel = if (supportsCameraQr) {
+                            HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL
+                        } else {
+                            "输入验证码配对"
+                        },
                         onSelectHost = { host ->
                             if (!manualEditing) {
                                 VelaHaptics.tick(hostView)
                                 showConfigSheet = false
-                                showQrScanner = true
+                                if (supportsCameraQr) {
+                                    showQrScanner = true
+                                } else {
+                                    cameraFreePairingHost = host
+                                }
                             } else {
                                 formName = host.hostName.ifBlank { formName.ifBlank { "My Computer" } }
                                 formLanIp = host.lanIp
@@ -1074,7 +1163,7 @@ internal fun VelaHomeScreen(
                                 if (host.fullFingerprint.isNotBlank()) {
                                     formFingerprint = host.fullFingerprint
                                 }
-                                sheetFeedback = "已填入 ${host.hostName} 局域网地址（未配对设备请先扫码配对）" to false
+                                sheetFeedback = "已填入 ${host.hostName} 局域网地址（未配对设备请先完成配对）" to false
                             }
                         }
                     )
@@ -1089,6 +1178,7 @@ internal fun VelaHomeScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
+                            .velaTvFocusable(shape = RoundedCornerShape(14.dp))
                             .clickable { showManualHostForm = !showManualHostForm }
                     ) {
                         Row(
@@ -1260,6 +1350,7 @@ internal fun VelaHomeScreen(
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
+                            .velaTvFocusable(shape = RoundedCornerShape(24.dp))
                     ) {
                         Text("仅保存", color = palette.inkPrimary)
                     }
@@ -1305,6 +1396,7 @@ internal fun VelaHomeScreen(
                         modifier = Modifier
                             .weight(1.3f)
                             .height(48.dp)
+                            .velaTvFocusable(shape = RoundedCornerShape(24.dp))
                     ) {
                         Text("保存并连接", fontWeight = FontWeight.SemiBold, color = palette.ctaInk)
                     }
@@ -1365,78 +1457,81 @@ internal fun VelaHomeScreen(
                     )
                 }
 
-                // 2. 默认操控 — 2-pill selector
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "默认操控",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.inkSecondary
-                    )
-                    SegmentedPillSelector(
-                        options = listOf(false, true),
-                        selected = defaultDirectTouch,
-                        labelOf = { if (it) "直触" else "触控板" },
-                        onSelect = { direct ->
-                            defaultDirectTouch = direct
-                            VelaAppPrefs.saveDefaultDirectTouch(context, direct)
-                        }
-                    )
-                }
-
-                // 2b. 触控板手势预设 — 3-pill selector
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "触控板手势预设",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.inkSecondary
-                    )
-                    SegmentedPillSelector(
-                        options = GesturePreset.entries,
-                        selected = touchpadConfig.preset,
-                        labelOf = { gesturePresetShortLabel(it) },
-                        onSelect = { preset ->
-                            val updated = touchpadConfig.copy(preset = preset)
-                            touchpadConfig = updated
-                            VelaAppPrefs.saveTouchpadTuningConfig(context, updated)
-                        }
-                    )
-                    Text(
-                        text = gesturePresetSubtitle(touchpadConfig.preset),
-                        fontSize = 12.sp,
-                        color = palette.inkSecondary
-                    )
-                }
-
-                // 3. 点击输入框自动弹键盘 — Material 3 Switch
-                Surface(
-                    color = palette.well,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, palette.borderSubtle),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                // Touch-only pointer & touchpad gesture controls are hidden on non-touch TV devices.
+                if (hasTouchscreen) {
+                    // 2. 默认操控 — 2-pill selector
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "点击输入框自动弹键盘",
-                            fontSize = 15.sp,
+                            text = "默认操控",
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
-                            color = palette.inkPrimary
+                            color = palette.inkSecondary
                         )
-                        Switch(
-                            checked = autoShowKeyboard,
-                            onCheckedChange = { enabled ->
-                                autoShowKeyboard = enabled
-                                VelaAppPrefs.saveAutoShowKeyboard(context, enabled)
-                            },
-                            colors = switchColors
+                        SegmentedPillSelector(
+                            options = listOf(false, true),
+                            selected = defaultDirectTouch,
+                            labelOf = { if (it) "直触" else "触控板" },
+                            onSelect = { direct ->
+                                defaultDirectTouch = direct
+                                VelaAppPrefs.saveDefaultDirectTouch(context, direct)
+                            }
                         )
+                    }
+
+                    // 2b. 触控板手势预设 — 3-pill selector
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "触控板手势预设",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.inkSecondary
+                        )
+                        SegmentedPillSelector(
+                            options = GesturePreset.entries,
+                            selected = touchpadConfig.preset,
+                            labelOf = { gesturePresetShortLabel(it) },
+                            onSelect = { preset ->
+                                val updated = touchpadConfig.copy(preset = preset)
+                                touchpadConfig = updated
+                                VelaAppPrefs.saveTouchpadTuningConfig(context, updated)
+                            }
+                        )
+                        Text(
+                            text = gesturePresetSubtitle(touchpadConfig.preset),
+                            fontSize = 12.sp,
+                            color = palette.inkSecondary
+                        )
+                    }
+
+                    // 3. 点击输入框自动弹键盘 — Material 3 Switch
+                    Surface(
+                        color = palette.well,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, palette.borderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "点击输入框自动弹键盘",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.inkPrimary
+                            )
+                            Switch(
+                                checked = autoShowKeyboard,
+                                onCheckedChange = { enabled ->
+                                    autoShowKeyboard = enabled
+                                    VelaAppPrefs.saveAutoShowKeyboard(context, enabled)
+                                },
+                                colors = switchColors
+                            )
+                        }
                     }
                 }
 
@@ -2103,7 +2198,7 @@ internal fun VelaHomeScreen(
         }
     }
 
-    if (showQrScanner) {
+    if (showQrScanner && supportsCameraQr) {
         VelaQrScannerOverlay(
             onPairingScanned = { payload ->
                 applyPairingPayload(payload, autoConnect = true)
@@ -2113,6 +2208,25 @@ internal fun VelaHomeScreen(
                 showQrScanner = false
                 showConfigSheet = true
                 pastePairingFromClipboard(autoConnect = false)
+            }
+        )
+    }
+
+    cameraFreePairingHost?.let { targetDiscovered ->
+        CameraFreePairingDialog(
+            host = targetDiscovered,
+            onDismiss = { cameraFreePairingHost = null },
+            onPasteFromClipboard = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.primaryClip
+                    ?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)
+                    ?.coerceToText(context)
+                    ?.toString()
+            },
+            onPairAndConnect = { payload ->
+                cameraFreePairingHost = null
+                applyPairingPayload(payload, autoConnect = true)
             }
         )
     }
@@ -2147,6 +2261,7 @@ private fun <T> SegmentedPillSelector(
                         .weight(1f)
                         .height(38.dp)
                         .clip(RoundedCornerShape(12.dp))
+                        .velaTvFocusable(shape = RoundedCornerShape(12.dp))
                         .clickable { onSelect(option) }
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -2178,6 +2293,7 @@ private fun HostPreviewCard(
         border = BorderStroke(1.dp, palette.borderSubtle),
         modifier = modifier
             .clip(RoundedCornerShape(28.dp))
+            .velaTvFocusable(shape = RoundedCornerShape(28.dp))
             .clickable(onClick = onClick)
     ) {
         Box(
@@ -2277,6 +2393,7 @@ private fun RemainingSavedHostsSection(
                             contentDescription = "添加新电脑"
                             role = Role.Button
                         }
+                        .velaTvFocusable(shape = RoundedCornerShape(12.dp))
                         .clickable(onClick = onAddClick),
                     contentAlignment = Alignment.Center
                 ) {
@@ -2324,6 +2441,7 @@ private fun RemainingSavedHostsSection(
                         .fillMaxWidth()
                         .heightIn(min = 54.dp)
                         .clip(RoundedCornerShape(14.dp))
+                        .velaTvFocusable(shape = RoundedCornerShape(14.dp))
                         .clickable { onSelectHost(model.host) }
                 ) {
                     Row(
@@ -2383,6 +2501,7 @@ private fun RemainingSavedHostsSection(
                                     contentDescription = "${model.host.name}：$actionLabel"
                                     role = Role.Button
                                 }
+                                .velaTvFocusable(shape = RoundedCornerShape(10.dp))
                                 .clickable { onQuickConnectHost(model) },
                             contentAlignment = Alignment.Center
                         ) {
@@ -2520,6 +2639,8 @@ private fun HostIdentityBlock(
 @Composable
 private fun HostPrimaryActionsRow(
     model: HomeHostCardModel,
+    supportsCameraQr: Boolean = true,
+    primaryFocusRequester: FocusRequester? = null,
     onPrimaryClick: () -> Unit,
     onConfigClick: () -> Unit
 ) {
@@ -2529,6 +2650,11 @@ private fun HostPrimaryActionsRow(
     val isLocked = model.primaryAction == HomeHostPrimaryAction.UNLOCK_AND_RESUME
     val primaryFill = if (isRepair) palette.danger else palette.ctaBg
     val primaryInk = if (isRepair) palette.onDanger else palette.ctaInk
+    val effectivePrimaryLabel = if (isRepair && !supportsCameraQr) {
+        "重新配对电脑"
+    } else {
+        model.primaryButtonLabel
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -2546,8 +2672,12 @@ private fun HostPrimaryActionsRow(
                 .weight(1f)
                 .heightIn(min = 56.dp)
                 .clip(RoundedCornerShape(28.dp))
+                .velaTvFocusable(
+                    shape = RoundedCornerShape(28.dp),
+                    focusRequester = primaryFocusRequester
+                )
                 .semantics {
-                    contentDescription = model.primaryButtonLabel
+                    contentDescription = effectivePrimaryLabel
                     role = Role.Button
                 }
                 .clickable(onClick = onPrimaryClick)
@@ -2559,7 +2689,7 @@ private fun HostPrimaryActionsRow(
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (isRepair) {
+                if (isRepair && supportsCameraQr) {
                     Icon(
                         imageVector = VelaIcons.QrCode,
                         contentDescription = null,
@@ -2585,7 +2715,7 @@ private fun HostPrimaryActionsRow(
                     Spacer(Modifier.width(7.dp))
                 }
                 Text(
-                    text = model.primaryButtonLabel,
+                    text = effectivePrimaryLabel,
                     fontSize = 15.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = primaryInk,
@@ -2603,6 +2733,7 @@ private fun HostPrimaryActionsRow(
                 modifier = Modifier
                     .heightIn(min = 56.dp)
                     .clip(RoundedCornerShape(28.dp))
+                    .velaTvFocusable(shape = RoundedCornerShape(28.dp))
                     .semantics {
                         contentDescription = model.secondaryButtonLabel
                         role = Role.Button
@@ -2630,6 +2761,7 @@ private fun HostPrimaryActionsRow(
                 modifier = Modifier
                     .size(56.dp)
                     .clip(CircleShape)
+                    .velaTvFocusable(shape = CircleShape)
                     .semantics {
                         contentDescription = "编辑主机配置"
                         role = Role.Button
@@ -2651,17 +2783,21 @@ private fun HostPrimaryActionsRow(
 
 /**
  * First-30-Seconds Onboarding Hero shown when no computers are paired yet:
- * highlights QR scan as the single primary action, while any mDNS-discovered LAN devices
- * explicitly state "需要扫码配对" (never implying instant unauthenticated connection).
+ * - On phones/tablets with a camera: highlights QR scan as the single primary action.
+ * - On Android TV / camera-less devices: puts nearby LAN computers (mDNS discovery) front-and-center
+ *   for one-click camera-free pairing using the host's one-time verification code, plus paste/manual fallback.
  */
 @Composable
 private fun FirstRunOnboardingHero(
     isTwoPaneLandscape: Boolean,
+    isTvMode: Boolean = false,
+    supportsCameraQr: Boolean = true,
     discoveredHosts: List<DiscoveredVelaHost>,
+    primaryFocusRequester: FocusRequester? = null,
     onScanQrClick: () -> Unit,
     onPastePairingClick: () -> Unit,
     onManualAddClick: () -> Unit,
-    onSelectDiscoveredNeedsQr: (DiscoveredVelaHost) -> Unit,
+    onSelectDiscoveredHost: (DiscoveredVelaHost) -> Unit,
     secondarySlot: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -2671,144 +2807,269 @@ private fun FirstRunOnboardingHero(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Surface(
-            color = palette.card,
-            shape = RoundedCornerShape(28.dp),
-            border = BorderStroke(1.dp, palette.accentPrimary.copy(alpha = 0.25f)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = if (isTwoPaneLandscape) 32.dp else 22.dp, vertical = 26.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+        if (!supportsCameraQr) {
+            // TV / Camera-Free First-Run Hero: nearby mDNS computers front-and-center!
+            if (discoveredHosts.isNotEmpty()) {
+                DiscoveredHostsSection(
+                    hosts = discoveredHosts,
+                    title = "附近局域网电脑（mDNS 自动发现 · 点击输入一次性验证码配对）",
+                    showRequiresPairBadge = true,
+                    pairBadgeLabel = "输入验证码配对",
+                    firstItemFocusRequester = primaryFocusRequester,
+                    onSelectHost = onSelectDiscoveredHost
+                )
+            }
+
+            Surface(
+                color = palette.card,
+                shape = RoundedCornerShape(28.dp),
+                border = BorderStroke(1.dp, palette.accentPrimary.copy(alpha = 0.25f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                VelaBrandMark(size = 56.dp)
-                Text(
-                    text = "把手机变成电脑的极速副屏",
-                    fontSize = 21.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.inkPrimary,
-                    textAlign = TextAlign.Center
-                )
-                Text(
-                    text = "打开电脑端 Vela 显示配对二维码，扫码即可完成加密配对；同局域网设备也需扫码配对后方可连接。",
-                    fontSize = 13.5.sp,
-                    lineHeight = 20.sp,
-                    color = palette.inkSecondary,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(Modifier.height(4.dp))
-                Surface(
-                    color = palette.ctaBg,
-                    shape = RoundedCornerShape(28.dp),
-                    border = BorderStroke(1.dp, palette.ctaHover.copy(alpha = 0.55f)),
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp)
-                        .clip(RoundedCornerShape(28.dp))
-                        .semantics {
-                            contentDescription = "扫码配对电脑"
-                            role = Role.Button
-                        }
-                        .clickable(onClick = onScanQrClick)
+                        .padding(horizontal = if (isTwoPaneLandscape) 32.dp else 22.dp, vertical = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    VelaBrandMark(size = 52.dp)
+                    Text(
+                        text = if (isTvMode) "把电视变成电脑的高刷大屏" else "连接你的 Mac 或 Windows",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.inkPrimary,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = if (discoveredHosts.isEmpty()) {
+                            "正在自动搜索同一局域网下的 Vela 电脑；也可粘贴电脑端配对信息或手动添加电脑。"
+                        } else {
+                            "选择上方局域网电脑并输入电脑端显示的「一次性验证码」即可完成加密配对。"
+                        },
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        color = palette.inkSecondary,
+                        textAlign = TextAlign.Center
+                    )
                     Row(
-                        modifier = Modifier.fillMaxSize(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Icon(
-                            imageVector = VelaIcons.QrCode,
-                            contentDescription = null,
-                            tint = palette.ctaInk,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "扫码配对",
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.ctaInk
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Surface(
-                        color = palette.well,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, palette.borderSubtle),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable(onClick = onPastePairingClick)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxSize(),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
+                        Surface(
+                            color = palette.ctaBg,
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.dp, palette.ctaHover.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(54.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .velaTvFocusable(
+                                    shape = RoundedCornerShape(18.dp),
+                                    focusRequester = if (discoveredHosts.isEmpty()) primaryFocusRequester else null
+                                )
+                                .clickable(onClick = onManualAddClick)
                         ) {
-                            Icon(
-                                imageVector = VelaIcons.Clipboard,
-                                contentDescription = null,
-                                tint = palette.inkPrimary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "粘贴并连接",
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.inkPrimary
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = VelaIcons.Plus,
+                                    contentDescription = null,
+                                    tint = palette.ctaInk,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "手动添加电脑",
+                                    fontSize = 15.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.ctaInk
+                                )
+                            }
                         }
-                    }
-                    Surface(
-                        color = palette.well,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, palette.borderSubtle),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable(onClick = onManualAddClick)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxSize(),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
+                        Surface(
+                            color = palette.well,
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.dp, palette.borderStrong),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(54.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .velaTvFocusable(shape = RoundedCornerShape(18.dp))
+                                .clickable(onClick = onPastePairingClick)
                         ) {
-                            Icon(
-                                imageVector = VelaIcons.Plus,
-                                contentDescription = null,
-                                tint = palette.inkPrimary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "手动输入",
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.inkPrimary
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = VelaIcons.Clipboard,
+                                    contentDescription = null,
+                                    tint = palette.inkPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "粘贴配对信息",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.inkPrimary
+                                )
+                            }
                         }
                     }
                 }
             }
-        }
+        } else {
+            Surface(
+                color = palette.card,
+                shape = RoundedCornerShape(28.dp),
+                border = BorderStroke(1.dp, palette.accentPrimary.copy(alpha = 0.25f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = if (isTwoPaneLandscape) 32.dp else 22.dp, vertical = 26.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    VelaBrandMark(size = 56.dp)
+                    Text(
+                        text = "把手机变成电脑的极速副屏",
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.inkPrimary,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "打开电脑端 Vela 显示配对二维码，扫码即可完成加密配对；同局域网设备也需扫码配对后方可连接。",
+                        fontSize = 13.5.sp,
+                        lineHeight = 20.sp,
+                        color = palette.inkSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Surface(
+                        color = palette.ctaBg,
+                        shape = RoundedCornerShape(28.dp),
+                        border = BorderStroke(1.dp, palette.ctaHover.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                            .clip(RoundedCornerShape(28.dp))
+                            .velaTvFocusable(
+                                shape = RoundedCornerShape(28.dp),
+                                focusRequester = primaryFocusRequester
+                            )
+                            .semantics {
+                                contentDescription = "扫码配对电脑"
+                                role = Role.Button
+                            }
+                            .clickable(onClick = onScanQrClick)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = VelaIcons.QrCode,
+                                contentDescription = null,
+                                tint = palette.ctaInk,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "扫码配对",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.ctaInk
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Surface(
+                            color = palette.well,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, palette.borderSubtle),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .velaTvFocusable(shape = RoundedCornerShape(16.dp))
+                                .clickable(onClick = onPastePairingClick)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = VelaIcons.Clipboard,
+                                    contentDescription = null,
+                                    tint = palette.inkPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "粘贴并连接",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.inkPrimary
+                                )
+                            }
+                        }
+                        Surface(
+                            color = palette.well,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, palette.borderSubtle),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .velaTvFocusable(shape = RoundedCornerShape(16.dp))
+                                .clickable(onClick = onManualAddClick)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = VelaIcons.Plus,
+                                    contentDescription = null,
+                                    tint = palette.inkPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "手动输入",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.inkPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
-        if (discoveredHosts.isNotEmpty()) {
-            DiscoveredHostsSection(
-                hosts = discoveredHosts,
-                title = "局域网发现的电脑 · 需要扫码配对",
-                showRequiresPairBadge = true,
-                onSelectHost = onSelectDiscoveredNeedsQr
-            )
+            if (discoveredHosts.isNotEmpty()) {
+                DiscoveredHostsSection(
+                    hosts = discoveredHosts,
+                    title = "局域网发现的电脑 · 需要扫码配对",
+                    showRequiresPairBadge = true,
+                    onSelectHost = onSelectDiscoveredHost
+                )
+            }
         }
 
         secondarySlot?.invoke()
@@ -2830,6 +3091,7 @@ private fun CircularIconButton(
                 this.contentDescription = contentDescription
                 role = Role.Button
             }
+            .velaTvFocusable(shape = CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
@@ -2868,6 +3130,8 @@ private fun DiscoveredHostsSection(
     hosts: List<DiscoveredVelaHost>,
     title: String = "局域网发现的电脑",
     showRequiresPairBadge: Boolean = false,
+    pairBadgeLabel: String = HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL,
+    firstItemFocusRequester: FocusRequester? = null,
     onSelectHost: (DiscoveredVelaHost) -> Unit
 ) {
     val palette = LocalVelaEditorialPalette.current
@@ -2899,15 +3163,19 @@ private fun DiscoveredHostsSection(
                     color = palette.inkSecondary
                 )
             }
-            hosts.forEach { host ->
+            hosts.forEachIndexed { idx, host ->
                 Surface(
                     color = palette.well,
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, palette.borderSubtle),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 52.dp)
+                        .heightIn(min = 56.dp)
                         .clip(RoundedCornerShape(12.dp))
+                        .velaTvFocusable(
+                            shape = RoundedCornerShape(12.dp),
+                            focusRequester = if (idx == 0) firstItemFocusRequester else null
+                        )
                         .clickable { onSelectHost(host) }
                 ) {
                     Row(
@@ -2931,7 +3199,7 @@ private fun DiscoveredHostsSection(
                             )
                             Text(
                                 text = if (showRequiresPairBadge) {
-                                    "${host.lanIp} · ${HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL}"
+                                    "${host.lanIp} · $pairBadgeLabel"
                                 } else {
                                     host.lanIp
                                 },

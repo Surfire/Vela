@@ -682,7 +682,8 @@ fun BoxScope.SessionBottomDockBar(
     onLayoutSpecResolved: (DockBarLayoutSpec) -> Unit = {},
     showImeAccessoryBar: Boolean = true,
     imeStickyModifiers: Int = 0,
-    onImeStickyModifiersChanged: (Int) -> Unit = {}
+    onImeStickyModifiersChanged: (Int) -> Unit = {},
+    hideCollapsedHandle: Boolean = false
 ) {
     val composeView = LocalView.current
     val density = LocalDensity.current
@@ -1361,7 +1362,7 @@ fun BoxScope.SessionBottomDockBar(
 
     // Redesigned Collapsed Handle: Auto-Dim + Draggable Edge Snap + Swipe-Space + Mission Control CoverFlow Switcher
     CollapsedDockHandleLayer(
-        visible = !uiState.dockExpanded && !imeVisible && !uiState.virtualGamepadVisible,
+        visible = !hideCollapsedHandle && !uiState.dockExpanded && !imeVisible && !uiState.virtualGamepadVisible,
         anchor = collapsedHandleAnchor,
         switcherItems = quickSwitcherItems,
         previewThumbnails = previewThumbnails,

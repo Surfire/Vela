@@ -208,6 +208,7 @@ fun QuickSwitcherOverlay(
                                 contentDescription = "关闭切换面板"
                                 role = Role.Button
                             }
+                            .velaTvFocusable(shape = CircleShape)
                             .clickable { onDismissTapMode?.invoke() },
                         contentAlignment = Alignment.Center
                     ) {
@@ -339,6 +340,7 @@ fun QuickSwitcherOverlay(
                                                             }
                                                             role = Role.Button
                                                         }
+                                                        .velaTvFocusable(shape = RoundedCornerShape(16.dp))
                                                         .clickable {
                                                             if (item.isActive) {
                                                                 onDismissTapMode?.invoke()

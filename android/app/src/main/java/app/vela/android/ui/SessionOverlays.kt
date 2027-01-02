@@ -2373,6 +2373,7 @@ private fun ControlCenterNavRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 54.dp)
+            .velaTvFocusable(shape = RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -2474,6 +2475,7 @@ private fun SessionQuickActionTile(
         modifier = modifier
             .height(64.dp)
             .clip(RoundedCornerShape(14.dp))
+            .velaTvFocusable(shape = RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
     ) {
         Column(

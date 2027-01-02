@@ -236,8 +236,14 @@ import app.vela.android.ui.SessionLaunchContinuityOverlay
 import app.vela.android.ui.SessionMoreSheetContent
 import app.vela.android.ui.SessionStatusAndNoticesOverlay
 import app.vela.android.ui.SessionTelemetryHudOverlay
+import app.vela.android.ui.TvGamepadChordDetector
 import app.vela.android.ui.VelaAppSwitcherSheetContent
+import app.vela.android.ui.VelaDeviceFormFactor
+import app.vela.android.ui.VelaTvFirstConnectHintPill
+import app.vela.android.ui.VelaTvMetrics
+import app.vela.android.ui.VelaTvSessionControlOverlay
 import app.vela.android.ui.WindowSwitcherDisplayPolicy
+import app.vela.android.ui.buildQuickSwitcherItems
 import app.vela.android.ui.VelaColors
 import app.vela.android.ui.VelaHaptics
 import app.vela.android.ui.VelaIcons
@@ -2169,6 +2175,12 @@ class SessionActivity : FragmentActivity() {
     private var switchTransitionBlockingInput by mutableStateOf(false)
     private var switchOverlayShowSpinner by mutableStateOf(false)
     private var showTapQuickSwitcher by mutableStateOf(false)
+    private var isTvMode by mutableStateOf(false)
+    private var tvSessionControlVisible by mutableStateOf(false)
+    private var showTvFirstConnectHint by mutableStateOf(false)
+    private var hasShownTvFirstConnectHint: Boolean = false
+    private val tvGamepadChordDetector = TvGamepadChordDetector()
+    private var tvGamepadChordRunnable: Runnable? = null
     private var imeStickyModifiers by mutableIntStateOf(0)
     private val inputOwnerTracker = SessionInputOwnerTracker()
     private val voiceDraftGuard = VoiceDraftGuard()
@@ -2630,6 +2642,7 @@ class SessionActivity : FragmentActivity() {
             makeActive = true
         )
 
+        isTvMode = VelaDeviceFormFactor.isTelevision(this)
         sessionStore.initialize(
             hostId = effectiveInitialHostId,
             hostName = connectHostName,
@@ -2655,7 +2668,8 @@ class SessionActivity : FragmentActivity() {
             gamepadPhoneRumbleFallback = initialGamepadPhoneRumbleFallback,
             usbTransportMode = initialUsbTransportMode,
             virtualDisplayResolutionMode = initialVirtualDisplayResolutionMode,
-            customVirtualDisplayResolution = initialCustomVirtualDisplayResolution
+            customVirtualDisplayResolution = initialCustomVirtualDisplayResolution,
+            dockExpanded = !isTvMode
         )
         refreshHostSummaries()
 
@@ -3071,6 +3085,8 @@ class SessionActivity : FragmentActivity() {
         }
         gamepadRumbleEngine?.stopAll()
         disconnectAllActiveGamepads(sendDisconnectControl = sessionStore.current.isConnected)
+        cancelTvGamepadChordTimer()
+        tvGamepadChordDetector.reset()
         super.onPause()
     }
 
@@ -3126,12 +3142,14 @@ class SessionActivity : FragmentActivity() {
                 showGamepadSettingsSheet = snap.showGamepadSettingsSheet,
                 showMoreSheet = snap.showMoreSheet,
                 hasControlCenterSubPage = snap.controlCenterSubPage != ControlCenterSubPage.ROOT,
+                showTvSessionControl = tvSessionControlVisible,
                 showWindowsSheet = snap.showWindowsSheet,
                 hasVoiceCapsule = snap.voiceCapsuleText != null,
                 hasPendingIncomingFileOffer = snap.pendingIncomingFileOffer != null,
                 hasAxInspectSnapshot = snap.axInspectSnapshot != null,
                 hasFocusNotice = snap.focusNotice != null,
                 virtualGamepadEditMode = snap.virtualGamepadEditMode,
+                isTvMode = isTvMode,
                 isConnected = snap.isConnected,
                 isReconnecting = snap.isReconnecting
             ),
@@ -3193,6 +3211,10 @@ class SessionActivity : FragmentActivity() {
                 sessionStore.setShowMoreSheet(false)
                 lastBackPressMs = 0L
             }
+            SessionBackGuard.Action.DISMISS_TV_SESSION_CONTROL -> {
+                tvSessionControlVisible = false
+                lastBackPressMs = 0L
+            }
             SessionBackGuard.Action.DISMISS_WINDOWS_DRAWER -> {
                 sessionStore.setShowWindowsSheet(false)
                 lastBackPressMs = 0L
@@ -3217,6 +3239,10 @@ class SessionActivity : FragmentActivity() {
             }
             SessionBackGuard.Action.EXIT_VIRTUAL_GAMEPAD_EDIT_MODE -> {
                 sessionStore.setVirtualGamepadEditMode(false)
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.OPEN_TV_SESSION_CONTROL -> {
+                updateTvSessionControlVisible(true)
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.WARN_PRESS_BACK_AGAIN -> {
@@ -8507,12 +8533,22 @@ class SessionActivity : FragmentActivity() {
             uiState.virtualGamepadVisible,
             uiState.virtualGamepadEditMode,
             showTapQuickSwitcher,
+            tvSessionControlVisible,
             showRfbUnlockUi,
             showWindowsPasswordDialog,
             externalOverlayCapturesInput,
             isMacLocked
         ) {
             syncSessionInputOwner()
+        }
+
+        LaunchedEffect(isTvMode, uiState.isConnected) {
+            if (isTvMode && uiState.isConnected && !hasShownTvFirstConnectHint) {
+                hasShownTvFirstConnectHint = true
+                showTvFirstConnectHint = true
+                kotlinx.coroutines.delay(VelaTvMetrics.FIRST_CONNECT_HINT_DURATION_MS)
+                showTvFirstConnectHint = false
+            }
         }
 
         LaunchedEffect(uiState.imeVisible) {
@@ -8768,7 +8804,59 @@ class SessionActivity : FragmentActivity() {
             onToggleSessionAutoImePaused = { toggleAutoImeLock() },
             onLayoutSpecResolved = { resolvedDockOverflowSlots = it.overflowSlots },
             imeStickyModifiers = imeStickyModifiers,
-            onImeStickyModifiersChanged = { imeStickyModifiers = it }
+            onImeStickyModifiersChanged = { imeStickyModifiers = it },
+            hideCollapsedHandle = isTvMode
+        )
+
+        VelaTvFirstConnectHintPill(
+            visible = showTvFirstConnectHint && !tvSessionControlVisible && !uiState.showMoreSheet
+        )
+
+        val tvQuickSwitcherCount = remember(
+            uiState.activeHostId,
+            uiState.hostName,
+            uiState.hostOs,
+            uiState.isConnected,
+            uiState.connectedHosts,
+            uiState.hostSupportsDisplaySwitch,
+            uiState.hostDisplays,
+            uiState.activeDisplayId
+        ) {
+            buildQuickSwitcherItems(uiState).size
+        }
+        VelaTvSessionControlOverlay(
+            visible = tvSessionControlVisible && !uiState.showMoreSheet && !showTapQuickSwitcher,
+            hostName = uiState.hostName,
+            canSwitchDisplay = tvQuickSwitcherCount > 1,
+            remoteAudioEnabled = uiState.remoteAudioEnabled,
+            telemetryHudEnabled = uiState.telemetryHudEnabled,
+            onResume = { updateTvSessionControlVisible(false) },
+            onOpenDisplaySwitcher = {
+                updateTvSessionControlVisible(false)
+                releaseMousePointerCapture()
+                handleQuickSwitcherOpened()
+                showTapQuickSwitcher = true
+            },
+            onToggleAudio = { toggleRemoteAudioMute() },
+            onToggleTelemetryHud = {
+                val next = !sessionStore.current.telemetryHudEnabled
+                sessionStore.setTelemetryHudEnabled(next)
+                VelaAppPrefs.setTelemetryHudEnabled(this@SessionActivity, next)
+                startTelemetryPingLoopIfNeeded()
+                showToast(if (next) "已开启性能遥测浮层" else "已关闭性能遥测浮层", 1400L)
+            },
+            onOpenMoreSettings = {
+                updateTvSessionControlVisible(false)
+                releaseMousePointerCapture()
+                hardwareGamepadBridge?.resetAllSlots()
+                refreshKeepaliveHealth()
+                sessionStore.setShowMoreSheet(true)
+            },
+            onDisconnect = {
+                updateTvSessionControlVisible(false)
+                markIntentionalDisconnect()
+                finish()
+            }
         )
 
         // In-window Immersive OLED Bottom Sheets (never opens a separate Dialog window,
@@ -10330,6 +10418,7 @@ class SessionActivity : FragmentActivity() {
             externalOverlayCapturesInput = externalOverlayCapturesInput,
             hasVoiceCapsule = snap.voiceCapsuleText != null,
             showTapQuickSwitcher = showTapQuickSwitcher,
+            showTvSessionControl = tvSessionControlVisible,
             showWindowsSheet = snap.showWindowsSheet,
             showMoreSheet = snap.showMoreSheet,
             showShortcutEditorSheet = snap.showShortcutEditorSheet,
@@ -10507,21 +10596,80 @@ class SessionActivity : FragmentActivity() {
         return true
     }
 
+    private fun cancelTvGamepadChordTimer() {
+        tvGamepadChordRunnable?.let { mainHandler.removeCallbacks(it) }
+        tvGamepadChordRunnable = null
+    }
+
+    private fun updateTvSessionControlVisible(visible: Boolean) {
+        if (tvSessionControlVisible == visible) return
+        tvSessionControlVisible = visible
+        if (visible) {
+            showTvFirstConnectHint = false
+        }
+        syncSessionInputOwner()
+    }
+
+    private fun handleTvGamepadChordEvent(event: KeyEvent) {
+        if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return
+        val chordKey = TvGamepadChordDetector.classifyKeyCode(event.keyCode)
+        if (chordKey == TvGamepadChordDetector.ChordKey.OTHER) return
+        val nowMs = SystemClock.uptimeMillis()
+        when (tvGamepadChordDetector.onKeyEvent(chordKey, event.action == KeyEvent.ACTION_DOWN, nowMs)) {
+            TvGamepadChordDetector.ChordResult.ARMED -> {
+                cancelTvGamepadChordTimer()
+                val runnable = Runnable {
+                    tvGamepadChordRunnable = null
+                    if (tvGamepadChordDetector.pollHold(SystemClock.uptimeMillis()) == TvGamepadChordDetector.ChordResult.TRIGGERED) {
+                        updateTvSessionControlVisible(!tvSessionControlVisible)
+                    }
+                }
+                tvGamepadChordRunnable = runnable
+                mainHandler.postDelayed(runnable, tvGamepadChordDetector.holdThresholdMs)
+            }
+            TvGamepadChordDetector.ChordResult.TRIGGERED -> {
+                cancelTvGamepadChordTimer()
+                updateTvSessionControlVisible(!tvSessionControlVisible)
+            }
+            TvGamepadChordDetector.ChordResult.CANCELLED -> {
+                cancelTvGamepadChordTimer()
+            }
+            TvGamepadChordDetector.ChordResult.IDLE -> Unit
+        }
+    }
+
     @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val inputOwner = syncSessionInputOwner()
         val eventSources = event.source or (event.device?.sources ?: 0)
-        if (HardwareGamepadBridge.isGamepadSource(eventSources) &&
-            !HardwareGamepadBridge.isIgnoredSystemKey(event.keyCode) &&
-            inputOwner.allowsRemoteHardwareGamepad
+        val isFromGamepad = HardwareGamepadBridge.isGamepadSource(eventSources)
+
+        // TV remote menu/settings/guide keys toggle the 10-foot TV Session Control Overlay cleanly.
+        if (!isFromGamepad &&
+            TvGamepadChordDetector.isTvMenuTriggerKey(event.keyCode)
         ) {
-            val bridge = hardwareGamepadBridge
-            if (bridge != null) {
-                val knownSlot = ensureHardwareGamepadPreRegistered(event.deviceId, event.device)
-                if (bridge.onKeyEvent(event)) {
-                    ensureDiscoveredHardwareGamepadAnnounced(event.deviceId, knownSlot)
-                    return true
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                updateTvSessionControlVisible(!tvSessionControlVisible)
+            }
+            return true
+        }
+
+        if (isFromGamepad && !HardwareGamepadBridge.isIgnoredSystemKey(event.keyCode)) {
+            handleTvGamepadChordEvent(event)
+            if (inputOwner.allowsRemoteHardwareGamepad) {
+                val bridge = hardwareGamepadBridge
+                if (bridge != null) {
+                    val knownSlot = ensureHardwareGamepadPreRegistered(event.deviceId, event.device)
+                    if (bridge.onKeyEvent(event)) {
+                        ensureDiscoveredHardwareGamepadAnnounced(event.deviceId, knownSlot)
+                        return true
+                    }
                 }
+            } else if (event.keyCode == KeyEvent.KEYCODE_BUTTON_B) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    handleSessionBackPressed()
+                }
+                return true
             }
         }
         if (isHardwareKeyboardEvent(event)) {
@@ -14745,6 +14893,8 @@ class SessionActivity : FragmentActivity() {
         stopClientMicCapture(notifyHost = false)
         gamepadRumbleEngine?.stopAll()
         disconnectAllActiveGamepads(sendDisconnectControl = false)
+        cancelTvGamepadChordTimer()
+        tvGamepadChordDetector.reset()
         unregisterGamepadInputDeviceListener()
         stopTelemetryPingLoop()
         stopStandbyKeepaliveLoop()

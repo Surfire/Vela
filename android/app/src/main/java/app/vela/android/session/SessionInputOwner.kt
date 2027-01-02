@@ -62,6 +62,7 @@ data class SessionInputOwnerInputs(
     val externalOverlayCapturesInput: Boolean = false,
     val hasVoiceCapsule: Boolean = false,
     val showTapQuickSwitcher: Boolean = false,
+    val showTvSessionControl: Boolean = false,
     val showWindowsSheet: Boolean = false,
     val showMoreSheet: Boolean = false,
     val showShortcutEditorSheet: Boolean = false,
@@ -88,6 +89,7 @@ object SessionInputOwnership {
         inputs.hasVoiceCapsule -> SessionInputOwner.LOCAL_EDIT
 
         inputs.showTapQuickSwitcher ||
+            inputs.showTvSessionControl ||
             inputs.showShortcutEditorSheet ||
             inputs.showGestureSettingsSheet ||
             inputs.showGamepadSettingsSheet ||

@@ -182,6 +182,14 @@ android {
     }
     lint {
         abortOnError = true
+        // Workaround for upstream Compose BOM 2025.02.00 + AGP 8.7.3 lint-jar skew
+        // (`NoClassDefFoundError: androidx/compose/lint/Names$Ui$Layout` inside
+        // `ModifierDeclarationDetector` on any `Modifier.*` extension function).
+        disable += setOf(
+            "ModifierFactoryExtensionFunction",
+            "ModifierFactoryReturnType",
+            "ModifierFactoryUnreferencedReceiver"
+        )
     }
     buildFeatures {
         compose = true

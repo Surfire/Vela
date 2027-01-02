@@ -123,7 +123,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         gamepadPhoneRumbleFallback: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK,
         usbTransportMode: UsbTransportMode = VelaAppPrefs.DEFAULT_USB_TRANSPORT_MODE,
         virtualDisplayResolutionMode: VirtualDisplayResolutionMode = VelaAppPrefs.DEFAULT_VIRTUAL_DISPLAY_RESOLUTION_MODE,
-        customVirtualDisplayResolution: CustomVirtualDisplayResolution = CustomVirtualDisplayResolution()
+        customVirtualDisplayResolution: CustomVirtualDisplayResolution = CustomVirtualDisplayResolution(),
+        dockExpanded: Boolean = true
     ) {
         rttWindow.reset()
         _state.update {
@@ -152,7 +153,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 gamepadRumbleEnabled = gamepadRumbleEnabled,
                 gamepadRumbleIntensity = VelaAppPrefs.sanitizeGamepadRumbleIntensity(gamepadRumbleIntensity),
                 gamepadPhoneRumbleFallback = gamepadPhoneRumbleFallback,
-                usbTransportMode = usbTransportMode
+                usbTransportMode = usbTransportMode,
+                dockExpanded = dockExpanded
             )
         }
     }

@@ -1344,17 +1344,23 @@ class AndroidOsBoundaryRobolectricTest {
     }
 
     @Test
-    fun manifestDeclaresApi28MinSdkNonBreakingTvFeaturesAndDefersLeanbackLauncher() {
+    fun manifestDeclaresApi28MinSdkNonBreakingTvFeaturesAndLeanbackBanner() {
         assertEquals(Build.VERSION_CODES.P, app.applicationInfo.minSdkVersion)
 
         val androidNs = "http://schemas.android.com/apk/res/android"
         val optionalFeatures = mutableMapOf<String, Boolean>()
         var hasLeanbackLauncher = false
+        var hasApplicationBanner = false
         app.assets.openXmlResourceParser("AndroidManifest.xml").use { parser ->
             var event = parser.eventType
             while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
                 if (event == org.xmlpull.v1.XmlPullParser.START_TAG) {
                     when (parser.name) {
+                        "application" -> {
+                            hasApplicationBanner =
+                                parser.getAttributeResourceValue(androidNs, "banner", 0) != 0 ||
+                                !parser.getAttributeValue(androidNs, "banner").isNullOrBlank()
+                        }
                         "uses-feature" -> {
                             val name = parser.getAttributeValue(androidNs, "name")
                             if (name != null) {
@@ -1377,9 +1383,13 @@ class AndroidOsBoundaryRobolectricTest {
         assertEquals(false, optionalFeatures["android.hardware.microphone"])
         assertEquals(false, optionalFeatures["android.hardware.wifi"])
         assertEquals(false, optionalFeatures["android.software.leanback"])
-        assertFalse(
-            "LEANBACK_LAUNCHER must stay deferred to #148 until Compose D-pad focus UX lands",
+        assertTrue(
+            "LEANBACK_LAUNCHER must be declared now that Android TV D-pad focus UX has landed",
             hasLeanbackLauncher
+        )
+        assertTrue(
+            "android:banner must be declared on <application> for Android TV Leanback launcher",
+            hasApplicationBanner
         )
     }
 

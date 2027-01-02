@@ -19,12 +19,14 @@ object SessionBackGuard {
         DISMISS_GAMEPAD_SETTINGS_SHEET,
         POP_CONTROL_CENTER_SUB_PAGE,
         DISMISS_MORE_DRAWER,
+        DISMISS_TV_SESSION_CONTROL,
         DISMISS_WINDOWS_DRAWER,
         DISMISS_VOICE_CAPSULE,
         DISMISS_INCOMING_FILE_OFFER,
         DISMISS_AX_INSPECT,
         DISMISS_FOCUS_NOTICE,
         EXIT_VIRTUAL_GAMEPAD_EDIT_MODE,
+        OPEN_TV_SESSION_CONTROL,
         WARN_PRESS_BACK_AGAIN,
         DISCONNECT_AND_EXIT
     }
@@ -39,12 +41,14 @@ object SessionBackGuard {
         val showGamepadSettingsSheet: Boolean = false,
         val showMoreSheet: Boolean = false,
         val hasControlCenterSubPage: Boolean = false,
+        val showTvSessionControl: Boolean = false,
         val showWindowsSheet: Boolean = false,
         val hasVoiceCapsule: Boolean = false,
         val hasPendingIncomingFileOffer: Boolean = false,
         val hasAxInspectSnapshot: Boolean = false,
         val hasFocusNotice: Boolean = false,
         val virtualGamepadEditMode: Boolean = false,
+        val isTvMode: Boolean = false,
         val isConnected: Boolean = false,
         val isReconnecting: Boolean = false
     )
@@ -59,6 +63,7 @@ object SessionBackGuard {
         state.showGamepadSettingsSheet -> Action.DISMISS_GAMEPAD_SETTINGS_SHEET
         state.showMoreSheet && state.hasControlCenterSubPage -> Action.POP_CONTROL_CENTER_SUB_PAGE
         state.showMoreSheet -> Action.DISMISS_MORE_DRAWER
+        state.showTvSessionControl -> Action.DISMISS_TV_SESSION_CONTROL
         state.showWindowsSheet -> Action.DISMISS_WINDOWS_DRAWER
         state.hasVoiceCapsule -> Action.DISMISS_VOICE_CAPSULE
         state.hasPendingIncomingFileOffer -> Action.DISMISS_INCOMING_FILE_OFFER
@@ -66,11 +71,15 @@ object SessionBackGuard {
         state.hasFocusNotice -> Action.DISMISS_FOCUS_NOTICE
         state.virtualGamepadEditMode -> Action.EXIT_VIRTUAL_GAMEPAD_EDIT_MODE
         state.isConnected || state.isReconnecting -> {
-            val delta = nowMs - lastBackPressMs
-            if (lastBackPressMs > 0L && delta in 0L..DOUBLE_BACK_WINDOW_MS) {
-                Action.DISCONNECT_AND_EXIT
+            if (state.isTvMode) {
+                Action.OPEN_TV_SESSION_CONTROL
             } else {
-                Action.WARN_PRESS_BACK_AGAIN
+                val delta = nowMs - lastBackPressMs
+                if (lastBackPressMs > 0L && delta in 0L..DOUBLE_BACK_WINDOW_MS) {
+                    Action.DISCONNECT_AND_EXIT
+                } else {
+                    Action.WARN_PRESS_BACK_AGAIN
+                }
             }
         }
         else -> Action.DISCONNECT_AND_EXIT

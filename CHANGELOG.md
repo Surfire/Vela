@@ -7,10 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.9.0-rc.11] - 2027-01-02
 
-> **Vela v0.9.0-rc.11 候选版：全端（Android / macOS / Windows）UI 与交互架构深度重构、低延迟局域网/Wi-Fi 串流抗抖动与编码性能全面升级，并首次原生支持 32 位 Android（`armeabi-v7a`）双 APK 发布与 ABI 安全自动更新**
+> **Vela v0.9.0-rc.11 候选版：全端（Android / macOS / Windows）UI 与交互架构深度重构、一等 Android TV（Leanback 横幅 / 遥控器与手柄 D-pad 焦点导航 / 免摄像头局域网配对 / 零冲突 TV 控制栏）支持、低延迟局域网/Wi-Fi 串流抗抖动与编码性能全面升级，并首次原生支持 32 位 Android（`armeabi-v7a`）双 APK 发布与 ABI 安全自动更新**
 
 ### Added
 
+- **一等 Android TV 体验（Leanback 横幅、遥控器/手柄焦点导航、免摄像头配对与 TV 会话控制栏）**
+  - 补齐 `LEANBACK_LAUNCHER` 入口与 `320×180dp` 矢量品牌横幅（`tv_banner.xml`），电视桌面开箱即见清晰 Vela 图标；基于 `UiModeManager` / `FEATURE_LEANBACK` / `FEATURE_TOUCHSCREEN` / `FEATURE_CAMERA_ANY` 自动识别 TV 与无摄像头设备，触控设备零视觉干扰。
+  - 首页在 TV 模式下自动启用 `48dp / 27dp` 防过扫留白与高对比青色 D-pad 焦点环，启动自动聚焦主操作按钮（按一次确认键即直连）；无摄像头/TV 设备自动隐藏扫码入口，首屏优先呈现「附近局域网电脑（mDNS 自动发现）」，点击即可在预填地址与指纹的弹窗中仅输入「一次性验证码」或粘贴配对信息完成加密配对；无触屏设备自动折叠触控板专属设置。
+  - TV 串流会话默认隐藏触控底部 Dock 与折叠手柄保持画面 100% 无遮挡，首次连入底部静默提示 3 秒后自动淡出；新增 10 英尺横排 `VelaTvSessionControlOverlay`（继续 / 切换屏幕 / 声音 / 性能遥测 / 更多设置 / 断开连接），支持遥控器菜单键/返回键或手柄 `Select+Start` 长按 `600ms` 呼出（单按手柄 `Back/View` 继续 0ms 透传给游戏，触发组合键或打开浮层时自动归零手柄与修饰键防止卡键）。
 - **32 位 Android（`armeabi-v7a`）一等原生构建、双 APK 打包与 ABI 安全自动更新**
   - 新增 `armeabi-v7a` Rust/NDK 原生编译目标与双 ABI 打包流程（同时产出 `Vela-android-arm64.apk` 与 `Vela-android-armv7.apk`），老款 32 位手机与电视盒子（如 S905X3）可直接安装使用。
   - `VelaUpdateChecker` 支持按设备 ABI 列表精准匹配更新清单（64 位优先 `arm64-v8a`，纯 32 位设备仅选 `armeabi-v7a`，绝不误下不兼容的 64 位安装包）。
@@ -47,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **macOS**: Lean 3-layer menu bar popover, single canonical Settings updater source, unified Desktop Viewer toolbar/HUD parity, and `VelaMenuBarExtensionRegistry`.
   - **Windows**: Task-oriented 4-row Drivers & Health checklist, grouped Settings, unified cross-platform terminology, explicit expired-QR state with WCAG AA contrast fixes, and responsive Win32 Desktop Viewer toolbar.
 - **Low-RTT LAN/Wi-Fi Streaming & Host Performance**: BDP-aligned QUIC `cwnd` bounding + `4 MiB` UDP socket buffers + P-frame burst spreading, anti-sawtooth ABR ceiling memory, chronic-loss Wi-Fi automatic `vela-rtc` escalation, AAudio recovery, Windows `HIGH_PRIORITY_CLASS`/MMCSS + hardware MFT activation cache, and a 1.5s post-connect Android orientation settle window (400ms debounce) preventing repeated host VDD/MFT rebuilds.
+- **First-Class Android TV Experience**: Adds `LEANBACK_LAUNCHER` + crisp `320×180dp` vector `tv_banner.xml`, automatic TV/camera/touch capability detection, overscan-safe 10-foot Home with zero-touch-noise D-pad focus rings & auto-focus primary CTA, camera-free mDNS pairing (requiring only the one-time verification code or pasted pairing info), unobstructed TV sessions (hiding touch Dock & handle), and a conflict-free `VelaTvSessionControlOverlay` triggered via TV Menu/Back or gamepad `Select+Start` 600ms hold (leaving single-press Xbox Back/View 100% intact for games while resetting inputs to neutral on open).
 - **First-Class 32-Bit Android (`armeabi-v7a`) Support**: Adds `armeabi-v7a` Rust/NDK builds, dual-APK (`Vela-android-arm64.apk` + `Vela-android-armv7.apk`) packaging/CI/release pipelines, and ABI-safe auto-updater matching in `VelaUpdateChecker`.
 
 ---
