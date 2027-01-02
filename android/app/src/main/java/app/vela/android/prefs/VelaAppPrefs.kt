@@ -2,6 +2,8 @@ package app.vela.android.prefs
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.os.Build
 import app.vela.android.input.ChordedSecondaryRole
 import app.vela.android.input.GamepadEmulationMode
 import app.vela.android.input.GesturePreset
@@ -71,6 +73,14 @@ object VelaAppPrefs {
     private const val KEY_TOUCHPAD_THREE_FINGER_ROLE = "touchpad_three_finger_role"
     private const val KEY_TOUCHPAD_CHORDED_SECONDARY_ROLE = "touchpad_chorded_secondary_role"
     private const val KEY_HAS_PROMPTED_NOTIFICATIONS = "has_prompted_notifications"
+    /**
+     * Automatic Home-launch housekeeping keys written before the user ever configures a session.
+     * They MUST NOT be mistaken for a legacy upgrade with customized trackpad preferences.
+     */
+    private val BOOTSTRAP_ONLY_PREF_KEYS: Set<String> = setOf(
+        KEY_LAST_UPDATE_CHECK_MS,
+        KEY_HAS_PROMPTED_NOTIFICATIONS
+    )
     private const val KEY_GAMEPAD_EMULATION_MODE = "gamepad_emulation_mode"
     private const val KEY_GAMEPAD_STICK_DEADZONE = "gamepad_stick_deadzone"
     private const val KEY_GAMEPAD_SWAP_NINTENDO_BUTTONS = "gamepad_swap_nintendo_buttons"
@@ -198,39 +208,75 @@ object VelaAppPrefs {
         }
 
     /**
+     * Detects whether this APK was updated in-place over an earlier install using Android's
+     * package timestamps (`lastUpdateTime > firstInstallTime`). Returns `null` when unavailable.
+     */
+    private fun isAppUpgradeInstall(context: Context): Boolean? = try {
+        val pm = context.packageManager
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(context.packageName, 0)
+        }
+        info.lastUpdateTime > info.firstInstallTime
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
      * Resolves the effective gesture preset from [prefs]:
      * 1. Explicit persisted [KEY_TOUCHPAD_PRESET] always wins.
-     * 2. Existing installs upgrading from earlier releases (`prefs.all.isNotEmpty()` without
-     *    [KEY_TOUCHPAD_PRESET]) preserve [GesturePreset.MAC_NATIVE] so existing users never
+     * 2. On real in-place upgrades (`isAppUpgrade == true` with no [KEY_TOUCHPAD_PRESET]),
+     *    preserves [GesturePreset.MAC_NATIVE] and persists it once so existing users never
      *    silently lose 3-finger trackpad gestures.
-     * 3. Fresh installs with a known [smallestWidthDp] select the form-factor-safe default.
-     * 4. Callers that omit [smallestWidthDp] fall back to [TouchpadTuningConfig.DEFAULT].
+     * 3. On fresh installs (`isAppUpgrade == false`), selects the form-factor-safe default
+     *    regardless of any Home-launch bootstrap keys (`KEY_LAST_UPDATE_CHECK_MS`,
+     *    `KEY_HAS_PROMPTED_NOTIFICATIONS`, etc.) and persists it once so future updates keep it.
+     * 4. When [isAppUpgrade] is `null` (unit tests / headless calls without `PackageInfo`),
+     *    ignores [BOOTSTRAP_ONLY_PREF_KEYS] so update-check & notification-prompt writes never
+     *    falsely trigger upgrade mode.
      */
     internal fun resolveInitialGesturePreset(
         prefs: SharedPreferences,
-        smallestWidthDp: Int? = null
+        smallestWidthDp: Int? = null,
+        isAppUpgrade: Boolean? = null
     ): GesturePreset {
         val persisted = prefs.getString(KEY_TOUCHPAD_PRESET, null)
         if (!persisted.isNullOrBlank()) {
             return GesturePreset.fromPrefKey(persisted)
         }
-        if (prefs.all.isNotEmpty()) {
-            return GesturePreset.MAC_NATIVE
+        val resolved = when (isAppUpgrade) {
+            true -> GesturePreset.MAC_NATIVE
+            false -> if (smallestWidthDp != null && smallestWidthDp > 0) {
+                defaultGesturePresetForSmallestWidthDp(smallestWidthDp)
+            } else {
+                TouchpadTuningConfig.DEFAULT.preset
+            }
+            null -> {
+                val hasNonBootstrapUserPrefs = prefs.all.keys.any { it !in BOOTSTRAP_ONLY_PREF_KEYS }
+                when {
+                    hasNonBootstrapUserPrefs -> GesturePreset.MAC_NATIVE
+                    smallestWidthDp != null && smallestWidthDp > 0 ->
+                        defaultGesturePresetForSmallestWidthDp(smallestWidthDp)
+                    else -> TouchpadTuningConfig.DEFAULT.preset
+                }
+            }
         }
-        return if (smallestWidthDp != null && smallestWidthDp > 0) {
-            defaultGesturePresetForSmallestWidthDp(smallestWidthDp)
-        } else {
-            TouchpadTuningConfig.DEFAULT.preset
+        if (isAppUpgrade != null) {
+            prefs.edit().putString(KEY_TOUCHPAD_PRESET, resolved.prefKey).apply()
         }
+        return resolved
     }
 
     internal fun loadTouchpadTuningConfig(
         prefs: SharedPreferences,
-        smallestWidthDp: Int? = null
+        smallestWidthDp: Int? = null,
+        isAppUpgrade: Boolean? = null
     ): TouchpadTuningConfig {
         val defaults = TouchpadTuningConfig.DEFAULT
         return TouchpadTuningConfig(
-            preset = resolveInitialGesturePreset(prefs, smallestWidthDp),
+            preset = resolveInitialGesturePreset(prefs, smallestWidthDp, isAppUpgrade),
             pointerSpeed = prefs.getFloat(KEY_TOUCHPAD_POINTER_SPEED, defaults.pointerSpeed),
             scrollSpeed = prefs.getFloat(KEY_TOUCHPAD_SCROLL_SPEED, defaults.scrollSpeed),
             naturalScroll = prefs.getBoolean(KEY_TOUCHPAD_NATURAL_SCROLL, defaults.naturalScroll),
@@ -268,7 +314,8 @@ object VelaAppPrefs {
         val swDp = context.resources?.configuration?.smallestScreenWidthDp?.takeIf { it > 0 }
         return loadTouchpadTuningConfig(
             prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
-            smallestWidthDp = swDp
+            smallestWidthDp = swDp,
+            isAppUpgrade = isAppUpgradeInstall(context)
         )
     }
 
@@ -645,7 +692,8 @@ object VelaAppPrefs {
 
     internal fun loadHomeSnapshot(
         prefs: SharedPreferences,
-        smallestWidthDp: Int? = null
+        smallestWidthDp: Int? = null,
+        isAppUpgrade: Boolean? = null
     ): HomePreferencesSnapshot =
         HomePreferencesSnapshot(
             zoomPreset = DisplayZoomPreset.fromKey(
@@ -665,14 +713,15 @@ object VelaAppPrefs {
             videoColorMode = getVideoColorMode(prefs),
             clientCursorEnabled = isClientCursorEnabled(prefs),
             telemetryHudEnabled = isTelemetryHudEnabled(prefs),
-            touchpadConfig = loadTouchpadTuningConfig(prefs, smallestWidthDp)
+            touchpadConfig = loadTouchpadTuningConfig(prefs, smallestWidthDp, isAppUpgrade)
         )
 
     fun loadHomeSnapshot(context: Context): HomePreferencesSnapshot {
         val swDp = context.resources?.configuration?.smallestScreenWidthDp?.takeIf { it > 0 }
         return loadHomeSnapshot(
             prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
-            smallestWidthDp = swDp
+            smallestWidthDp = swDp,
+            isAppUpgrade = isAppUpgradeInstall(context)
         )
     }
 }

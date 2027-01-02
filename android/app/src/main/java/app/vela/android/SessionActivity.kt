@@ -3768,7 +3768,9 @@ class SessionActivity : FragmentActivity() {
         }
         val timeoutTask = Runnable {
             refreshRateTimeoutRunnable = null
-            refreshRateConfirmTracker.onTimeout(gen)
+            if (refreshRateConfirmTracker.onTimeout(gen)) {
+                showToast("主机未响应刷新率请求，仍保持当前刷新率", 2200L)
+            }
         }
         refreshRateTimeoutRunnable = timeoutTask
         mainHandler.postDelayed(timeoutTask, 4_000L)
@@ -11858,7 +11860,7 @@ class SessionActivity : FragmentActivity() {
                             refreshRateConfirmTracker.onPongReceived(sample.tsUs)?.let { confirmed ->
                                 refreshRateTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                                 refreshRateTimeoutRunnable = null
-                                showToast("主机已确认 ${confirmed.targetHz}Hz 刷新率目标", 1600L)
+                                showToast("主机已收到 ${confirmed.targetHz}Hz 请求", 1600L)
                             }
                             if (awaitingSurfaceResumeFrame && slot.helloAcked) {
                                 slot.transport.requestKeyframe()
@@ -12057,7 +12059,7 @@ class SessionActivity : FragmentActivity() {
                             refreshRateConfirmTracker.onDisplayChanged()?.let { confirmed ->
                                 refreshRateTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                                 refreshRateTimeoutRunnable = null
-                                showToast("主机已确认 ${confirmed.targetHz}Hz 刷新率目标", 1600L)
+                                showToast("主机已收到 ${confirmed.targetHz}Hz 请求", 1600L)
                             }
                             val nextScale = dc.scale.coerceIn(1, 4)
                             val prevVideoWidth = remoteVideoWidth

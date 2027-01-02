@@ -193,18 +193,76 @@ class VelaAppPrefsTest {
             VelaAppPrefs.loadHomeSnapshot(freshPhone, smallestWidthDp = 599).touchpadConfig.preset
         )
 
+        // Fresh install where MainActivity already wrote update-check timestamp & notification prompt
+        // BEFORE the first touchpad config load MUST STILL pick the safe form-factor preset!
+        val freshWithBootstrapPrefs = InMemorySharedPreferences()
+        freshWithBootstrapPrefs.edit()
+            .putLong("last_update_check_ms", 1_700_000_000_000L)
+            .putBoolean("has_prompted_notifications", true)
+            .apply()
+        assertEquals(
+            GesturePreset.ONE_HANDED_CAPSULE,
+            VelaAppPrefs.loadTouchpadTuningConfig(freshWithBootstrapPrefs, smallestWidthDp = 393).preset
+        )
+        assertEquals(
+            GesturePreset.CHORDED_MODIFIER,
+            VelaAppPrefs.loadTouchpadTuningConfig(freshWithBootstrapPrefs, smallestWidthDp = 800).preset
+        )
+
+        // Fresh install with explicit PackageInfo signal (firstInstallTime == lastUpdateTime -> isAppUpgrade = false)
+        // chooses form-factor default AND persists it once so future updates never flip back to MAC_NATIVE.
+        val freshPhoneTracked = InMemorySharedPreferences()
+        VelaAppPrefs.setRemoteAudioEnabled(freshPhoneTracked, false)
+        assertEquals(
+            GesturePreset.ONE_HANDED_CAPSULE,
+            VelaAppPrefs.loadTouchpadTuningConfig(
+                freshPhoneTracked,
+                smallestWidthDp = 393,
+                isAppUpgrade = false
+            ).preset
+        )
+        // Subsequent app update (isAppUpgrade = true) keeps the persisted ONE_HANDED_CAPSULE!
+        assertEquals(
+            GesturePreset.ONE_HANDED_CAPSULE,
+            VelaAppPrefs.loadTouchpadTuningConfig(
+                freshPhoneTracked,
+                smallestWidthDp = 393,
+                isAppUpgrade = true
+            ).preset
+        )
+
         // Fresh tablet/large-foldable install (>= 600dp) -> CHORDED_MODIFIER
         val freshTablet = InMemorySharedPreferences()
         assertEquals(
             GesturePreset.CHORDED_MODIFIER,
-            VelaAppPrefs.loadTouchpadTuningConfig(freshTablet, smallestWidthDp = 600).preset
+            VelaAppPrefs.loadTouchpadTuningConfig(freshTablet, smallestWidthDp = 600, isAppUpgrade = false).preset
         )
         assertEquals(
             GesturePreset.CHORDED_MODIFIER,
-            VelaAppPrefs.loadHomeSnapshot(freshTablet, smallestWidthDp = 800).touchpadConfig.preset
+            VelaAppPrefs.loadHomeSnapshot(freshTablet, smallestWidthDp = 800, isAppUpgrade = true).touchpadConfig.preset
         )
 
-        // Existing install upgrading without KEY_TOUCHPAD_PRESET preserves legacy MAC_NATIVE
+        // Real in-place upgrade (isAppUpgrade = true without KEY_TOUCHPAD_PRESET) preserves legacy MAC_NATIVE
+        val realUpgradePhone = InMemorySharedPreferences()
+        assertEquals(
+            GesturePreset.MAC_NATIVE,
+            VelaAppPrefs.loadTouchpadTuningConfig(
+                realUpgradePhone,
+                smallestWidthDp = 393,
+                isAppUpgrade = true
+            ).preset
+        )
+        val realUpgradeTablet = InMemorySharedPreferences()
+        assertEquals(
+            GesturePreset.MAC_NATIVE,
+            VelaAppPrefs.loadTouchpadTuningConfig(
+                realUpgradeTablet,
+                smallestWidthDp = 800,
+                isAppUpgrade = true
+            ).preset
+        )
+
+        // Fallback without PackageInfo (isAppUpgrade = null) when legacy user prefs exist -> preserves MAC_NATIVE
         val existingUpgrade = InMemorySharedPreferences()
         VelaAppPrefs.setRemoteAudioEnabled(existingUpgrade, true)
         assertEquals(

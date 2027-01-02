@@ -147,9 +147,10 @@ class ReturnAllWindowsConfirmationTracker {
 }
 
 /**
- * Honest end-state confirmation tracker for `RefreshRateControl` requests.
+ * Honest delivery tracker for `RefreshRateControl` requests.
  * Uses ordered QUIC control stream fencing (`Pong` for a post-request `Ping` or `DisplayChanged`)
- * so UI reports `"已请求切换刷新率…"` on send and only confirms once the host acknowledges.
+ * so UI reports `"已请求切换刷新率…"` on send, `"主机已收到 …Hz 请求"` once the host processes
+ * up to the fence, and `"主机未响应刷新率请求，仍保持当前刷新率"` on timeout.
  */
 class RefreshRateConfirmationTracker {
     data class Confirmed(val targetHz: Int)

@@ -65,6 +65,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,10 +73,14 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -88,6 +93,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.vela.android.MacWindowItem
@@ -2724,12 +2730,84 @@ fun BoxScope.ImmersiveOledSheet(
     val density = LocalDensity.current
     val dismissDistancePx = with(density) { 88.dp.toPx() }
     val dismissVelocityPx = with(density) { 900.dp.toPx() }
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
     var dragOffsetPx by remember { mutableFloatStateOf(0f) }
     var isDragging by remember { mutableStateOf(false) }
 
+    // Only reset drag offset when opening fresh; preserve offset during exit animation so the
+    // sheet slides seamlessly off-screen instead of snapping back up first.
     LaunchedEffect(visible) {
-        dragOffsetPx = 0f
-        isDragging = false
+        if (visible) {
+            dragOffsetPx = 0f
+            isDragging = false
+        }
+    }
+
+    val sheetNestedScroll = remember(dismissDistancePx, dismissVelocityPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val dy = available.y
+                if (dy < 0f && dragOffsetPx > 0f && source == NestedScrollSource.UserInput) {
+                    isDragging = true
+                    val consumedY = dy.coerceAtLeast(-dragOffsetPx)
+                    dragOffsetPx = (dragOffsetPx + consumedY).coerceAtLeast(0f)
+                    return Offset(0f, consumedY)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                val dy = available.y
+                if (dy > 0f && source == NestedScrollSource.UserInput) {
+                    isDragging = true
+                    dragOffsetPx = (dragOffsetPx + dy).coerceAtLeast(0f)
+                    return Offset(0f, dy)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (dragOffsetPx > 0f) {
+                    isDragging = false
+                    if (shouldDismissSheetOnDragEnd(
+                            dragOffsetPx = dragOffsetPx,
+                            velocityPxPerSec = available.y,
+                            dismissDistancePx = dismissDistancePx,
+                            dismissVelocityPxPerSec = dismissVelocityPx
+                        )
+                    ) {
+                        currentOnDismiss()
+                    } else {
+                        dragOffsetPx = 0f
+                    }
+                    return available
+                }
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (dragOffsetPx > 0f) {
+                    isDragging = false
+                    if (shouldDismissSheetOnDragEnd(
+                            dragOffsetPx = dragOffsetPx,
+                            velocityPxPerSec = available.y,
+                            dismissDistancePx = dismissDistancePx,
+                            dismissVelocityPxPerSec = dismissVelocityPx
+                        )
+                    ) {
+                        currentOnDismiss()
+                    } else {
+                        dragOffsetPx = 0f
+                    }
+                    return available
+                }
+                return Velocity.Zero
+            }
+        }
     }
 
     val animatedOffsetPx by animateFloatAsState(
@@ -2767,6 +2845,7 @@ fun BoxScope.ImmersiveOledSheet(
             border = BorderStroke(1.dp, VelaColors.Hairline),
             modifier = Modifier
                 .fillMaxWidth()
+                .nestedScroll(sheetNestedScroll)
                 .graphicsLayer {
                     translationY = animatedOffsetPx.coerceAtLeast(0f)
                 }
@@ -2776,11 +2855,11 @@ fun BoxScope.ImmersiveOledSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Real swipe-down-to-dismiss drag handle zone (generous hit height for effortless fling)
+                // Real swipe-down-to-dismiss drag handle zone (>=48dp touch target + nested scroll)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(32.dp)
+                        .height(48.dp)
                         .semantics { contentDescription = "向下滑动关闭面板" }
                         .draggable(
                             orientation = Orientation.Vertical,
@@ -2797,8 +2876,8 @@ fun BoxScope.ImmersiveOledSheet(
                                         dismissVelocityPxPerSec = dismissVelocityPx
                                     )
                                 ) {
-                                    dragOffsetPx = 0f
-                                    onDismiss()
+                                    // Preserve dragOffsetPx through exit animation (reset on next open)
+                                    currentOnDismiss()
                                 } else {
                                     dragOffsetPx = 0f
                                 }

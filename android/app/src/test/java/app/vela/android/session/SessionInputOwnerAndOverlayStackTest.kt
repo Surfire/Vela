@@ -208,6 +208,13 @@ class SessionInputOwnerAndOverlayStackTest {
         val displayConfirmed = hzTracker.onDisplayChanged()
         assertNotNull(displayConfirmed)
         assertEquals(60, displayConfirmed!!.targetHz)
+
+        // Timeout reports true once when host does not respond, and false for stale/cleared generations
+        val genTimeout = hzTracker.beginRequest(targetHz = 120, fencePingTsUs = 12_000L)
+        assertFalse(hzTracker.onTimeout(genTimeout - 1L))
+        assertTrue(hzTracker.onTimeout(genTimeout))
+        assertFalse(hzTracker.hasPendingRequest)
+        assertFalse(hzTracker.onTimeout(genTimeout))
     }
 
     @Test
