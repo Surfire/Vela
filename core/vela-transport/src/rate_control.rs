@@ -56,6 +56,12 @@ pub const BPP_DRS_UPSCALE_HOLD: Duration = Duration::from_secs(12);
 pub const BPP_DRS_FPS_RUNGS: [u32; 3] = [120, 60, 30];
 /// Standard descending spatial long-edge rungs evaluated ONLY AFTER FPS reaches 30fps.
 pub const BPP_DRS_SPATIAL_RUNGS: [u32; 3] = [1920, 1600, 1280];
+/// Intermediate 1440p spatial rung inserted ahead of [`BPP_DRS_SPATIAL_RUNGS`] ONLY for 4K-class
+/// sources (`base_long >= 3200`, e.g. `3840x2160 -> [3840, 2560, 1920, 1600, 1280]`), keeping
+/// sub-4K tablets (`2600x1200 -> [2600, 1920, 1600, 1280]`) unchanged.
+pub const BPP_DRS_4K_INTERMEDIATE_LONG_EDGE: u32 = 2560;
+/// Minimum native long edge (`3200px`) required to insert [`BPP_DRS_4K_INTERMEDIATE_LONG_EDGE`].
+pub const BPP_DRS_4K_INTERMEDIATE_MIN_BASE_LONG: u32 = 3_200;
 
 /// Scaling priority policy for [`BppDrsController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +157,38 @@ impl BppDrsController {
         self.rungs = rungs;
         self.max_native_res_rung = max_native_res_rung;
         self.rung_index = 0;
+        self.downscale_since = None;
+        self.upscale_since = None;
+    }
+
+    /// Synchronizes `BppDrsController` to an externally applied spatial long-edge step (e.g.
+    /// Windows `FourKBitrateDownscaleGuard` stepping `3840 -> 2560 -> 1920 -> 2560 -> 3840`),
+    /// updating the active rung to match `long_edge` and clearing any pending hysteresis timers
+    /// so subsequent ticks never fire stale downscale/upscale timers.
+    pub fn sync_external_long_edge(&mut self, long_edge: u32) {
+        let cur_fps = self.rungs[self.rung_index].fps;
+        if self.rungs[self.rung_index].max_long_edge != long_edge {
+            let base_long = self.base_w.max(self.base_h);
+            let target_idx = self
+                .rungs
+                .iter()
+                .position(|r| r.max_long_edge == long_edge && r.fps == cur_fps)
+                .or_else(|| self.rungs.iter().position(|r| r.max_long_edge == long_edge))
+                .unwrap_or_else(|| {
+                    if long_edge >= base_long {
+                        self.rungs
+                            .iter()
+                            .position(|r| r.max_long_edge == base_long && r.fps == cur_fps)
+                            .unwrap_or(0)
+                    } else {
+                        self.rungs
+                            .iter()
+                            .position(|r| r.max_long_edge <= long_edge)
+                            .unwrap_or(self.rungs.len().saturating_sub(1))
+                    }
+                });
+            self.rung_index = target_idx;
+        }
         self.downscale_since = None;
         self.upscale_since = None;
     }
@@ -316,7 +354,10 @@ impl BppDrsController {
                         fps_tiers.push(cand);
                     }
                 }
-                let mut rungs = Vec::with_capacity(fps_tiers.len() + BPP_DRS_SPATIAL_RUNGS.len());
+                let extra_4k_rung = base_long >= BPP_DRS_4K_INTERMEDIATE_MIN_BASE_LONG;
+                let mut rungs = Vec::with_capacity(
+                    fps_tiers.len() + usize::from(extra_4k_rung) + BPP_DRS_SPATIAL_RUNGS.len(),
+                );
                 for &fps in &fps_tiers {
                     rungs.push(BppDrsRung {
                         fps,
@@ -327,6 +368,19 @@ impl BppDrsController {
                 }
                 let max_native_res_rung = rungs.len() - 1;
                 let min_fps = *fps_tiers.last().unwrap_or(&30);
+                if extra_4k_rung && BPP_DRS_4K_INTERMEDIATE_LONG_EDGE < base_long {
+                    let (scaled_w, scaled_h) = Self::scaled_dimensions_for_long_edge(
+                        base_w,
+                        base_h,
+                        BPP_DRS_4K_INTERMEDIATE_LONG_EDGE,
+                    );
+                    rungs.push(BppDrsRung {
+                        fps: min_fps,
+                        max_long_edge: BPP_DRS_4K_INTERMEDIATE_LONG_EDGE,
+                        scaled_w,
+                        scaled_h,
+                    });
+                }
                 for cand_edge in BPP_DRS_SPATIAL_RUNGS {
                     if cand_edge < base_long {
                         let (scaled_w, scaled_h) =
@@ -343,7 +397,10 @@ impl BppDrsController {
             }
             BppDrsPriority::SmoothMotion => {
                 let smooth_fps = base_fps.clamp(30, 60);
-                let mut rungs = Vec::with_capacity(2 + BPP_DRS_SPATIAL_RUNGS.len() + 1);
+                let extra_4k_rung = base_long >= BPP_DRS_4K_INTERMEDIATE_MIN_BASE_LONG;
+                let mut rungs = Vec::with_capacity(
+                    2 + usize::from(extra_4k_rung) + BPP_DRS_SPATIAL_RUNGS.len() + 1,
+                );
                 rungs.push(BppDrsRung {
                     fps: base_fps,
                     max_long_edge: base_long,
@@ -359,6 +416,19 @@ impl BppDrsController {
                     });
                 }
                 let max_native_res_rung = rungs.len() - 1;
+                if extra_4k_rung && BPP_DRS_4K_INTERMEDIATE_LONG_EDGE < base_long {
+                    let (scaled_w, scaled_h) = Self::scaled_dimensions_for_long_edge(
+                        base_w,
+                        base_h,
+                        BPP_DRS_4K_INTERMEDIATE_LONG_EDGE,
+                    );
+                    rungs.push(BppDrsRung {
+                        fps: smooth_fps,
+                        max_long_edge: BPP_DRS_4K_INTERMEDIATE_LONG_EDGE,
+                        scaled_w,
+                        scaled_h,
+                    });
+                }
                 for cand_edge in BPP_DRS_SPATIAL_RUNGS {
                     if cand_edge < base_long {
                         let (scaled_w, scaled_h) =
@@ -1693,6 +1763,181 @@ mod tests {
         assert_eq!(
             at_135, expected_135,
             "sustained 1.35x overshoot must keep full strict wire byte conservation"
+        );
+    }
+
+    #[test]
+    fn bpp_drs_4k_inserts_2560_rung_steps_3840_2560_1920_and_recovers() {
+        let mut t = Instant::now();
+        let mut drs = BppDrsController::new_smooth_motion(3840, 2160, 60);
+        let smooth_edges: Vec<(u32, u32)> =
+            drs.rungs.iter().map(|r| (r.max_long_edge, r.fps)).collect();
+        assert_eq!(
+            smooth_edges,
+            vec![
+                (3840, 60),
+                (2560, 60),
+                (1920, 60),
+                (1600, 60),
+                (1280, 60),
+                (1280, 30),
+            ],
+            "4K SmoothMotion must insert 2560p60 ahead of [1920, 1600, 1280]"
+        );
+
+        // 1) 8.5–15 Mbps (e.g. 10.5 Mbps cellular HDR10 @ ~9.1–10 Mbps media): 3840 -> 2560@60.
+        let a0 = drs.update(10_000, false, t);
+        assert_eq!((a0.max_long_edge, a0.target_fps), (3840, 60));
+        t += Duration::from_secs(4);
+        let a1 = drs.update(10_000, false, t);
+        assert_eq!(
+            (a1.max_long_edge, a1.target_fps),
+            (2560, 60),
+            "4K@60 at 10 Mbps must step to 2560x1440@60 (not skip straight to 1920)"
+        );
+        // Holding at 8.5 Mbps stays solidly at 2560@60 (>= 35 mBPP).
+        t += Duration::from_secs(5);
+        let a_hold = drs.update(8_500, false, t);
+        assert_eq!((a_hold.max_long_edge, a_hold.target_fps), (2560, 60));
+
+        // 2) Below 7.7 Mbps (e.g. 7.0 Mbps -> 31 mBPP at 2560@60): steps cleanly 2560 -> 1920@60.
+        let _ = drs.update(7_000, false, t);
+        t += Duration::from_secs(4);
+        let a2 = drs.update(7_000, false, t);
+        assert_eq!(
+            (a2.max_long_edge, a2.target_fps),
+            (1920, 60),
+            "below 7.7 Mbps must step 2560 -> 1920@60"
+        );
+
+        // 3) Recovery at 15 Mbps (>= 52 mBPP for 2560@60, < 52 mBPP for 3840@60):
+        //    steps 1920 -> 2560 after 15s hold and stays at 2560 without overshooting to 3840.
+        let _ = drs.update(15_000, false, t);
+        t += Duration::from_secs(15);
+        let r1 = drs.update(15_000, false, t);
+        assert_eq!((r1.max_long_edge, r1.target_fps), (2560, 60));
+        t += Duration::from_secs(20);
+        let r1_hold = drs.update(15_000, false, t);
+        assert_eq!((r1_hold.max_long_edge, r1_hold.target_fps), (2560, 60));
+
+        // 4) Recovery at 26.5 Mbps (>= 52 mBPP for 3840@60): steps 2560 -> 3840 after 15s hold.
+        let _ = drs.update(26_500, false, t);
+        t += Duration::from_secs(15);
+        let r2 = drs.update(26_500, false, t);
+        assert_eq!((r2.max_long_edge, r2.target_fps), (3840, 60));
+
+        // 5) Sharpness priority on 4K also inserts 2560 right after native FPS tiers.
+        let sharp = BppDrsController::new(3840, 2160, 60);
+        let sharp_edges: Vec<(u32, u32)> = sharp
+            .rungs
+            .iter()
+            .map(|r| (r.max_long_edge, r.fps))
+            .collect();
+        assert_eq!(
+            sharp_edges,
+            vec![
+                (3840, 60),
+                (3840, 30),
+                (2560, 30),
+                (1920, 30),
+                (1600, 30),
+                (1280, 30),
+            ],
+            "4K Sharpness must insert 2560p30 ahead of [1920, 1600, 1280]"
+        );
+    }
+
+    #[test]
+    fn bpp_drs_2600x1200_does_not_insert_2560_rung() {
+        let smooth = BppDrsController::new_smooth_motion(2600, 1200, 60);
+        let smooth_edges: Vec<(u32, u32)> = smooth
+            .rungs
+            .iter()
+            .map(|r| (r.max_long_edge, r.fps))
+            .collect();
+        assert_eq!(
+            smooth_edges,
+            vec![(2600, 60), (1920, 60), (1600, 60), (1280, 60), (1280, 30)],
+            "2600x1200 SmoothMotion must NOT insert 2560 rung (preserves E12/E21d/E21f)"
+        );
+
+        let sharp = BppDrsController::new(2600, 1200, 60);
+        let sharp_edges: Vec<(u32, u32)> = sharp
+            .rungs
+            .iter()
+            .map(|r| (r.max_long_edge, r.fps))
+            .collect();
+        assert_eq!(
+            sharp_edges,
+            vec![(2600, 60), (2600, 30), (1920, 30), (1600, 30), (1280, 30)],
+            "2600x1200 Sharpness must NOT insert 2560 rung"
+        );
+    }
+
+    #[test]
+    fn bpp_drs_sync_external_long_edge_aligns_rung_and_resets_pending_timers() {
+        let mut t = Instant::now();
+        let mut drs = BppDrsController::new_smooth_motion(3840, 2160, 60);
+
+        // Start a pending downscale timer at 3840@60 (3s < 4s hold), then externally sync to 2560.
+        let _ = drs.update(10_000, false, t);
+        t += Duration::from_secs(3);
+        let _ = drs.update(10_000, false, t);
+        assert!(drs.downscale_since.is_some());
+
+        drs.sync_external_long_edge(2560);
+        assert_eq!(drs.current_advice(10_000).max_long_edge, 2560);
+        assert_eq!(drs.downscale_since, None);
+        assert_eq!(drs.upscale_since, None);
+
+        // Even if bitrate drops right after external sync, a 1s tick must NOT inherit the old 3s
+        // timer to prematurely downscale to 1920.
+        let _ = drs.update(6_500, false, t);
+        t += Duration::from_secs(1);
+        assert_eq!(drs.update(6_500, false, t).max_long_edge, 2560);
+
+        // External sync to 1920 clears the new pending downscale timer, then verify upscale timer reset.
+        drs.sync_external_long_edge(1920);
+        assert_eq!(drs.current_advice(15_000).max_long_edge, 1920);
+        assert_eq!(drs.downscale_since, None);
+
+        let _ = drs.update(15_000, false, t);
+        t += Duration::from_secs(14); // 1s short of 15s SmoothMotion upscale hold
+        let _ = drs.update(15_000, false, t);
+        assert!(drs.upscale_since.is_some());
+
+        // External sync back to 2560 clears the pending upscale timer so a 2s tick at 28 Mbps
+        // does not prematurely jump to 3840.
+        drs.sync_external_long_edge(2560);
+        assert_eq!(drs.current_advice(28_000).max_long_edge, 2560);
+        assert_eq!(drs.upscale_since, None);
+        let _ = drs.update(28_000, false, t);
+        t += Duration::from_secs(2);
+        assert_eq!(drs.update(28_000, false, t).max_long_edge, 2560);
+
+        // External sync to native 3840 (and clamped >3840) returns to rung 0 cleanly.
+        drs.sync_external_long_edge(3840);
+        assert_eq!(drs.current_advice(28_000).max_long_edge, 3840);
+        drs.sync_external_long_edge(4096);
+        assert_eq!(drs.current_advice(28_000).max_long_edge, 3840);
+
+        // 4K@120 external sync to 2560 -> 3840 preserves 60fps tier rather than overshooting to 120fps.
+        let mut drs120 = BppDrsController::new_smooth_motion(3840, 2160, 120);
+        drs120.sync_external_long_edge(2560);
+        assert_eq!(
+            (
+                drs120.current_advice(26_000).max_long_edge,
+                drs120.current_advice(26_000).target_fps
+            ),
+            (2560, 60)
+        );
+        drs120.sync_external_long_edge(3840);
+        assert_eq!(
+            (
+                drs120.current_advice(26_000).max_long_edge,
+                drs120.current_advice(26_000).target_fps
+            ),
+            (3840, 60)
         );
     }
 }
