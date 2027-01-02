@@ -551,7 +551,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             let abr_seq = dgram_abr_watch.reserve_seq();
                             let tel = sender.telemetry();
                             let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
-                            let bps = sender.pacer_rate_bps();
+                            let bps = sender.base_pacer_rate_bps();
                             let floor = compute_gated_rtc_cwnd_floor_bytes(
                                 active,
                                 bps,
@@ -823,7 +823,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                 }
                 let tel = sender.telemetry();
                 let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
-                let bps = sender.pacer_rate_bps();
+                let bps = sender.base_pacer_rate_bps();
                 let floor = compute_gated_rtc_cwnd_floor_bytes(
                     active,
                     bps,

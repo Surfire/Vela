@@ -932,7 +932,7 @@ impl UnifiedRateController {
         )
     }
 
-    /// Steps ONLY Layer-1 BBR-Media / GCC using a strictly tagged [`DeliveryRateSample`]
+    /// Steps ONLY Layer-1 3-state GCC using a strictly tagged [`DeliveryRateSample`]
     /// (`MeasuredSaturated` vs `AppLimited` vs `Stale`) with zero 45s stale cache re-feed.
     #[allow(clippy::too_many_arguments)]
     pub fn step_rtc_gcc_with_delivery_sample(
@@ -954,6 +954,57 @@ impl UnifiedRateController {
             last_acked_packet_sent_at,
             causal_loss_override,
         )
+    }
+
+    /// Steps Layer-1 3-state GCC with explicit `E08` blackout-watchdog freeze signal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_rtc_gcc_with_delivery_sample_and_blackout(
+        &mut self,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+        send_kbps: u32,
+        delivery_sample: DeliveryRateSample,
+        last_acked_packet_sent_at: Option<Instant>,
+        causal_loss_override: Option<f64>,
+        blackout_watchdog_active: bool,
+    ) -> AbrAction {
+        self.gcc.on_feedback_with_delivery_sample_and_blackout(
+            feedback,
+            now,
+            rtt,
+            Some(send_kbps),
+            delivery_sample,
+            last_acked_packet_sent_at,
+            causal_loss_override,
+            blackout_watchdog_active,
+        )
+    }
+
+    /// Applies a confirmed [`crate::rtc::probe::ProbeOutcome::Breakthrough`] onto Layer-1 GCC.
+    pub fn apply_probe_breakthrough(
+        &mut self,
+        achieved_kbps: u32,
+        should_enter_startup: bool,
+        now: Instant,
+    ) -> AbrAction {
+        self.gcc
+            .apply_probe_breakthrough(achieved_kbps, should_enter_startup, now)
+    }
+
+    /// Applies a confirmed [`crate::rtc::probe::ProbeOutcome::WallHit`] onto Layer-1 GCC.
+    pub fn apply_probe_wall_hit(
+        &mut self,
+        confirmed_deliv_kbps: Option<u32>,
+        cascade_step: u8,
+        now: Instant,
+    ) -> AbrAction {
+        self.gcc
+            .apply_probe_wall_hit(confirmed_deliv_kbps, cascade_step, now)
+    }
+
+    pub fn take_gcc_handover_reanchored(&mut self) -> bool {
+        self.gcc.take_handover_reanchored()
     }
 
     /// Strict Layer-2 byte-conservation partitioner operating on the already-updated Layer-1
@@ -1000,26 +1051,30 @@ impl UnifiedRateController {
             safe_enc_gain > 1.03 || fec > 0.0 || rtx_kbps > 0 || probe_kbps > 0;
         let pacer_wire =
             (wire_budget_kbps - audio_reserve - rtx_reserve - probe_reserve).max(800.0);
+        let proven_ceiling = self.gcc.proven_ceiling_kbps().is_some();
         let media_kbps = if conservation_active {
             // Keep actual wire output (`video * enc_gain * (1 + fec + framing) + rtx + audio`)
             // cleanly below FramePacer's drain rate WITHOUT a discontinuous -16%/+19% step cliff
             // whenever `enc_gain` crosses `1.03 -> 1.04`:
             // - Real/burst loss (`> 1.0%`), heavy FEC (`> 13%`), or sustained MFT overshoot
             //   (`enc_gain >= 1.15`) gets full VBV + 4.5% shard-framing guard (`0.91` in Cruise).
-            // - Mild VBV ripples (`1.03 < enc_gain < 1.15`) ramp smoothly (`0.0 -> 1.0`) so
-            //   `target_bitrate_kbps` stays C0-continuous across `enc_gain = 1.03`.
+            // - On proven-ceiling `Cruise`/`Drain`, always deduct the exact `4.5%` shard framing
+            //   header (`48 B / 1032 B`) so `B_video + B_hdr <= B_pacer` with zero ingress skips.
             let gain_ramp = ((safe_enc_gain - 1.03) / 0.12).clamp(0.0, 1.0);
             let fec_ramp = ((fec - 0.08) / 0.07).clamp(0.0, 1.0);
             let loss_ramp = ((observed_loss_rate - 0.005) / 0.015).clamp(0.0, 1.0);
             let guard_weight = gain_ramp.max(fec_ramp).max(loss_ramp);
-            let framing_overhead = 0.045 * guard_weight;
+            let framing_overhead = if proven_ceiling {
+                0.045
+            } else {
+                0.045 * guard_weight
+            };
             let light_margin = if fec > 0.0 || rtx_kbps > 0 {
                 0.98
             } else {
                 1.00
             };
             let vbv_margin = match self.gcc.phase() {
-                BbrPhase::ProbeUp => 0.99,
                 BbrPhase::Drain => 0.88,
                 BbrPhase::Cruise => light_margin - (light_margin - 0.91) * guard_weight,
                 BbrPhase::Startup => {
@@ -1033,6 +1088,12 @@ impl UnifiedRateController {
             let video_budget = (pacer_wire * vbv_margin) / (1.0 + fec + framing_overhead);
             let cmd = (video_budget / safe_enc_gain).round();
             cmd.clamp(800.0, f64::from(self.stream.max_kbps())) as u32
+        } else if proven_ceiling {
+            // Exact `VideoShardHeader` framing conservation (`4.5%`) in proven-ceiling Cruise/Drain
+            // so active 60fps streams (`E22`) never overfill `FramePacer` or trigger ingress skips.
+            (pacer_wire / 1.045)
+                .round()
+                .clamp(800.0, f64::from(self.stream.max_kbps())) as u32
         } else if audio_reserve > 0.0 {
             (wire_budget_kbps - audio_reserve)
                 .round()
@@ -1040,7 +1101,7 @@ impl UnifiedRateController {
         } else {
             gcc_action.target_bitrate_kbps
         };
-        let min_floor = if conservation_active {
+        let min_floor = if conservation_active || proven_ceiling {
             800
         } else {
             ABR_MIN_KBPS
@@ -1120,8 +1181,8 @@ impl UnifiedRateController {
         self.gcc.set_pacer_queue_delay_ms(delay_ms);
     }
 
-    pub fn arm_gcc_burst_warmup(&mut self, now: Instant, rtt: Duration) {
-        self.gcc.arm_burst_warmup(now, rtt);
+    pub fn set_gcc_burst_mean_len(&mut self, mean_burst_len: f64) {
+        self.gcc.set_burst_mean_len(mean_burst_len);
     }
 
     pub fn clear_gcc_history_on_exit(&mut self, now: Instant) {

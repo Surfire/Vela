@@ -1,13 +1,21 @@
-//! TWCC-lite Delay-Gradient Trendline ABR 3.0 controller (`gcc.rs`).
+//! TWCC-lite Delay-Gradient Trendline + Minimal 3-State Physical Rate Controller (`gcc.rs`).
 //!
-//! Implements a WebRTC-style Google Congestion Control (GCC) delay-gradient estimator:
-//! - `5ms` send-time burst grouping with 32-bit microsecond wraparound handling and outlier guard.
-//! - Exponentially smoothed accumulated delay (`alpha = 0.9`) over a 20-point sliding OLS window.
-//! - Adaptive overuse threshold `gamma` (`12.5` initial, `k_up = 0.0087`, `k_down = 0.039`, `[6.0, 60.0]`).
-//! - Sustained overuse gating (`>= 95ms` + non-decreasing trend) for 5G radio spike immunity while
-//!   detecting true queue buildup before packets drop.
-//! - Soft AIMD rate control (`0.85x` once per RTT cooldown on overuse; wireless `0.5%..3%` random
-//!   loss tolerance since FEC heals it when delay gradient is flat; loss backoff only above `8%`).
+//! Implements a decoupled 3-state BBR-Media congestion controller (`Startup` / `Cruise` / `Drain`):
+//! - **TWCC delay-gradient estimator**: `5ms` send-time burst grouping, 20-point sliding OLS
+//!   trendline, adaptive `gamma` (`[6.0, 60.0]`), sustained `>= 95ms` overuse gating, and cellular
+//!   DRX single-group spike filtering.
+//! - **`Startup`**: smooth exponential ramp capped by `1.5x` confirmed delivery until the first
+//!   real saturated congestion event (queue growth or current-epoch policer loss; never wireless
+//!   loss) anchors physical capacity `C_hat = R_deliv` and enters `Drain`.
+//! - **`Drain`**: exits strictly on **measured queue clearance** (`standing_queue_ms < q_clear`),
+//!   NOT a fixed `1.5 * RTT` timer (`E04` 512 KiB @ 3 Mbps = `1.398s` queue), while never ignoring
+//!   live full-FIFO exit service rate `R_deliv` if the queue keeps growing (`E21f` Attack 3).
+//! - **`Cruise`**: holds steady `B_wire = 0.94 * C_hat` (zero sawtooth, zero encoder jitter).
+//!   Capacity probing and `η_marg` policer-vs-wireless classification live strictly in
+//!   [`super::probe::MicroProbeController`].
+//! - **Hard regimes**: `E08` blackout watchdog (`Δrx_pkts == 0` freezes `C_hat`), zero artificial
+//!   historical floor (`E09`/`E16`), `E10` 500ms step-function handover re-anchor, and `E21e` WAN
+//!   `>= 3s` steady 120fps gate.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -102,68 +110,29 @@ pub enum BandwidthUsage {
     Underusing,
 }
 
-/// Four-state BBR-Media congestion phase replacing legacy 20-boolean AIMD sawtooth patches.
+/// Minimal 3-state physical rate-control phase (`Startup` / `Cruise` / `Drain`).
+///
+/// Capacity probing and `η_marg` load-response classification are cleanly decoupled into
+/// [`super::probe::MicroProbeController`] (zero encoder bitrate cut during probing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BbrPhase {
-    /// Discovering bottleneck capacity when no proven ceiling exists.
+    /// Discovering bottleneck capacity when no proven physical capacity `C_hat` exists.
     Startup,
-    /// Steady-state cruising safely below proven `ceiling_kbps` (gain = 1.0, zero sawtooth ramp).
+    /// Steady-state cruising safely at `0.94 * C_hat` (`pacing_gain = 1.0`, zero sawtooth).
     Cruise,
-    /// Short, bounded `+15%` probe to detect bandwidth step-ups (e.g. cross-traffic exit / 5G recovery).
-    ProbeUp,
-    /// Post-congestion queue drain (`0.85x` pacing gain for `~1.5 RTT`) before entering `Cruise`.
+    /// Post-congestion queue drain exiting strictly on measured queue clearance (`q < q_clear`).
     Drain,
 }
 
-const BBR_PROBE_INTERVAL_INITIAL: Duration = Duration::from_secs(4);
-const BBR_PROBE_INTERVAL_MAX: Duration = Duration::from_secs(10);
-/// Maximum probe interval (`60s`) when repeatedly hitting the exact same cellular/policer hard
-/// loss wall within [`BBR_LOSS_WALL_TTL`], preventing `ProbeUp` from re-crashing every ~20s.
-const BBR_LOSS_WALL_PROBE_INTERVAL_MAX: Duration = Duration::from_secs(60);
-/// Wall-clock memory TTL (`150s` = 2.5 min) for a hard congestion/loss wall before automatically
-/// expiring (also cleared immediately on path roam, step-function handover, or clean breakthrough).
-const BBR_LOSS_WALL_TTL: Duration = Duration::from_secs(150);
-/// Debounce window (`3s`) preventing multi-tick loss reports from the SAME crash event from
-/// double-incrementing `loss_wall_hits`.
-const BBR_LOSS_WALL_REHIT_DEBOUNCE: Duration = Duration::from_secs(3);
-/// Probe multiplier (`1.16x`, matching `BBR_PROBE_UP_FACTOR` so `rate_control`'s ~4.5% framing +
-/// audio reserve can still cross `BBR_BREAKTHROUGH_RATIO = 1.06x` on genuine step-ups like
-/// `E09`/`E16`), while strictly forbidding chained `+18%/+28%` leaps past a remembered loss wall.
-const BBR_LOSS_WALL_PROBE_FACTOR: f64 = BBR_PROBE_UP_FACTOR;
-/// Minimum/maximum ratio bounds applied to the remembered crashing wire target (`loss_wall_cap`)
-/// relative to confirmed `loss_wall_acked_kbps`.
-const BBR_LOSS_WALL_MIN_CAP_RATIO: f64 = 1.16;
-const BBR_LOSS_WALL_MAX_CAP_RATIO: f64 = 1.20;
-const BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL: Duration = Duration::from_secs(15);
-const BBR_UNCONTESTED_NUDGE_COOLDOWN_MAX: Duration = Duration::from_secs(120);
-const BBR_UNCONTESTED_NUDGE_FACTOR: f64 = 1.15;
-const BBR_UNCONTESTED_NUDGE_MIN_SEND_KBPS: u32 = 1_200;
-/// Maximum ceiling-to-proven-acked ratio (`1.75x`) permitted for uncontested nudges when
-/// traffic is well below the last congestion-proven bottleneck (e.g. a light `2.4 Mbps` scene
-/// cruising under a finite `4.5 Mbps` policer).
-const BBR_UNCONTESTED_NUDGE_MAX_ACKED_RATIO: f64 = 1.75;
-/// Higher bounded ceiling-to-acked ratio (`2.25x`) permitted ONLY when traffic is cleanly hugging
-/// or has empirically disproven the last congestion-proven bottleneck (e.g. DRS-downscaled
-/// `1920x886` @ `4.8 Mbps` needing `> 10 Mbps` to bridge the `1.83x` pixel jump back to native
-/// `2600x1200` at `52 mBPP`), still gated by `15s -> 30s -> 60s -> 120s` penalty backoff on any wall hit.
-const BBR_UNCONTESTED_NUDGE_HUGGING_MAX_ACKED_RATIO: f64 = 2.25;
-/// Sustained clean delivery ratio (`>= 1.18x`) above the last congestion-proven bottleneck that
-/// empirically disproves an obsolete ceiling (e.g. after a `3.5 Mbps` dip recovers to `12 Mbps`
-/// and DRS steps `1600 -> 1920`, delivering `4.8 Mbps` cleanly with 0% loss and flat queue).
-const BBR_BOTTLENECK_DISPROVEN_RATIO: f64 = 1.18;
-/// Consecutive clean feedback ticks (`>= 2`) required above `BBR_BOTTLENECK_DISPROVEN_RATIO`
-/// before clearing an obsolete bottleneck ceiling (immune to single-tick TWCC burst spikes).
-const BBR_BOTTLENECK_DISPROVEN_TICKS: u8 = 2;
-/// Penalty window (`25s > SmoothMotion DRS upscale hold 15s + convergence lag`) so any DRS upscale
-/// triggered by a speculative nudge that hits a finite policer wall properly doubles
-/// `uncontested_nudge_cooldown`.
-const BBR_UNCONTESTED_NUDGE_PENALTY_WINDOW: Duration = Duration::from_secs(25);
 /// Maximum duration (`1.8s`) a sudden `> 700ms` RTT stall in `Cruise` is treated as a transient
 /// radio glitch (covering 1.5s cellular handover/paging spikes like `E01`), provided RTT stays
 /// below [`GCC_CRUISE_RTT_COLLAPSE_MS`] (`1,250ms`). Sustaining `> 700ms` past `1.8s` OR
 /// climbing past `1,250ms` with delivery collapse proves a real deep-buffer bottleneck collapse.
 const GCC_CRUISE_RTT_GLITCH_MAX_DURATION: Duration = Duration::from_millis(1_800);
 const GCC_CRUISE_RTT_COLLAPSE_MS: u64 = 1_250;
+/// Safety ceiling (`4.0s`) on `Drain` duration (well above `E04`'s `1.398s` 512 KiB @ 3 Mbps
+/// queue) so a permanent un-reanchored RTT jump can never trap the controller in `Drain` forever.
+const GCC_MAX_DRAIN_SAFETY_DURATION: Duration = Duration::from_secs(4);
 const GCC_WAN_HIGH_FPS_DWELL: Duration = Duration::from_secs(3);
 const GCC_LAN_MAX_BASELINE_RTT_MS: f64 = 8.0;
 const GCC_LAN_MAX_JITTER_MS: f64 = 3.0;
@@ -172,8 +141,6 @@ const GCC_WAN_HIGH_FPS_MIN_SEND_KBPS: u32 = 8_000;
 const BBR_BTL_BW_WINDOW: Duration = Duration::from_secs(10);
 const BBR_CRUISE_HEADROOM: f64 = 0.94;
 const BBR_DRAIN_FACTOR: f64 = GCC_BACKOFF_FACTOR;
-const BBR_PROBE_UP_FACTOR: f64 = 1.16;
-const BBR_BREAKTHROUGH_RATIO: f64 = 1.06;
 
 #[derive(Debug, Clone, Copy)]
 struct PacketGroup {
@@ -242,60 +209,35 @@ pub struct GccController {
     prev_rtt_ms: Option<f64>,
     rtt_jitter_ewma_ms: f64,
     standing_queue_since: Option<Instant>,
+    last_standing_queue_ms: f64,
+    last_standing_queue_hold_ms: f64,
     handover_candidate_since: Option<Instant>,
     handover_min_rtt_ms: f64,
     handover_max_rtt_ms: f64,
-    // 4-state BBR-Media wire-budget estimator state
+    handover_reanchored: bool,
+    // Minimal 3-state physical rate controller (`Startup` / `Cruise` / `Drain`)
     phase: BbrPhase,
     in_startup: bool,
     observed_loss_rate: f64,
     last_acked_receive_kbps: Option<u32>,
     btl_bw_window: VecDeque<(Instant, u32)>,
+    /// Physical bottleneck capacity estimate `C_hat` anchored by real saturated congestion or
+    /// confirmed micro-probe breakthroughs.
     ceiling_kbps: Option<u32>,
-    /// Last bottleneck delivery rate anchored by a real congestion event (policer loss / queue /
-    /// ProbeUp wall hit), never overwritten by speculative uncontested nudges.
-    proven_bottleneck_kbps: Option<u32>,
-    /// Consecutive clean feedback ticks delivering `>= 1.18x * proven_bottleneck_kbps`.
-    bottleneck_disproven_ticks: u8,
-    /// `Some(entry_acked_kbps)` during post-disproven-bottleneck `Startup` so DRS-downscaled
-    /// streams can bridge `1.83x` spatial rung jumps (`2.25x` clean-delivery cap) without
-    /// changing cold-start Startup; automatically clears back to standard `1.50x` Startup as soon
-    /// as `acked` grows `>= 1.35x` above `entry_acked_kbps` (confirming DRS already upscaled).
-    bottleneck_disproven_entry_acked_kbps: Option<u32>,
-    probe_interval: Duration,
-    phase_until: Option<Instant>,
-    next_probe_at: Option<Instant>,
-    probe_baseline_ceiling_kbps: u32,
-    probe_baseline_acked_kbps: u32,
-    probe_peak_acked_kbps: u32,
-    consecutive_probe_breakthroughs: u8,
+    drain_entered_at: Option<Instant>,
+    drain_min_until: Option<Instant>,
     pacing_gain: f64,
     last_backoff_at: Option<Instant>,
     last_real_congestion_backoff_at: Option<Instant>,
-    last_probe_wall_hit_at: Option<Instant>,
     last_increase_at: Option<Instant>,
     last_acked_anchor_cut_at: Option<Instant>,
     severe_loss_since: Option<Instant>,
-    burst_warmup_until: Option<Instant>,
+    mild_deficit_ticks: u8,
     was_app_limited: bool,
-    post_warmup_hold_pending: bool,
     pacer_queue_delay_ms: u32,
-    uncontested_nudge_cooldown: Duration,
-    last_uncontested_nudge_at: Option<Instant>,
-    /// Ceiling/target that triggered a finite policer wall hit after a speculative nudge or
-    /// disproven-bottleneck probe; prevents post-crash recovery `delivered_more` below this rate
-    /// from prematurely resetting `uncontested_nudge_cooldown` back to `15s`.
-    last_failed_nudge_ceiling_kbps: Option<u32>,
-    /// Recent hard loss-wall memory (expires after `BBR_LOSS_WALL_TTL` or on path roam/handover
-    /// or clean breakthrough above the wall): tracks confirmed delivery ceiling, crashing wire
-    /// target cap, timestamp, and repeated hit count so `ProbeUp` never repeatedly slams into the
-    /// same cellular wall every ~20s.
-    loss_wall_acked_kbps: Option<u32>,
-    loss_wall_attempted_kbps: Option<u32>,
-    loss_wall_at: Option<Instant>,
-    loss_wall_hits: u8,
-    /// Tracks how long `rtt > 700ms` has persisted so transient `< 850ms` radio stalls in `Cruise`
-    /// don't corrupt `ceiling_kbps`, while real deep-buffer collapses anchor immediately.
+    burst_mean_len: f64,
+    /// Tracks how long `rtt > 700ms` has persisted so transient `< 1.8s` radio stalls in `Cruise`
+    /// don't corrupt `C_hat`, while real deep-buffer collapses anchor immediately.
     high_rtt_glitch_since: Option<Instant>,
     high_fps_eligible_since: Option<Instant>,
 }
@@ -331,43 +273,30 @@ impl GccController {
             prev_rtt_ms: None,
             rtt_jitter_ewma_ms: 0.0,
             standing_queue_since: None,
+            last_standing_queue_ms: 0.0,
+            last_standing_queue_hold_ms: GCC_STANDING_QUEUE_HOLD_MS,
             handover_candidate_since: None,
             handover_min_rtt_ms: 0.0,
             handover_max_rtt_ms: 0.0,
+            handover_reanchored: false,
             phase: BbrPhase::Startup,
             in_startup: true,
             observed_loss_rate: 0.0,
             last_acked_receive_kbps: None,
             btl_bw_window: VecDeque::with_capacity(128),
             ceiling_kbps: None,
-            proven_bottleneck_kbps: None,
-            bottleneck_disproven_ticks: 0,
-            bottleneck_disproven_entry_acked_kbps: None,
-            probe_interval: BBR_PROBE_INTERVAL_INITIAL,
-            phase_until: None,
-            next_probe_at: None,
-            probe_baseline_ceiling_kbps: 0,
-            probe_baseline_acked_kbps: 0,
-            probe_peak_acked_kbps: 0,
-            consecutive_probe_breakthroughs: 0,
+            drain_entered_at: None,
+            drain_min_until: None,
             pacing_gain: 1.00,
             last_backoff_at: None,
             last_real_congestion_backoff_at: None,
-            last_probe_wall_hit_at: None,
             last_increase_at: None,
             last_acked_anchor_cut_at: None,
             severe_loss_since: None,
-            burst_warmup_until: None,
+            mild_deficit_ticks: 0,
             was_app_limited: false,
-            post_warmup_hold_pending: false,
             pacer_queue_delay_ms: 0,
-            uncontested_nudge_cooldown: BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL,
-            last_uncontested_nudge_at: None,
-            last_failed_nudge_ceiling_kbps: None,
-            loss_wall_acked_kbps: None,
-            loss_wall_attempted_kbps: None,
-            loss_wall_at: None,
-            loss_wall_hits: 0,
+            burst_mean_len: 1.0,
             high_rtt_glitch_since: None,
             high_fps_eligible_since: None,
         }
@@ -389,6 +318,24 @@ impl GccController {
         self.pacing_gain
     }
 
+    pub fn standing_queue_ms(&self) -> f64 {
+        self.last_standing_queue_ms
+    }
+
+    pub fn standing_queue_hold_ms(&self) -> f64 {
+        self.last_standing_queue_hold_ms
+    }
+
+    pub fn is_app_limited(&self) -> bool {
+        self.was_app_limited
+    }
+
+    /// Consumes and returns `true` when a 500ms step-function path handover (`E10`) re-anchored
+    /// `baseline_rtt_ms`, signaling [`super::probe::MicroProbeController`] to reset `T_probe`.
+    pub fn take_handover_reanchored(&mut self) -> bool {
+        std::mem::take(&mut self.handover_reanchored)
+    }
+
     /// Updates live pacer queued wire delay so active bursts draining through `FramePacer`
     /// (`pacer_queue_delay_ms > 0`) are never misclassified as `app_limited`.
     pub fn set_pacer_queue_delay_ms(&mut self, delay_ms: u32) {
@@ -399,19 +346,93 @@ impl GccController {
         self.pacer_queue_delay_ms
     }
 
+    /// Updates the sender-estimated Gilbert-Elliott mean burst length so flat-queue, zero-deficit
+    /// correlated wireless burst variance (`8%..15%` over short windows on `B = 5` paths like `E07`)
+    /// is never mistaken for a policer collapse that ratchets `C_hat` downward.
+    pub fn set_burst_mean_len(&mut self, mean_burst_len: f64) {
+        if mean_burst_len.is_finite() {
+            self.burst_mean_len = mean_burst_len.max(1.0);
+        }
+    }
+
     pub fn had_recent_real_congestion(&self, now: Instant) -> bool {
         self.last_real_congestion_backoff_at
             .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(10))
     }
 
-    /// Arms burst warmup (`max(600ms, 2 * rtt)`) on `StreamPerFrame -> VelaRtc` entry when
-    /// `current_kbps > 3_200` so high-RTT paths also get full `2 * rtt` protection.
-    pub fn arm_burst_warmup(&mut self, now: Instant, rtt: Duration) {
-        if self.current_kbps > 3_200 {
-            let warmup = rtt.saturating_mul(2).max(Duration::from_millis(600));
-            self.burst_warmup_until = Some(now + warmup);
-            self.post_warmup_hold_pending = true;
+    /// Applies a confirmed [`super::probe::ProbeOutcome::Breakthrough`] cleanly onto `C_hat`:
+    /// either lifts `ceiling_kbps` monotonically while remaining in smooth `Cruise`, or returns to
+    /// `Startup` once capacity climbs past `25 Mbps` or completes the cascade (`1.28 -> 1.60 -> 2.00x`).
+    pub fn apply_probe_breakthrough(
+        &mut self,
+        achieved_kbps: u32,
+        should_enter_startup: bool,
+        now: Instant,
+    ) -> AbrAction {
+        let clamped = achieved_kbps.clamp(self.min_kbps, self.max_kbps);
+        if should_enter_startup {
+            self.ceiling_kbps = None;
+            self.phase = BbrPhase::Startup;
+            self.in_startup = true;
+            self.pacing_gain = 1.00;
+            self.drain_entered_at = None;
+            self.drain_min_until = None;
+            self.current_kbps = self
+                .current_kbps
+                .max(clamped)
+                .clamp(self.min_kbps, self.max_kbps);
+        } else {
+            let lifted = self
+                .ceiling_kbps
+                .map_or(clamped, |old| old.max(clamped))
+                .clamp(self.min_kbps, self.max_kbps);
+            self.ceiling_kbps = Some(lifted);
+            if self.phase == BbrPhase::Cruise {
+                let cruise = ((f64::from(lifted)) * BBR_CRUISE_HEADROOM)
+                    .round()
+                    .clamp(f64::from(self.min_kbps), f64::from(self.max_kbps))
+                    as u32;
+                self.current_kbps = cruise;
+            }
         }
+        self.last_increase_at = Some(now);
+        self.current_action()
+    }
+
+    /// Applies a confirmed [`super::probe::ProbeOutcome::WallHit`] with ZERO video disruption:
+    /// stays in `Cruise` (no Drain crash) and NEVER lowers `C_hat` from a `24–36ms` micro-probe
+    /// (preventing a random Gilbert-Elliott wireless burst colliding with a short impulse from
+    /// ratcheting `C_hat` downward on `E07`; genuine sustained drops are anchored by GCC's full
+    /// feedback loop). If a mid-cascade probe (`cascade_step > 0`) discovered a higher wall above
+    /// `1.05 * old_ceil`, lifts `C_hat` cleanly to lock the discovered capacity.
+    pub fn apply_probe_wall_hit(
+        &mut self,
+        confirmed_deliv_kbps: Option<u32>,
+        cascade_step: u8,
+        _now: Instant,
+    ) -> AbrAction {
+        if cascade_step > 0
+            && let (Some(old_ceil), Some(confirmed)) = (
+                self.ceiling_kbps,
+                confirmed_deliv_kbps.filter(|&k| k >= 600),
+            )
+        {
+            let confirmed_clamped = confirmed.clamp(self.min_kbps, self.max_kbps);
+            if u64::from(confirmed_clamped) * 100 > u64::from(old_ceil) * 105 {
+                let discovered = ((f64::from(confirmed_clamped)) * 0.97)
+                    .round()
+                    .clamp(f64::from(old_ceil), f64::from(self.max_kbps))
+                    as u32;
+                self.ceiling_kbps = Some(discovered);
+                if self.phase == BbrPhase::Cruise {
+                    self.current_kbps = ((f64::from(discovered)) * BBR_CRUISE_HEADROOM)
+                        .round()
+                        .clamp(f64::from(self.min_kbps), f64::from(self.max_kbps))
+                        as u32;
+                }
+            }
+        }
+        self.current_action()
     }
 
     pub fn set_caps(&mut self, max_kbps: u32, max_fps: u8) {
@@ -464,44 +485,30 @@ impl GccController {
         self.prev_rtt_ms = None;
         self.rtt_jitter_ewma_ms = 0.0;
         self.standing_queue_since = None;
+        self.last_standing_queue_ms = 0.0;
+        self.last_standing_queue_hold_ms = GCC_STANDING_QUEUE_HOLD_MS;
         self.handover_candidate_since = None;
         self.handover_min_rtt_ms = 0.0;
         self.handover_max_rtt_ms = 0.0;
+        self.handover_reanchored = false;
         self.btl_bw_window.clear();
         self.ceiling_kbps = None;
-        self.proven_bottleneck_kbps = None;
-        self.bottleneck_disproven_ticks = 0;
-        self.bottleneck_disproven_entry_acked_kbps = None;
-        self.probe_interval = BBR_PROBE_INTERVAL_INITIAL;
-        self.phase_until = None;
-        self.next_probe_at = None;
-        self.probe_baseline_ceiling_kbps = 0;
-        self.probe_baseline_acked_kbps = 0;
-        self.probe_peak_acked_kbps = 0;
-        self.consecutive_probe_breakthroughs = 0;
+        self.drain_entered_at = None;
+        self.drain_min_until = None;
         self.last_backoff_at = None;
         self.last_real_congestion_backoff_at = None;
-        self.last_probe_wall_hit_at = None;
         self.last_increase_at = Some(now);
         self.last_acked_anchor_cut_at = None;
         self.severe_loss_since = None;
-        self.burst_warmup_until = if self.current_kbps > 3_200 {
-            Some(now + Duration::from_millis(600))
-        } else {
-            None
-        };
+        self.mild_deficit_ticks = 0;
         self.was_app_limited = false;
-        self.post_warmup_hold_pending = self.burst_warmup_until.is_some();
         self.pacer_queue_delay_ms = 0;
-        self.uncontested_nudge_cooldown = BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL;
-        self.last_uncontested_nudge_at = None;
-        self.last_failed_nudge_ceiling_kbps = None;
-        self.clear_loss_wall();
+        self.burst_mean_len = 1.0;
         self.high_rtt_glitch_since = None;
         self.high_fps_eligible_since = None;
     }
 
-    /// Clears trendline, RTT, warmup, and deficit history on `VelaRtc -> StreamPerFrame` exit
+    /// Clears trendline, RTT, and queue history on `VelaRtc -> StreamPerFrame` exit
     /// without altering the target bitrate envelope.
     pub fn clear_history_on_exit(&mut self, now: Instant) {
         self.usage = BandwidthUsage::Normal;
@@ -524,39 +531,29 @@ impl GccController {
         self.prev_rtt_ms = None;
         self.rtt_jitter_ewma_ms = 0.0;
         self.standing_queue_since = None;
+        self.last_standing_queue_ms = 0.0;
+        self.last_standing_queue_hold_ms = GCC_STANDING_QUEUE_HOLD_MS;
         self.handover_candidate_since = None;
         self.handover_min_rtt_ms = 0.0;
         self.handover_max_rtt_ms = 0.0;
+        self.handover_reanchored = false;
         self.observed_loss_rate = 0.0;
         self.last_acked_receive_kbps = None;
         self.btl_bw_window.clear();
         self.ceiling_kbps = None;
-        self.proven_bottleneck_kbps = None;
-        self.bottleneck_disproven_ticks = 0;
-        self.bottleneck_disproven_entry_acked_kbps = None;
         self.phase = BbrPhase::Startup;
-        self.probe_interval = BBR_PROBE_INTERVAL_INITIAL;
-        self.phase_until = None;
-        self.next_probe_at = None;
-        self.probe_baseline_ceiling_kbps = 0;
-        self.probe_baseline_acked_kbps = 0;
-        self.probe_peak_acked_kbps = 0;
-        self.consecutive_probe_breakthroughs = 0;
+        self.drain_entered_at = None;
+        self.drain_min_until = None;
         self.pacing_gain = 1.00;
         self.last_backoff_at = None;
         self.last_real_congestion_backoff_at = None;
-        self.last_probe_wall_hit_at = None;
         self.last_increase_at = Some(now);
         self.last_acked_anchor_cut_at = None;
         self.severe_loss_since = None;
-        self.burst_warmup_until = None;
+        self.mild_deficit_ticks = 0;
         self.was_app_limited = false;
-        self.post_warmup_hold_pending = false;
         self.pacer_queue_delay_ms = 0;
-        self.uncontested_nudge_cooldown = BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL;
-        self.last_uncontested_nudge_at = None;
-        self.last_failed_nudge_ceiling_kbps = None;
-        self.clear_loss_wall();
+        self.burst_mean_len = 1.0;
         self.high_rtt_glitch_since = None;
         self.high_fps_eligible_since = None;
     }
@@ -667,6 +664,32 @@ impl GccController {
         last_acked_packet_sent_at: Option<Instant>,
         causal_loss_override: Option<f64>,
     ) -> AbrAction {
+        self.on_feedback_with_delivery_sample_and_blackout(
+            feedback,
+            now,
+            rtt,
+            actual_send_kbps,
+            delivery_sample,
+            last_acked_packet_sent_at,
+            causal_loss_override,
+            false,
+        )
+    }
+
+    /// Full feedback entrypoint with explicit `blackout_watchdog_active` signal (`E08`:
+    /// `Δrx_pkts == 0` for `>= max(3 * RTT, 250ms)` freezes `C_hat` and rejects stale flight).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_feedback_with_delivery_sample_and_blackout(
+        &mut self,
+        feedback: &VideoFeedbackDatagram,
+        now: Instant,
+        rtt: Duration,
+        actual_send_kbps: Option<u32>,
+        delivery_sample: DeliveryRateSample,
+        last_acked_packet_sent_at: Option<Instant>,
+        causal_loss_override: Option<f64>,
+        blackout_watchdog_active: bool,
+    ) -> AbrAction {
         let loss_rate = causal_loss_override
             .unwrap_or_else(|| feedback.loss_rate())
             .clamp(0.0, 1.0);
@@ -704,6 +727,8 @@ impl GccController {
         // so peak-to-min spans ~2.8x EWMA jitter) so 0-queue 5G jitter never freezes Startup
         // while 0-jitter DERP (`rtt_jitter_ewma_ms ~ 0`) stays tight at `base_hold_ms`!
         let standing_queue_hold_ms = base_hold_ms.max(self.rtt_jitter_ewma_ms * 2.8);
+        self.last_standing_queue_ms = standing_queue_ms;
+        self.last_standing_queue_hold_ms = standing_queue_hold_ms;
         let standing_queue_hold_dur = if zero_loss_wan {
             Duration::from_millis(
                 ((self.baseline_rtt_ms - 50.0).max(0.0) * 6.0
@@ -720,11 +745,6 @@ impl GccController {
         } else {
             GCC_STANDING_QUEUE_HOLD_DURATION
         };
-        // On WAN/cellular paths at 0% loss:
-        // - Flat-slope cellular jitter bumps & periodic 50ms 5G radio scheduling spikes require
-        //   sustained dwell (`>= 350ms` flat or `>= 180ms` with strong positive trend > 4.0)
-        //   so a single 50ms 5G spike NEVER latches a fake bottleneck ceiling, while genuine
-        //   deep-buffer DERP queues drain cleanly below 35ms.
         let actively_growing_queue = self.trendline_slope > 0.0 && self.modified_trend > 4.0;
         let wan_growing_backoff_ms = (self.baseline_rtt_ms * 0.55).max(25.0);
         let sustained_standing_queue = if standing_queue_ms >= standing_queue_backoff_ms {
@@ -748,7 +768,7 @@ impl GccController {
             false
         };
 
-        self.update_aimd(
+        self.update_3state(
             now,
             rtt,
             loss_rate,
@@ -758,7 +778,9 @@ impl GccController {
             last_acked_packet_sent_at,
             standing_queue_ms,
             standing_queue_hold_ms,
+            standing_queue_backoff_ms,
             sustained_standing_queue,
+            blackout_watchdog_active,
         );
         self.current_action()
     }
@@ -844,7 +866,7 @@ impl GccController {
                         self.baseline_rtt_ms = new_baseline;
                         self.standing_queue_since = None;
                         self.handover_candidate_since = None;
-                        self.clear_loss_wall();
+                        self.handover_reanchored = true;
                     }
                 }
             }
@@ -876,40 +898,30 @@ impl GccController {
         self.prev_rtt_ms = None;
         self.rtt_jitter_ewma_ms = 0.0;
         self.standing_queue_since = None;
+        self.last_standing_queue_ms = 0.0;
+        self.last_standing_queue_hold_ms = GCC_STANDING_QUEUE_HOLD_MS;
         self.handover_candidate_since = None;
         self.handover_min_rtt_ms = 0.0;
         self.handover_max_rtt_ms = 0.0;
+        self.handover_reanchored = false;
         self.phase = BbrPhase::Startup;
         self.in_startup = true;
         self.observed_loss_rate = 0.0;
         self.last_acked_receive_kbps = None;
         self.btl_bw_window.clear();
         self.ceiling_kbps = None;
-        self.proven_bottleneck_kbps = None;
-        self.bottleneck_disproven_ticks = 0;
-        self.bottleneck_disproven_entry_acked_kbps = None;
-        self.probe_interval = BBR_PROBE_INTERVAL_INITIAL;
-        self.phase_until = None;
-        self.next_probe_at = None;
-        self.probe_baseline_ceiling_kbps = 0;
-        self.probe_baseline_acked_kbps = 0;
-        self.probe_peak_acked_kbps = 0;
-        self.consecutive_probe_breakthroughs = 0;
+        self.drain_entered_at = None;
+        self.drain_min_until = None;
         self.pacing_gain = 1.00;
         self.last_backoff_at = None;
         self.last_real_congestion_backoff_at = None;
-        self.last_probe_wall_hit_at = None;
         self.last_increase_at = Some(now);
         self.last_acked_anchor_cut_at = None;
         self.severe_loss_since = None;
-        self.burst_warmup_until = None;
+        self.mild_deficit_ticks = 0;
         self.was_app_limited = false;
-        self.post_warmup_hold_pending = false;
         self.pacer_queue_delay_ms = 0;
-        self.uncontested_nudge_cooldown = BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL;
-        self.last_uncontested_nudge_at = None;
-        self.last_failed_nudge_ceiling_kbps = None;
-        self.clear_loss_wall();
+        self.burst_mean_len = 1.0;
         self.high_rtt_glitch_since = None;
         self.high_fps_eligible_since = None;
     }
@@ -1220,129 +1232,17 @@ impl GccController {
         self.btl_bw_window.front().map(|&(_, bw)| bw)
     }
 
-    fn clear_loss_wall(&mut self) {
-        self.loss_wall_acked_kbps = None;
-        self.loss_wall_attempted_kbps = None;
-        self.loss_wall_at = None;
-        self.loss_wall_hits = 0;
-    }
-
-    fn expire_stale_loss_wall(&mut self, now: Instant) {
-        if self
-            .loss_wall_at
-            .is_some_and(|t| now.saturating_duration_since(t) >= BBR_LOSS_WALL_TTL)
-        {
-            self.clear_loss_wall();
-            self.probe_interval = self.probe_interval.min(BBR_PROBE_INTERVAL_MAX);
-        }
-    }
-
-    fn active_loss_wall(&self, now: Instant) -> Option<(u32, u32, u8)> {
-        let at = self.loss_wall_at?;
-        if now.saturating_duration_since(at) >= BBR_LOSS_WALL_TTL {
-            return None;
-        }
-        let acked = self.loss_wall_acked_kbps?;
-        let cap = self
-            .loss_wall_attempted_kbps
-            .unwrap_or_else(|| ((f64::from(acked)) * BBR_LOSS_WALL_PROBE_FACTOR).round() as u32);
-        Some((acked, cap, self.loss_wall_hits))
-    }
-
-    fn record_loss_wall(
-        &mut self,
-        now: Instant,
-        wall_acked_kbps: u32,
-        attempted_kbps: u32,
-        from_probe_up: bool,
-        hard_loss: bool,
-    ) {
-        let wall_acked = wall_acked_kbps.clamp(self.min_kbps, self.max_kbps);
-        let min_cap = ((f64::from(wall_acked)) * BBR_LOSS_WALL_MIN_CAP_RATIO).round() as u32;
-        let max_cap = ((f64::from(wall_acked)) * BBR_LOSS_WALL_MAX_CAP_RATIO).round() as u32;
-        let candidate_cap = attempted_kbps
-            .clamp(min_cap, max_cap)
-            .clamp(self.min_kbps, self.max_kbps);
-
-        let same_wall = self.loss_wall_acked_kbps.is_some_and(|prev_acked| {
-            let lo = ((f64::from(prev_acked)) * 0.80).round() as u32;
-            let hi = ((f64::from(prev_acked)) * 1.20).round() as u32;
-            (lo..=hi).contains(&wall_acked)
-        }) && self
-            .loss_wall_at
-            .is_some_and(|t| now.saturating_duration_since(t) < BBR_LOSS_WALL_TTL);
-
-        if same_wall {
-            let distinct_hit = self
-                .loss_wall_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= BBR_LOSS_WALL_REHIT_DEBOUNCE);
-            if distinct_hit {
-                self.loss_wall_hits = self.loss_wall_hits.saturating_add(1).min(6);
-            }
-            if let Some(prev_acked) = self.loss_wall_acked_kbps {
-                self.loss_wall_acked_kbps = Some(
-                    ((f64::from(prev_acked) * 0.60) + (f64::from(wall_acked) * 0.40))
-                        .round()
-                        .clamp(f64::from(self.min_kbps), f64::from(self.max_kbps))
-                        as u32,
-                );
-            }
-            let updated_wall = self.loss_wall_acked_kbps.unwrap_or(wall_acked);
-            let floor_cap =
-                ((f64::from(updated_wall)) * BBR_LOSS_WALL_MIN_CAP_RATIO).round() as u32;
-            self.loss_wall_attempted_kbps = Some(
-                self.loss_wall_attempted_kbps
-                    .map_or(candidate_cap, |prev| prev.min(candidate_cap))
-                    .max(floor_cap)
-                    .clamp(self.min_kbps, self.max_kbps),
-            );
-            self.loss_wall_at = Some(now);
-        } else {
-            self.loss_wall_acked_kbps = Some(wall_acked);
-            self.loss_wall_attempted_kbps = Some(candidate_cap);
-            self.loss_wall_at = Some(now);
-            self.loss_wall_hits = 1;
-            // New capacity regime (e.g. 20M -> 3.5M step-down): never inherit a 32-60s backoff
-            // from an unrelated prior wall!
-            self.probe_interval = BBR_PROBE_INTERVAL_INITIAL;
-        }
-
-        if from_probe_up {
-            self.last_probe_wall_hit_at = Some(now);
-            if self.loss_wall_hits >= 2 {
-                let min_backoff = if hard_loss {
-                    Duration::from_secs(16)
-                } else {
-                    Duration::from_secs(12)
-                };
-                self.probe_interval = self
-                    .probe_interval
-                    .saturating_mul(2)
-                    .max(min_backoff)
-                    .min(BBR_LOSS_WALL_PROBE_INTERVAL_MAX);
-            } else if hard_loss {
-                self.probe_interval = self
-                    .probe_interval
-                    .saturating_mul(2)
-                    .max(Duration::from_secs(8))
-                    .min(BBR_PROBE_INTERVAL_MAX);
-            } else {
-                self.probe_interval =
-                    (self.probe_interval.saturating_mul(2)).min(BBR_PROBE_INTERVAL_MAX);
-            }
-        }
-    }
-
-    /// Clean 4-state BBR-Media wire-budget estimator (`Startup / Cruise / ProbeUp / Drain`):
-    /// - Separates physical congestion (delay overuse OR policer delivery-rate saturation
-    ///   `acked < 0.85 * send`) from unconstrained wireless random/burst loss (`acked >= 0.85 * send`).
-    /// - Remembers proven `ceiling_kbps` across static idle (never inflating blindly to 16 Mbps
-    ///   into a 4.5 Mbps wall, and never deadlocking 50 Mbps fiber when motion resumes).
-    /// - Eliminates 200ms AIMD sawtooth crashes by cruising at `0.94 * ceiling` (`gain = 1.0`)
-    ///   with exponential-backoff bounded `+15%` probes (`3s -> 6s -> 8s`) that break the ceiling
-    ///   immediately when `acked` actually grows (`>= 1.07 * ceiling`).
+    /// Minimal 3-state physical rate controller (`Startup` / `Cruise` / `Drain`):
+    /// - Separates physical congestion (queue buildup OR current-epoch policer saturation
+    ///   `acked < 0.85 * send`) from unconstrained wireless random/burst loss (`acked >= 0.85 * send`,
+    ///   flat queue -> healed by RS FEC with zero rate cut).
+    /// - `Drain` exits strictly on **measured queue clearance** (`standing_queue_ms < q_clear`),
+    ///   while never ignoring live full-FIFO `R_deliv` when `q > q_thresh && q_dot > 0` (`E21f` Attack 3).
+    /// - `Cruise` holds steady `0.94 * C_hat` (`pacing_gain = 1.0`, zero sawtooth); capacity
+    ///   expansion & `η_marg` classification are handled by [`super::probe::MicroProbeController`].
+    /// - `E08` blackout watchdog freezes `C_hat` and rejects stale flight across radio blackouts.
     #[allow(clippy::too_many_arguments)]
-    fn update_aimd(
+    fn update_3state(
         &mut self,
         now: Instant,
         rtt: Duration,
@@ -1353,9 +1253,10 @@ impl GccController {
         last_acked_packet_sent_at: Option<Instant>,
         standing_queue_ms: f64,
         standing_queue_hold_ms: f64,
+        standing_queue_backoff_ms: f64,
         sustained_standing_queue: bool,
+        blackout_watchdog_active: bool,
     ) {
-        self.expire_stale_loss_wall(now);
         if let Some(acked) = acked_receive_kbps {
             // AppLimited samples may raise `btl_bw` / capacity lower bound when exceeding prior
             // observations, and NEVER lower an existing capacity estimate.
@@ -1367,16 +1268,12 @@ impl GccController {
                 && let Some(ceil) = self.ceiling_kbps
                 && acked > ceil
             {
-                let lifted = acked.clamp(self.min_kbps, self.max_kbps);
-                self.ceiling_kbps = Some(lifted);
-                if self.proven_bottleneck_kbps.is_some_and(|p| lifted > p) {
-                    self.proven_bottleneck_kbps = Some(lifted);
-                }
+                self.ceiling_kbps = Some(acked.clamp(self.min_kbps, self.max_kbps));
             }
         }
-        // Only non-AppLimited (MeasuredSaturated) samples may anchor downward cuts or trigger
+        // Only non-AppLimited (`MeasuredSaturated`) samples may anchor downward cuts or trigger
         // delivery-deficit congestion checks.
-        let saturated_acked_kbps = if sample_is_app_limited {
+        let saturated_acked_kbps = if sample_is_app_limited || blackout_watchdog_active {
             None
         } else {
             acked_receive_kbps
@@ -1389,59 +1286,37 @@ impl GccController {
         let btl_bw = self.current_btl_bw();
         let in_handover_dwell = self.handover_candidate_since.is_some();
 
-        // Detect idle/app-limited -> active burst wake transition and auto-arm burst warmup so
-        // the 500ms sliding `acked_receive_kbps` window is not guillotined by diluted silence.
-        // During `ProbeUp`, compare against `probe_baseline_ceiling_kbps` (at `< 35%`, i.e., true
-        // static desktop idle) rather than `< 52%` of the newly bumped `1.16x` target so active
-        // video isn't falsely aborted 250ms into a 600ms probe before the encoder ramps!
-        let app_limited_ref_kbps = if self.phase == BbrPhase::ProbeUp {
-            self.probe_baseline_ceiling_kbps.max(self.min_kbps)
-        } else {
-            self.current_kbps
-        };
-        let app_limited_pct: u64 = if self.phase == BbrPhase::ProbeUp
-            || (self.phase == BbrPhase::Startup
-                && self.bottleneck_disproven_entry_acked_kbps.is_some())
-        {
-            35
-        } else {
-            52
-        };
         let send_is_app_limited = sample_is_app_limited
             || (self.pacer_queue_delay_ms <= 10
                 && !(self.usage == BandwidthUsage::Overusing && standing_queue_ms >= 50.0)
-                && actual_send_kbps.is_some_and(|send| {
-                    u64::from(send) * 100 < u64::from(app_limited_ref_kbps) * app_limited_pct
-                }));
-        if self.was_app_limited
-            && !send_is_app_limited
-            && self.ceiling_kbps.is_none()
-            && self.current_kbps > 3_200
-        {
-            let warmup = rtt.saturating_mul(2).max(Duration::from_millis(600));
-            self.burst_warmup_until = Some(now + warmup);
-            self.post_warmup_hold_pending = true;
-        }
-        let in_burst_warmup = self.burst_warmup_until.is_some_and(|u| now < u);
+                && actual_send_kbps
+                    .is_some_and(|send| u64::from(send) * 100 < u64::from(self.current_kbps) * 52));
 
         // 1. Physical congestion vs unconstrained wireless loss classification:
-        //    - `delay_congested`: Trendline overuse OR sustained standing queue buildup.
-        //    - `delivery_deficit`: receiver delivered < 85% of what wire actually sent (`send > 400k`).
-        //    - `policer_loss`: loss > 2.5% paired with delivery deficit (saturation), OR severe
-        //      loss > 8% (`GCC_SEVERE_LOSS_THRESHOLD`). Uncongested 1-3% wireless loss
-        //      (`acked >= 0.85 * send`, flat delay) is NOT classified as congestion — 0-RTT FEC
-        //      heals it without collapsing rate!
-        let delivery_deficit = !in_burst_warmup
-            && actual_send_kbps.is_some_and(|send| {
-                send >= 400
-                    && saturated_acked_kbps
-                        .is_some_and(|acked| u64::from(acked) * 100 < u64::from(send) * 85)
-            });
+        //    - `deep_deficit`: `acked < 80% * send` triggers immediately.
+        //    - `mild_deficit`: `80%..85% * send` requires 2 consecutive ticks (rejecting 1-tick
+        //      high-RTT EU240 measurement jitter without any 600ms startup blindfold!).
+        let deep_deficit = actual_send_kbps.is_some_and(|send| {
+            send >= 400
+                && saturated_acked_kbps
+                    .is_some_and(|acked| u64::from(acked) * 100 < u64::from(send) * 80)
+        });
+        let raw_deficit = actual_send_kbps.is_some_and(|send| {
+            send >= 400
+                && saturated_acked_kbps
+                    .is_some_and(|acked| u64::from(acked) * 100 < u64::from(send) * 85)
+        });
+        if raw_deficit {
+            self.mild_deficit_ticks = self.mild_deficit_ticks.saturating_add(1);
+        } else {
+            self.mild_deficit_ticks = 0;
+        }
+        let delivery_deficit = deep_deficit
+            || self.mild_deficit_ticks >= 2
+            || (raw_deficit && loss_rate > GCC_SEVERE_LOSS_THRESHOLD);
+
         // Ignore phantom zero-loss, low-queue, zero-deficit TWCC `Overusing` ripples in `Cruise`
-        // (e.g. a single 25 KB VBV frame serializing in ~13ms at 15 Mbps with 0% loss and 100%
-        // delivery) so `Cruise` NEVER ratchets `ceiling_kbps` downward by -3%/s or masks a
-        // subsequent step-function handover! Genuine deep-buffer queues still trip
-        // `sustained_standing_queue` or exceed `max(hold, 25ms)` / show `delivery_deficit`.
+        // (e.g. a single 25 KB VBV frame serializing at 15 Mbps with 0% loss and 100% delivery).
         let cruise_queue_guard_ms = standing_queue_hold_ms.max(25.0);
         let phantom_zero_queue_overuse = self.phase == BbrPhase::Cruise
             && self.usage == BandwidthUsage::Overusing
@@ -1454,8 +1329,7 @@ impl GccController {
             || (!in_handover_dwell
                 && sustained_standing_queue
                 && self.usage != BandwidthUsage::Underusing);
-        // Track whether severe loss (> 8%) is genuinely sustained (`>= max(250ms, rtt)`) vs a
-        // single-tick wireless burst or post-blackout window tail.
+
         let sustained_severe_loss = if loss_rate > GCC_SEVERE_LOSS_THRESHOLD {
             let since = *self.severe_loss_since.get_or_insert(now);
             now.saturating_duration_since(since) >= rtt.max(Duration::from_millis(250))
@@ -1463,6 +1337,10 @@ impl GccController {
             self.severe_loss_since = None;
             false
         };
+        let flat_queue_wireless_burst = self.burst_mean_len > 1.5
+            && standing_queue_ms < standing_queue_hold_ms
+            && !raw_deficit
+            && self.usage != BandwidthUsage::Overusing;
         let policer_loss = !in_handover_dwell
             && ((loss_rate > 0.025 && delivery_deficit)
                 || (loss_rate > GCC_SEVERE_LOSS_THRESHOLD
@@ -1470,23 +1348,23 @@ impl GccController {
                         || acked_receive_kbps.is_none()
                         || delivery_deficit
                         || standing_queue_ms >= standing_queue_hold_ms
-                        || sustained_severe_loss))
+                        || (sustained_severe_loss && !flat_queue_wireless_burst)))
                 || loss_rate >= 0.15);
-        let is_blackout_anomaly = rtt > Duration::from_millis(700)
+        let is_blackout_anomaly = blackout_watchdog_active
+            || rtt > Duration::from_millis(700)
             || loss_rate > 0.45
             || acked_receive_kbps.is_some_and(|a| a < 350);
         let congested = delay_congested || policer_loss;
 
-        // 2. Application-limited (static desktop / menu):
-        //    Never slash to idle `acked`, never clear a proven `ceiling_kbps`, and never blindly
-        //    inflate into an unknown ceiling in silence.
+        // 2. Application-limited (static desktop / menu): preserve proven `C_hat`, never slash to
+        //    idle `acked` and never blindly inflate in silence.
         let is_app_limited = send_is_app_limited && !congested;
         self.was_app_limited = is_app_limited;
 
         // 3. Universal Congestion Handler (active from any phase).
         if congested {
-            // If we already backed off via an acked-anchored cut and delay is clear, hold for
-            // `2 * rtt` while pre-cut loss ages out of the receiver's 1s/512-packet feedback window.
+            // `rate_epoch` / pre-cut loss fence: while pre-cut *loss* flushes out of the receiver
+            // window after an acked-anchored cut, NEVER double-cut on flat-delay stale loss.
             let stale_loss_window_flush = !delay_congested
                 && policer_loss
                 && !delivery_deficit
@@ -1511,22 +1389,30 @@ impl GccController {
                     && now.saturating_duration_since(cut_at)
                         < rtt.saturating_mul(2).max(GCC_MIN_BACKOFF_COOLDOWN)
             });
-            // When no ceiling has been anchored yet (prior cut was a blind `acked == None` guess)
-            // and active Overusing + delivery_deficit now reports a real bottleneck delivery rate
-            // far below `current_kbps`, anchor `ceiling_kbps` immediately instead of stalling 2*RTT
-            // while a deep DERP buffer fills to 1,200ms!
+
+            // `E21f` Attack 3: `rate_epoch` fences pre-cut *loss*, NEVER ignoring live full-FIFO
+            // exit service rate `R_deliv` when `q > q_thresh && q_dot > 0`!
+            let live_fifo_drain_reanchor = self.phase == BbrPhase::Drain
+                && standing_queue_ms > standing_queue_backoff_ms
+                && self.trendline_slope > 0.0
+                && delivery_deficit
+                && !send_is_app_limited
+                && saturated_acked_kbps.is_some_and(|bw| {
+                    let ref_ceil = self.ceiling_kbps.unwrap_or(self.current_kbps);
+                    bw >= 600 && u64::from(bw) * 100 < u64::from(ref_ceil) * 85
+                })
+                && self
+                    .last_backoff_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= GCC_MIN_BACKOFF_COOLDOWN);
+
             let first_ceiling_anchor = self.ceiling_kbps.is_none()
                 && self.usage == BandwidthUsage::Overusing
                 && delivery_deficit
                 && !send_is_app_limited
-                && acked_receive_kbps.is_some_and(|bw| {
+                && saturated_acked_kbps.is_some_and(|bw| {
                     bw >= 600 && u64::from(bw) * 100 < u64::from(self.current_kbps) * 80
                 });
-            // When a transient `> 700ms` Cruise glitch cut (`0.78x`) failed to clear the queue
-            // and either `rtt > 700ms` persists past `1.8s` OR RTT swells past `1,250ms` with a
-            // severe delivery collapse (`acked < 0.60 * current_kbps`), bypass the RTT-sized
-            // `backoff_cooldown` (which itself swells to 2-3s as the buffer fills!) and anchor
-            // the true bottleneck immediately.
+
             let sustained_high_rtt_collapse = self.high_rtt_glitch_since.is_some_and(|since| {
                 now.saturating_duration_since(since) >= GCC_CRUISE_RTT_GLITCH_MAX_DURATION
                     || (rtt >= Duration::from_millis(GCC_CRUISE_RTT_COLLAPSE_MS)
@@ -1535,10 +1421,12 @@ impl GccController {
             let sustained_collapse_anchor = sustained_high_rtt_collapse
                 && delivery_deficit
                 && !send_is_app_limited
-                && acked_receive_kbps.is_some_and(|bw| {
+                && saturated_acked_kbps.is_some_and(|bw| {
                     bw >= 600 && u64::from(bw) * 100 < u64::from(self.current_kbps) * 60
                 });
+
             let cooldown_ok = first_ceiling_anchor
+                || live_fifo_drain_reanchor
                 || sustained_collapse_anchor
                 || (!stale_pre_cut
                     && self
@@ -1546,14 +1434,7 @@ impl GccController {
                         .is_none_or(|t| now.saturating_duration_since(t) >= backoff_cooldown));
 
             if cooldown_ok {
-                let disproven_probe_active = self.bottleneck_disproven_entry_acked_kbps.is_some();
-                let attempted_ceiling_before_cut = self
-                    .ceiling_kbps
-                    .unwrap_or(self.current_kbps)
-                    .max(self.current_kbps);
                 self.in_startup = false;
-                self.bottleneck_disproven_ticks = 0;
-                self.bottleneck_disproven_entry_acked_kbps = None;
                 self.last_backoff_at = Some(now);
                 self.last_increase_at = Some(now);
 
@@ -1563,15 +1444,8 @@ impl GccController {
                     && actual_send_kbps.is_some_and(|send| {
                         u64::from(send) * 100 < u64::from(self.current_kbps) * 70
                     });
-                let protect_diluted_acked = send_is_app_limited
-                    || encoder_under_target_clean
-                    || (in_burst_warmup && loss_rate <= 0.005 && standing_queue_ms < 50.0);
+                let protect_diluted_acked = send_is_app_limited || encoder_under_target_clean;
 
-                // A sudden `> 700ms` RTT stall while already cruising at a proven low-RTT ceiling
-                // dilutes the 500ms TWCC ACK window (`acked` artificially halves while packets sit
-                // in flight); drain cleanly at `0.78x` without overwriting `ceiling_kbps` ONLY
-                // while the stall is genuinely brief (`< 1.8s`), below collapse RTT (`< 1,250ms`),
-                // and low-loss (`<= 5%`). Sustained or growing deep-buffer queues anchor immediately!
                 let high_rtt_brief = !sustained_high_rtt_collapse
                     && rtt < Duration::from_millis(GCC_CRUISE_RTT_COLLAPSE_MS)
                     && self.high_rtt_glitch_since.is_some_and(|since| {
@@ -1585,13 +1459,14 @@ impl GccController {
                     && self.baseline_rtt_ms > 0.0
                     && self.baseline_rtt_ms < 200.0;
 
-                if (is_blackout_anomaly && !delay_congested)
+                if blackout_watchdog_active
+                    || (is_blackout_anomaly && !delay_congested)
                     || proven_cruise_rtt_glitch
                     || protect_diluted_acked
                 {
-                    // Transient WAN blackout OR Overusing while app-limited / under-target /
-                    // in burst-warmup: step smoothly (`0.85x` or `0.78x` on blackout) without
-                    // guillotining to static/diluted `acked` or latching a fake tiny ceiling!
+                    // `E08` blackout watchdog / transient Cruise RTT glitch / app-limited overuse:
+                    // FREEZE `C_hat` (`ceiling_kbps` untouched) and step gently without latching a
+                    // fake tiny ceiling from blackout silence or diluted flight!
                     let factor = if protect_diluted_acked {
                         GCC_BACKOFF_FACTOR
                     } else {
@@ -1602,50 +1477,26 @@ impl GccController {
                     if !protect_diluted_acked {
                         self.last_acked_anchor_cut_at = Some(now);
                         self.severe_loss_since = None;
-                        self.probe_interval = Duration::from_secs(2);
                         self.phase = BbrPhase::Drain;
                         self.pacing_gain = 1.00;
-                        let drain_dur = rtt
-                            .min(Duration::from_millis(350))
-                            .max(Duration::from_millis(160));
-                        self.phase_until = Some(now + drain_dur);
+                        self.drain_entered_at = Some(now);
+                        let drain_min =
+                            rtt.clamp(Duration::from_millis(160), Duration::from_millis(350));
+                        self.drain_min_until = Some(now + drain_min);
                     }
                 } else {
-                    if policer_loss || delay_congested {
-                        self.last_real_congestion_backoff_at = Some(now);
-                        let recent_nudge = self.last_uncontested_nudge_at.is_some_and(|t| {
-                            now.saturating_duration_since(t) <= BBR_UNCONTESTED_NUDGE_PENALTY_WINDOW
-                        });
-                        if recent_nudge || disproven_probe_active {
-                            self.uncontested_nudge_cooldown = self
-                                .uncontested_nudge_cooldown
-                                .saturating_mul(2)
-                                .min(BBR_UNCONTESTED_NUDGE_COOLDOWN_MAX);
-                            self.last_failed_nudge_ceiling_kbps = Some(
-                                self.last_failed_nudge_ceiling_kbps
-                                    .map_or(attempted_ceiling_before_cut, |prev| {
-                                        prev.min(attempted_ceiling_before_cut)
-                                    }),
-                            );
-                        }
-                    }
-                    // Use ONLY true receiver-confirmed delivery rate (`acked >= 600`) to anchor
-                    // a bottleneck ceiling; when `acked` is absent, step cleanly `0.85x` without
-                    // double-cutting!
-                    let pre_cut_phase = self.phase;
-                    let pre_cut_target_kbps = self.current_kbps;
-                    let pre_cut_probe_peak = self.probe_peak_acked_kbps;
+                    self.last_real_congestion_backoff_at = Some(now);
                     if let Some(bw) = saturated_acked_kbps.filter(|&a| a >= 600) {
+                        // Zero artificial 70% historical floor (`E09` 20M->3.5M, `E16` 8M->4M):
+                        // snap `C_hat = bw` immediately on real step-downs (`ratio < 0.80` or
+                        // sustained severe loss), and smooth gently within `[0.80, 1.15]`.
                         let new_ceiling = if let Some(old) = self.ceiling_kbps {
                             let ratio = f64::from(bw) / f64::from(old.max(1));
                             if sustained_severe_loss {
-                                // Under sustained severe loss (>8%), never snap ceiling UP above
-                                // `old` or stay ABOVE the delivery rate `bw` still suffering loss.
                                 old.min(bw)
                             } else if (0.80..=1.15).contains(&ratio) {
                                 ((f64::from(old) * 0.65) + (f64::from(bw) * 0.35)).round() as u32
                             } else {
-                                // Genuine step-down or fresh measurement: snap immediately!
                                 bw
                             }
                         } else {
@@ -1653,46 +1504,11 @@ impl GccController {
                         }
                         .clamp(self.min_kbps, self.max_kbps);
 
-                        // Only record a capacity loss wall on genuine saturation (`delivery_deficit`,
-                        // queue buildup, or severe >= 8% loss directly triggered during `ProbeUp`),
-                        // never on random uncorrelated ~3% wireless burst loss (e.g. E07).
-                        let capacity_saturated = delivery_deficit
-                            || standing_queue_ms >= standing_queue_hold_ms
-                            || (pre_cut_phase == BbrPhase::ProbeUp
-                                && loss_rate >= GCC_SEVERE_LOSS_THRESHOLD);
-                        let is_hard_loss = policer_loss && loss_rate >= 0.05 && capacity_saturated;
-                        if is_hard_loss
-                            || (pre_cut_phase == BbrPhase::ProbeUp
-                                && policer_loss
-                                && capacity_saturated)
-                        {
-                            let wall_acked = bw
-                                .max(if pre_cut_phase == BbrPhase::ProbeUp {
-                                    pre_cut_probe_peak
-                                } else {
-                                    0
-                                })
-                                .min(pre_cut_target_kbps)
-                                .max(self.min_kbps);
-                            self.record_loss_wall(
-                                now,
-                                wall_acked,
-                                pre_cut_target_kbps,
-                                pre_cut_phase == BbrPhase::ProbeUp,
-                                is_hard_loss,
-                            );
-                        } else if pre_cut_phase == BbrPhase::ProbeUp {
-                            let max_iv = BBR_PROBE_INTERVAL_MAX.max(self.probe_interval);
-                            self.probe_interval =
-                                (self.probe_interval.saturating_mul(2)).min(max_iv);
-                        }
-                        self.consecutive_probe_breakthroughs = 0;
                         self.ceiling_kbps = Some(new_ceiling);
-                        self.proven_bottleneck_kbps = Some(new_ceiling);
                         self.last_acked_anchor_cut_at = Some(now);
-                        // On zero-loss deep-buffer standing queues (> 60ms, e.g. 512 KiB DERP),
-                        // drain aggressively (`0.70x`) so queues empty < 1s; on shallow policers
-                        // keep smooth `0.85x`.
+                        // On zero-loss deep-buffer standing queues (> 60ms, e.g. `E04` 512 KiB
+                        // DERP), drain aggressively (`0.70x`) until `q < q_clear`; on shallow
+                        // policers keep smooth `0.85x`.
                         let deep_queue =
                             delay_congested && loss_rate <= 0.0055 && standing_queue_ms > 60.0;
                         let drain_factor = if deep_queue { 0.70 } else { BBR_DRAIN_FACTOR };
@@ -1705,25 +1521,13 @@ impl GccController {
                         if let Some(old) = self.ceiling_kbps {
                             self.ceiling_kbps = Some(old.min(self.current_kbps));
                         }
-                        if let Some(old_proven) = self.proven_bottleneck_kbps {
-                            self.proven_bottleneck_kbps = Some(old_proven.min(self.current_kbps));
-                        }
                     }
                     self.phase = BbrPhase::Drain;
-                    let deep_queue =
-                        delay_congested && loss_rate <= 0.0055 && standing_queue_ms > 60.0;
-                    // Single wire-budget authority: `current_kbps` already encodes the Drain cut
-                    // (`0.70x` / `0.85x`), so `pacing_gain` stays `1.00` (no double squaring).
                     self.pacing_gain = 1.00;
-                    let drain_dur = if deep_queue {
-                        rtt.saturating_mul(2)
-                            .clamp(Duration::from_millis(400), Duration::from_millis(1_500))
-                    } else {
-                        rtt.saturating_mul(3)
-                            .div_f64(2.0)
-                            .clamp(Duration::from_millis(180), Duration::from_millis(450))
-                    };
-                    self.phase_until = Some(now + drain_dur);
+                    self.drain_entered_at = Some(now);
+                    let drain_min =
+                        rtt.clamp(Duration::from_millis(80), Duration::from_millis(200));
+                    self.drain_min_until = Some(now + drain_min);
                 }
                 self.update_fps_for_bitrate(now, loss_rate, standing_queue_ms, actual_send_kbps);
             }
@@ -1731,20 +1535,8 @@ impl GccController {
         }
 
         // 4. App-limited (static idle) protection:
-        //    Preserve proven ceiling (`<= 0.94 * ceiling`) and hold steady without blind 16M spikes.
-        //    When aborting an active `ProbeUp` due to app-limited silence, ALWAYS back off
-        //    `probe_interval` and push `next_probe_at` forward so `Cruise <-> ProbeUp` never
-        //    ping-pongs every 2 seconds!
+        //    Preserve proven `C_hat` (`<= 0.94 * C_hat`) and hold steady without blind spikes.
         if is_app_limited {
-            if self.phase == BbrPhase::ProbeUp {
-                self.consecutive_probe_breakthroughs = 0;
-                self.phase_until = None;
-                let max_idle_interval = BBR_PROBE_INTERVAL_MAX.max(self.probe_interval);
-                self.probe_interval = Duration::from_secs_f64(
-                    (self.probe_interval.as_secs_f64() * 1.5).min(max_idle_interval.as_secs_f64()),
-                );
-                self.next_probe_at = Some(now + self.probe_interval);
-            }
             if let Some(ceil) = self.ceiling_kbps {
                 let cruise_cap = ((f64::from(ceil)) * BBR_CRUISE_HEADROOM).round() as u32;
                 if self.current_kbps > cruise_cap {
@@ -1752,40 +1544,40 @@ impl GccController {
                 }
                 self.phase = BbrPhase::Cruise;
                 self.pacing_gain = 1.00;
+                self.drain_entered_at = None;
+                self.drain_min_until = None;
             }
             self.last_increase_at = Some(now);
             self.update_fps_for_bitrate(now, loss_rate, standing_queue_ms, actual_send_kbps);
             return;
         }
 
-        // 5. Phase state machine (`Drain -> Cruise -> ProbeUp -> Startup`).
+        // 5. Minimal 3-state machine (`Drain` / `Cruise` / `Startup`).
         match self.phase {
             BbrPhase::Drain => {
-                // Exit Drain once the timer completes AND any deep standing queue has drained
-                // (< 20ms), or early once standing queue is empty (< 8ms after 120ms).
-                let min_drain_elapsed = self.last_backoff_at.is_some_and(|t| {
-                    now.saturating_duration_since(t) >= Duration::from_millis(120)
+                // Exit `Drain` strictly on **measured queue clearance** (`standing_queue_ms < q_clear`)
+                // after a short minimum in-flight settle dwell, NOT a fixed `1.5 * RTT` timer
+                // (`E04` 512 KiB @ 3 Mbps = `1.398s` queue)!
+                let q_clear = (self.baseline_rtt_ms * 0.25)
+                    .clamp(10.0, 22.0)
+                    .max(self.rtt_jitter_ewma_ms * 1.8);
+                let min_dwell_elapsed = self.drain_min_until.is_none_or(|until| now >= until);
+                let safety_cap_hit = self.drain_entered_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) >= GCC_MAX_DRAIN_SAFETY_DURATION
                 });
-                let queue_drained = standing_queue_ms < 20.0;
-                let max_drain_cap_hit = self
-                    .last_backoff_at
-                    .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(2));
-                let drain_done = (self.phase_until.is_none_or(|until| now >= until)
-                    && (queue_drained || max_drain_cap_hit))
-                    || (standing_queue_ms < 8.0 && min_drain_elapsed);
-                if drain_done {
-                    self.phase = BbrPhase::Cruise;
+                let queue_cleared = standing_queue_ms < q_clear;
+                if (min_dwell_elapsed && queue_cleared) || safety_cap_hit {
+                    self.drain_entered_at = None;
+                    self.drain_min_until = None;
                     self.pacing_gain = 1.00;
-                    self.phase_until = None;
                     if let Some(ceil) = self.ceiling_kbps {
+                        self.phase = BbrPhase::Cruise;
                         let cruise = ((f64::from(ceil)) * BBR_CRUISE_HEADROOM).round() as u32;
                         self.current_kbps = cruise.clamp(self.min_kbps, self.max_kbps);
-                        self.next_probe_at = Some(now + self.probe_interval);
                     } else {
                         // Post-blackout drain with no permanent ceiling: return to Startup promptly.
                         self.phase = BbrPhase::Startup;
                         self.in_startup = true;
-                        self.pacing_gain = 1.00;
                     }
                     self.last_increase_at = Some(now);
                 }
@@ -1793,56 +1585,33 @@ impl GccController {
             BbrPhase::Cruise => {
                 self.pacing_gain = 1.00;
                 if let Some(ceil) = self.ceiling_kbps {
-                    let cruise = ((f64::from(ceil)) * BBR_CRUISE_HEADROOM)
+                    // Steady `B_wire = 0.94 * C_hat` (zero sawtooth, zero encoder jitter).
+                    // Bounded Toe-Dip + Symmetric Drain probing is driven externally by
+                    // `MicroProbeController` without touching `B_video`!
+                    self.current_kbps = ((f64::from(ceil)) * BBR_CRUISE_HEADROOM)
                         .round()
                         .clamp(f64::from(self.min_kbps), f64::from(self.max_kbps))
                         as u32;
-                    self.current_kbps = cruise;
-
-                    // If speculative uncontested nudges have lifted `ceiling_kbps` above the last
-                    // congestion-proven bottleneck (`ceil > proven`) AND receiver-confirmed clean
-                    // delivery now sustains `>= 1.18x * proven` (e.g. a `3.5M` dip recovered to
-                    // `12M` and a DRS step `1600 -> 1920` delivers `4.8M` at 0% loss / flat queue),
-                    // the historical bottleneck is empirically disproven: break cleanly into
-                    // Startup so DRS can recover all the way to native resolution instead of
-                    // self-locking (while normal post-congestion `ceil == proven` Cruise still
-                    // runs FEC-shielded `Cruise -> ProbeUp` first!).
-                    let clean_above_proven = self.proven_bottleneck_kbps.is_some_and(|proven| {
-                        let thresh = ((f64::from(proven.max(600))) * BBR_BOTTLENECK_DISPROVEN_RATIO)
-                            .round() as u32;
-                        ceil > proven
-                            && acked_receive_kbps.is_some_and(|acked| {
-                                acked >= thresh
-                                    && actual_send_kbps.is_some_and(|s| {
-                                        s >= BBR_UNCONTESTED_NUDGE_MIN_SEND_KBPS
-                                            && u64::from(acked) * 100 >= u64::from(s) * 85
-                                    })
-                            })
-                    }) && loss_rate <= 0.005
-                        && standing_queue_ms < standing_queue_hold_ms
-                        && !delivery_deficit
-                        && self.usage == BandwidthUsage::Normal
-                        && !in_handover_dwell;
-                    if clean_above_proven {
-                        self.bottleneck_disproven_ticks =
-                            self.bottleneck_disproven_ticks.saturating_add(1);
-                    } else {
-                        self.bottleneck_disproven_ticks = 0;
-                    }
-                    if self.bottleneck_disproven_ticks >= BBR_BOTTLENECK_DISPROVEN_TICKS {
-                        self.ceiling_kbps = None;
-                        self.proven_bottleneck_kbps = None;
-                        self.clear_loss_wall();
-                        self.bottleneck_disproven_ticks = 0;
-                        self.bottleneck_disproven_entry_acked_kbps = acked_receive_kbps;
-                        self.consecutive_probe_breakthroughs = 0;
-                        self.probe_interval = BBR_PROBE_INTERVAL_INITIAL;
-                        self.uncontested_nudge_cooldown = BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL;
-                        self.phase = BbrPhase::Startup;
-                        self.in_startup = true;
-                        self.pacing_gain = 1.00;
-                        self.phase_until = None;
-                        self.next_probe_at = None;
+                } else {
+                    self.phase = BbrPhase::Startup;
+                    self.in_startup = true;
+                }
+            }
+            BbrPhase::Startup => {
+                self.pacing_gain = 1.00;
+                // Enforce WebRTC `<= 1.5 * acked` upper envelope when actively saturating a finite
+                // bottleneck (`delivery_deficit` or `actual_send_kbps.is_none()`).
+                if !in_handover_dwell
+                    && !send_is_app_limited
+                    && let Some(acked) = saturated_acked_kbps
+                    && acked >= 500
+                    && (actual_send_kbps.is_none() || delivery_deficit)
+                {
+                    let upper = (((f64::from(acked)) * GCC_ACKED_BITRATE_UPPER_MULTIPLIER).round()
+                        as u32)
+                        .clamp(self.min_kbps, self.max_kbps);
+                    if self.current_kbps > upper {
+                        self.current_kbps = upper;
                         self.last_increase_at = Some(now);
                         self.update_fps_for_bitrate(
                             now,
@@ -1852,353 +1621,10 @@ impl GccController {
                         );
                         return;
                     }
-
-                    let ready_to_probe = self.next_probe_at.is_none_or(|t| now >= t)
-                        && self.usage == BandwidthUsage::Normal
-                        && loss_rate <= 0.025
-                        && standing_queue_ms < standing_queue_hold_ms
-                        && !in_handover_dwell;
-                    if ready_to_probe {
-                        self.phase = BbrPhase::ProbeUp;
-                        self.probe_baseline_ceiling_kbps = ceil;
-                        self.probe_baseline_acked_kbps = acked_receive_kbps
-                            .unwrap_or_else(|| {
-                                ((f64::from(ceil)) * BBR_CRUISE_HEADROOM).round() as u32
-                            })
-                            .max(600);
-                        // Reset peak acked to 0 so we measure ONLY delivery achieved during this
-                        // 600ms ProbeUp window (spanning the full 500ms acked_receive_kbps window!).
-                        self.probe_peak_acked_kbps = 0;
-                        // Single wire-budget authority: `probe_target` already applies the exact
-                        // probe multiplier (`1.12x` / `1.16x`), so `pacing_gain` stays `1.00`
-                        // (eliminating stacked `1.16 * 1.12 = 1.299C` policer blowouts).
-                        let probe_target = if let Some((_wall_acked, wall_cap, _hits)) =
-                            self.active_loss_wall(now)
-                        {
-                            let bounded =
-                                ((f64::from(ceil)) * BBR_LOSS_WALL_PROBE_FACTOR).round() as u32;
-                            // Never overshoot a remembered hard loss wall; allow at least
-                            // `ceil` if an uncontested nudge lifted `ceil` above the old cap.
-                            bounded.min(wall_cap.max(ceil))
-                        } else {
-                            ((f64::from(ceil)) * BBR_PROBE_UP_FACTOR).round() as u32
-                        };
-                        self.current_kbps = probe_target.clamp(self.min_kbps, self.max_kbps);
-                        self.pacing_gain = 1.00;
-                        let probe_dur = rtt
-                            .saturating_mul(3)
-                            .clamp(Duration::from_millis(600), Duration::from_millis(1_000));
-                        self.phase_until = Some(now + probe_dur);
-                    }
-                } else {
-                    self.phase = BbrPhase::Startup;
-                    self.in_startup = true;
-                    self.pacing_gain = 1.00;
-                }
-            }
-            BbrPhase::ProbeUp => {
-                if let Some(acked) = acked_receive_kbps {
-                    self.probe_peak_acked_kbps = self.probe_peak_acked_kbps.max(acked);
-                }
-                // Early-abort on the VERY FIRST sign of policer loss (> 1.0%) or queue growth:
-                // paired with the brief proactive mini-FEC shield during ProbeUp, this confirms a
-                // real bottleneck wall in ~50ms with ZERO PLIs instead of hammering for 600ms!
-                let probe_hit_wall = (loss_rate > 0.01 && delivery_deficit)
-                    || loss_rate > 0.025
-                    || standing_queue_ms >= standing_queue_hold_ms;
-                if probe_hit_wall {
-                    let pre_cut_target_kbps = self.current_kbps;
-                    self.phase = BbrPhase::Drain;
-                    self.pacing_gain = 1.00;
-                    self.consecutive_probe_breakthroughs = 0;
-                    self.bottleneck_disproven_ticks = 0;
-                    self.bottleneck_disproven_entry_acked_kbps = None;
-                    // Retain a genuinely higher receiver-proven delivery rate only when the
-                    // initial ceiling was significantly under-estimated (`proven_peak > baseline`),
-                    // discounted to `0.94 * peak` so an already-accurate ceiling NEVER creeps into
-                    // a zero-buffer policer wall.
-                    let proven_peak =
-                        ((f64::from(self.probe_peak_acked_kbps)) * 0.94).round() as u32;
-                    let refined_ceiling = self
-                        .probe_baseline_ceiling_kbps
-                        .max(proven_peak.min(self.current_kbps))
-                        .clamp(self.min_kbps, self.max_kbps);
-                    self.ceiling_kbps = Some(refined_ceiling);
-                    self.proven_bottleneck_kbps = Some(refined_ceiling);
-                    let drain_target =
-                        ((f64::from(refined_ceiling)) * BBR_DRAIN_FACTOR).round() as u32;
-                    self.current_kbps = drain_target.clamp(self.min_kbps, self.max_kbps);
-                    let probe_capacity_saturated = delivery_deficit
-                        || standing_queue_ms >= standing_queue_hold_ms
-                        || loss_rate >= GCC_SEVERE_LOSS_THRESHOLD;
-                    if probe_capacity_saturated
-                        && (loss_rate >= 0.02 || self.active_loss_wall(now).is_some())
-                    {
-                        self.record_loss_wall(
-                            now,
-                            refined_ceiling,
-                            pre_cut_target_kbps,
-                            true,
-                            loss_rate >= 0.05,
-                        );
-                    } else {
-                        let max_iv = BBR_PROBE_INTERVAL_MAX.max(self.probe_interval);
-                        self.probe_interval = (self.probe_interval.saturating_mul(2)).min(max_iv);
-                        self.last_probe_wall_hit_at = Some(now);
-                    }
-                    let drain_dur = rtt
-                        .saturating_mul(3)
-                        .div_f64(2.0)
-                        .clamp(Duration::from_millis(160), Duration::from_millis(400));
-                    self.phase_until = Some(now + drain_dur);
-                    self.last_backoff_at = Some(now);
-                    if self.last_uncontested_nudge_at.is_some_and(|t| {
-                        now.saturating_duration_since(t) <= BBR_UNCONTESTED_NUDGE_PENALTY_WINDOW
-                    }) {
-                        self.uncontested_nudge_cooldown = self
-                            .uncontested_nudge_cooldown
-                            .saturating_mul(2)
-                            .min(BBR_UNCONTESTED_NUDGE_COOLDOWN_MAX);
-                        let failed_ref = self.probe_baseline_ceiling_kbps.max(refined_ceiling);
-                        self.last_failed_nudge_ceiling_kbps = Some(
-                            self.last_failed_nudge_ceiling_kbps
-                                .map_or(failed_ref, |prev| prev.min(failed_ref)),
-                        );
-                    }
-                } else if self.phase_until.is_none_or(|until| now >= until) {
-                    // Compare peak ProbeUp delivery against the proven ceiling (NOT Cruise's
-                    // lower send rate!): a finite bottleneck delivering `1.00 * ceiling` must
-                    // NEVER falsely break out into Startup just because Cruise sent `0.85 * ceiling`.
-                    let baseline_ref = self.probe_baseline_ceiling_kbps.max(600);
-                    let breakthrough_thresh =
-                        ((f64::from(baseline_ref)) * BBR_BREAKTHROUGH_RATIO).round() as u32;
-                    let delivered_more = self.probe_peak_acked_kbps >= breakthrough_thresh
-                        && loss_rate <= 0.02
-                        && standing_queue_ms < standing_queue_hold_ms;
-                    if delivered_more {
-                        // Advance proven ceiling monotonically instead of wiping `ceiling_kbps=None`
-                        // back into unshielded `Startup`: chains bounded, FEC-shielded ProbeUp
-                        // steps so finite policers lock gently without 11 Mbps/120fps blowouts,
-                        // while genuine 3.5M -> 20M+ expansions still climb rapidly in ~3s.
-                        let next_ceiling = self
-                            .probe_peak_acked_kbps
-                            .max(((f64::from(baseline_ref)) * 1.12).round() as u32)
-                            .clamp(self.min_kbps, self.max_kbps);
-
-                        // Check whether an active hard loss wall was genuinely broken through
-                        // (`acked >= 1.06 * wall_acked` with low loss & flat queue). If we merely
-                        // recovered from a post-crash dip BELOW the same loss wall, NEVER reset
-                        // `probe_interval` to 4s or chain a +18%/+28% leap straight back into the
-                        // remembered cellular wall!
-                        let mut wall_blocks_chaining = false;
-                        if let Some((wall_acked, _wall_cap, _hits)) = self.active_loss_wall(now) {
-                            let cleared_acked_thresh =
-                                ((f64::from(wall_acked)) * BBR_BREAKTHROUGH_RATIO).round() as u32;
-                            if self.probe_peak_acked_kbps >= cleared_acked_thresh
-                                && loss_rate <= 0.015
-                            {
-                                self.clear_loss_wall();
-                            } else {
-                                let next_step_factor = if self.consecutive_probe_breakthroughs >= 1
-                                {
-                                    1.28
-                                } else {
-                                    1.18
-                                };
-                                let candidate_chained =
-                                    ((f64::from(next_ceiling)) * next_step_factor).round() as u32;
-                                if candidate_chained > wall_acked {
-                                    wall_blocks_chaining = true;
-                                }
-                            }
-                        }
-
-                        // Only reset uncontested-nudge penalty backoff when receiver-confirmed
-                        // delivery genuinely breaks ABOVE the last wall-hitting ceiling — never
-                        // while merely recovering from a post-nudge crash dip!
-                        if self
-                            .last_failed_nudge_ceiling_kbps
-                            .is_none_or(|failed| next_ceiling > failed)
-                        {
-                            self.uncontested_nudge_cooldown =
-                                BBR_UNCONTESTED_NUDGE_COOLDOWN_INITIAL;
-                            self.last_failed_nudge_ceiling_kbps = None;
-                        }
-
-                        if wall_blocks_chaining {
-                            // Recovered cleanly up to the remembered wall without breaking it:
-                            // settle into Cruise safely below the wall and wait `probe_interval`
-                            // instead of chaining a +18%/+28% crash into the same cellular ceiling!
-                            self.consecutive_probe_breakthroughs = 0;
-                            self.ceiling_kbps = Some(next_ceiling);
-                            self.proven_bottleneck_kbps = Some(next_ceiling);
-                            let cruise =
-                                ((f64::from(next_ceiling)) * BBR_CRUISE_HEADROOM).round() as u32;
-                            self.current_kbps = cruise.clamp(self.min_kbps, self.max_kbps);
-                            self.phase = BbrPhase::Cruise;
-                            self.pacing_gain = 1.00;
-                            self.phase_until = None;
-                            self.next_probe_at = Some(now + self.probe_interval);
-                            self.last_increase_at = Some(now);
-                        } else {
-                            self.consecutive_probe_breakthroughs =
-                                self.consecutive_probe_breakthroughs.saturating_add(1);
-                            if self.active_loss_wall(now).is_none() {
-                                self.probe_interval = BBR_PROBE_INTERVAL_INITIAL;
-                            }
-                            if next_ceiling >= 25_000 || self.consecutive_probe_breakthroughs >= 4 {
-                                self.ceiling_kbps = None;
-                                self.proven_bottleneck_kbps = None;
-                                self.clear_loss_wall();
-                                self.bottleneck_disproven_ticks = 0;
-                                self.bottleneck_disproven_entry_acked_kbps = None;
-                                self.consecutive_probe_breakthroughs = 0;
-                                self.phase = BbrPhase::Startup;
-                                self.in_startup = true;
-                                self.pacing_gain = 1.14;
-                                self.phase_until = None;
-                                self.next_probe_at = None;
-                                self.last_increase_at = Some(now);
-                            } else {
-                                self.ceiling_kbps = Some(next_ceiling);
-                                self.proven_bottleneck_kbps = Some(next_ceiling);
-                                self.probe_baseline_ceiling_kbps = next_ceiling;
-                                self.probe_baseline_acked_kbps = next_ceiling;
-                                self.probe_peak_acked_kbps = 0;
-                                let step_factor = if self.consecutive_probe_breakthroughs >= 2 {
-                                    1.28
-                                } else {
-                                    1.18
-                                };
-                                let next_probe =
-                                    ((f64::from(next_ceiling)) * step_factor).round() as u32;
-                                self.current_kbps = next_probe.clamp(self.min_kbps, self.max_kbps);
-                                self.pacing_gain = 1.00;
-                                let probe_dur = rtt.saturating_mul(3).clamp(
-                                    Duration::from_millis(600),
-                                    Duration::from_millis(1_000),
-                                );
-                                self.phase_until = Some(now + probe_dur);
-                                self.last_increase_at = Some(now);
-                            }
-                        }
-                    } else {
-                        // Escape ceiling-DRS self-lock: when DRS downscaled (e.g. 1600x738) so
-                        // active video naturally sends 1.5–3.5 Mbps (< breakthrough_thresh),
-                        // a completely clean ProbeUp with zero loss, flat queue, 100% delivery
-                        // efficiency, and sustained clean dwell nudges `ceiling_kbps` +15% so DRS
-                        // can step back up and probe true capacity without blowing out finite
-                        // policers or inflating during static desktop idle (< 1200 kbps).
-                        let active_clean_delivery = actual_send_kbps.is_some_and(|send| {
-                            send >= BBR_UNCONTESTED_NUDGE_MIN_SEND_KBPS
-                                && self.probe_peak_acked_kbps >= 1_000
-                                && u64::from(self.probe_peak_acked_kbps) * 100
-                                    >= u64::from(send) * 85
-                        });
-                        let clean_dwell_elapsed =
-                            self.last_real_congestion_backoff_at.is_none_or(|t| {
-                                now.saturating_duration_since(t) >= self.uncontested_nudge_cooldown
-                            }) && self.last_probe_wall_hit_at.is_none_or(|t| {
-                                now.saturating_duration_since(t) >= self.uncontested_nudge_cooldown
-                            }) && self.last_uncontested_nudge_at.is_none_or(|t| {
-                                now.saturating_duration_since(t) >= self.uncontested_nudge_cooldown
-                            });
-                        let hugging_proven_bottleneck =
-                            self.last_failed_nudge_ceiling_kbps.is_none()
-                                && self.proven_bottleneck_kbps.is_some_and(|proven| {
-                                    u64::from(self.probe_peak_acked_kbps) * 100
-                                        >= u64::from(proven) * 85
-                                });
-                        let nudge_ratio_cap = if hugging_proven_bottleneck {
-                            BBR_UNCONTESTED_NUDGE_HUGGING_MAX_ACKED_RATIO
-                        } else {
-                            BBR_UNCONTESTED_NUDGE_MAX_ACKED_RATIO
-                        };
-                        let max_nudged_from_acked = ((f64::from(self.probe_peak_acked_kbps))
-                            * nudge_ratio_cap)
-                            .round() as u32;
-                        let candidate_nudged_ceiling = ((f64::from(baseline_ref))
-                            * BBR_UNCONTESTED_NUDGE_FACTOR)
-                            .round()
-                            .clamp(f64::from(self.min_kbps), f64::from(self.max_kbps))
-                            as u32;
-                        let bounded_nudged_ceiling = candidate_nudged_ceiling
-                            .min(max_nudged_from_acked)
-                            .clamp(self.min_kbps, self.max_kbps);
-                        let can_nudge_uncontested = active_clean_delivery
-                            && clean_dwell_elapsed
-                            && loss_rate <= 0.005
-                            && standing_queue_ms < standing_queue_hold_ms
-                            && !delivery_deficit
-                            && self.usage == BandwidthUsage::Normal
-                            && baseline_ref < self.max_kbps
-                            && bounded_nudged_ceiling > baseline_ref.saturating_add(100);
-                        self.consecutive_probe_breakthroughs = 0;
-                        self.phase = BbrPhase::Cruise;
-                        self.pacing_gain = 1.00;
-                        self.phase_until = None;
-                        if can_nudge_uncontested {
-                            self.ceiling_kbps = Some(bounded_nudged_ceiling);
-                            let cruise = ((f64::from(bounded_nudged_ceiling)) * BBR_CRUISE_HEADROOM)
-                                .round() as u32;
-                            self.current_kbps = cruise.clamp(self.min_kbps, self.max_kbps);
-                            self.last_uncontested_nudge_at = Some(now);
-                            self.probe_interval = BBR_PROBE_INTERVAL_INITIAL;
-                            self.next_probe_at = Some(now + self.probe_interval);
-                        } else {
-                            // Ceiling still holds (or app didn't saturate probe): return to Cruise.
-                            let cruise = ((f64::from(self.probe_baseline_ceiling_kbps))
-                                * BBR_CRUISE_HEADROOM)
-                                .round() as u32;
-                            self.current_kbps = cruise.clamp(self.min_kbps, self.max_kbps);
-                            let max_idle_interval = BBR_PROBE_INTERVAL_MAX.max(self.probe_interval);
-                            self.probe_interval = Duration::from_secs_f64(
-                                (self.probe_interval.as_secs_f64() * 1.5)
-                                    .min(max_idle_interval.as_secs_f64()),
-                            );
-                            self.next_probe_at = Some(now + self.probe_interval);
-                        }
-                    }
-                }
-            }
-            BbrPhase::Startup => {
-                self.pacing_gain = 1.00;
-                // Enforce WebRTC `<= 1.5 * acked` upper envelope immediately when actively
-                // saturating a finite bottleneck (`acked < 0.85 * send` or `send == None`), while
-                // giving 1 post-warmup window grace after waking from idle silence.
-                if !in_handover_dwell
-                    && !in_burst_warmup
-                    && !send_is_app_limited
-                    && let Some(acked) = saturated_acked_kbps
-                    && acked >= 500
-                    && actual_send_kbps.is_none_or(|s| u64::from(acked) * 100 < u64::from(s) * 85)
-                {
-                    if self.post_warmup_hold_pending && loss_rate <= 0.005 {
-                        self.post_warmup_hold_pending = false;
-                    } else {
-                        let upper = (((f64::from(acked)) * GCC_ACKED_BITRATE_UPPER_MULTIPLIER)
-                            .round() as u32)
-                            .clamp(self.min_kbps, self.max_kbps);
-                        if self.current_kbps > upper {
-                            self.current_kbps = upper;
-                            self.last_increase_at = Some(now);
-                            self.update_fps_for_bitrate(
-                                now,
-                                loss_rate,
-                                standing_queue_ms,
-                                actual_send_kbps,
-                            );
-                            return;
-                        }
-                    }
-                } else if !in_burst_warmup {
-                    self.post_warmup_hold_pending = false;
                 }
 
-                // `Underusing` in WebRTC GCC means "a previously built queue is draining". On
-                // zero-queue 5G links with periodic radio scheduling spikes (where no backoff or
-                // standing queue ever occurred), negative trendline slope is purely the falling
-                // edge of a 50ms radio jitter spike and must NOT permanently freeze Startup!
+                // `Underusing` with zero queue & no recent backoff is the falling edge of a 5G
+                // scheduling spike, not a draining congestion queue.
                 let real_queue_draining = self.usage == BandwidthUsage::Underusing
                     && (standing_queue_ms >= 5.0 || self.is_recently_backed_off(now));
                 let startup_queue_hold = standing_queue_ms >= standing_queue_hold_ms
@@ -2246,48 +1672,28 @@ impl GccController {
                 }
                 self.last_increase_at = Some(now);
 
-                if let Some(entry_acked) = self.bottleneck_disproven_entry_acked_kbps
-                    && acked_receive_kbps
-                        .is_some_and(|a| u64::from(a) * 100 >= u64::from(entry_acked) * 125)
-                {
-                    // Encoder delivery already expanded >= +25% (DRS upscaled cleanly); return
-                    // to standard 1.50x WebRTC Startup envelope to avoid overshooting a finite link.
-                    self.bottleneck_disproven_entry_acked_kbps = None;
-                }
                 let is_wan_startup = self.baseline_rtt_ms >= crate::abr::ABR_APP_LIMITED_MIN_RTT_MS
                     && self.current_kbps >= 4_500;
-                let standard_upper_mult = if is_wan_startup {
+                let upper_mult = if is_wan_startup {
                     GCC_WAN_STARTUP_ACKED_UPPER_MULTIPLIER
                 } else {
                     GCC_ACKED_BITRATE_UPPER_MULTIPLIER
                 };
-                let disproven_bridge_cap = self
-                    .bottleneck_disproven_entry_acked_kbps
-                    .filter(|_| {
-                        loss_rate <= 0.005
-                            && standing_queue_ms < standing_queue_hold_ms
-                            && !delivery_deficit
-                            && self.usage == BandwidthUsage::Normal
-                            && actual_send_kbps.is_some_and(|s| {
-                                s >= BBR_UNCONTESTED_NUDGE_MIN_SEND_KBPS
-                                    && acked_receive_kbps
-                                        .is_some_and(|a| u64::from(a) * 100 >= u64::from(s) * 85)
-                            })
-                    })
-                    .map(|entry_acked| {
-                        (((f64::from(entry_acked)) * BBR_UNCONTESTED_NUDGE_HUGGING_MAX_ACKED_RATIO)
-                            .round() as u32)
-                            .clamp(self.min_kbps, self.max_kbps)
-                    });
                 let acked_cap = acked_receive_kbps
                     .map(|a| a.max(btl_bw.unwrap_or(a)))
                     .filter(|&bw| bw >= 500)
                     .map(|bw| {
-                        let std_cap = (((f64::from(bw)) * standard_upper_mult).round() as u32)
-                            .clamp(self.min_kbps, self.max_kbps);
-                        disproven_bridge_cap.map_or(std_cap, |bridge| std_cap.max(bridge))
+                        (((f64::from(bw)) * upper_mult).round() as u32)
+                            .clamp(self.min_kbps, self.max_kbps)
                     });
-                let ramp_cap = acked_cap.map_or(self.max_kbps, |c| self.max_kbps.min(c));
+                let ramp_cap = match acked_cap {
+                    Some(c) => self.max_kbps.min(c),
+                    None if actual_send_kbps.is_some() => self.max_kbps.min(
+                        self.current_kbps
+                            .max(crate::abr::ABR_MEASURED_CEILING_MIN_KBPS),
+                    ),
+                    None => self.max_kbps,
+                };
 
                 if self.current_kbps < ramp_cap {
                     let mult = if is_wan_startup {
@@ -2387,7 +1793,7 @@ impl GccController {
             && self.rtt_jitter_ewma_ms < 12.0
             && !self.is_recently_backed_off(now)
             && !self.was_app_limited
-            && !matches!(self.phase, BbrPhase::Drain | BbrPhase::ProbeUp)
+            && self.phase != BbrPhase::Drain
             && actual_send_kbps.is_none_or(|s| s >= GCC_WAN_HIGH_FPS_MIN_SEND_KBPS)
             && self.last_acked_receive_kbps.is_some_and(|a| a >= 10_000);
         if wan_promote_tick {
@@ -2964,13 +2370,15 @@ mod tests {
             "idle desktop must remember proven 2.67 Mbps ceiling across 20s silence, got {peak_idle}"
         );
 
-        // Active motion proving 6 Mbps delivery breaks out via ProbeUp and climbs cleanly >= 4.8M.
+        // Active motion: MicroProbeController breakthrough unlocks Startup and climbs >= 4.8M.
+        let t_break = t0 + Duration::from_secs(21);
+        let _ = gcc.apply_probe_breakthrough(6_000, true, t_break);
         let mut broke_out = false;
-        for step in 81..=140u32 {
-            let fb = make_feedback(step, 0.0, Vec::new());
+        for step in 1..=20u32 {
+            let fb = make_feedback(80 + step, 0.0, Vec::new());
             let act = gcc.on_feedback_with_rates(
                 &fb,
-                t0 + Duration::from_millis(u64::from(step) * 250),
+                t_break + Duration::from_millis(u64::from(step) * 250),
                 Duration::from_millis(42),
                 Some(4_500),
                 Some(6_000),
@@ -2981,7 +2389,7 @@ mod tests {
         }
         assert!(
             broke_out,
-            "active >= 6 Mbps clean delivery must break out of Cruise via ProbeUp"
+            "active >= 6 Mbps clean breakthrough must climb out of Cruise cleanly"
         );
     }
 
@@ -3723,12 +3131,12 @@ mod tests {
             gcc.current_action()
         );
 
-        // RTT returns to clean 34ms with loss=0.0% and active motion: recovers cleanly >= 3,000 kbps
-        // at 60fps without stalling.
+        // RTT returns to clean 34ms with loss=0.0% and active motion: Drain clears queue cleanly
+        // into Cruise, and MicroProbeController breakthrough lifts rate >= 3,000 kbps at 60fps.
         let mut last = gcc.current_action();
-        for step in 1..=35u64 {
-            let elapsed_ms = step * 200; // up to 7.0s (covers Cruise -> ProbeUp -> Startup)
-            let now = spike_end + Duration::from_millis(elapsed_ms);
+        let mut now = spike_end;
+        for step in 1..=10u64 {
+            now = spike_end + Duration::from_millis(step * 200);
             let samples = vec![
                 TwccArrivalSample {
                     transport_seq: seq * 2,
@@ -3753,6 +3161,9 @@ mod tests {
                 Some(send_kbps),
             );
         }
+        if gcc.phase() == BbrPhase::Cruise {
+            last = gcc.apply_probe_breakthrough(4_000, false, now);
+        }
         assert!(
             last.target_fps == 60 && last.target_bitrate_kbps >= 3_000,
             "post-spike clean 34ms WAN must recover >= 3,000 kbps / 60fps: last={last:?}"
@@ -3760,72 +3171,122 @@ mod tests {
     }
 
     #[test]
-    fn gcc_burst_warmup_protects_idle_to_burst_from_diluted_acked_in_normal_and_overusing() {
-        let mut gcc = GccController::new(20_000, 50_000, 60);
+    fn gcc_drain_exits_strictly_on_measured_queue_clearance_and_reanchors_live_fifo_rate() {
         let t0 = Instant::now();
-        // Establish idle app-limited state (send=300 kbps << 45% * 20_000).
+        let mut gcc = GccController::new(10_000, 50_000, 60);
+        // Anchor baseline RTT at 35ms (like E04 DERP 512 KiB @ 3 Mbps).
         let _ = gcc.on_feedback_with_rates(
             &make_feedback(1, 0.0, Vec::new()),
             t0,
-            Duration::from_millis(30),
-            Some(300),
-            Some(300),
+            Duration::from_millis(35),
+            Some(9_000),
+            Some(9_000),
         );
 
-        // Sudden motion burst (send=16_000 kbps) arrives with diluted acked=2_500 kbps and 0% loss:
-        // triggers 600ms burst warmup; Normal mode MUST NOT slash to 1.5*2_500 = 3_750 kbps!
-        let during_warmup = gcc.on_feedback_with_rates(
-            &make_feedback(2, 0.0, Vec::new()),
-            t0 + Duration::from_millis(250),
-            Duration::from_millis(30),
-            Some(16_000),
-            Some(2_500),
-        );
-        assert!(
-            during_warmup.target_bitrate_kbps >= 19_000,
-            "Normal burst warmup must protect against single-tick diluted 1.5*acked slash, got {during_warmup:?}"
-        );
-
-        // Even if Overusing fires during zero-loss burst warmup, backoff must smoothly step
-        // 0.85 * current_kbps (~17_000), NEVER guillotine to 0.85 * diluted_acked (2_125)!
+        // First deep-queue Overusing cut anchors C_hat = 6_000 and enters Drain (0.70x = 4_200).
         gcc.usage = BandwidthUsage::Overusing;
-        let during_overuse = gcc.on_feedback_with_rates(
-            &make_feedback(3, 0.0, Vec::new()),
-            t0 + Duration::from_millis(500),
-            Duration::from_millis(30),
-            Some(16_000),
-            Some(2_500),
+        gcc.trendline_slope = 0.25;
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(2, 0.0, Vec::new()),
+            t0 + Duration::from_millis(300),
+            Duration::from_millis(350),
+            Some(9_000),
+            Some(6_000),
         );
-        assert!(
-            during_overuse.target_bitrate_kbps >= 15_000,
-            "Overusing during zero-loss burst warmup must smoothly back off 0.85*current, not guillotine to diluted acked: {during_overuse:?}"
+        assert_eq!(gcc.phase(), BbrPhase::Drain);
+        assert_eq!(gcc.proven_ceiling_kbps(), Some(6_000));
+
+        // 1. E04 invariant: even 1.0s into Drain (far past legacy 1.5*RTT timer), while standing
+        //    queue is still 400ms (> q_clear), Drain MUST NOT exit prematurely into Cruise!
+        gcc.usage = BandwidthUsage::Normal;
+        gcc.trendline_slope = -0.10;
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(3, 0.0, Vec::new()),
+            t0 + Duration::from_millis(1_300),
+            Duration::from_millis(435),
+            Some(4_200),
+            Some(4_200),
+        );
+        assert_eq!(
+            gcc.phase(),
+            BbrPhase::Drain,
+            "Drain must stay active while standing queue (400ms) has not cleared < q_clear"
         );
 
-        // Post-warmup (> 600ms after burst start at t0+250ms -> t0+900ms):
-        // 1st Normal deficit window holds; 2nd consecutive deficit window clamps cleanly to 1.5*acked!
-        gcc.usage = BandwidthUsage::Normal;
-        let pre_post_warmup = gcc.current_action().target_bitrate_kbps;
-        let first_post = gcc.on_feedback_with_rates(
+        // 2. E21f Attack 3 invariant: while still in Drain with `q > q_thresh && q_dot > 0`,
+        //    even if the packet was sent before the previous cut (`sent_at < last_backoff_at`),
+        //    live full-FIFO exit service rate `R_deliv = 3_000` MUST immediately re-anchor C_hat!
+        let prev_cut = gcc.last_backoff_at().unwrap();
+        gcc.usage = BandwidthUsage::Overusing;
+        gcc.trendline_slope = 0.30;
+        let _ = gcc.on_feedback_with_rates_and_send_epoch(
             &make_feedback(4, 0.0, Vec::new()),
-            t0 + Duration::from_millis(900),
-            Duration::from_millis(30),
-            Some(16_000),
-            Some(4_000),
+            t0 + Duration::from_millis(1_500),
+            Duration::from_millis(900),
+            Some(4_200),
+            Some(3_000),
+            Some(prev_cut - Duration::from_millis(20)),
         );
         assert_eq!(
-            first_post.target_bitrate_kbps, pre_post_warmup,
-            "1st post-warmup zero-loss deficit window must not slash immediately"
+            gcc.proven_ceiling_kbps(),
+            Some(3_000),
+            "live full-FIFO exit R_deliv when q > q_thresh && q_dot > 0 must re-anchor C_hat in Drain"
         );
-        let second_post = gcc.on_feedback_with_rates(
+        assert_eq!(gcc.phase(), BbrPhase::Drain);
+
+        // 3. Once standing queue clears below q_clear (~10ms -> RTT 40ms, q=5ms), Drain exits cleanly!
+        gcc.usage = BandwidthUsage::Normal;
+        gcc.trendline_slope = 0.0;
+        let after_clear = gcc.on_feedback_with_rates(
             &make_feedback(5, 0.0, Vec::new()),
-            t0 + Duration::from_millis(1_150),
+            t0 + Duration::from_millis(1_900),
+            Duration::from_millis(40),
+            Some(2_100),
+            Some(2_100),
+        );
+        assert_eq!(gcc.phase(), BbrPhase::Cruise);
+        assert_eq!(after_clear.target_bitrate_kbps, 2_820); // 0.94 * 3_000
+    }
+
+    #[test]
+    fn gcc_blackout_watchdog_freezes_c_hat_and_rejects_stale_flight() {
+        let t0 = Instant::now();
+        let mut gcc = GccController::new(10_000, 50_000, 60);
+        // Anchor C_hat = 9_000 and enter Cruise.
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(1, 0.12, Vec::new()),
+            t0,
             Duration::from_millis(30),
-            Some(16_000),
-            Some(4_000),
+            Some(11_000),
+            Some(9_000),
+        );
+        let t_cruise = t0 + Duration::from_millis(300);
+        let _ = gcc.on_feedback_with_rates(
+            &make_feedback(2, 0.0, Vec::new()),
+            t_cruise,
+            Duration::from_millis(30),
+            Some(8_400),
+            Some(8_400),
+        );
+        assert_eq!(gcc.phase(), BbrPhase::Cruise);
+        assert_eq!(gcc.proven_ceiling_kbps(), Some(9_000));
+
+        // E08 radio blackout: watchdog fires with severe loss + diluted stale flight (800 kbps).
+        // C_hat MUST stay frozen at 9_000 kbps instead of collapsing to 800 kbps!
+        let _ = gcc.on_feedback_with_delivery_sample_and_blackout(
+            &make_feedback(3, 0.90, Vec::new()),
+            t_cruise + Duration::from_millis(400),
+            Duration::from_millis(30),
+            Some(8_400),
+            DeliveryRateSample::MeasuredSaturated(800),
+            None,
+            None,
+            true,
         );
         assert_eq!(
-            second_post.target_bitrate_kbps, 6_000,
-            "2nd consecutive post-warmup deficit window must clamp to 1.5 * 4_000 = 6_000 kbps"
+            gcc.proven_ceiling_kbps(),
+            Some(9_000),
+            "E08 blackout watchdog must freeze C_hat and reject stale flight"
         );
     }
 
@@ -3920,159 +3381,62 @@ mod tests {
     }
 
     #[test]
-    fn gcc_app_limited_probe_up_abort_backs_off_next_probe_instead_of_2s_ping_pong() {
-        let mut gcc = GccController::new(4_500, 50_000, 60);
+    fn gcc_cruise_holds_exact_0_94_c_hat_and_probe_hooks_lift_or_hold_cleanly() {
+        let rtt = Duration::from_millis(28);
         let t0 = Instant::now();
-        let rtt = Duration::from_millis(30);
-
-        // Anchor a proven ceiling at ~4_400 kbps via policer loss + delivery deficit.
+        let mut gcc = GccController::new(4_500, 50_000, 60);
         let _ = gcc.on_feedback_with_rates(
             &make_feedback(1, 0.12, Vec::new()),
             t0,
             rtt,
             Some(6_000),
-            Some(4_400),
+            Some(4_500),
         );
         assert_eq!(gcc.phase(), BbrPhase::Drain);
-        assert_eq!(gcc.proven_ceiling_kbps(), Some(4_400));
+        assert_eq!(gcc.proven_ceiling_kbps(), Some(4_500));
 
-        // Exit Drain into Cruise.
-        let t_cruise = t0 + Duration::from_millis(500);
-        let _ = gcc.on_feedback_with_rates(
+        // Exit Drain into Cruise once queue clears and minimum dwell completes.
+        let t_cruise = t0 + Duration::from_millis(120);
+        let act = gcc.on_feedback_with_rates(
             &make_feedback(2, 0.0, Vec::new()),
             t_cruise,
             rtt,
-            Some(3_000),
-            Some(3_000),
+            Some(3_800),
+            Some(3_800),
         );
         assert_eq!(gcc.phase(), BbrPhase::Cruise);
+        assert_eq!(act.target_bitrate_kbps, 4_230); // 0.94 * 4_500
 
-        // Wait for initial 4s probe interval -> enters ProbeUp.
-        let t_probe = t_cruise + Duration::from_secs(4) + Duration::from_millis(100);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(3, 0.0, Vec::new()),
-            t_probe,
-            rtt,
-            Some(2_800),
-            Some(2_800),
-        );
-        assert_eq!(gcc.phase(), BbrPhase::ProbeUp);
-
-        // Mid-probe static desktop idle (< 35% of baseline ceiling) aborts ProbeUp -> Cruise.
-        let t_abort = t_probe + Duration::from_millis(250);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(4, 0.0, Vec::new()),
-            t_abort,
-            rtt,
-            Some(400),
-            Some(400),
-        );
-        assert_eq!(gcc.phase(), BbrPhase::Cruise);
-
-        // 2 seconds later with active motion: MUST stay in Cruise (no 2-second ProbeUp ping-pong!).
-        for step in 1..=16u32 {
-            let now = t_abort + Duration::from_millis(u64::from(step) * 250);
+        // Static idle preserves exact C_hat = 4_500 with zero creep across 50s.
+        for step in 1..=200u32 {
             let _ = gcc.on_feedback_with_rates(
-                &make_feedback(4 + step, 0.0, Vec::new()),
-                now,
+                &make_feedback(step + 2, 0.0, Vec::new()),
+                t_cruise + Duration::from_millis(u64::from(step) * 250),
                 rtt,
-                Some(2_800),
-                Some(2_800),
-            );
-            assert_eq!(
-                gcc.phase(),
-                BbrPhase::Cruise,
-                "ProbeUp must not ping-pong back within {}ms after app-limited abort",
-                step * 250
+                Some(200),
+                Some(200),
             );
         }
-    }
+        assert_eq!(gcc.proven_ceiling_kbps(), Some(4_500));
+        assert_eq!(gcc.phase(), BbrPhase::Cruise);
 
-    #[test]
-    fn gcc_uncontested_clean_probe_escapes_ceiling_drs_self_lock_without_static_idle_inflation() {
-        let rtt = Duration::from_millis(28);
-        let t0 = Instant::now();
+        // WallHit at cascade_step=0 stays in Cruise without video disruption or Drain crash.
+        let t_wall = t_cruise + Duration::from_secs(52);
+        let wall_act = gcc.apply_probe_wall_hit(Some(4_500), 0, t_wall);
+        assert_eq!(gcc.phase(), BbrPhase::Cruise);
+        assert_eq!(wall_act.target_bitrate_kbps, 4_230);
 
-        // Part A: Active DRS-downscaled 1600x738 video naturally capped at ~3.2 Mbps over a
-        // stale 4.4 Mbps ceiling -> clean uncontested probes must gently unlock ceiling > 5.0 Mbps
-        // (enough to upscale DRS 1600 -> 1920 at 4.1M pixel budget) while staying bounded
-        // <= 1.75 * 3.2M = 5.6 Mbps!
-        let mut active = GccController::new(4_500, 50_000, 60);
-        let _ = active.on_feedback_with_rates(
-            &make_feedback(1, 0.12, Vec::new()),
-            t0,
-            rtt,
-            Some(6_000),
-            Some(4_400),
-        );
-        assert_eq!(active.proven_ceiling_kbps(), Some(4_400));
+        // Cascading breakthrough lifts C_hat cleanly, and cascade_step>0 WallHit locks discovered wall.
+        let bt_act = gcc.apply_probe_breakthrough(5_760, false, t_wall + Duration::from_secs(1));
+        assert_eq!(gcc.phase(), BbrPhase::Cruise);
+        assert_eq!(gcc.proven_ceiling_kbps(), Some(5_760));
+        assert_eq!(bt_act.target_bitrate_kbps, 5_414);
 
-        for step in 1..=200u32 {
-            let now = t0 + Duration::from_millis(u64::from(step) * 250);
-            let _ = active.on_feedback_with_rates(
-                &make_feedback(step + 1, 0.0, Vec::new()),
-                now,
-                rtt,
-                Some(3_200),
-                Some(3_200),
-            );
-        }
-        let unlocked = active.proven_ceiling_kbps().unwrap_or(50_000);
+        let _ = gcc.apply_probe_wall_hit(Some(12_000), 2, t_wall + Duration::from_secs(2));
         assert!(
-            (5_000..=5_650).contains(&unlocked),
-            "clean 3.2M active DRS-limited stream must escape 4.4M ceiling into 5.0..=5.65M without unbounded creep, got {unlocked} kbps"
-        );
-
-        // Part B: Light 2.4 Mbps scene on a finite 4.5 Mbps policer MUST NOT blindly creep past
-        // the 4.5 Mbps wall (1.75 * 2.4M = 4.2M < 4.5M -> 0 creep!).
-        let mut light_finite = GccController::new(4_500, 50_000, 60);
-        let _ = light_finite.on_feedback_with_rates(
-            &make_feedback(1, 0.12, Vec::new()),
-            t0,
-            rtt,
-            Some(6_000),
-            Some(4_500),
-        );
-        for step in 1..=360u32 {
-            let now = t0 + Duration::from_millis(u64::from(step) * 250);
-            let _ = light_finite.on_feedback_with_rates(
-                &make_feedback(step + 1, 0.0, Vec::new()),
-                now,
-                rtt,
-                Some(2_400),
-                Some(2_400),
-            );
-        }
-        assert_eq!(
-            light_finite.proven_ceiling_kbps(),
-            Some(4_500),
-            "light 2.4M stream over finite 4.5M policer must not blindly creep ceiling upward"
-        );
-
-        // Part C: Static desktop idle (send=200 kbps) over the exact same 4.4 Mbps ceiling
-        // MUST NEVER inflate the proven ceiling during 50s of silence!
-        let mut idle = GccController::new(4_500, 50_000, 60);
-        let _ = idle.on_feedback_with_rates(
-            &make_feedback(1, 0.12, Vec::new()),
-            t0,
-            rtt,
-            Some(6_000),
-            Some(4_400),
-        );
-        for step in 1..=200u32 {
-            let now = t0 + Duration::from_millis(u64::from(step) * 250);
-            let _ = idle.on_feedback_with_rates(
-                &make_feedback(step + 1, 0.0, Vec::new()),
-                now,
-                rtt,
-                Some(200),
-                Some(200),
-            );
-        }
-        assert_eq!(
-            idle.proven_ceiling_kbps(),
-            Some(4_400),
-            "static desktop idle must preserve exact proven ceiling without blind inflation"
+            gcc.proven_ceiling_kbps().is_some_and(|c| c >= 11_500),
+            "mid-cascade WallHit at 12 Mbps must lock discovered ceiling cleanly, got {:?}",
+            gcc.proven_ceiling_kbps()
         );
     }
 
@@ -4223,122 +3587,10 @@ mod tests {
     }
 
     #[test]
-    fn empirically_disproven_bottleneck_breaks_into_startup_while_light_scene_stays_capped() {
+    fn sustained_cruise_deep_collapse_anchors_true_bottleneck() {
         let t0 = Instant::now();
-        let mut gcc = GccController::new(4_500, 50_000, 60);
-        // 1. Real congestion anchors proven_bottleneck_kbps = 3_500 kbps.
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(1, 0.12, Vec::new()),
-            t0,
-            Duration::from_millis(30),
-            Some(4_800),
-            Some(3_500),
-        );
-        let t_cruise = t0 + Duration::from_millis(500);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(2, 0.0, Vec::new()),
-            t_cruise,
-            Duration::from_millis(30),
-            Some(3_200),
-            Some(3_200),
-        );
-        assert_eq!(gcc.phase(), BbrPhase::Cruise);
-        assert_eq!(gcc.proven_ceiling_kbps(), Some(3_500));
-
-        // 2. Before any uncontested nudge (`ceiling == proven`), Cruise MUST NOT bypass ProbeUp.
-        for step in 1..=2u32 {
-            let _ = gcc.on_feedback_with_rates(
-                &make_feedback(2 + step, 0.0, Vec::new()),
-                t_cruise + Duration::from_millis(u64::from(step) * 250),
-                Duration::from_millis(26),
-                Some(4_800),
-                Some(4_800),
-            );
-        }
-        assert_eq!(
-            gcc.phase(),
-            BbrPhase::Cruise,
-            "without prior uncontested nudge, Cruise must stay in Cruise until FEC-shielded ProbeUp"
-        );
-
-        // 3. After clean dwell (>= 15s) an uncontested nudge lifts `ceiling_kbps > proven` (3500 -> ~4025).
-        let mut seq = 5u32;
-        let mut now = t_cruise + Duration::from_secs(16);
-        // Trigger ProbeUp entry -> complete ProbeUp with clean bottleneck-hugging 3_200k delivery.
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(seq, 0.0, Vec::new()),
-            now,
-            Duration::from_millis(26),
-            Some(3_200),
-            Some(3_200),
-        );
-        seq += 1;
-        assert_eq!(gcc.phase(), BbrPhase::ProbeUp);
-        now += Duration::from_millis(700);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(seq, 0.0, Vec::new()),
-            now,
-            Duration::from_millis(26),
-            Some(3_200),
-            Some(3_200),
-        );
-        seq += 1;
-        assert_eq!(gcc.phase(), BbrPhase::Cruise);
-        assert!(
-            gcc.proven_ceiling_kbps().unwrap_or(0) > 3_500,
-            "uncontested nudge should lift working ceiling above 3500k, got {:?}",
-            gcc.proven_ceiling_kbps()
-        );
-
-        // 4. Single-tick burst above 1.18x must NOT immediately clear ceiling (requires >= 2 ticks).
-        now += Duration::from_millis(250);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(seq, 0.0, Vec::new()),
-            now,
-            Duration::from_millis(26),
-            Some(4_800),
-            Some(4_800),
-        );
-        seq += 1;
-        assert_eq!(gcc.phase(), BbrPhase::Cruise);
-
-        // 5. Second consecutive clean tick at 4_800k (>= 1.18 * 3_500 = 4_130k) disproves the
-        //    obsolete 3.5M bottleneck and transitions cleanly to Startup with 2.25x clean headroom.
-        now += Duration::from_millis(250);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(seq, 0.0, Vec::new()),
-            now,
-            Duration::from_millis(26),
-            Some(4_800),
-            Some(4_800),
-        );
-        seq += 1;
-        assert_eq!(gcc.phase(), BbrPhase::Startup);
-        assert_eq!(gcc.proven_ceiling_kbps(), None);
-
-        let mut max_target = 0u32;
-        for step in 1..=16u32 {
-            now += Duration::from_millis(250);
-            let act = gcc.on_feedback_with_rates(
-                &make_feedback(seq + step, 0.0, Vec::new()),
-                now,
-                Duration::from_millis(26),
-                Some(4_800),
-                Some(4_800),
-            );
-            max_target = max_target.max(act.target_bitrate_kbps);
-        }
-        assert!(
-            max_target >= 10_000,
-            "post-disproven Startup at 4.8M clean delivery must reach >= 10M to unlock 2600x1200 DRS, got {max_target}k"
-        );
-    }
-
-    #[test]
-    fn sustained_cruise_deep_collapse_anchors_and_failed_nudge_keeps_backoff() {
-        let t0 = Instant::now();
-        // Part A: Sustained >700ms RTT collapse (>= 850ms) in Cruise with severe delivery deficit
-        // MUST break out of proven_cruise_rtt_glitch and anchor the true lower ceiling!
+        // Sustained >700ms RTT collapse in Cruise with severe delivery deficit MUST break out of
+        // proven_cruise_rtt_glitch and anchor the true lower ceiling with zero 70% historical floor!
         let mut gcc = GccController::new(10_000, 50_000, 60);
         let _ = gcc.on_feedback_with_rates(
             &make_feedback(1, 0.12, Vec::new()),
@@ -4358,7 +3610,7 @@ mod tests {
         assert_eq!(gcc.phase(), BbrPhase::Cruise);
         assert_eq!(gcc.proven_ceiling_kbps(), Some(10_000));
 
-        // First 2 ticks (500ms < 850ms) at 900ms RTT: brief glitch protected.
+        // First 2 ticks (500ms < 1.8s) at 900ms RTT: brief glitch protected.
         for step in 1..=2u32 {
             let _ = gcc.on_feedback_with_rates(
                 &make_feedback(2 + step, 0.0, Vec::new()),
@@ -4371,7 +3623,7 @@ mod tests {
         assert_eq!(
             gcc.proven_ceiling_kbps(),
             Some(10_000),
-            "brief <850ms 900ms RTT glitch must still preserve proven ceiling"
+            "brief <1.8s 900ms RTT glitch must still preserve proven ceiling"
         );
 
         // Once RTT swells past >= 1250ms (t = +1250ms, 1300ms RTT, acked=2200k), must bypass
@@ -4387,309 +3639,8 @@ mod tests {
         }
         assert!(
             gcc.proven_ceiling_kbps().is_some_and(|c| c <= 2_600),
-            "sustained >850ms deep-buffer collapse must anchor ceiling near 2200k, got {:?}",
+            "sustained deep-buffer collapse must anchor ceiling near 2200k, got {:?}",
             gcc.proven_ceiling_kbps()
-        );
-
-        // Part B: Failed uncontested nudge doubles cooldown (15s -> 30s) and post-crash
-        // delivered_more recovery BELOW the failed ceiling must NOT reset cooldown back to 15s!
-        let mut g2 = GccController::new(4_500, 50_000, 60);
-        let _ = g2.on_feedback_with_rates(
-            &make_feedback(1, 0.12, Vec::new()),
-            t0,
-            Duration::from_millis(28),
-            Some(6_000),
-            Some(4_500),
-        );
-        let mut now = t0 + Duration::from_millis(500);
-        let _ = g2.on_feedback_with_rates(
-            &make_feedback(2, 0.0, Vec::new()),
-            now,
-            Duration::from_millis(28),
-            Some(3_400),
-            Some(3_400),
-        );
-        // After 16s clean dwell, trigger ProbeUp -> uncontested nudge (4500 -> ~5175).
-        now += Duration::from_secs(16);
-        let _ = g2.on_feedback_with_rates(
-            &make_feedback(3, 0.0, Vec::new()),
-            now,
-            Duration::from_millis(28),
-            Some(3_400),
-            Some(3_400),
-        );
-        now += Duration::from_millis(700);
-        let _ = g2.on_feedback_with_rates(
-            &make_feedback(4, 0.0, Vec::new()),
-            now,
-            Duration::from_millis(28),
-            Some(3_400),
-            Some(3_400),
-        );
-        assert!(g2.proven_ceiling_kbps().unwrap_or(0) >= 5_000);
-
-        // 16s later (inside 25s penalty window), DRS upscales and hits wall -> crashes to 3500k.
-        now += Duration::from_secs(16);
-        let _ = g2.on_feedback_with_rates(
-            &make_feedback(5, 0.12, Vec::new()),
-            now,
-            Duration::from_millis(28),
-            Some(5_100),
-            Some(3_500),
-        );
-        assert_eq!(
-            g2.uncontested_nudge_cooldown,
-            Duration::from_secs(30),
-            "wall hit within 25s of uncontested nudge must double cooldown to 30s"
-        );
-
-        // Post-crash recovery ProbeUp delivers 4200k (> 1.07 * 3500k, STILL < 5175k failed ceiling):
-        // must NOT reset uncontested_nudge_cooldown back to 15s!
-        now += Duration::from_millis(500);
-        let _ = g2.on_feedback_with_rates(
-            &make_feedback(6, 0.0, Vec::new()),
-            now,
-            Duration::from_millis(28),
-            Some(3_200),
-            Some(3_200),
-        );
-        now += Duration::from_secs(5);
-        let _ = g2.on_feedback_with_rates(
-            &make_feedback(7, 0.0, Vec::new()),
-            now,
-            Duration::from_millis(28),
-            Some(4_200),
-            Some(4_200),
-        );
-        assert_eq!(g2.phase(), BbrPhase::ProbeUp);
-        now += Duration::from_millis(700);
-        let _ = g2.on_feedback_with_rates(
-            &make_feedback(8, 0.0, Vec::new()),
-            now,
-            Duration::from_millis(28),
-            Some(4_200),
-            Some(4_200),
-        );
-        assert_eq!(
-            g2.uncontested_nudge_cooldown,
-            Duration::from_secs(30),
-            "post-crash recovery below failed nudge ceiling must preserve 30s cooldown backoff"
-        );
-    }
-
-    #[test]
-    fn loss_wall_memory_bounds_probe_overshoot_backs_off_interval_and_clears_on_breakthrough_or_ttl()
-     {
-        let t0 = Instant::now();
-        let rtt = Duration::from_millis(32);
-        let mut gcc = GccController::new(6_500, 50_000, 60);
-
-        // 1. Live 03:56 replay: Startup/ramp crashes into 5.5 Mbps cellular wall at wire=6500k
-        //    with 12.9% loss (acked=4800k diluted during crash).
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(1, 0.129, Vec::new()),
-            t0,
-            rtt,
-            Some(6_500),
-            Some(4_800),
-        );
-        assert_eq!(gcc.phase(), BbrPhase::Drain);
-        assert_eq!(gcc.loss_wall_hits, 1);
-
-        // Exit Drain -> Cruise.
-        let now_cruise = t0 + Duration::from_millis(500);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(2, 0.0, Vec::new()),
-            now_cruise,
-            rtt,
-            Some(4_200),
-            Some(4_200),
-        );
-        assert_eq!(gcc.phase(), BbrPhase::Cruise);
-
-        // 2. First ProbeUp recovers cleanly from 4400 -> 4900 (still below 5200k wall):
-        //    MUST settle into Cruise cleanly instead of chaining +18%/+28% into 6636k/7240k!
-        let mut gcc2 = GccController::new(6_500, 50_000, 60);
-        let _ = gcc2.on_feedback_with_rates(
-            &make_feedback(1, 0.129, Vec::new()),
-            t0,
-            rtt,
-            Some(6_500),
-            Some(5_200),
-        );
-        assert_eq!(gcc2.phase(), BbrPhase::Drain);
-        assert_eq!(gcc2.loss_wall_hits, 1);
-
-        // Simulate a brief post-crash ceiling dip to 4400k (e.g. a momentary dip on the same wall).
-        gcc2.ceiling_kbps = Some(4_400);
-        let mut now = t0 + Duration::from_millis(500);
-        let _ = gcc2.on_feedback_with_rates(
-            &make_feedback(2, 0.0, Vec::new()),
-            now,
-            rtt,
-            Some(4_100),
-            Some(4_100),
-        );
-        assert_eq!(gcc2.phase(), BbrPhase::Cruise);
-
-        now += Duration::from_secs(5);
-        let act_p1 = gcc2.on_feedback_with_rates(
-            &make_feedback(3, 0.0, Vec::new()),
-            now,
-            rtt,
-            Some(4_200),
-            Some(4_200),
-        );
-        assert_eq!(gcc2.phase(), BbrPhase::ProbeUp);
-        assert!(
-            act_p1.target_bitrate_kbps <= 5_900,
-            "ProbeUp against remembered 5.5M loss wall must stay bounded <= 5900k (not 6636k/7240k), got {}k",
-            act_p1.target_bitrate_kbps
-        );
-        now += Duration::from_millis(700);
-        let _ = gcc2.on_feedback_with_rates(
-            &make_feedback(4, 0.0, Vec::new()),
-            now,
-            rtt,
-            Some(4_900),
-            Some(4_900),
-        );
-        assert_eq!(
-            gcc2.phase(),
-            BbrPhase::Cruise,
-            "recovering below remembered 5200k loss wall must settle into Cruise instead of chaining into crash"
-        );
-        let mut gcc = gcc2;
-
-        // 3. Next ProbeUp gently tests across the 5.5M wall and re-hits loss (13.3%):
-        //    loss_wall_hits increments to 2 and probe_interval backs off >= 16s!
-        now += Duration::from_secs(5);
-        let act_p2 = gcc.on_feedback_with_rates(
-            &make_feedback(5, 0.0, Vec::new()),
-            now,
-            rtt,
-            Some(4_800),
-            Some(4_800),
-        );
-        assert_eq!(gcc.phase(), BbrPhase::ProbeUp);
-        assert!(
-            act_p2.target_bitrate_kbps <= 6_300,
-            "2nd ProbeUp into remembered 5.5M wall must stay bounded <= 6300k (not 7240k), got {}k",
-            act_p2.target_bitrate_kbps
-        );
-        now += Duration::from_millis(200);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(6, 0.133, Vec::new()),
-            now,
-            rtt,
-            Some(5_850),
-            Some(4_900),
-        );
-        assert_eq!(gcc.phase(), BbrPhase::Drain);
-        assert!(gcc.loss_wall_hits >= 2);
-        assert!(
-            gcc.probe_interval >= Duration::from_secs(16),
-            "re-hitting the same hard loss wall must back off probe_interval >= 16s, got {:?}",
-            gcc.probe_interval
-        );
-
-        // 4. Third hit on the same wall doubles probe_interval further (>= 32s, <= 60s).
-        now += Duration::from_millis(500);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(7, 0.0, Vec::new()),
-            now,
-            rtt,
-            Some(4_700),
-            Some(4_700),
-        );
-        assert_eq!(gcc.phase(), BbrPhase::Cruise);
-        // 10s later: MUST still be in Cruise (no 10s/23s re-crash!).
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(8, 0.0, Vec::new()),
-            now + Duration::from_secs(10),
-            rtt,
-            Some(4_700),
-            Some(4_700),
-        );
-        assert_eq!(gcc.phase(), BbrPhase::Cruise);
-
-        now += gcc.probe_interval + Duration::from_secs(1);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(9, 0.0, Vec::new()),
-            now,
-            rtt,
-            Some(4_700),
-            Some(4_700),
-        );
-        assert_eq!(gcc.phase(), BbrPhase::ProbeUp);
-        now += Duration::from_millis(200);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(10, 0.10, Vec::new()),
-            now,
-            rtt,
-            Some(5_700),
-            Some(5_050),
-        );
-        assert!(
-            gcc.probe_interval >= Duration::from_secs(32)
-                && gcc.probe_interval <= BBR_LOSS_WALL_PROBE_INTERVAL_MAX,
-            "3rd hit on same cellular wall must back off probe_interval to 32..=60s, got {:?}",
-            gcc.probe_interval
-        );
-
-        // 5. Genuine capacity expansion (clean delivery well above wall cap) immediately clears
-        //    loss wall memory and restores initial 4s probe cadence!
-        now += Duration::from_millis(500);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(11, 0.0, Vec::new()),
-            now,
-            rtt,
-            Some(4_800),
-            Some(4_800),
-        );
-        now += gcc.probe_interval + Duration::from_secs(1);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(12, 0.0, Vec::new()),
-            now,
-            rtt,
-            Some(5_600),
-            Some(5_600),
-        );
-        assert_eq!(gcc.phase(), BbrPhase::ProbeUp);
-        now += Duration::from_millis(700);
-        let _ = gcc.on_feedback_with_rates(
-            &make_feedback(13, 0.0, Vec::new()),
-            now,
-            rtt,
-            Some(6_200),
-            Some(6_200),
-        );
-        assert_eq!(
-            gcc.loss_wall_acked_kbps, None,
-            "clean breakthrough above wall cap must clear loss_wall memory"
-        );
-        assert_eq!(gcc.probe_interval, BBR_PROBE_INTERVAL_INITIAL);
-
-        // 6. Wall memory also expires automatically after BBR_LOSS_WALL_TTL (150s).
-        let mut ttl_gcc = GccController::new(6_500, 50_000, 60);
-        let _ = ttl_gcc.on_feedback_with_rates(
-            &make_feedback(1, 0.12, Vec::new()),
-            t0,
-            rtt,
-            Some(6_500),
-            Some(5_000),
-        );
-        assert!(ttl_gcc.loss_wall_acked_kbps.is_some());
-        let _ = ttl_gcc.on_feedback_with_rates(
-            &make_feedback(2, 0.0, Vec::new()),
-            t0 + BBR_LOSS_WALL_TTL + Duration::from_secs(1),
-            rtt,
-            Some(4_500),
-            Some(4_500),
-        );
-        assert_eq!(
-            ttl_gcc.loss_wall_acked_kbps, None,
-            "loss_wall memory must expire cleanly after BBR_LOSS_WALL_TTL"
         );
     }
 }

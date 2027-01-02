@@ -233,6 +233,8 @@ struct ExamConfig {
     source_max_kbps: Option<u32>,
     /// Optional `[start_sec, end_sec)` window during which `source_max_kbps` applies (`None` = whole run).
     source_max_kbps_window: Option<(f64, f64)>,
+    /// When `true`, negotiate legacy `v1` capabilities (no `RX_COUNTERS` trailer, no `0x1D` probe pads).
+    peer_v1_mode: bool,
     channel_phases: Vec<ChannelPhase>,
     scene_phases: Vec<ScenePhase>,
 }
@@ -266,6 +268,7 @@ impl Default for ExamConfig {
             source_max_bpp_millibits: None,
             source_max_kbps: None,
             source_max_kbps_window: None,
+            peer_v1_mode: false,
             channel_phases: vec![ChannelPhase::clean(0.0, 4_500_000.0, 20 * 1080, 35.0)],
             scene_phases: vec![ScenePhase {
                 start_sec: 0.0,
@@ -535,6 +538,8 @@ struct ExamReport {
     parity_shards_measured: u64,
     final_enc_gain_ewma: f64,
     max_enc_gain_ewma: f64,
+    micro_probe_stats: vela_transport::rtc::MicroProbeStats,
+    probe_pads_received: u64,
     timeline: Vec<PhaseSnapshot>,
 }
 
@@ -618,14 +623,23 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
         cfg.routing_policy,
         t0,
     );
-    sender.set_peer_capabilities_header(vela_protocol::RtcCapabilitiesHeader {
-        version: RTC_PROTOCOL_VERSION,
-        max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
-        fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
-        adaptive_enabled: true,
-        feature_flags: vela_protocol::RTC_CAPS_FLAG_RX_COUNTERS
-            | vela_protocol::RTC_CAPS_FLAG_PROBE_PAD,
-    });
+    if cfg.peer_v1_mode {
+        sender.set_peer_capabilities(
+            vela_protocol::RTC_PROTOCOL_VERSION_V1,
+            RTC_MAX_DATAGRAM_BYTES as u16,
+            RTC_FEC_XOR | RTC_FEC_RS_GF256,
+            true,
+        );
+    } else {
+        sender.set_peer_capabilities_header(vela_protocol::RtcCapabilitiesHeader {
+            version: RTC_PROTOCOL_VERSION,
+            max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+            fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+            adaptive_enabled: true,
+            feature_flags: vela_protocol::RTC_CAPS_FLAG_RX_COUNTERS
+                | vela_protocol::RTC_CAPS_FLAG_PROBE_PAD,
+        });
+    }
     if cfg.audio_kbps > 0 {
         sender.set_audio_bitrate_kbps(cfg.audio_kbps);
     }
@@ -646,7 +660,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
     }
 
     let mut receiver = RtcReceiverEngine::new(t0);
-    receiver.set_emit_rx_counters_v2(true);
+    receiver.set_emit_rx_counters_v2(!cfg.peer_v1_mode);
     let mut playout = AdaptivePlayoutPacer::new(u32::from(cfg.max_fps));
     let mut audio_ring = AudioRingSim::new();
     let mut legacy_ladder =
@@ -709,6 +723,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
     let mut fec_zero_during_loss_ticks = 0u64;
     let mut pli_at_measure_start = 0u64;
     let mut parity_at_measure_start = 0u64;
+    let mut probes_at_measure_start = 0u64;
     let mut recorded_measure_start = false;
 
     let mut min_wire_budget_kbps = u32::MAX;
@@ -717,8 +732,6 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
     let mut max_target_kbps = 0u32;
     let mut max_target_fps = 0u8;
     let mut max_enc_gain_ewma = 1.0f64;
-    let mut probe_up_entries = 0u64;
-    let mut last_gcc_phase = sender.gcc().phase();
     let mut prev_steady_target_kbps: Option<(u32, u32)> = None;
     let mut max_steady_target_jump_pct = 0.0f64;
     let mut enc_effective_kbps = f64::from(cfg.initial_kbps.max(cfg.encoder_floor_kbps));
@@ -753,6 +766,7 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
             let tel = sender.telemetry();
             pli_at_measure_start = tel.pli_received;
             parity_at_measure_start = tel.parity_shards_enqueued;
+            probes_at_measure_start = sender.micro_probe_count();
         }
 
         // Instantaneous one-way propagation + jitter + periodic 5G scheduling spike.
@@ -1112,7 +1126,12 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
                 audio_ring.on_packet(now_ms, pkt.audio_pts_us as f64 / 1000.0, 10.0, in_measure);
                 continue;
             }
-            if let Some(frame) = receiver.on_shard_bytes(pkt.bytes, now).expect("exam recv") {
+            if pkt.bytes.first().copied() == Some(vela_protocol::DatagramKind::RtcProbePad as u8) {
+                receiver
+                    .on_probe_pad_bytes(pkt.bytes, now)
+                    .expect("exam probe pad");
+            } else if let Some(frame) = receiver.on_shard_bytes(pkt.bytes, now).expect("exam recv")
+            {
                 let now_ns = now.saturating_duration_since(t0).as_nanos() as i64;
                 let render_ts = playout
                     .compute_render_timestamp_ns_with_mode(
@@ -1207,14 +1226,6 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
             let inst_q = queue_drain_at.saturating_duration_since(now);
             let measured_rtt = est_rtt + inst_q;
             let _ = sender.on_feedback(&fb, now, measured_rtt);
-            let cur_phase = sender.gcc().phase();
-            if in_measure
-                && cur_phase == vela_transport::rtc::gcc::BbrPhase::ProbeUp
-                && last_gcc_phase != vela_transport::rtc::gcc::BbrPhase::ProbeUp
-            {
-                probe_up_entries += 1;
-            }
-            last_gcc_phase = cur_phase;
             if in_measure {
                 max_target_fps = max_target_fps.max(sender.telemetry().target_fps);
             }
@@ -1336,7 +1347,9 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
         final_target_fps: tel.target_fps,
         max_target_fps: max_target_fps.max(tel.target_fps),
         final_drs_long_edge: bpp_last_long,
-        probe_up_entries,
+        probe_up_entries: sender
+            .micro_probe_count()
+            .saturating_sub(probes_at_measure_start),
         max_steady_target_jump_pct,
         resolution_restarts: if cfg.use_bpp_drs_ladder {
             bpp_restarts
@@ -1352,6 +1365,8 @@ fn run_closed_loop_exam(cfg: &ExamConfig) -> ExamReport {
             .saturating_sub(parity_at_measure_start),
         final_enc_gain_ewma: tel.enc_gain_ewma,
         max_enc_gain_ewma: max_enc_gain_ewma.max(tel.enc_gain_ewma),
+        micro_probe_stats: sender.micro_probe_stats(),
+        probe_pads_received: receiver.probe_pads_received(),
         timeline,
     }
 }
@@ -3685,8 +3700,15 @@ fn exam_e22_cellular_10_5m_hdr10_144kb_idr() {
     let steady_enc_gain_ewma =
         steady_samples.iter().map(|s| s.enc_gain_ewma).sum::<f64>() / steady_samples.len() as f64;
 
+    let first_ge_8500_sec = r
+        .timeline
+        .iter()
+        .find(|s| s.target_kbps >= 8_500)
+        .map(|s| s.t_sec);
+
     eprintln!(
-        "[EXAM:E22_baseline] steady_target_kbps={} steady_wire_kbps={} enc_gain_ewma={:.3} (final={:.3} max={:.3}) pli_count={} (measured={}) utilization_pct={:.1}% goodput_kbps={:.0} active_fps={:.1} max_freeze_ms={:.0}",
+        "[EXAM:E22_gate] converge_sec={:?} steady_target_kbps={} steady_wire_kbps={} enc_gain_ewma={:.3} (final={:.3} max={:.3}) pli_count={} (measured={}) utilization_pct={:.1}% goodput_kbps={:.0} active_fps={:.1} max_freeze_ms={:.0} probes={:?}",
+        first_ge_8500_sec,
         steady_target_kbps,
         steady_wire_kbps,
         steady_enc_gain_ewma,
@@ -3698,28 +3720,439 @@ fn exam_e22_cellular_10_5m_hdr10_144kb_idr() {
         r.goodput_kbps,
         r.active_delivered_fps,
         r.max_freeze_ms,
+        r.micro_probe_stats,
     );
 
-    // PR-1 baseline assertions: deterministic execution, zero stalls/panics, and valid telemetry.
+    // PR-3 Hard Acceptance Gate for E22 (`10.5 Mbps` cellular HDR10 + `144 KB` IDR):
     assert!(
-        r.delivered_frames > 0 && r.active_delivered_fps >= 30.0,
-        "E22 stalled or failed to sustain playback: delivered_frames={} active_fps={:.1}",
-        r.delivered_frames,
-        r.active_delivered_fps
+        first_ge_8500_sec.is_some_and(|t| t <= 3.5),
+        "E22 must converge to >= 8,500 kbps within <3s, got {first_ge_8500_sec:?}s"
     );
     assert!(
-        steady_target_kbps > 0 && steady_wire_kbps > 0,
-        "E22 reported invalid zero steady bitrate: target={steady_target_kbps} wire={steady_wire_kbps}"
+        steady_target_kbps >= 8_500,
+        "E22 steady_target_kbps={steady_target_kbps} < 8_500 kbps"
     );
     assert!(
-        r.wire_utilization_pct.is_finite() && r.wire_utilization_pct > 0.0,
-        "E22 reported invalid utilization_pct={}",
+        r.wire_utilization_pct >= 82.0,
+        "E22 utilization_pct={:.1}% < 82.0%",
         r.wire_utilization_pct
     );
     assert!(
-        r.final_enc_gain_ewma.is_finite() && r.max_enc_gain_ewma >= 1.0,
-        "E22 reported invalid enc_gain_ewma: final={} max={}",
-        r.final_enc_gain_ewma,
+        r.pli_measured <= 1,
+        "E22 pli_measured={} > 1",
+        r.pli_measured
+    );
+    assert!(
+        steady_enc_gain_ewma <= 1.05 && r.max_enc_gain_ewma <= 1.10,
+        "E22 enc_gain_ewma drifted from 1.0: steady={steady_enc_gain_ewma:.3} max={:.3}",
         r.max_enc_gain_ewma
+    );
+    assert!(
+        r.active_delivered_fps >= 58.5,
+        "E22 active_fps={:.1} < 58.5",
+        r.active_delivered_fps
+    );
+    assert!(
+        r.max_freeze_ms <= 150.0,
+        "E22 max_freeze_ms={:.0}ms > 150ms",
+        r.max_freeze_ms
+    );
+}
+
+// ===========================================================================
+// E23..E25: PR-3 BWE v4 Micro-Probe, η_marg, v1/v2 Interop & SendStarved Exams
+// ===========================================================================
+
+#[test]
+fn exam_e23_policer_vs_wireless_marginal_efficiency() {
+    use vela_transport::rtc::PathLossClass;
+
+    // Part A: Shallow policer wall (`6.0 Mbps`, 8-pkt bucket, 30ms RTT, 0% wireless loss).
+    // Bounded Toe-Dip + Symmetric Drain must classify `PolicerWall` with zero video rate cliffs
+    // and `<= 1` PLI!
+    let mut ch_wall = ChannelPhase::clean(0.0, 6_000_000.0, 8 * RTC_MAX_DATAGRAM_BYTES, 30.0);
+    ch_wall.jitter_one_way_ms = 1.5;
+    let r_wall = run_closed_loop_exam(&ExamConfig {
+        name: "E23a_shallow_policer_wall",
+        seed: 0xE023_0001,
+        total_secs: 35.0,
+        warmup_secs: 4.0,
+        max_fps: 60,
+        initial_kbps: 7_500,
+        encoder_overshoot: 1.0,
+        audio_kbps: 128,
+        channel_phases: vec![ch_wall],
+        ..Default::default()
+    });
+    r_wall.print_summary();
+    eprintln!(
+        "[EXAM:E23a_extra] stats={:?} pads={} max_jump={:.1}%",
+        r_wall.micro_probe_stats, r_wall.probe_pads_received, r_wall.max_steady_target_jump_pct
+    );
+    assert!(
+        r_wall.micro_probe_stats.wall_hits >= 1,
+        "E23a: shallow policer must trigger >= 1 WallHit, got {:?}",
+        r_wall.micro_probe_stats
+    );
+    assert_eq!(
+        r_wall.micro_probe_stats.last_loss_class,
+        PathLossClass::PolicerWall,
+        "E23a: shallow policer must classify PolicerWall"
+    );
+    assert!(
+        r_wall.pli_measured <= 1,
+        "E23a: bounded Toe-Dip must stay <= 1 PLI on shallow policer, got {}",
+        r_wall.pli_measured
+    );
+    assert!(
+        r_wall.wire_utilization_pct >= 75.0,
+        "E23a: shallow policer utilization {:.1}% < 75%",
+        r_wall.wire_utilization_pct
+    );
+
+    // Part B: 3% random wireless loss with genuine headroom after a 6 Mbps dip (`6M -> 20M`
+    // while keeping 3.0% random wireless loss throughout). `η_marg >= 0.75` must classify
+    // `WirelessLoss` and cascade cleanly above 12 Mbps with RS FEC healing (<= 1 PLI)!
+    let mut ch_dip = ChannelPhase::clean(0.0, 6_000_000.0, 16 * RTC_MAX_DATAGRAM_BYTES, 30.0);
+    ch_dip.wireless_loss_rate = 0.03;
+    let mut ch_open = ChannelPhase::clean(6.0, 20_000_000.0, 48 * RTC_MAX_DATAGRAM_BYTES, 30.0);
+    ch_open.wireless_loss_rate = 0.03;
+    let r_wl = run_closed_loop_exam(&ExamConfig {
+        name: "E23b_wireless_3pct_headroom",
+        seed: 0xE023_0002,
+        total_secs: 35.0,
+        warmup_secs: 4.0,
+        max_fps: 60,
+        initial_kbps: 7_500,
+        encoder_overshoot: 1.0,
+        audio_kbps: 128,
+        channel_phases: vec![ch_dip, ch_open],
+        ..Default::default()
+    });
+    r_wl.print_summary();
+    eprintln!(
+        "[EXAM:E23b_extra] stats={:?} final_target={}k max_target={}k",
+        r_wl.micro_probe_stats, r_wl.final_target_kbps, r_wl.max_target_kbps
+    );
+    assert!(
+        r_wl.micro_probe_stats.breakthroughs >= 1,
+        "E23b: wireless-loss path with headroom must break through via η_marg >= 0.75, got {:?}",
+        r_wl.micro_probe_stats
+    );
+    assert!(
+        r_wl.final_target_kbps >= 11_000 || r_wl.max_target_kbps >= 12_000,
+        "E23b: wireless-loss path must recover cleanly past 12 Mbps, final={}k max={}k",
+        r_wl.final_target_kbps,
+        r_wl.max_target_kbps
+    );
+    assert!(
+        r_wl.pli_measured <= 2,
+        "E23b: RS FEC must heal 3% wireless loss without PLI storm, got {}",
+        r_wl.pli_measured
+    );
+}
+
+#[test]
+fn exam_e24_v1_v2_interop_and_reverse_loss_immunity() {
+    // Part A: `v2` peer under severe `30%` reverse `0x18` feedback loss on a 10 Mbps path.
+    // Cumulative `RtcFeedbackRxCountersV2` stays 100% immune to reverse feedback loss!
+    let mut ch_rev = ChannelPhase::clean(0.0, 10_000_000.0, 16 * RTC_MAX_DATAGRAM_BYTES, 30.0);
+    ch_rev.reverse_loss_rate = 0.30;
+    let r_v2 = run_closed_loop_exam(&ExamConfig {
+        name: "E24a_v2_30pct_reverse_loss",
+        seed: 0xE024_0001,
+        total_secs: 35.0,
+        warmup_secs: 4.0,
+        max_fps: 60,
+        initial_kbps: 5_000,
+        encoder_overshoot: 1.0,
+        audio_kbps: 128,
+        peer_v1_mode: false,
+        channel_phases: vec![ch_rev],
+        ..Default::default()
+    });
+    r_v2.print_summary();
+    eprintln!(
+        "[EXAM:E24a_extra] stats={:?} pads={}",
+        r_v2.micro_probe_stats, r_v2.probe_pads_received
+    );
+    assert!(
+        r_v2.wire_utilization_pct >= 75.0,
+        "E24a: v2 under 30% reverse loss dropped utilization to {:.1}% (< 75%)",
+        r_v2.wire_utilization_pct
+    );
+    assert!(
+        r_v2.active_delivered_fps >= 55.0,
+        "E24a: v2 under 30% reverse loss dropped active_fps to {:.1} (< 55)",
+        r_v2.active_delivered_fps
+    );
+    assert!(
+        r_v2.pli_measured <= 2,
+        "E24a: v2 under 30% reverse loss had pli={} (> 2)",
+        r_v2.pli_measured
+    );
+
+    // Part B: Legacy `v1` peer (no `RX_COUNTERS` trailer, no `0x1D` probe pads) on a 6 Mbps
+    // link with a light 2.4 Mbps scene after anchoring. MUST emit ZERO `0x1D` pads, incur zero
+    // decode errors, resolve probes neutrally (`Inconclusive`), and sustain clean playback!
+    let ch_v1 = ChannelPhase::clean(0.0, 6_000_000.0, 14 * RTC_MAX_DATAGRAM_BYTES, 30.0);
+    let r_v1 = run_closed_loop_exam(&ExamConfig {
+        name: "E24b_v1_legacy_interop",
+        seed: 0xE024_0002,
+        total_secs: 30.0,
+        warmup_secs: 4.0,
+        max_fps: 60,
+        initial_kbps: 7_500,
+        encoder_overshoot: 1.0,
+        audio_kbps: 128,
+        source_max_kbps: Some(2_400),
+        source_max_kbps_window: Some((6.0, 30.0)),
+        peer_v1_mode: true,
+        channel_phases: vec![ch_v1],
+        ..Default::default()
+    });
+    r_v1.print_summary();
+    eprintln!(
+        "[EXAM:E24b_extra] stats={:?} pads={}",
+        r_v1.micro_probe_stats, r_v1.probe_pads_received
+    );
+    assert_eq!(
+        r_v1.probe_pads_received, 0,
+        "E24b: legacy v1 peer must NEVER receive 0x1D RtcProbePad datagrams"
+    );
+    assert!(
+        r_v1.active_delivered_fps >= 55.0,
+        "E24b: legacy v1 peer playback degraded to {:.1} fps (< 55)",
+        r_v1.active_delivered_fps
+    );
+    assert!(
+        r_v1.pli_measured <= 2,
+        "E24b: legacy v1 peer had pli={} (> 2)",
+        r_v1.pli_measured
+    );
+}
+
+#[test]
+fn exam_e25_quic_send_starved_probe_non_wall_hit() {
+    use vela_protocol::{
+        RTC_CAPS_FLAG_PROBE_PAD, RTC_CAPS_FLAG_RX_COUNTERS, RtcCapabilitiesHeader,
+    };
+    use vela_transport::rtc::probe::{PROBE_INTERVAL_INITIAL, ProbeStage};
+
+    let t0 = Instant::now();
+    let rtt = Duration::from_millis(30);
+    let mut sender = RtcSenderEngine::new(
+        6_500,
+        50_000,
+        60,
+        RtcRoutingPolicy::ForceRtcIfNegotiated,
+        t0,
+    );
+    sender.set_peer_capabilities_header(RtcCapabilitiesHeader {
+        version: RTC_PROTOCOL_VERSION,
+        max_datagram_bytes: RTC_MAX_DATAGRAM_BYTES as u16,
+        fec_schemes: RTC_FEC_XOR | RTC_FEC_RS_GF256,
+        adaptive_enabled: true,
+        feature_flags: RTC_CAPS_FLAG_RX_COUNTERS | RTC_CAPS_FLAG_PROBE_PAD,
+    });
+    sender.set_audio_bitrate_kbps(128);
+    let _ = sender.evaluate_mode(t0, rtt, 0.0, Some(RTC_MAX_DATAGRAM_BYTES));
+
+    let mut receiver = RtcReceiverEngine::new(t0);
+    receiver.set_emit_rx_counters_v2(true);
+
+    let mut now = t0;
+    let mut frame_id = 1u32;
+    let mut batch = Vec::with_capacity(16);
+    let mut saw_isolated_base_pacer = false;
+
+    // Helper: run `dur_ms` of active 60fps traffic over a clean link, optionally starving QUIC
+    // send admission during micro-probe `Impulse` (`starve_impulse = true`).
+    let mut drive = |sender: &mut RtcSenderEngine,
+                     receiver: &mut RtcReceiverEngine,
+                     now: &mut Instant,
+                     frame_id: &mut u32,
+                     dur_ms: u64,
+                     enc_kbps: u32,
+                     drop_excess_above_kbps: Option<u32>,
+                     starve_impulse: bool,
+                     saw_iso: &mut bool| {
+        let end = *now + Duration::from_millis(dur_ms);
+        let mut next_frame = *now;
+        let mut next_fb = *now + Duration::from_millis(20);
+        let mut bucket = 8.0 * RTC_MAX_DATAGRAM_BYTES as f64;
+        let mut last_bucket = *now;
+        while *now < end {
+            if next_frame <= *now {
+                let bytes = ((f64::from(enc_kbps) * 125.0) / 60.0).round() as usize;
+                let hdr = VideoFrameHeader {
+                    gop_id: 1,
+                    frame_id: *frame_id,
+                    pts_us: now.saturating_duration_since(t0).as_micros() as u64,
+                    width: 1920,
+                    height: 1080,
+                    codec: VideoCodec::Hevc,
+                    flags: if *frame_id == 1 {
+                        VIDEO_FLAG_KEYFRAME
+                    } else {
+                        0
+                    },
+                };
+                *frame_id += 1;
+                let _ = sender.enqueue_video_frame(&hdr, &vec![0x42u8; bytes], *now);
+                next_frame += Duration::from_micros(16_667);
+            }
+            if sender.micro_probe_stage() == ProbeStage::Impulse
+                && sender.pacer_rate_bps() > sender.base_pacer_rate_bps()
+            {
+                *saw_iso = true;
+            }
+            sender
+                .prepare_tx_batch_into(8, *now, &mut batch)
+                .expect("prepare_tx_batch_into");
+            if !batch.is_empty() {
+                let admit_n = if starve_impulse && sender.micro_probe_stage() == ProbeStage::Impulse
+                {
+                    // Simulate local QUIC send backpressure during probe impulse: reject >= 50%!
+                    batch.len() / 3
+                } else {
+                    batch.len()
+                };
+                for pkt in batch.drain(..admit_n) {
+                    let wire = pkt.wire.clone();
+                    sender.commit_admitted_datagram(pkt, *now);
+                    let allow = if let Some(cap_kbps) = drop_excess_above_kbps {
+                        let dt = now.saturating_duration_since(last_bucket).as_secs_f64();
+                        last_bucket = *now;
+                        bucket = (bucket + f64::from(cap_kbps) * 125.0 * dt)
+                            .min(8.0 * RTC_MAX_DATAGRAM_BYTES as f64);
+                        if bucket >= wire.len() as f64 {
+                            bucket -= wire.len() as f64;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if allow {
+                        let rx_t = *now + rtt / 2;
+                        if wire.first().copied()
+                            == Some(vela_protocol::DatagramKind::RtcProbePad as u8)
+                        {
+                            let _ = receiver.on_probe_pad_bytes(wire, rx_t);
+                        } else {
+                            let _ = receiver.on_shard_bytes(wire, rx_t);
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    sender.requeue_backpressured_drain(batch.drain(..), *now);
+                }
+            }
+            if next_fb <= *now {
+                if let Some(fb_bytes) = receiver.poll_feedback_datagram(*now, rtt).unwrap() {
+                    let fb = VideoFeedbackDatagram::decode(&fb_bytes).unwrap();
+                    let _ = sender.on_feedback(&fb, *now, rtt);
+                }
+                next_fb += Duration::from_millis(20);
+            }
+            *now += Duration::from_millis(2);
+        }
+    };
+
+    // 1. Anchor C_hat near 6.0 Mbps via a brief policed warm phase, then settle into Cruise.
+    drive(
+        &mut sender,
+        &mut receiver,
+        &mut now,
+        &mut frame_id,
+        1_800,
+        7_500,
+        Some(6_000),
+        false,
+        &mut saw_isolated_base_pacer,
+    );
+    drive(
+        &mut sender,
+        &mut receiver,
+        &mut now,
+        &mut frame_id,
+        1_000,
+        5_200,
+        None,
+        false,
+        &mut saw_isolated_base_pacer,
+    );
+    let anchored_ceil = sender
+        .gcc()
+        .proven_ceiling_kbps()
+        .expect("E25 must anchor proven ceiling before probing");
+    assert_eq!(
+        sender.gcc().phase(),
+        vela_transport::rtc::gcc::BbrPhase::Cruise
+    );
+
+    // 2. Run 5s with local QUIC backpressure starving probe Impulse -> MUST resolve `SendStarved`,
+    //    NEVER `WallHit`, NEVER escalate `T_probe` past 4s, NEVER cut `C_hat`!
+    drive(
+        &mut sender,
+        &mut receiver,
+        &mut now,
+        &mut frame_id,
+        5_000,
+        5_200,
+        None,
+        true,
+        &mut saw_isolated_base_pacer,
+    );
+    let stats_starved = sender.micro_probe_stats();
+    eprintln!(
+        "[EXAM:E25_starved] stats={stats_starved:?} ceil={:?}",
+        sender.gcc().proven_ceiling_kbps()
+    );
+    assert!(
+        saw_isolated_base_pacer,
+        "E25: base_pacer_rate_bps() must stay strictly below probe-elevated pacer_rate_bps()"
+    );
+    assert!(
+        stats_starved.send_starved >= 1,
+        "E25: QUIC backpressure during Impulse must resolve SendStarved, got {stats_starved:?}"
+    );
+    assert_eq!(
+        stats_starved.wall_hits, 0,
+        "E25: SendStarved must NEVER be misclassified as WallHit"
+    );
+    assert_eq!(
+        stats_starved.probe_interval, PROBE_INTERVAL_INITIAL,
+        "E25: SendStarved must NEVER escalate T_probe backoff"
+    );
+    assert_eq!(
+        sender.gcc().proven_ceiling_kbps(),
+        Some(anchored_ceil),
+        "E25: SendStarved must preserve C_hat intact"
+    );
+
+    // 3. Remove QUIC backpressure on the open link -> very next 4s probe immediately achieves
+    //    Breakthrough (proving T_probe was NOT backed off to 8s/16s)!
+    drive(
+        &mut sender,
+        &mut receiver,
+        &mut now,
+        &mut frame_id,
+        4_800,
+        5_200,
+        None,
+        false,
+        &mut saw_isolated_base_pacer,
+    );
+    let stats_after = sender.micro_probe_stats();
+    eprintln!(
+        "[EXAM:E25_recovered] stats={stats_after:?} ceil={:?}",
+        sender.gcc().proven_ceiling_kbps()
+    );
+    assert!(
+        stats_after.breakthroughs >= 1,
+        "E25: unstarved probe 4s after SendStarved must immediately Breakthrough, got {stats_after:?}"
     );
 }

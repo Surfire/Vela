@@ -106,6 +106,7 @@ pub struct FramePacer {
     retransmit_tokens_bytes: f64,
     last_refill: Instant,
     latest_gop_id: Option<u32>,
+    min_normal_gop_id: Option<u32>,
     min_retransmit_gop_id: Option<u32>,
     dropped_overflow_shards: u64,
     overflow_needs_idr: bool,
@@ -125,6 +126,7 @@ impl FramePacer {
             retransmit_tokens_bytes: PACER_RETRANSMIT_MAX_BURST_BYTES,
             last_refill: now,
             latest_gop_id: None,
+            min_normal_gop_id: None,
             min_retransmit_gop_id: None,
             dropped_overflow_shards: 0,
             overflow_needs_idr: false,
@@ -363,6 +365,10 @@ impl FramePacer {
     }
 
     pub fn drop_obsolete_gop(&mut self, min_gop_id: u32) -> usize {
+        self.min_normal_gop_id = Some(
+            self.min_normal_gop_id
+                .map_or(min_gop_id, |cur| cur.max(min_gop_id)),
+        );
         self.min_retransmit_gop_id = Some(
             self.min_retransmit_gop_id
                 .map_or(min_gop_id, |cur| cur.max(min_gop_id)),
@@ -422,15 +428,8 @@ impl FramePacer {
                 });
             }
         } else if self
-            .latest_gop_id
-            .is_none_or(|latest| item.shard.header.gop_id >= latest)
-            || (item.shard.header.is_keyframe()
-                && self
-                    .latest_gop_id
-                    .is_some_and(|latest| item.shard.header.gop_id == latest.saturating_sub(1))
-                && self
-                    .min_retransmit_gop_id
-                    .is_none_or(|min_gop| item.shard.header.gop_id >= min_gop))
+            .min_normal_gop_id
+            .is_none_or(|min_gop| item.shard.header.gop_id >= min_gop)
         {
             self.queued_normal_bytes = self.queued_normal_bytes.saturating_add(wire_bytes);
             if item.shard.header.is_disposable() {
@@ -452,6 +451,7 @@ impl FramePacer {
         self.queued_disposable_shards = 0;
         self.in_progress_normal_frame = None;
         self.latest_gop_id = None;
+        self.min_normal_gop_id = None;
         self.min_retransmit_gop_id = None;
         self.overflow_needs_idr = false;
         self.last_refill = now;
@@ -1420,25 +1420,47 @@ mod tests {
     }
 
     #[test]
-    fn requeue_front_preserves_draining_prior_gop_idr_only_when_not_dropped() {
+    fn requeue_front_preserves_draining_prior_gop_idr_when_new_gop_keeps_prior_tail() {
         let t0 = Instant::now();
-        let mut pacer = FramePacer::new(10_000, t0);
-        pacer.enqueue_frame_with_policy(make_frame(1, 0, 3, 900, true), t0, true);
+        let mut pacer = FramePacer::new(4_000, t0);
+        // Enqueue GOP 1 IDR (4 shards) and start draining shard 0.
+        pacer.enqueue_frame(make_frame(1, 1, 4, RTC_MAX_SHARD_PAYLOAD_BYTES, true), t0);
+        let first = pacer.poll_ready(t0).expect("gop 1 shard 0 ready");
+        assert_eq!(first.shard.header.gop_id, 1);
 
-        let shard0 = pacer.poll_ready(t0).expect("GOP 1 IDR shard 0");
-        assert_eq!(shard0.shard.header.gop_id, 1);
+        // Enqueue GOP 2 IDR with `drop_obsolete_gop = false` (preserving draining GOP 1 IDR tail).
+        pacer.enqueue_frame_with_policy(
+            make_frame(2, 1, 4, RTC_MAX_SHARD_PAYLOAD_BYTES, true),
+            t0,
+            false,
+        );
+        // Pop GOP 1 shard 1 and simulate local QUIC backpressure -> `requeue_front` MUST retain it!
+        let second = pacer.poll_ready(t0).expect("gop 1 shard 1 ready");
+        assert_eq!(second.shard.header.gop_id, 1);
+        let len_before_requeue = pacer.normal_len();
+        pacer.requeue_front(second, t0);
+        assert_eq!(
+            pacer.normal_len(),
+            len_before_requeue + 1,
+            "requeue_front must preserve backpressured draining prior-GOP IDR shard"
+        );
+        let re_polled = pacer.poll_ready(t0).expect("requeued gop 1 shard 1 ready");
+        assert_eq!(re_polled.shard.header.gop_id, 1);
+        assert_eq!(re_polled.shard.header.shard_idx, 1);
 
-        // Advance to GOP 2 without dropping GOP 1: draining GOP 1 IDR shard 0 must be preserved.
-        pacer.enqueue_frame_with_policy(make_frame(2, 1, 2, 900, true), t0, false);
-        pacer.requeue_front(shard0, t0);
-        let front = pacer.poll_ready(t0).expect("requeued GOP 1 IDR shard 0");
-        assert_eq!(front.shard.header.gop_id, 1);
-        assert_eq!(front.shard.header.shard_idx, 0);
-
-        // Now drop GOP 1 explicitly by advancing with drop_obsolete_gop = true: must NOT resurrect.
-        pacer.enqueue_frame_with_policy(make_frame(2, 2, 2, 900, true), t0, true);
-        pacer.requeue_front(front, t0);
-        let after_drop = pacer.poll_ready(t0).expect("GOP 2 shard after drop");
-        assert_eq!(after_drop.shard.header.gop_id, 2);
+        // Conversely, once GOP 3 explicitly drops obsolete GOPs (`drop_obsolete_gop = true`),
+        // requeueing an obsolete GOP 1 shard MUST discard it cleanly.
+        pacer.enqueue_frame_with_policy(
+            make_frame(3, 1, 2, RTC_MAX_SHARD_PAYLOAD_BYTES, true),
+            t0,
+            true,
+        );
+        let len_gop3 = pacer.normal_len();
+        pacer.requeue_front(re_polled, t0);
+        assert_eq!(
+            pacer.normal_len(),
+            len_gop3,
+            "requeue_front must still discard shards older than drop_obsolete_gop fence"
+        );
     }
 }
