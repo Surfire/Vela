@@ -20,13 +20,21 @@ SCOPE_KEYS: tuple[str, ...] = (
     "macos",
     "windows",
     "android",
+    "android_armv7",
     "full_release_check",
     "scripts_site",
 )
 
 _PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
+_PATH_SCOPED_EVENTS = _PR_EVENTS | {"push"}
 _ZERO_SHA = "0" * 40
 _VERIFIED_CI_MODULE = None
+_ANDROID_ARMV7_TRIGGER_SCRIPTS = frozenset(
+    {
+        "scripts/build-rust-android.sh",
+        "scripts/package-android-release.sh",
+    }
+)
 
 
 def _load_verified_ci_module():
@@ -106,22 +114,163 @@ def apply_local_macos_attestation(
     return updated, f"Keeping cloud verify-macos enabled: {reason}"
 
 
+def _required_step_sets_for_main_job(
+    scope_key: str,
+    *,
+    full_release_check: bool,
+    android_armv7: bool,
+) -> tuple[str, list[list[str]], bool]:
+    """Return `(job_name, required_step_sets, allow_local_macos_attestation)` for `push/main` dedup."""
+    if scope_key == "rust_core":
+        return ("verify-rust", [["Verify Rust formatting, lints, and tests"]], False)
+    if scope_key == "macos":
+        if full_release_check:
+            return (
+                "verify-macos",
+                [
+                    [
+                        "Build Swift packages and tests (warnings as errors)",
+                        "Test Swift packages",
+                        "Verify macOS DMG/ZIP/SHA256 packaging pipeline",
+                    ]
+                ],
+                False,
+            )
+        return (
+            "verify-macos",
+            [["Build Swift packages and tests (warnings as errors)", "Test Swift packages"]],
+            True,
+        )
+    if scope_key == "android":
+        if full_release_check:
+            steps = [
+                "Lint Rust vela-ffi for Android arm64-v8a",
+                "Run Android unit tests, lint, and release assembly (full release check)",
+                "Verify Android release APK metadata (arm64-v8a)",
+            ]
+            if android_armv7:
+                steps.extend(
+                    [
+                        "Lint Rust vela-ffi for Android armeabi-v7a",
+                        "Verify Android release APK metadata (armeabi-v7a)",
+                    ]
+                )
+            return ("verify-android", [steps], False)
+        base = ["Lint Rust vela-ffi for Android arm64-v8a"]
+        if android_armv7:
+            base.append("Lint Rust vela-ffi for Android armeabi-v7a")
+        return (
+            "verify-android",
+            [
+                [*base, "Run Android unit tests, lint, and debug assembly (PR fast path)"],
+                [*base, "Run Android unit tests, lint, and release assembly (full release check)"],
+            ],
+            False,
+        )
+    if scope_key == "windows":
+        if full_release_check:
+            return (
+                "verify-windows",
+                [
+                    [
+                        "Verify Windows Host formatting, lints, tests, and build",
+                        "Verify Windows Inno Setup installer compilation",
+                    ]
+                ],
+                False,
+            )
+        return ("verify-windows", [["Verify Windows Host formatting, lints, tests, and build"]], False)
+    raise ValueError(f"Unsupported scope_key for main push dedup: {scope_key!r}")
+
+
+def apply_verified_main_push_reuse(
+    scope: dict[str, bool],
+    *,
+    event_name: str,
+    ref: str,
+    repo: str,
+    head_sha: str,
+    token: str,
+    repo_root: Path,
+    api_fn=None,
+    tree_fn=None,
+) -> tuple[dict[str, bool], list[str]]:
+    """Skip redundant push/main platform jobs when exact HEAD^{tree} already passed on a merged PR."""
+    updated = dict(scope)
+    if event_name != "push" or ref != "refs/heads/main":
+        return updated, []
+
+    active_jobs = [k for k in ("rust_core", "macos", "android", "windows") if updated.get(k)]
+    if not active_jobs:
+        return updated, []
+
+    if not token or not repo or not head_sha or head_sha == _ZERO_SHA:
+        return updated, ["Skipping same-tree push/main CI reuse (missing GITHUB_TOKEN, repo, or head SHA)."]
+
+    verified_ci = _load_verified_ci_module()
+    resolve_tree = tree_fn or verified_ci.resolve_local_tree
+    try:
+        checkout_tree = resolve_tree(repo_root, "HEAD")
+    except Exception as exc:
+        return updated, [f"Could not resolve HEAD^{{tree}} ({exc}); running push/main CI jobs."]
+
+    api_kwargs = {"api_fn": api_fn} if api_fn is not None else {}
+    candidate_shas = verified_ci.find_candidate_shas(
+        repo,
+        head_sha,
+        checkout_tree,
+        token,
+        **api_kwargs,
+    )
+    notes: list[str] = []
+    full_release = bool(updated.get("full_release_check"))
+    android_armv7 = bool(updated.get("android_armv7"))
+
+    for key in active_jobs:
+        job_name, step_sets, allow_local_macos = _required_step_sets_for_main_job(
+            key,
+            full_release_check=full_release,
+            android_armv7=android_armv7,
+        )
+        passed, detail = verified_ci.check_job_passed_step_sets(
+            repo,
+            candidate_shas,
+            checkout_tree,
+            job_name,
+            step_sets,
+            token,
+            allow_local_macos_attestation=allow_local_macos,
+            **api_kwargs,
+        )
+        if passed:
+            updated[key] = False
+            if key == "android":
+                updated["android_armv7"] = False
+            notes.append(f"Skipping push/main {job_name} via same-tree verified CI: {detail}")
+        else:
+            notes.append(f"Keeping push/main {job_name} enabled: {detail}")
+
+    return updated, notes
+
+
 @dataclass(frozen=True)
 class CiScope:
     rust_core: bool
     macos: bool
     windows: bool
     android: bool
+    android_armv7: bool
     full_release_check: bool
     scripts_site: bool
 
     @classmethod
-    def all_true(cls) -> CiScope:
+    def all_true(cls, *, android_armv7: bool = False) -> CiScope:
         return cls(
             rust_core=True,
             macos=True,
             windows=True,
             android=True,
+            android_armv7=android_armv7,
             full_release_check=True,
             scripts_site=True,
         )
@@ -132,6 +281,7 @@ class CiScope:
             "macos": self.macos,
             "windows": self.windows,
             "android": self.android,
+            "android_armv7": self.android_armv7,
             "full_release_check": self.full_release_check,
             "scripts_site": self.scripts_site,
         }
@@ -147,8 +297,8 @@ def normalize_path(raw: str) -> str:
     return path
 
 
-def _all_true_dict() -> dict[str, bool]:
-    return CiScope.all_true().to_dict()
+def _all_true_dict(*, android_armv7: bool = False) -> dict[str, bool]:
+    return CiScope.all_true(android_armv7=android_armv7).to_dict()
 
 
 def _is_android_build_config(basename: str) -> bool:
@@ -165,19 +315,21 @@ def classify_scope(
     *,
     event_name: str = "pull_request",
     ref: str = "",
+    include_armv7: bool = False,
 ) -> dict[str, bool]:
     """Return CI job enablement flags for a given GitHub Actions event and file list."""
-    if event_name not in _PR_EVENTS or ref.startswith("refs/tags/"):
-        return _all_true_dict()
+    if event_name not in _PATH_SCOPED_EVENTS or ref.startswith("refs/tags/"):
+        return _all_true_dict(android_armv7=include_armv7 or ref.startswith("refs/tags/"))
 
     normalized = [p for p in (normalize_path(raw) for raw in changed_files) if p]
     if not normalized:
-        return _all_true_dict()
+        return _all_true_dict(android_armv7=include_armv7)
 
     rust_core = False
     macos = False
     windows = False
     android = False
+    android_armv7 = False
     full_release_check = False
     scripts_site = True
 
@@ -189,7 +341,7 @@ def classify_scope(
             or path.startswith(".cargo/")
             or path in {"rust-toolchain", "rust-toolchain.toml"}
         ):
-            return _all_true_dict()
+            return _all_true_dict(android_armv7=include_armv7)
 
         if path.startswith("core/"):
             rust_core = True
@@ -216,7 +368,11 @@ def classify_scope(
                 full_release_check = True
         elif path.startswith("scripts/"):
             scripts_site = True
-            if basename.startswith("build-") or basename.startswith("package-"):
+            if path in _ANDROID_ARMV7_TRIGGER_SCRIPTS:
+                android = True
+                android_armv7 = True
+                full_release_check = True
+            elif basename.startswith("build-") or basename.startswith("package-"):
                 full_release_check = True
                 if "macos" in basename:
                     macos = True
@@ -238,17 +394,21 @@ def classify_scope(
             scripts_site = True
         elif "/" not in path and (
             path.endswith((".md", ".txt"))
-            or path in {"LICENSE", ".gitignore", ".gitattributes", ".editorconfig"}
+            or path in {"LICENSE", "LICENSE-MIT", ".gitignore", ".gitattributes", ".editorconfig"}
         ):
             scripts_site = True
         else:
-            return _all_true_dict()
+            return _all_true_dict(android_armv7=include_armv7)
+
+    if include_armv7 and android:
+        android_armv7 = True
 
     return CiScope(
         rust_core=rust_core,
         macos=macos,
         windows=windows,
         android=android,
+        android_armv7=android_armv7,
         full_release_check=full_release_check,
         scripts_site=scripts_site,
     ).to_dict()
@@ -275,6 +435,7 @@ def _git_diff_names(repo_root: Path, diff_range: tuple[str, ...]) -> list[str] |
         "diff",
         "-z",
         "--name-only",
+        "--no-renames",
         "--diff-filter=ACDMRTUXB",
         *diff_range,
     ]
@@ -292,19 +453,23 @@ def detect_git_changed_files(
     repo_root: Path,
     base_sha: str,
     head_sha: str,
+    *,
+    event_name: str = "pull_request",
 ) -> list[str] | None:
-    """Detect changed paths for a PR via merge-base diff, falling back to HEAD^1..HEAD."""
+    """Detect changed paths for PR or push via git diff, failing closed to None on ambiguity."""
     if _commit_exists(repo_root, base_sha) and _commit_exists(repo_root, head_sha):
-        files = _git_diff_names(repo_root, (f"{base_sha}...{head_sha}",))
+        operator = "..." if event_name in _PR_EVENTS else ".."
+        files = _git_diff_names(repo_root, (f"{base_sha}{operator}{head_sha}",))
         if files is not None:
             return files
 
-    files = _git_diff_names(repo_root, ("HEAD^1", "HEAD"))
-    if files is not None:
-        return files
+    if event_name in _PR_EVENTS:
+        files = _git_diff_names(repo_root, ("HEAD^1", "HEAD"))
+        if files is not None:
+            return files
 
     print(
-        "[vela] WARNING: Unable to determine PR changed files from git; defaulting all CI scopes to true.",
+        "[vela] WARNING: Unable to determine changed files from git; defaulting all CI scopes to true.",
         file=sys.stderr,
     )
     return None
@@ -347,6 +512,11 @@ def main(argv: list[str]) -> int:
         help="Disable local macOS attestation skip when truthy (e.g. PR label 'force-cloud-macos').",
     )
     parser.add_argument(
+        "--include-armv7",
+        default=os.environ.get("INCLUDE_ARMV7", "false"),
+        help="Enable 32-bit Android armeabi-v7a lint/build checks (e.g. PR label 'include-armv7' or manual dispatch).",
+    )
+    parser.add_argument(
         "--repo-root",
         type=Path,
         default=Path(__file__).resolve().parent.parent,
@@ -370,33 +540,54 @@ def main(argv: list[str]) -> int:
         return run_self_test()
 
     repo_root = args.repo_root.resolve()
+    include_armv7 = _parse_bool(args.include_armv7)
     changed_files: list[str] | None
     if args.files is not None:
         changed_files = args.files
-    elif args.event_name in _PR_EVENTS and not args.ref.startswith("refs/tags/"):
-        changed_files = detect_git_changed_files(repo_root, args.base_sha, args.head_sha)
+    elif args.event_name in _PATH_SCOPED_EVENTS and not args.ref.startswith("refs/tags/"):
+        changed_files = detect_git_changed_files(
+            repo_root,
+            args.base_sha,
+            args.head_sha,
+            event_name=args.event_name,
+        )
     else:
         changed_files = []
 
     if changed_files is None:
-        scope = _all_true_dict()
+        scope = _all_true_dict(android_armv7=include_armv7)
         detected_count = 0
         displayed_files: list[str] = []
     else:
-        scope = classify_scope(changed_files, event_name=args.event_name, ref=args.ref)
+        scope = classify_scope(
+            changed_files,
+            event_name=args.event_name,
+            ref=args.ref,
+            include_armv7=include_armv7,
+        )
         normalized = [p for p in (normalize_path(p) for p in changed_files) if p]
         detected_count = len(normalized)
         displayed_files = normalized[:30]
 
+    token = os.environ.get("GITHUB_TOKEN", "")
     scope, attest_note = apply_local_macos_attestation(
         scope,
         event_name=args.event_name,
         ref=args.ref,
         repo=args.repo,
         head_sha=args.head_sha,
-        token=os.environ.get("GITHUB_TOKEN", ""),
+        token=token,
         repo_root=repo_root,
         force_cloud_macos=_parse_bool(args.force_cloud_macos),
+    )
+    scope, main_reuse_notes = apply_verified_main_push_reuse(
+        scope,
+        event_name=args.event_name,
+        ref=args.ref,
+        repo=args.repo,
+        head_sha=args.head_sha,
+        token=token,
+        repo_root=repo_root,
     )
 
     if args.github_output:
@@ -412,6 +603,8 @@ def main(argv: list[str]) -> int:
             print(f"  ... ({detected_count - len(displayed_files)} more)")
         if attest_note:
             print(f"[vela] {attest_note}")
+        for note in main_reuse_notes:
+            print(f"[vela] {note}")
         flags_summary = " ".join(
             f"{key}={'true' if scope[key] else 'false'}" for key in SCOPE_KEYS
         )

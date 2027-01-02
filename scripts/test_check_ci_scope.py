@@ -21,6 +21,7 @@ _SPEC.loader.exec_module(_MODULE)
 normalize_path = _MODULE.normalize_path
 classify_scope = _MODULE.classify_scope
 apply_local_macos_attestation = _MODULE.apply_local_macos_attestation
+apply_verified_main_push_reuse = _MODULE.apply_verified_main_push_reuse
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -39,10 +40,17 @@ class CheckCiScopeTests(unittest.TestCase):
         scope = workflow.split("  scope:", 1)[1].split("  verify-scripts:", 1)[0]
         self.assertIn("fetch-depth: 0", scope)
         self.assertIn("statuses: read", scope)
+        self.assertIn("checks: read", scope)
+        self.assertIn("actions: read", scope)
+        self.assertIn("pull-requests: read", scope)
         self.assertIn("GITHUB_TOKEN:", scope)
-        self.assertIn("PR_HEAD_SHA:", scope)
+        self.assertIn("BASE_SHA:", scope)
+        self.assertIn("HEAD_SHA:", scope)
         self.assertIn("FORCE_CLOUD_MACOS:", scope)
         self.assertIn("force-cloud-macos", scope)
+        self.assertIn("INCLUDE_ARMV7:", scope)
+        self.assertIn("include-armv7", scope)
+        self.assertIn("android_armv7:", scope)
 
     def _assert_scope(
         self,
@@ -50,19 +58,27 @@ class CheckCiScopeTests(unittest.TestCase):
         *,
         event_name: str = "pull_request",
         ref: str = "",
+        include_armv7: bool = False,
         rust_core: bool = False,
         macos: bool = False,
         windows: bool = False,
         android: bool = False,
+        android_armv7: bool = False,
         full_release_check: bool = False,
         scripts_site: bool = True,
     ) -> None:
-        got = classify_scope(files, event_name=event_name, ref=ref)
+        got = classify_scope(
+            files,
+            event_name=event_name,
+            ref=ref,
+            include_armv7=include_armv7,
+        )
         expected = {
             "rust_core": rust_core,
             "macos": macos,
             "windows": windows,
             "android": android,
+            "android_armv7": android_armv7,
             "full_release_check": full_release_check,
             "scripts_site": scripts_site,
         }
@@ -145,8 +161,20 @@ class CheckCiScopeTests(unittest.TestCase):
         self._assert_scope(["macos/Package.swift"], macos=True, full_release_check=True)
         self._assert_scope(["scripts/build-macos-app.sh"], macos=True, full_release_check=True)
         self._assert_scope(["scripts/package-macos-release.sh"], macos=True, full_release_check=True)
-        self._assert_scope(["scripts/build-rust-android.sh"], android=True, full_release_check=True)
-        self._assert_scope(["scripts/package-android-release.sh"], android=True, full_release_check=True)
+        self._assert_scope(["scripts/build-rust-android.sh"], android=True, android_armv7=True, full_release_check=True)
+        self._assert_scope(["scripts/package-android-release.sh"], android=True, android_armv7=True, full_release_check=True)
+        self._assert_scope(
+            ["android/app/src/main/java/app/vela/android/MainActivity.kt"],
+            include_armv7=True,
+            android=True,
+            android_armv7=True,
+        )
+        self._assert_scope(
+            ["docs/ARCHITECTURE.md"],
+            include_armv7=True,
+            android=False,
+            android_armv7=False,
+        )
         self._assert_scope(
             ["scripts/build-generic.sh"],
             rust_core=True,
@@ -183,11 +211,25 @@ class CheckCiScopeTests(unittest.TestCase):
         )
 
     def test_event_level_full_checks(self) -> None:
-        for event_name, ref in (
-            ("push", "refs/heads/main"),
-            ("push", "refs/tags/v0.7.5"),
-            ("workflow_dispatch", "refs/heads/main"),
-            ("pull_request", "refs/tags/v0.7.5"),
+        # push to main is path-scoped (matching Vela-Pro), while tags and workflow_dispatch run full checks.
+        self._assert_scope(
+            ["README.md"],
+            event_name="push",
+            ref="refs/heads/main",
+            scripts_site=True,
+        )
+        self._assert_scope(
+            ["android/app/build.gradle.kts"],
+            event_name="push",
+            ref="refs/heads/main",
+            android=True,
+            android_armv7=False,
+            full_release_check=True,
+        )
+        for event_name, ref, expect_armv7 in (
+            ("push", "refs/tags/v0.7.5", True),
+            ("workflow_dispatch", "refs/heads/main", False),
+            ("pull_request", "refs/tags/v0.7.5", True),
         ):
             with self.subTest(event_name=event_name, ref=ref):
                 self._assert_scope(
@@ -198,8 +240,21 @@ class CheckCiScopeTests(unittest.TestCase):
                     macos=True,
                     windows=True,
                     android=True,
+                    android_armv7=expect_armv7,
                     full_release_check=True,
                 )
+        self._assert_scope(
+            ["README.md"],
+            event_name="workflow_dispatch",
+            ref="refs/heads/main",
+            include_armv7=True,
+            rust_core=True,
+            macos=True,
+            windows=True,
+            android=True,
+            android_armv7=True,
+            full_release_check=True,
+        )
 
     def test_failsafe_empty_and_unknown_root_file(self) -> None:
         self._assert_scope(
@@ -269,6 +324,7 @@ class CheckCiScopeTests(unittest.TestCase):
                     "macos=false",
                     "windows=false",
                     "android=false",
+                    "android_armv7=false",
                     "full_release_check=false",
                     "scripts_site=true",
                 ],
@@ -434,6 +490,179 @@ class CheckCiScopeTests(unittest.TestCase):
         )
         self.assertTrue(updated["macos"])
         self.assertIn("lookup failed", note or "")
+
+    def test_same_tree_main_push_skips_already_verified_jobs_and_fails_closed(self) -> None:
+        merge_sha = "1111111111111111111111111111111111111111"
+        pr_head_sha = "2222222222222222222222222222222222222222"
+        tree_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        stale_tree = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+        full_scope = classify_scope(
+            ["core/Cargo.toml", "android/app/build.gradle.kts", "macos/Package.swift", "windows/Cargo.toml"],
+            event_name="push",
+            ref="refs/heads/main",
+        )
+        self.assertTrue(full_scope["full_release_check"])
+        self.assertFalse(full_scope["android_armv7"])
+
+        def make_fake_api(*, head_tree: str, android_full: bool = True, android_armv7_passed: bool = False):
+            def fake_api(endpoint: str, _token: str):
+                if endpoint == f"repos/Surfire/Vela/commits/{merge_sha}/pulls":
+                    return [
+                        {
+                            "merge_commit_sha": merge_sha,
+                            "base": {"ref": "main"},
+                            "head": {"sha": pr_head_sha},
+                        }
+                    ]
+                if endpoint == f"repos/Surfire/Vela/git/commits/{pr_head_sha}":
+                    return {"tree": {"sha": head_tree}}
+                if f"/commits/{merge_sha}/check-runs" in endpoint:
+                    return {"check_runs": []}
+                if f"/commits/{pr_head_sha}/check-runs?check_name=" in endpoint:
+                    job_name = endpoint.split("check_name=", 1)[1].split("&", 1)[0]
+                    job_ids = {
+                        "verify-rust": 101,
+                        "verify-macos": 102,
+                        "verify-android": 103,
+                        "verify-windows": 104,
+                    }
+                    return {
+                        "check_runs": [
+                            {
+                                "id": job_ids[job_name],
+                                "name": job_name,
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    }
+                if endpoint == "repos/Surfire/Vela/actions/jobs/101":
+                    return {"steps": [{"name": "Verify Rust formatting, lints, and tests", "status": "completed", "conclusion": "success"}]}
+                if endpoint == "repos/Surfire/Vela/actions/jobs/102":
+                    return {
+                        "steps": [
+                            {"name": "Build Swift packages and tests (warnings as errors)", "status": "completed", "conclusion": "success"},
+                            {"name": "Test Swift packages", "status": "completed", "conclusion": "success"},
+                            {"name": "Verify macOS DMG/ZIP/SHA256 packaging pipeline", "status": "completed", "conclusion": "success"},
+                        ]
+                    }
+                if endpoint == "repos/Surfire/Vela/actions/jobs/103":
+                    steps = [{"name": "Lint Rust vela-ffi for Android arm64-v8a", "status": "completed", "conclusion": "success"}]
+                    if android_full:
+                        steps.extend(
+                            [
+                                {"name": "Run Android unit tests, lint, and release assembly (full release check)", "status": "completed", "conclusion": "success"},
+                                {"name": "Verify Android release APK metadata (arm64-v8a)", "status": "completed", "conclusion": "success"},
+                            ]
+                        )
+                    else:
+                        steps.append(
+                            {"name": "Run Android unit tests, lint, and debug assembly (PR fast path)", "status": "completed", "conclusion": "success"}
+                        )
+                    if android_armv7_passed:
+                        steps.extend(
+                            [
+                                {"name": "Lint Rust vela-ffi for Android armeabi-v7a", "status": "completed", "conclusion": "success"},
+                                {"name": "Verify Android release APK metadata (armeabi-v7a)", "status": "completed", "conclusion": "success"},
+                            ]
+                        )
+                    return {"steps": steps}
+                if endpoint == "repos/Surfire/Vela/actions/jobs/104":
+                    return {
+                        "steps": [
+                            {"name": "Verify Windows Host formatting, lints, tests, and build", "status": "completed", "conclusion": "success"},
+                            {"name": "Verify Windows Inno Setup installer compilation", "status": "completed", "conclusion": "success"},
+                        ]
+                    }
+                raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+            return fake_api
+
+        # 1. Exact same HEAD^{tree} with all required full steps skips all 4 heavy platform jobs, keeps scripts_site.
+        updated, notes = apply_verified_main_push_reuse(
+            full_scope,
+            event_name="push",
+            ref="refs/heads/main",
+            repo="Surfire/Vela",
+            head_sha=merge_sha,
+            token="tok",
+            repo_root=Path("."),
+            api_fn=make_fake_api(head_tree=tree_sha, android_full=True),
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertFalse(updated["rust_core"])
+        self.assertFalse(updated["macos"])
+        self.assertFalse(updated["android"])
+        self.assertFalse(updated["windows"])
+        self.assertTrue(updated["scripts_site"])
+        self.assertEqual(len(notes), 4)
+
+        # 2. PR fast-path Android must NOT satisfy full_release_check=True push/main (fail-closed).
+        updated, _ = apply_verified_main_push_reuse(
+            full_scope,
+            event_name="push",
+            ref="refs/heads/main",
+            repo="Surfire/Vela",
+            head_sha=merge_sha,
+            token="tok",
+            repo_root=Path("."),
+            api_fn=make_fake_api(head_tree=tree_sha, android_full=False),
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertFalse(updated["rust_core"])
+        self.assertFalse(updated["macos"])
+        self.assertTrue(updated["android"])
+        self.assertFalse(updated["windows"])
+
+        # 3. arm64-only Android PR must NOT satisfy android_armv7=True push/main (fail-closed).
+        armv7_scope = classify_scope(["scripts/build-rust-android.sh"], event_name="push", ref="refs/heads/main")
+        self.assertTrue(armv7_scope["android_armv7"])
+        updated, _ = apply_verified_main_push_reuse(
+            armv7_scope,
+            event_name="push",
+            ref="refs/heads/main",
+            repo="Surfire/Vela",
+            head_sha=merge_sha,
+            token="tok",
+            repo_root=Path("."),
+            api_fn=make_fake_api(head_tree=tree_sha, android_full=True, android_armv7_passed=False),
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertTrue(updated["android"])
+        self.assertTrue(updated["android_armv7"])
+
+        # 4. Stale PR head (tree mismatch after concurrent main commit) fails closed for all jobs.
+        updated, _ = apply_verified_main_push_reuse(
+            full_scope,
+            event_name="push",
+            ref="refs/heads/main",
+            repo="Surfire/Vela",
+            head_sha=merge_sha,
+            token="tok",
+            repo_root=Path("."),
+            api_fn=make_fake_api(head_tree=stale_tree, android_full=True),
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertTrue(updated["rust_core"])
+        self.assertTrue(updated["macos"])
+        self.assertTrue(updated["android"])
+        self.assertTrue(updated["windows"])
+
+        # 5. workflow_dispatch never skips via same-tree main-push reuse.
+        updated, notes = apply_verified_main_push_reuse(
+            full_scope,
+            event_name="workflow_dispatch",
+            ref="refs/heads/main",
+            repo="Surfire/Vela",
+            head_sha=merge_sha,
+            token="tok",
+            repo_root=Path("."),
+            api_fn=lambda _ep, _tok: (_ for _ in ()).throw(AssertionError("API must not be called")),
+            tree_fn=lambda _root, _sha: tree_sha,
+        )
+        self.assertEqual(updated, full_scope)
+        self.assertEqual(notes, [])
 
 
 if __name__ == "__main__":

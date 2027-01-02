@@ -528,6 +528,56 @@ class CheckVerifiedCiTests(unittest.TestCase):
         self.assertFalse(skip_android)
         self.assertIn("verify-android", reason_android)
 
+    def test_check_job_passed_step_sets_and_head_sha_guard(self) -> None:
+        sha = "3333333333333333333333333333333333333333"
+        tree = "4444444444444444444444444444444444444444"
+
+        def fake_api(endpoint: str, _token: str):
+            if f"/commits/{sha}/check-runs?check_name=verify-android" in endpoint:
+                return {
+                    "check_runs": [
+                        {"id": 701, "name": "verify-android", "status": "completed", "conclusion": "success"},
+                        {"id": 702, "name": "verify-android", "status": "completed", "conclusion": "success"},
+                    ]
+                }
+            if endpoint == "repos/Surfire/Vela/actions/jobs/701":
+                # Mismatched head_sha must be rejected.
+                return {
+                    "head_sha": "9" * 40,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [
+                        {"name": "Lint Rust vela-ffi for Android arm64-v8a", "status": "completed", "conclusion": "success"},
+                        {"name": "Run Android unit tests, lint, and debug assembly (PR fast path)", "status": "completed", "conclusion": "success"},
+                    ],
+                }
+            if endpoint == "repos/Surfire/Vela/actions/jobs/702":
+                return {
+                    "head_sha": sha,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [
+                        {"name": "Lint Rust vela-ffi for Android arm64-v8a", "status": "completed", "conclusion": "success"},
+                        {"name": "Run Android unit tests, lint, and debug assembly (PR fast path)", "status": "completed", "conclusion": "success"},
+                    ],
+                }
+            raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+        ok, detail = MOD.check_job_passed_step_sets(
+            "Surfire/Vela",
+            [sha],
+            tree,
+            "verify-android",
+            [
+                ["Lint Rust vela-ffi for Android arm64-v8a", "Run Android unit tests, lint, and debug assembly (PR fast path)"],
+                ["Lint Rust vela-ffi for Android arm64-v8a", "Run Android unit tests, lint, and release assembly (full release check)"],
+            ],
+            "tok",
+            api_fn=fake_api,
+        )
+        self.assertTrue(ok, detail)
+        self.assertIn("job 702", detail)
+
 
 if __name__ == "__main__":
     unittest.main()
