@@ -1579,6 +1579,24 @@ fn effective_video_color_mode(
     requested
 }
 
+/// Returns whether the current session codec, client capabilities, and requested color mode can
+/// actually transport an HDR10 PQ stream — gating Virtual Display Auto-HDR so H.264, non-10-bit,
+/// `Sdr8Bit420`, and `Chroma444` sessions never needlessly flip Windows HDR on the VDD.
+fn session_eligible_for_virtual_display_hdr(
+    codec: VideoCodec,
+    client_supports_hevc_10bit: Option<bool>,
+    client_supports_hdr_pq: bool,
+    requested_color_mode: VideoColorMode,
+) -> bool {
+    client_supports_hdr_pq
+        && codec == VideoCodec::Hevc
+        && client_supports_hevc_10bit != Some(false)
+        && !matches!(
+            requested_color_mode,
+            VideoColorMode::Sdr8Bit420 | VideoColorMode::Chroma444
+        )
+}
+
 /// Maps a resolved [`CaptureColorProfile`] to honest `DisplayChanged` color space metadata so
 /// Android SurfaceFlinger / MediaCodec switches between BT.2020 PQ HDR10 and BT.709 SDR accurately.
 fn display_color_metadata_for_profile(
@@ -1875,18 +1893,20 @@ struct ActiveCaptureSignature {
     fps: u8,
     codec: VideoCodec,
     color_mode: VideoColorMode,
+    color_profile: CaptureColorProfile,
     hide_cursor: bool,
     target_device_name: Option<String>,
 }
 
 impl ActiveCaptureSignature {
-    fn from_request(req: &VideoSessionRequest) -> Self {
+    fn from_request(req: &VideoSessionRequest, color_profile: CaptureColorProfile) -> Self {
         Self {
             width: req.width,
             height: req.height,
             fps: req.fps,
             codec: req.codec,
             color_mode: req.color_mode,
+            color_profile,
             hide_cursor: req.hide_cursor,
             target_device_name: req.target_device_name.clone(),
         }
@@ -2067,7 +2087,7 @@ impl ActiveVideoHandles {
         color_profile: CaptureColorProfile,
         policy: RestartPolicy,
     ) {
-        let sig = ActiveCaptureSignature::from_request(&req);
+        let sig = ActiveCaptureSignature::from_request(&req, color_profile);
         if matches!(policy, RestartPolicy::IfChanged)
             && self.started.is_some()
             && self.active_sig.as_ref() == Some(&sig)
@@ -3735,10 +3755,16 @@ async fn handle_session_with_endpoints(
                                 }
                                 if active_target_is_virtual {
                                     let plat_hdr = Arc::clone(&platform);
-                                    let hdr_pq = client_supports_hdr_pq;
+                                    let hdr_eligible = session_eligible_for_virtual_display_hdr(
+                                        current_codec,
+                                        client_supports_hevc_10bit,
+                                        client_supports_hdr_pq,
+                                        current_color_mode,
+                                    );
                                     let color_req = current_color_mode;
                                     let _ = tokio::task::spawn_blocking(move || {
-                                        plat_hdr.reconcile_virtual_display_hdr(hdr_pq, color_req)
+                                        plat_hdr
+                                            .reconcile_virtual_display_hdr(hdr_eligible, color_req)
                                     })
                                     .await;
                                 }
@@ -4763,10 +4789,15 @@ async fn handle_session_with_endpoints(
                         && active_target_is_virtual
                     {
                         let plat_hdr = Arc::clone(&platform);
-                        let hdr_pq = client_supports_hdr_pq;
+                        let hdr_eligible = session_eligible_for_virtual_display_hdr(
+                            current_codec,
+                            client_supports_hevc_10bit,
+                            client_supports_hdr_pq,
+                            current_color_mode,
+                        );
                         let color_req = current_color_mode;
                         tokio::task::spawn_blocking(move || {
-                            plat_hdr.reconcile_virtual_display_hdr(hdr_pq, color_req)
+                            plat_hdr.reconcile_virtual_display_hdr(hdr_eligible, color_req)
                         })
                         .await
                         .unwrap_or(false)
@@ -4845,7 +4876,11 @@ async fn handle_session_with_endpoints(
                                     req,
                                     current_enc_scale,
                                     new_profile,
-                                    RestartPolicy::IfChanged,
+                                    if hdr_toggled {
+                                        RestartPolicy::Always
+                                    } else {
+                                        RestartPolicy::IfChanged
+                                    },
                                 )
                                 .await;
                         } else {
@@ -5242,10 +5277,15 @@ async fn handle_session_with_endpoints(
                     }
                     let hdr_toggled = if active_target_is_virtual {
                         let plat_hdr = Arc::clone(&platform);
-                        let hdr_pq = client_supports_hdr_pq;
+                        let hdr_eligible = session_eligible_for_virtual_display_hdr(
+                            current_codec,
+                            client_supports_hevc_10bit,
+                            client_supports_hdr_pq,
+                            current_color_mode,
+                        );
                         let color_req = current_color_mode;
                         tokio::task::spawn_blocking(move || {
-                            plat_hdr.reconcile_virtual_display_hdr(hdr_pq, color_req)
+                            plat_hdr.reconcile_virtual_display_hdr(hdr_eligible, color_req)
                         })
                         .await
                         .unwrap_or(false)
@@ -5297,7 +5337,11 @@ async fn handle_session_with_endpoints(
                                     req,
                                     current_enc_scale,
                                     profile,
-                                    RestartPolicy::IfChanged,
+                                    if hdr_toggled {
+                                        RestartPolicy::Always
+                                    } else {
+                                        RestartPolicy::IfChanged
+                                    },
                                 )
                                 .await;
                         } else {
@@ -6559,10 +6603,15 @@ async fn handle_session_with_endpoints(
 
                     if active_target_is_virtual {
                         let plat_hdr = Arc::clone(&platform);
-                        let hdr_pq = client_supports_hdr_pq;
+                        let hdr_eligible = session_eligible_for_virtual_display_hdr(
+                            current_codec,
+                            client_supports_hevc_10bit,
+                            client_supports_hdr_pq,
+                            current_color_mode,
+                        );
                         let color_req = current_color_mode;
                         let _ = tokio::task::spawn_blocking(move || {
-                            plat_hdr.reconcile_virtual_display_hdr(hdr_pq, color_req)
+                            plat_hdr.reconcile_virtual_display_hdr(hdr_eligible, color_req)
                         })
                         .await;
                     }
@@ -16049,10 +16098,199 @@ mod tests {
         let eff_hdr = effective_video_color_mode(VideoColorMode::Auto, Some(true), true, true);
         let prof_hdr = resolve_capture_color_profile(VideoCodec::Hevc, eff_hdr, true);
         assert_eq!(prof_hdr, CaptureColorProfile::Hdr10Bit420PqBt2020);
-        assert_eq!(
-            display_color_metadata_for_profile(prof_hdr),
-            (Some("bt2020".to_string()), Some("pq".to_string()))
+        // 4. Virtual Display Auto-HDR eligibility strictly requires HEVC + 10-bit capable + PQ
+        //    + Auto/Hdr10Bit420 (never H.264, non-10-bit, Sdr8Bit420, or Chroma444).
+        assert!(session_eligible_for_virtual_display_hdr(
+            VideoCodec::Hevc,
+            Some(true),
+            true,
+            VideoColorMode::Auto,
+        ));
+        assert!(session_eligible_for_virtual_display_hdr(
+            VideoCodec::Hevc,
+            None,
+            true,
+            VideoColorMode::Hdr10Bit420,
+        ));
+        assert!(!session_eligible_for_virtual_display_hdr(
+            VideoCodec::H264,
+            Some(true),
+            true,
+            VideoColorMode::Auto,
+        ));
+        assert!(!session_eligible_for_virtual_display_hdr(
+            VideoCodec::Hevc,
+            Some(false),
+            true,
+            VideoColorMode::Auto,
+        ));
+        assert!(!session_eligible_for_virtual_display_hdr(
+            VideoCodec::Hevc,
+            Some(true),
+            true,
+            VideoColorMode::Sdr8Bit420,
+        ));
+        assert!(!session_eligible_for_virtual_display_hdr(
+            VideoCodec::Hevc,
+            Some(true),
+            true,
+            VideoColorMode::Chroma444,
+        ));
+
+        // 5. ActiveCaptureSignature includes CaptureColorProfile so Hdr10Bit420 transitions
+        //    between Sdr10Bit420Bt709 and Hdr10Bit420PqBt2020 NEVER skip capture restart!
+        let sample_req = VideoSessionRequest {
+            width: 2560,
+            height: 1600,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            codec: VideoCodec::Hevc,
+            hide_cursor: false,
+            color_mode: VideoColorMode::Hdr10Bit420,
+            target_device_name: Some(r"\\.\DISPLAY6".into()),
+        };
+        assert_ne!(
+            ActiveCaptureSignature::from_request(
+                &sample_req,
+                CaptureColorProfile::Sdr10Bit420Bt709
+            ),
+            ActiveCaptureSignature::from_request(
+                &sample_req,
+                CaptureColorProfile::Hdr10Bit420PqBt2020
+            )
         );
+    }
+
+    #[tokio::test]
+    async fn session_restarts_capture_on_hdr10bit420_vdd_auto_hdr_upgrade_and_downgrade() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        platform.vdd_hdr_supported.store(true, Ordering::SeqCst);
+        platform
+            .active_display_is_hdr
+            .store(false, Ordering::SeqCst);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Hdr10Bit420SwitchClient".into(),
+                width: 2560,
+                height: 1600,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Select explicit 10bit_420 while client is still SDR -> resolves Sdr10Bit420Bt709.
+        client
+            .send_control(&ControlMessage::VideoQualityControl {
+                color_mode: "10bit_420".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                color_primaries: Some(ref p),
+                color_transfer: Some(ref t),
+                ..
+            } if p == "bt709" && t == "sdr"
+        ));
+        let count_after_sdr_10bit = platform.video_requests.lock().unwrap().len();
+
+        // Upgrade client to HDR10 PQ -> enables VDD Auto-HDR AND MUST restart capture into PQ!
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 60,
+                form_factor: "desktop".into(),
+                display_placement: "right".into(),
+                supports_hevc_10bit: true,
+                supports_hevc_444: false,
+                supports_client_cursor: true,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: Some("bt2020".into()),
+                color_transfer: Some("pq".into()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                color_primaries: Some(ref p),
+                color_transfer: Some(ref t),
+                ..
+            } if p == "bt2020" && t == "pq"
+        ));
+        assert!(platform.active_display_is_hdr.load(Ordering::SeqCst));
+        let count_after_hdr_upgrade = platform.video_requests.lock().unwrap().len();
+        assert!(
+            count_after_hdr_upgrade > count_after_sdr_10bit,
+            "SDR->HDR transition on Hdr10Bit420 must restart capture (before={count_after_sdr_10bit}, after={count_after_hdr_upgrade})"
+        );
+
+        // Downgrade client back to SDR -> restores VDD HDR=false AND MUST restart capture into SDR!
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 60,
+                form_factor: "desktop".into(),
+                display_placement: "right".into(),
+                supports_hevc_10bit: true,
+                supports_hevc_444: false,
+                supports_client_cursor: true,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: Some("display_p3".into()),
+                color_transfer: Some("srgb".into()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                color_primaries: Some(ref p),
+                color_transfer: Some(ref t),
+                ..
+            } if p == "bt709" && t == "sdr"
+        ));
+        assert!(!platform.active_display_is_hdr.load(Ordering::SeqCst));
+        let count_after_sdr_downgrade = platform.video_requests.lock().unwrap().len();
+        assert!(
+            count_after_sdr_downgrade > count_after_hdr_upgrade,
+            "HDR->SDR transition on Hdr10Bit420 must restart capture to avoid PQ/SEI leak (before={count_after_hdr_upgrade}, after={count_after_sdr_downgrade})"
+        );
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
     }
 
     #[tokio::test]

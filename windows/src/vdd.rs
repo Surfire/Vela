@@ -2289,10 +2289,10 @@ pub enum VirtualDisplayHdrAction {
 ///
 /// Hard invariants:
 /// - **NEVER** auto-toggles physical monitors (`is_virtual_display == false` -> always `NoOp`).
-/// - Enables HDR strictly when `client_supports_hdr_pq && requested_color_mode != Sdr8Bit420 &&
-///   supports_hdr && !hdr_already_enabled`.
+/// - Enables HDR strictly when `client_supports_hdr_pq`, `requested_color_mode` is not `Sdr8Bit420`
+///   or `Chroma444`, `supports_hdr`, and `!hdr_already_enabled`.
 /// - Restores original HDR state whenever an active Vela HDR lease (`lease_pending_hdr_restore`)
-///   is no longer wanted (e.g. user switches to `Sdr8Bit420` or an SDR client takes over).
+///   is no longer wanted (e.g. user switches to `Sdr8Bit420`/`Chroma444` or an SDR client takes over).
 pub fn evaluate_virtual_display_hdr_policy(
     is_virtual_display: bool,
     client_supports_hdr_pq: bool,
@@ -2308,7 +2308,7 @@ pub fn evaluate_virtual_display_hdr_policy(
     let wants_auto_hdr = client_supports_hdr_pq
         && !matches!(
             requested_color_mode,
-            crate::capture::VideoColorMode::Sdr8Bit420
+            crate::capture::VideoColorMode::Sdr8Bit420 | crate::capture::VideoColorMode::Chroma444
         );
     if wants_auto_hdr {
         if supports_hdr && !hdr_already_enabled {
@@ -10011,12 +10011,36 @@ mod tests {
             VirtualDisplayHdrAction::NoOp
         );
 
-        // 6. Client switches to Sdr8Bit420 or non-HDR client connects while Vela holds HDR lease -> RestoreOriginal(false).
+        // 6. Client switches to Sdr8Bit420/Chroma444 or non-HDR client connects while Vela holds HDR lease -> RestoreOriginal(false).
         assert_eq!(
             evaluate_virtual_display_hdr_policy(
                 true,
                 true,
                 VideoColorMode::Sdr8Bit420,
+                true,
+                true,
+                true,
+                Some(false)
+            ),
+            VirtualDisplayHdrAction::RestoreOriginal(false)
+        );
+        assert_eq!(
+            evaluate_virtual_display_hdr_policy(
+                true,
+                true,
+                VideoColorMode::Chroma444,
+                true,
+                false,
+                false,
+                None
+            ),
+            VirtualDisplayHdrAction::NoOp
+        );
+        assert_eq!(
+            evaluate_virtual_display_hdr_policy(
+                true,
+                true,
+                VideoColorMode::Chroma444,
                 true,
                 true,
                 true,

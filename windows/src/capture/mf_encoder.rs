@@ -147,9 +147,9 @@ impl Hdr10MasteringMetadata {
         max_fall: 400,
     };
 
-    /// Converts live `DXGI_OUTPUT_DESC1` primaries & luminance fields into validated SMPTE ST 2086
-    /// + CTA-861.3 metadata, falling back cleanly to [`Self::DISPLAY_P3_1000_NITS`] for any
-    /// omitted/degenerate fields (common on IddCx virtual display drivers).
+    /// Converts live `DXGI_OUTPUT_DESC1` primaries and luminance fields into validated SMPTE ST
+    /// 2086 and CTA-861.3 metadata, falling back cleanly to [`Self::DISPLAY_P3_1000_NITS`] for any
+    /// omitted or degenerate fields (common on IddCx virtual display drivers).
     pub fn from_dxgi_desc1_fields(
         red_primary: [f32; 2],
         green_primary: [f32; 2],
