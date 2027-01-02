@@ -1,0 +1,18 @@
+{
+  "version": "0.9.0",
+  "version_code": 70,
+  "sha256": "9a5e4dcf8816a057b920158da2dec34ac0b6a003e989f55a84f89959fef54530",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-android-arm64.apk",
+  "notes": "Vela v0.9.0 正式版：全端（Android / Android TV / macOS / Windows）UI 与交互架构深度重构、一等 Android TV 与 32 位 Android（armeabi-v7a）原生支持、低延迟局域网/Wi-Fi 拥塞控制与播放稳定性全面升级，并包含 Android 9 TV 实机验证修复",
+  "min_sdk": 28,
+  "abis": {
+    "arm64-v8a": {
+      "url": "https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-android-arm64.apk",
+      "sha256": "9a5e4dcf8816a057b920158da2dec34ac0b6a003e989f55a84f89959fef54530"
+    },
+    "armeabi-v7a": {
+      "url": "https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-android-armv7.apk",
+      "sha256": "1af702a154f4ab08465c64cbd08ce03ddb549be23033d16d1b8ab4f50c87ac19"
+    }
+  }
+}

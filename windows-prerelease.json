@@ -1,0 +1,13 @@
+{
+  "version": "0.9.1-rc.1",
+  "build": "71",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.9.1-rc.1/Vela-0.9.1-rc.1-win64-setup.exe",
+  "sha256": "1dc4314ec94f185376a13c3d56b1e1f59df8a140cffc38996fa9bc2a54423c39",
+  "size": 9272307,
+  "portable_url": "https://github.com/Surfire/Vela/releases/download/v0.9.1-rc.1/Vela-windows-x64-portable.zip",
+  "portable_sha256": "d2b969c02e02f6c31dfcce1c66d72852a07cbbb865496dd11e275f6fbedaa088",
+  "portable_size": 11424746,
+  "exe_sha256": "eca123beab7472f2b928d980d538203e2f69eef7b11e1a25bbd97a19f094fa92",
+  "notes": "Vela v0.9.1-rc.1 候选版：全链路 HDR10 完全体（HEVC Prefix SEI 137/144 + Windows 虚拟屏崩溃安全 Auto-HDR + 非 HDR 端实时白电平 Reinhard-Jodie GPU Tone Mapping + macOS Apple EDR + Android CTA-861.3）、macOS 屏幕录制重启死循环修复（#158），以及 Android TV Amlogic 低延迟解码与 2.4G 遥控器呼出菜单实机修复",
+  "min_windows": "10.0.19041"
+}

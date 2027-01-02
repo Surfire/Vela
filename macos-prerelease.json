@@ -1,0 +1,8 @@
+{
+  "version": "0.9.1-rc.1",
+  "build": "71",
+  "sha256": "05154f748e332db89dcf15116ea2de0a27236b499c0f0a5ac17f8feb9832edfb",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.9.1-rc.1/Vela-macos-arm64.zip",
+  "notes": "Vela v0.9.1-rc.1 候选版：全链路 HDR10 完全体（HEVC Prefix SEI 137/144 + Windows 虚拟屏崩溃安全 Auto-HDR + 非 HDR 端实时白电平 Reinhard-Jodie GPU Tone Mapping + macOS Apple EDR + Android CTA-861.3）、macOS 屏幕录制重启死循环修复（#158），以及 Android TV Amlogic 低延迟解码与 2.4G 遥控器呼出菜单实机修复",
+  "min_macos": "15.0"
+}

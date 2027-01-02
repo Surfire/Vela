@@ -1,0 +1,13 @@
+{
+  "version": "0.9.0",
+  "build": "70",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-0.9.0-win64-setup.exe",
+  "sha256": "20775917d94c22d4936e48ab2be6bd2ea0baefbfd0b5f3f8cb3b2c77f8152fa4",
+  "size": 9242623,
+  "portable_url": "https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-windows-x64-portable.zip",
+  "portable_sha256": "59d78f2ae098e399b13ec794d0797ea8f504cd52a263243db47e69e2a021e885",
+  "portable_size": 11384493,
+  "exe_sha256": "0188012b753035a886398c917fa5cb3ef533207aec1534717e00b661748c17b2",
+  "notes": "Vela v0.9.0 正式版：全端（Android / Android TV / macOS / Windows）UI 与交互架构深度重构、一等 Android TV 与 32 位 Android（armeabi-v7a）原生支持、低延迟局域网/Wi-Fi 拥塞控制与播放稳定性全面升级，并包含 Android 9 TV 实机验证修复",
+  "min_windows": "10.0.19041"
+}

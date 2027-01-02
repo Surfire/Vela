@@ -1,0 +1,18 @@
+{
+  "version": "0.9.1-rc.1",
+  "version_code": 71,
+  "sha256": "95b381e649bcc06cf15b7aea29a13ee54b7f96f34df8cbe37e57f59a3e2da10c",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.9.1-rc.1/Vela-android-arm64.apk",
+  "notes": "Vela v0.9.1-rc.1 候选版：全链路 HDR10 完全体（HEVC Prefix SEI 137/144 + Windows 虚拟屏崩溃安全 Auto-HDR + 非 HDR 端实时白电平 Reinhard-Jodie GPU Tone Mapping + macOS Apple EDR + Android CTA-861.3）、macOS 屏幕录制重启死循环修复（#158），以及 Android TV Amlogic 低延迟解码与 2.4G 遥控器呼出菜单实机修复",
+  "min_sdk": 28,
+  "abis": {
+    "arm64-v8a": {
+      "url": "https://github.com/Surfire/Vela/releases/download/v0.9.1-rc.1/Vela-android-arm64.apk",
+      "sha256": "95b381e649bcc06cf15b7aea29a13ee54b7f96f34df8cbe37e57f59a3e2da10c"
+    },
+    "armeabi-v7a": {
+      "url": "https://github.com/Surfire/Vela/releases/download/v0.9.1-rc.1/Vela-android-armv7.apk",
+      "sha256": "9d2b1d96864b5a7a4e58c5a8ff911c0ae0b63cdc910ea053f1e73881d59c5e06"
+    }
+  }
+}
