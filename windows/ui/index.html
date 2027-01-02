@@ -34,32 +34,32 @@
         </svg>
         <div>
           <div class="brand-name">Vela</div>
-          <div class="brand-sub" data-zh="Windows 宿主机" data-en="Windows Host">Windows 宿主机</div>
+          <div class="brand-sub" data-zh="此电脑 · Windows" data-en="This Computer · Windows">此电脑 · Windows</div>
         </div>
       </div>
 
       <nav class="sidebar-nav" role="tablist" aria-orientation="vertical">
         <button id="tab-pair" class="nav-item active" data-tab="pair" type="button" role="tab" aria-selected="true" aria-controls="panel-pair" tabindex="0">
           <span class="nav-title" data-zh="配对与连接" data-en="Pairing & Status">配对与连接</span>
-          <span class="nav-sub" data-zh="二维码、网络与显示器" data-en="QR, network & display">二维码、网络与显示器</span>
+          <span class="nav-sub" data-zh="此电脑 · 扫码与连接状态" data-en="This Computer · Pairing &amp; status">此电脑 · 扫码与连接状态</span>
         </button>
         <button id="tab-viewer" class="nav-item" data-tab="viewer" type="button" role="tab" aria-selected="false" aria-controls="panel-viewer" tabindex="-1">
           <span class="nav-title-row">
-            <span class="nav-title" data-zh="控制其他电脑" data-en="Remote Viewer">控制其他电脑</span>
+            <span class="nav-title" data-zh="其他电脑" data-en="Other Computers">其他电脑</span>
             <span id="nav-viewer-badge" class="nav-update-badge" hidden>0</span>
           </span>
-          <span class="nav-sub" data-zh="直连 Windows / Mac 桌面" data-en="Control Windows &amp; Mac">直连 Windows / Mac 桌面</span>
+          <span class="nav-sub" data-zh="连接并操作 Windows / Mac" data-en="Connect to Windows &amp; Mac">连接并操作 Windows / Mac</span>
         </button>
         <button id="tab-drivers" class="nav-item" data-tab="drivers" type="button" role="tab" aria-selected="false" aria-controls="panel-drivers" tabindex="-1">
           <span class="nav-title-row">
             <span class="nav-title" data-zh="驱动与健康" data-en="Drivers &amp; Health">驱动与健康</span>
             <span id="nav-drivers-badge" class="nav-update-badge is-warn" hidden data-zh="注意" data-en="Alert">注意</span>
           </span>
-          <span class="nav-sub" data-zh="USB、虚拟副屏与手柄" data-en="USB, virtual display &amp; gamepad">USB、虚拟副屏与手柄</span>
+          <span class="nav-sub" data-zh="虚拟副屏、手柄与 USB" data-en="Virtual display, gamepad &amp; USB">虚拟副屏、手柄与 USB</span>
         </button>
         <button id="tab-settings" class="nav-item" data-tab="settings" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" tabindex="-1">
-          <span class="nav-title" data-zh="偏好设置" data-en="Settings">偏好设置</span>
-          <span class="nav-sub" data-zh="自启动、剪贴板与授权" data-en="Startup, clipboard &amp; authorization">自启动、剪贴板与授权</span>
+          <span class="nav-title" data-zh="偏好设置" data-en="Preferences">偏好设置</span>
+          <span class="nav-sub" data-zh="基础偏好、网络与安全" data-en="General, network &amp; security">基础偏好、网络与安全</span>
         </button>
         <button id="tab-about" class="nav-item" data-tab="about" type="button" role="tab" aria-selected="false" aria-controls="panel-about" tabindex="-1">
           <span class="nav-title-row">
@@ -89,9 +89,9 @@
       <!-- Panel 1: Pairing & Virtual Display -->
       <section id="panel-pair" class="panel" role="tabpanel" aria-labelledby="tab-pair">
         <header class="section-header">
-          <div class="section-kicker" data-zh="ANDROID / PC → WINDOWS 远程桌面" data-en="ANDROID / PC → WINDOWS REMOTE DESKTOP">ANDROID / PC → WINDOWS 远程桌面</div>
-          <h1 id="pair-page-title" data-zh="连接状态与配对" data-en="Connection &amp; Pairing">连接状态与配对</h1>
-          <p id="pair-page-sub" data-zh="通过加密 QUIC 局域网直连或 Tailscale 接入这台 Windows。" data-en="Connect to this Windows PC over encrypted QUIC on LAN or Tailscale.">通过加密 QUIC 局域网直连或 Tailscale 接入这台 Windows。</p>
+          <div class="section-kicker" data-zh="此电脑 · 被控状态与配对" data-en="THIS COMPUTER · PAIRING &amp; STATUS">此电脑 · 被控状态与配对</div>
+          <h1 id="pair-page-title" data-zh="此电脑" data-en="This Computer">此电脑</h1>
+          <p id="pair-page-sub" data-zh="允许手机或其他电脑通过加密 QUIC 直连、USB 有线或跨网 P2P 控制此电脑。" data-en="Allow your phone or another computer to connect to this PC over encrypted QUIC, USB, or P2P.">允许手机或其他电脑通过加密 QUIC 直连、USB 有线或跨网 P2P 控制此电脑。</p>
         </header>
 
         <!-- First-Screen Session Hero: Who is connected, control authority, and how to stop -->
@@ -107,7 +107,7 @@
           <div class="hero-main">
             <div class="hero-copy">
               <div id="hero-peer-title" class="hero-peer-title" data-zh="等待设备连接" data-en="Ready for Connection">等待设备连接</div>
-              <p id="hero-control-sentence" class="hero-control-sentence" data-zh="本机已就绪 · 连接后将提供完整键鼠控制，当前服务：主显示器。" data-en="Host ready · Full mouse &amp; keyboard control once connected · Serving: Primary Display.">本机已就绪 · 连接后将提供完整键鼠控制，当前服务：主显示器。</p>
+              <p id="hero-control-sentence" class="hero-control-sentence" data-zh="此电脑已就绪 · 连接后将提供完整键鼠控制，当前服务：主显示器。" data-en="This computer is ready · Full mouse &amp; keyboard control once connected · Serving: Primary Display.">此电脑已就绪 · 连接后将提供完整键鼠控制，当前服务：主显示器。</p>
             </div>
             <div id="session-actions" class="hero-actions" hidden>
               <button id="btn-disconnect-session" class="btn primary" type="button" data-zh="停止控制 · 断开当前连接" data-en="Stop Control · Disconnect">停止控制 · 断开当前连接</button>
@@ -140,25 +140,30 @@
             <div class="pair-grid">
               <div class="qr-card">
                 <div class="qr-stage">
-                  <div id="qr-container" class="qr-box" aria-label="Vela Pairing QR"></div>
+                  <div id="qr-container" class="qr-box" aria-label="Vela Pairing QR">
+                    <svg viewBox="0 0 29 29" shape-rendering="crispEdges" aria-hidden="true">
+                      <rect width="29" height="29" fill="#ffffff" />
+                      <path fill="#1c1917" d="M2 2h7v7H2zM3 3v5h5V3zM4 4h3v3H4zM20 2h7v7h-7zM21 3v5h5V3zM22 4h3v3h-3zM2 20h7v7H2zM3 21v5h5v-5zM4 22h3v3H4zM11 2h2v2h-2zM15 2h3v1h-3zM11 5h1v3h-1zM13 4h2v2h-2zM16 5h2v2h-2zM10 9h3v2h-3zM15 9h2v3h-2zM18 10h2v2h-2zM2 11h3v2H2zM6 11h3v1H6zM3 14h2v3H3zM7 13h2v3H7zM11 13h3v3h-3zM15 14h3v2h-3zM19 13h2v3h-2zM22 11h2v3h-2zM25 12h2v2h-2zM2 18h2v1H2zM6 17h4v2H6zM12 17h2v3h-2zM16 18h3v2h-3zM20 18h5v5h-5zM21 19v3h3v-3zM22 20h1v1h-1zM26 17h1v4h-1zM11 21h2v2h-2zM14 22h3v2h-3zM11 25h4v2h-4zM17 25h2v2h-2zM21 25h3v2h-3zM25 23h2v4h-2z" />
+                    </svg>
+                  </div>
                   <div id="qr-privacy-shield" class="qr-privacy-shield" hidden>
                     <div class="qr-shield-title" data-zh="配对二维码已自动保护" data-en="Pairing QR Shielded">配对二维码已自动保护</div>
                     <div id="qr-shield-sub" class="qr-shield-sub" data-zh="防止截屏意外泄露登录凭证" data-en="Protected against accidental screenshots">防止截屏意外泄露登录凭证</div>
-                    <button id="btn-reveal-qr" class="btn primary" type="button" data-zh="显示一次性配对码" data-en="Reveal Pairing QR">显示一次性配对码</button>
+                    <button id="btn-reveal-qr" class="btn primary" type="button" data-zh="显示配对二维码" data-en="Reveal Pairing QR">显示配对二维码</button>
                   </div>
                 </div>
-                <div class="qr-security-hint" data-zh="配对码仅一次有效，配对成功后自动刷新；请勿截屏分享" data-en="One-time pairing secret auto-rotates after pairing; do not share screenshots.">配对码仅一次有效，配对成功后自动刷新；请勿截屏分享</div>
+                <div class="qr-security-hint" data-zh="一次性验证码仅单次有效，配对成功后自动刷新；请勿截屏分享" data-en="One-time code auto-rotates after pairing; do not share screenshots.">一次性验证码仅单次有效，配对成功后自动刷新；请勿截屏分享</div>
                 <div class="qr-actions">
-                  <button id="btn-copy-qr" class="btn primary" type="button" data-zh="复制配对 JSON" data-en="Copy Pairing JSON">复制配对 JSON</button>
-                  <button id="btn-rotate-token" class="btn secondary" type="button" data-zh="刷新配对码" data-en="Refresh Code">刷新配对码</button>
+                  <button id="btn-copy-qr" class="btn primary" type="button" data-zh="复制配对信息" data-en="Copy Pairing Info">复制配对信息</button>
+                  <button id="btn-rotate-token" class="btn secondary" type="button" data-zh="刷新验证码" data-en="Refresh Code">刷新验证码</button>
                   <button id="btn-hide-qr" class="btn ghost" type="button" hidden data-zh="隐藏二维码" data-en="Hide QR">隐藏二维码</button>
                 </div>
               </div>
 
               <div class="pair-stack">
                 <div class="pair-guide-well">
-                  <div class="row-title" data-zh="如何配对这台电脑" data-en="How to pair this PC">如何配对这台电脑</div>
-                  <p class="card-desc compact-desc" data-zh="打开 Android 或另一台电脑上的 Vela，扫描左侧二维码或粘贴「配对 JSON」即可建立 mTLS 1.3 加密连接。" data-en="Open Vela on Android or another PC, scan the QR code or paste the Pairing JSON to establish an mTLS 1.3 encrypted connection.">打开 Android 或另一台电脑上的 Vela，扫描左侧二维码或粘贴「配对 JSON」即可建立 mTLS 1.3 加密连接。</p>
+                  <div class="row-title" data-zh="如何连接此电脑" data-en="How to connect to this computer">如何连接此电脑</div>
+                  <p class="card-desc compact-desc" data-zh="在手机或另一台电脑打开 Vela，扫描左侧二维码，或点击「复制配对信息」后在对端选择「粘贴并连接」，即可建立 mTLS 1.3 加密直连。" data-en="Open Vela on Android or another computer, scan the QR code, or click Copy Pairing Info and choose Paste &amp; Connect on the other device.">在手机或另一台电脑打开 Vela，扫描左侧二维码，或点击「复制配对信息」后在对端选择「粘贴并连接」，即可建立 mTLS 1.3 加密直连。</p>
                 </div>
 
                 <!-- Collapsible Technical Connection Details (collapsed by default) -->
@@ -166,7 +171,7 @@
                   <summary class="disclosure-summary compact">
                     <div class="disclosure-summary-left">
                       <span class="disclosure-chevron" aria-hidden="true"></span>
-                      <span class="disclosure-title" data-zh="连接详情" data-en="Connection Details">连接详情</span>
+                      <span class="disclosure-title" data-zh="技术详情" data-en="Technical Details">技术详情</span>
                     </div>
                     <code id="conn-details-preview" class="kv-val">:47890</code>
                   </summary>
@@ -189,7 +194,7 @@
                         <code id="kv-fp" class="kv-val mono-truncate">--</code>
                       </div>
                       <div id="kv-token-row" class="kv-row" hidden>
-                        <span class="kv-key" data-zh="配对码" data-en="Pairing Token">配对码</span>
+                        <span class="kv-key" data-zh="一次性验证码" data-en="One-Time Code">一次性验证码</span>
                         <code id="kv-token" class="kv-val mono-truncate">--</code>
                       </div>
                     </div>
@@ -216,20 +221,20 @@
       <section id="panel-viewer" class="panel" role="tabpanel" aria-labelledby="tab-viewer" hidden>
         <header class="section-header viewer-header">
           <div>
-            <div class="section-kicker" data-zh="WINDOWS → WINDOWS / MAC 桌面控制" data-en="WINDOWS → WINDOWS / MAC REMOTE DESKTOP">WINDOWS → WINDOWS / MAC 桌面控制</div>
-            <h1 data-zh="控制其他电脑" data-en="Control Remote Computers">控制其他电脑</h1>
-            <p data-zh="原生硬件低延迟解码 · 支持原生全屏 (F11 / Ctrl+Alt+F) · 最多同时温备 4 台主机瞬切。" data-en="Native hardware video decode · Full screen (F11 / Ctrl+Alt+F) · Up to 4 warm-standby hosts.">原生硬件低延迟解码 · 支持原生全屏 (F11 / Ctrl+Alt+F) · 最多同时温备 4 台主机瞬切。</p>
+            <div class="section-kicker" data-zh="其他电脑 · 远程桌面互控" data-en="OTHER COMPUTERS · REMOTE DESKTOP">其他电脑 · 远程桌面互控</div>
+            <h1 data-zh="其他电脑" data-en="Other Computers">其他电脑</h1>
+            <p data-zh="原生硬件低延迟解码 · 全屏 (F11 / Ctrl+Alt+F) · FPS 相对鼠标 (Ctrl+Alt+M) · 最多 4 台电脑瞬切 (Ctrl+Alt+1..4)。" data-en="Native hardware video decode · Fullscreen (F11 / Ctrl+Alt+F) · FPS Mouse (Ctrl+Alt+M) · Up to 4 warm-standby computers (Ctrl+Alt+1..4).">原生硬件低延迟解码 · 全屏 (F11 / Ctrl+Alt+F) · FPS 相对鼠标 (Ctrl+Alt+M) · 最多 4 台电脑瞬切 (Ctrl+Alt+1..4)。</p>
           </div>
           <div class="viewer-header-actions">
             <button id="btn-viewer-open-win" class="btn secondary" type="button" hidden data-zh="打开远程窗口" data-en="Open Viewer Window">打开远程窗口</button>
-            <button id="btn-viewer-paste-connect" class="btn primary" type="button" data-zh="粘贴配对码并连接" data-en="Paste Pairing &amp; Connect">粘贴配对码并连接</button>
+            <button id="btn-viewer-paste-connect" class="btn primary" type="button" data-zh="粘贴并连接" data-en="Paste &amp; Connect">粘贴并连接</button>
             <button id="btn-viewer-toggle-manual" class="btn ghost" type="button" data-zh="手动添加" data-en="Add Manually">手动添加</button>
           </div>
         </header>
 
         <div id="viewer-active-card" class="card viewer-section" hidden>
           <div class="card-head">
-            <span class="card-title" data-zh="正在连接的主机" data-en="ACTIVE SESSIONS">正在连接的主机</span>
+            <span class="card-title" data-zh="正在连接的电脑" data-en="ACTIVE COMPUTERS">正在连接的电脑</span>
             <span id="viewer-active-count" class="badge green">0 台活跃</span>
           </div>
           <div id="viewer-active-list" class="viewer-list"></div>
@@ -240,7 +245,7 @@
             <span class="card-title" data-zh="已保存的电脑" data-en="SAVED COMPUTERS">已保存的电脑</span>
             <span id="viewer-saved-count" class="badge subtle">0 台</span>
           </div>
-          <div id="viewer-saved-empty" class="viewer-empty" data-zh="在另一台 Windows 或 Mac 的 Vela 中点击「复制配对 JSON」，再点右上角「粘贴配对码并连接」，连接后会自动保存。" data-en="Copy Pairing JSON on another Windows or Mac running Vela, then click Paste Pairing &amp; Connect above.">在另一台 Windows 或 Mac 的 Vela 中点击「复制配对 JSON」，再点右上角「粘贴配对码并连接」，连接后会自动保存。</div>
+          <div id="viewer-saved-empty" class="viewer-empty" data-zh="在另一台 Windows 或 Mac 的 Vela 中点击「复制配对信息」，再点右上角「粘贴并连接」，连接成功后会自动保存。" data-en="Click Copy Pairing Info in Vela on another Windows PC or Mac, then click Paste &amp; Connect above.">在另一台 Windows 或 Mac 的 Vela 中点击「复制配对信息」，再点右上角「粘贴并连接」，连接成功后会自动保存。</div>
           <div id="viewer-saved-grid" class="viewer-host-grid" hidden></div>
         </article>
 
@@ -267,8 +272,8 @@
               <input id="v-addr" type="text" class="text-input mono-input" placeholder="192.168.1.86:47890" />
             </div>
             <div class="field-row">
-              <label for="v-token" class="row-title" data-zh="配对码（首次配对必填，已配对可留空）" data-en="Pairing Token (First-time only)">配对码（首次配对必填，已配对可留空）</label>
-              <input id="v-token" type="password" class="text-input mono-input" placeholder="粘贴目标电脑的一次性配对码" data-placeholder-zh="粘贴目标电脑的一次性配对码" data-placeholder-en="Paste one-time pairing token" />
+              <label for="v-token" class="row-title" data-zh="一次性验证码（首次配对必填，已配对可留空）" data-en="One-Time Code (First pairing only)">一次性验证码（首次配对必填，已配对可留空）</label>
+              <input id="v-token" type="password" class="text-input mono-input" placeholder="粘贴目标电脑的一次性验证码" data-placeholder-zh="粘贴目标电脑的一次性验证码" data-placeholder-en="Paste one-time verification code" />
             </div>
             <div class="field-row">
               <label for="v-p2p" class="row-title" data-zh="P2P Endpoint ID（可选）" data-en="P2P Endpoint ID (Optional)">P2P Endpoint ID（可选）</label>
@@ -299,92 +304,164 @@
       <!-- Panel 2: Drivers & Health -->
       <section id="panel-drivers" class="panel" role="tabpanel" aria-labelledby="tab-drivers" hidden>
         <header class="section-header">
-          <div class="section-kicker" data-zh="服务健康与可选驱动" data-en="SYSTEM HEALTH &amp; OPTIONAL DRIVERS">服务健康与可选驱动</div>
+          <div class="section-kicker" data-zh="此电脑 · 功能就绪与可选扩展" data-en="THIS COMPUTER · CAPABILITY READINESS &amp; DRIVERS">此电脑 · 功能就绪与可选扩展</div>
           <h1 data-zh="驱动与健康" data-en="Drivers &amp; Health">驱动与健康</h1>
-          <p data-zh="核验后台服务、USB 有线桥接、可选虚拟副屏驱动 (MTT VDD) 与虚拟手柄驱动 (ViGEmBus)。" data-en="Inspect background service status, USB wired transport, optional MTT Virtual Display Driver, and ViGEmBus gamepad driver.">核验后台服务、USB 有线桥接、可选虚拟副屏驱动 (MTT VDD) 与虚拟手柄驱动 (ViGEmBus)。</p>
+          <p data-zh="直观确认远程控制、独立虚拟副屏、游戏手柄与 USB 有线连接的可用状态，技术诊断按需展开。" data-en="Check capability readiness for remote control, isolated virtual display, gamepad, and USB wired connection at a glance.">直观确认远程控制、独立虚拟副屏、游戏手柄与 USB 有线连接的可用状态，技术诊断按需展开。</p>
         </header>
 
-        <!-- Unified Service & USB Transport Health Card -->
-        <article id="system-health-card" class="card" data-service-state="unknown" data-usb-state="no-device">
+        <!-- 4-Row Task Readiness Summary -->
+        <article id="task-readiness-card" class="card">
           <div class="card-head">
-            <span class="card-title" data-zh="服务与 USB 传输健康" data-en="SERVICE &amp; USB HEALTH">服务与 USB 传输健康</span>
-            <div class="hero-badges">
-              <span id="service-health-badge" class="badge subtle" data-zh="检测中" data-en="Checking">检测中</span>
-              <span id="usb-health-badge" class="badge subtle" data-zh="未连接 USB" data-en="No USB Device">未连接 USB</span>
-            </div>
+            <span class="card-title" data-zh="能力就绪总览" data-en="CAPABILITY READINESS">能力就绪总览</span>
+            <span id="task-readiness-overall-badge" class="badge green" data-zh="核心功能可用" data-en="Core Ready">核心功能可用</span>
           </div>
-          <p id="service-health-hint" class="card-desc compact-desc" data-zh="正在核验后台服务状态与心跳…" data-en="Verifying background service status and heartbeat…">正在核验后台服务状态与心跳…</p>
-          <p id="usb-health-hint" class="card-desc compact-desc" data-zh="仅在 USB-C 桥接来源、Hello 握手与有效协议数据同时成立时才显示有线传输。" data-en="Wired streaming is reported only when bridge provenance, Hello handshake, and valid protocol data are all verified.">仅在 USB-C 桥接来源、Hello 握手与有效协议数据同时成立时才显示有线传输。</p>
-          <div class="inline-actions">
-            <button id="btn-refresh-usb" class="btn secondary" type="button" data-zh="重新检测 USB" data-en="Re-check USB">重新检测 USB</button>
-            <button id="btn-adb-guide" class="btn ghost" type="button" hidden data-zh="安装 Android Platform-Tools" data-en="Install Android Platform-Tools">安装 Android Platform-Tools</button>
+          <div class="task-readiness-list">
+            <div id="task-row-remote" class="task-readiness-row">
+              <div class="task-readiness-main">
+                <div class="task-readiness-title" data-zh="远程控制" data-en="Remote Control">远程控制</div>
+                <div id="task-remote-desc" class="task-readiness-desc" data-zh="可直接镜像并控制主显示器，无需安装额外驱动。" data-en="Ready to mirror and control your primary display without extra drivers.">可直接镜像并控制主显示器，无需安装额外驱动。</div>
+              </div>
+              <div class="task-readiness-end">
+                <span id="task-remote-badge" class="badge green" data-zh="可用" data-en="Ready">可用</span>
+                <button id="btn-task-repair-service" class="btn primary btn-xs" type="button" hidden data-zh="修复服务" data-en="Repair Service">修复服务</button>
+              </div>
+            </div>
+
+            <div id="task-row-vdd" class="task-readiness-row">
+              <div class="task-readiness-main">
+                <div class="task-readiness-title" data-zh="独立虚拟副屏" data-en="Virtual Secondary Display">独立虚拟副屏</div>
+                <div id="task-vdd-desc" class="task-readiness-desc" data-zh="未安装可选驱动 · 需要手机/平板独立分辨率与横竖屏画布时再安装。" data-en="Optional driver not installed · Install only if you want an isolated phone/tablet canvas.">未安装可选驱动 · 需要手机/平板独立分辨率与横竖屏画布时再安装。</div>
+              </div>
+              <div class="task-readiness-end">
+                <span id="task-vdd-badge" class="badge subtle" data-zh="可选安装" data-en="Optional Install">可选安装</span>
+                <button id="btn-task-vdd-install" class="btn ghost btn-xs" type="button" data-zh="安装驱动" data-en="Get Driver">安装驱动</button>
+              </div>
+            </div>
+
+            <div id="task-row-gamepad" class="task-readiness-row">
+              <div class="task-readiness-main">
+                <div class="task-readiness-title" data-zh="游戏手柄" data-en="Gamepad Support">游戏手柄</div>
+                <div id="task-gamepad-desc" class="task-readiness-desc" data-zh="未安装可选驱动 · 需要远程手柄映射与双马达震动时安装 ViGEmBus。" data-en="Optional ViGEmBus driver not installed · Needed only for remote gamepad &amp; rumble.">未安装可选驱动 · 需要远程手柄映射与双马达震动时安装 ViGEmBus。</div>
+              </div>
+              <div class="task-readiness-end">
+                <span id="task-gamepad-badge" class="badge subtle" data-zh="可选安装" data-en="Optional Install">可选安装</span>
+                <button id="btn-task-vigem-install" class="btn ghost btn-xs" type="button" data-zh="获取驱动" data-en="Get Driver">获取驱动</button>
+              </div>
+            </div>
+
+            <div id="task-row-usb" class="task-readiness-row">
+              <div class="task-readiness-main">
+                <div class="task-readiness-title" data-zh="USB 有线连接" data-en="USB Wired Connection">USB 有线连接</div>
+                <div id="task-usb-desc" class="task-readiness-desc" data-zh="插入开启 USB 调试的 Android 设备即可自动建立有线通道（无线直连不受影响）。" data-en="Plug in an Android device with USB debugging enabled (wireless works without USB).">插入开启 USB 调试的 Android 设备即可自动建立有线通道（无线直连不受影响）。</div>
+              </div>
+              <div class="task-readiness-end">
+                <span id="task-usb-badge" class="badge subtle" data-zh="等待接入" data-en="Waiting for Cable">等待接入</span>
+                <button id="btn-task-adb-install" class="btn ghost btn-xs" type="button" hidden data-zh="安装组件" data-en="Install ADB">安装组件</button>
+              </div>
+            </div>
           </div>
         </article>
 
-        <!-- Display Mode Clarity Card -->
-        <article id="vdd-health-card" class="card pair-section" data-vdd-state="unknown">
-          <div class="card-head">
-            <span class="card-title" data-zh="当前服务显示器" data-en="SERVING DISPLAY">当前服务显示器</span>
+        <!-- Progressive Disclosure: Display & MTT VDD Engineering Details -->
+        <details id="vdd-health-card" class="card disclosure-card pair-section" data-vdd-state="unknown">
+          <summary class="disclosure-summary">
+            <div class="disclosure-summary-left">
+              <span class="disclosure-chevron" aria-hidden="true"></span>
+              <span class="disclosure-title" data-zh="显示器与虚拟副屏详情 (MTT VDD)" data-en="Display &amp; Virtual Display Details (MTT VDD)">显示器与虚拟副屏详情 (MTT VDD)</span>
+            </div>
             <div class="hero-badges">
               <span id="vdd-health-state" class="badge subtle" data-zh="待检测" data-en="Pending Check">待检测</span>
               <span id="vdd-badge" class="badge" data-zh="主显示器" data-en="Primary Display">主显示器</span>
             </div>
-          </div>
-          <div class="display-summary">
-            <div id="display-name" class="display-name">Primary Display</div>
-            <div class="display-meta-row">
-              <span id="display-res" class="display-res">1920 × 1080 · 1×</span>
-              <span id="display-driver" class="badge subtle" data-zh="虚拟副屏驱动：未安装（可选）" data-en="Virtual Driver: Not Installed (Optional)">虚拟副屏驱动：未安装（可选）</span>
-            </div>
-          </div>
-          <p id="vdd-hint" class="card-desc" data-zh="当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。" data-en="Available now: ready to mirror and control your primary display without any extra driver. A virtual display driver is optional for an isolated phone/tablet canvas.">当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。</p>
-          <div id="vdd-remediation" class="vdd-remediation" hidden>
-            <span id="vdd-remediation-text"></span>
-          </div>
-          <div class="inline-actions">
-            <button id="btn-refresh-display" class="btn secondary" type="button" data-zh="重新检测显示器" data-en="Re-scan Displays">重新检测显示器</button>
-            <button id="btn-vdd-guide" class="btn ghost" type="button" data-zh="下载 MTT 虚拟副屏驱动（可选）" data-en="Get MTT Virtual Display Driver (Optional)">下载 MTT 虚拟副屏驱动（可选）</button>
-          </div>
-          <details id="vdd-evidence-disclosure" class="sub-disclosure vdd-evidence-disclosure" hidden>
-            <summary class="disclosure-summary compact">
-              <div class="disclosure-summary-left">
-                <span class="disclosure-chevron" aria-hidden="true"></span>
-                <span class="disclosure-title" data-zh="虚拟屏检测详情" data-en="Virtual Display Diagnostics">虚拟屏检测详情</span>
+          </summary>
+          <div class="disclosure-body">
+            <div class="display-summary">
+              <div id="display-name" class="display-name">Primary Display</div>
+              <div class="display-meta-row">
+                <span id="display-res" class="display-res">1920 × 1080 · 1×</span>
+                <span id="display-driver" class="badge subtle" data-zh="虚拟副屏驱动：未安装（可选）" data-en="Virtual Driver: Not Installed (Optional)">虚拟副屏驱动：未安装（可选）</span>
               </div>
-              <code id="vdd-reason-code" class="kv-val">--</code>
-            </summary>
-            <div class="sub-disclosure-body">
-              <div id="vdd-evidence-list" class="vdd-evidence-list"></div>
             </div>
-          </details>
-        </article>
+            <p id="vdd-hint" class="card-desc" data-zh="当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。" data-en="Available now: ready to mirror and control your primary display without any extra driver. A virtual display driver is optional for an isolated phone/tablet canvas.">当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。</p>
+            <div id="vdd-remediation" class="vdd-remediation" hidden>
+              <span id="vdd-remediation-text"></span>
+            </div>
+            <div class="inline-actions">
+              <button id="btn-refresh-display" class="btn secondary" type="button" data-zh="重新检测显示器" data-en="Re-scan Displays">重新检测显示器</button>
+              <button id="btn-vdd-guide" class="btn ghost" type="button" data-zh="下载 MTT 虚拟副屏驱动（可选）" data-en="Get MTT Virtual Display Driver (Optional)">下载 MTT 虚拟副屏驱动（可选）</button>
+            </div>
+            <details id="vdd-evidence-disclosure" class="sub-disclosure vdd-evidence-disclosure" hidden>
+              <summary class="disclosure-summary compact">
+                <div class="disclosure-summary-left">
+                  <span class="disclosure-chevron" aria-hidden="true"></span>
+                  <span class="disclosure-title" data-zh="虚拟屏拓扑与检测证据" data-en="Virtual Display Probe Evidence">虚拟屏拓扑与检测证据</span>
+                </div>
+                <code id="vdd-reason-code" class="kv-val">--</code>
+              </summary>
+              <div class="sub-disclosure-body">
+                <div id="vdd-evidence-list" class="vdd-evidence-list"></div>
+              </div>
+            </details>
+          </div>
+        </details>
 
-        <!-- Virtual Gamepad Driver (ViGEmBus) Card -->
-        <article id="vigem-driver-card" class="card pair-section">
-          <div class="card-head">
-            <span class="card-title" data-zh="虚拟手柄驱动 (ViGEmBus)" data-en="VIRTUAL GAMEPAD DRIVER (VIGEMBUS)">虚拟手柄驱动 (ViGEmBus)</span>
+        <!-- Progressive Disclosure: Virtual Gamepad Driver (ViGEmBus) Details -->
+        <details id="vigem-driver-card" class="card disclosure-card pair-section">
+          <summary class="disclosure-summary">
+            <div class="disclosure-summary-left">
+              <span class="disclosure-chevron" aria-hidden="true"></span>
+              <span class="disclosure-title" data-zh="虚拟手柄驱动详情 (ViGEmBus)" data-en="Virtual Gamepad Driver Details (ViGEmBus)">虚拟手柄驱动详情 (ViGEmBus)</span>
+            </div>
             <span id="vigem-badge" class="badge subtle" data-zh="未安装（可选）" data-en="Not Installed (Optional)">未安装（可选）</span>
+          </summary>
+          <div class="disclosure-body">
+            <div id="vigem-active-row" class="display-meta-row" hidden>
+              <span id="vigem-active-pill" class="badge green" hidden>0 个虚拟手柄</span>
+            </div>
+            <p id="vigem-hint" class="card-desc" data-zh="未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。" data-en="ViGEmBus driver not detected (optional). Install ViGEmBus to emulate Xbox 360 / DualShock 4 controllers with rumble feedback from Android.">未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。</p>
+            <div class="inline-actions">
+              <button id="btn-refresh-vigem" class="btn secondary" type="button" data-zh="重新检测驱动" data-en="Re-check Driver">重新检测驱动</button>
+              <button id="btn-vigem-download" class="btn ghost" type="button" data-zh="下载驱动" data-en="Download Driver">下载驱动</button>
+            </div>
           </div>
-          <div id="vigem-active-row" class="display-meta-row" hidden>
-            <span id="vigem-active-pill" class="badge green" hidden>0 个虚拟手柄</span>
+        </details>
+
+        <!-- Progressive Disclosure: Service & USB Bridge Engineering Diagnostics -->
+        <details id="system-health-card" class="card disclosure-card pair-section" data-service-state="unknown" data-usb-state="no-device">
+          <summary class="disclosure-summary">
+            <div class="disclosure-summary-left">
+              <span class="disclosure-chevron" aria-hidden="true"></span>
+              <span class="disclosure-title" data-zh="后台服务与 USB 桥接诊断 (SCM / ADB)" data-en="Service &amp; USB Bridge Diagnostics (SCM / ADB)">后台服务与 USB 桥接诊断 (SCM / ADB)</span>
+            </div>
+            <div class="hero-badges">
+              <span id="service-health-badge" class="badge subtle" data-zh="检测中" data-en="Checking">检测中</span>
+              <span id="usb-health-badge" class="badge subtle" data-zh="未连接 USB" data-en="No USB Device">未连接 USB</span>
+            </div>
+          </summary>
+          <div class="disclosure-body">
+            <p id="service-health-hint" class="card-desc compact-desc" data-zh="正在核验后台服务状态与心跳…" data-en="Verifying background service status and heartbeat…">正在核验后台服务状态与心跳…</p>
+            <p id="usb-health-hint" class="card-desc compact-desc" data-zh="仅在 USB-C 桥接来源、Hello 握手与有效协议数据同时成立时才显示有线传输。" data-en="Wired streaming is reported only when bridge provenance, Hello handshake, and valid protocol data are all verified.">仅在 USB-C 桥接来源、Hello 握手与有效协议数据同时成立时才显示有线传输。</p>
+            <div class="inline-actions">
+              <button id="btn-refresh-usb" class="btn secondary" type="button" data-zh="重新检测 USB" data-en="Re-check USB">重新检测 USB</button>
+              <button id="btn-adb-guide" class="btn ghost" type="button" hidden data-zh="安装 Android Platform-Tools" data-en="Install Android Platform-Tools">安装 Android Platform-Tools</button>
+            </div>
           </div>
-          <p id="vigem-hint" class="card-desc" data-zh="未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。" data-en="ViGEmBus driver not detected (optional). Install ViGEmBus to emulate Xbox 360 / DualShock 4 controllers with rumble feedback from Android.">未检测到 ViGEmBus 虚拟手柄驱动（可选）。如需使用 Android 外接蓝牙/USB 手柄或屏幕手柄游玩 Windows 游戏并体验双马达震动反馈，请点击下方按钮前往官方页面下载安装。</p>
-          <div class="inline-actions">
-            <button id="btn-refresh-vigem" class="btn secondary" type="button" data-zh="重新检测驱动" data-en="Re-check Driver">重新检测驱动</button>
-            <button id="btn-vigem-download" class="btn ghost" type="button" data-zh="下载驱动" data-en="Download Driver">下载驱动</button>
-          </div>
-        </article>
+        </details>
       </section>
 
       <!-- Panel 3: Settings -->
       <section id="panel-settings" class="panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
         <header class="section-header">
-          <div class="section-kicker" data-zh="宿主机配置" data-en="HOST PREFERENCES">宿主机配置</div>
+          <div class="section-kicker" data-zh="此电脑 · 偏好与安全" data-en="THIS COMPUTER · PREFERENCES &amp; SECURITY">此电脑 · 偏好与安全</div>
           <h1 data-zh="偏好设置" data-en="Preferences">偏好设置</h1>
-          <p data-zh="更改会自动保存到本机。" data-en="Changes are saved automatically on this PC.">更改会自动保存到本机。</p>
+          <p data-zh="更改会自动保存到此电脑。" data-en="Changes are saved automatically on this computer.">更改会自动保存到此电脑。</p>
         </header>
 
-        <article class="card settings-card">
+        <!-- Group 1: General & Display Preferences -->
+        <article id="settings-general-card" class="card settings-card">
+          <div class="card-head settings-card-head">
+            <span class="card-title" data-zh="基础偏好" data-en="GENERAL PREFERENCES">基础偏好</span>
+          </div>
           <label class="toggle-row">
             <div>
               <div class="row-title" data-zh="登录 Windows 时自动启动" data-en="Launch at Windows Sign-in">登录 Windows 时自动启动</div>
@@ -403,93 +480,127 @@
           <div class="hairline"></div>
           <label class="toggle-row">
             <div>
-              <div class="row-title" data-zh="优先使用虚拟显示器" data-en="Prefer Virtual Display">优先使用虚拟显示器</div>
-              <div class="row-desc" data-zh="已安装虚拟显示器驱动时，连接后自动切换到独立画布" data-en="Automatically switches to an isolated canvas when a virtual display driver is installed">已安装虚拟显示器驱动时，连接后自动切换到独立画布</div>
-            </div>
-            <input id="opt-vdd" type="checkbox" class="switch" />
-          </label>
-          <div class="hairline"></div>
-          <label class="toggle-row">
-            <div>
-              <div class="row-title" data-zh="断开连接后自动关闭虚拟屏" data-en="Auto-Detach Virtual Display on Disconnect">断开连接后自动关闭虚拟屏</div>
-              <div class="row-desc" data-zh="断开连接或切回主屏时自动归还窗口并关闭虚拟副屏，避免窗口残留，下次连接自动恢复" data-en="Evacuates windows and detaches the virtual display on disconnect so windows never get stranded; re-attaches automatically next session">断开连接或切回主屏时自动归还窗口并关闭虚拟副屏，避免窗口残留，下次连接自动恢复</div>
-            </div>
-            <input id="opt-auto-detach-vdd" type="checkbox" class="switch" />
-          </label>
-          <div class="hairline"></div>
-          <label class="toggle-row">
-            <div>
-              <div class="row-title" data-zh="串流时临时将虚拟屏设为主显示器" data-en="Temporarily Set Virtual Display as Primary">串流时临时将虚拟屏设为主显示器</div>
-              <div class="row-desc" data-zh="防止低刷新率物理主屏限制游戏 V-Sync / 帧率上限；断开连接或切回物理屏后自动恢复原主屏" data-en="Prevents lower-Hz physical primary monitors from capping game V-Sync/FPS; automatically restores your original primary monitor on disconnect or switch">防止低刷新率物理主屏限制游戏 V-Sync / 帧率上限；断开连接或切回物理屏后自动恢复原主屏</div>
-            </div>
-            <input id="opt-virtual-display-as-primary" type="checkbox" class="switch" />
-          </label>
-          <div class="hairline"></div>
-          <label class="toggle-row">
-            <div>
               <div class="row-title" data-zh="系统声音串流" data-en="System Audio Streaming">系统声音串流</div>
-              <div class="row-desc" data-zh="按需将电脑正在播放的立体声低延迟传输到 Android 设备" data-en="Streams desktop audio to Android in low-latency stereo when enabled">按需将电脑正在播放的立体声低延迟传输到 Android 设备</div>
+              <div class="row-desc" data-zh="按需将电脑正在播放的立体声低延迟传输到远程设备" data-en="Streams desktop audio in low-latency stereo when enabled">按需将电脑正在播放的立体声低延迟传输到远程设备</div>
             </div>
             <input id="opt-audio" type="checkbox" class="switch" />
           </label>
           <div class="hairline"></div>
           <label class="toggle-row">
             <div>
-              <div class="row-title" data-zh="启用跨网穿透与自定义中继" data-en="Enable P2P & Custom Relay">启用跨网穿透与自定义中继</div>
-              <div class="row-desc" data-zh="不在同一局域网时自动穿透建立加密直连，可选配置私有中继地址" data-en="Establishes encrypted direct connections across networks with an optional private relay">不在同一局域网时自动穿透建立加密直连，可选配置私有中继地址</div>
+              <div class="row-title" data-zh="优先使用虚拟显示器" data-en="Prefer Virtual Display">优先使用虚拟显示器</div>
+              <div class="row-desc" data-zh="已安装虚拟显示器驱动时，连接后自动切换到独立画布" data-en="Automatically switches to an isolated canvas when a virtual display driver is installed">已安装虚拟显示器驱动时，连接后自动切换到独立画布</div>
+            </div>
+            <input id="opt-vdd" type="checkbox" class="switch" />
+          </label>
+
+          <details id="settings-vdd-advanced" class="sub-disclosure">
+            <summary class="disclosure-summary compact">
+              <div class="disclosure-summary-left">
+                <span class="disclosure-chevron" aria-hidden="true"></span>
+                <span class="disclosure-title" data-zh="虚拟副屏进阶选项" data-en="Advanced Virtual Display Options">虚拟副屏进阶选项</span>
+              </div>
+              <span id="settings-vdd-advanced-meta" class="badge subtle" data-zh="自动回收" data-en="Auto-Detach">自动回收</span>
+            </summary>
+            <div class="settings-sub-body">
+              <label class="toggle-row">
+                <div>
+                  <div class="row-title" data-zh="断开连接后自动关闭虚拟屏" data-en="Auto-Detach Virtual Display on Disconnect">断开连接后自动关闭虚拟屏</div>
+                  <div class="row-desc" data-zh="断开连接或切回主屏时自动归还窗口并关闭虚拟副屏，避免窗口残留，下次连接自动恢复" data-en="Evacuates windows and detaches the virtual display on disconnect so windows never get stranded; re-attaches automatically next session">断开连接或切回主屏时自动归还窗口并关闭虚拟副屏，避免窗口残留，下次连接自动恢复</div>
+                </div>
+                <input id="opt-auto-detach-vdd" type="checkbox" class="switch" />
+              </label>
+              <div class="hairline"></div>
+              <label class="toggle-row">
+                <div>
+                  <div class="row-title" data-zh="串流时临时将虚拟屏设为主显示器" data-en="Temporarily Set Virtual Display as Primary">串流时临时将虚拟屏设为主显示器</div>
+                  <div class="row-desc" data-zh="防止低刷新率物理主屏限制游戏 V-Sync / 帧率上限；断开连接或切回物理屏后自动恢复原主屏" data-en="Prevents lower-Hz physical primary monitors from capping game V-Sync/FPS; automatically restores your original primary monitor on disconnect or switch">防止低刷新率物理主屏限制游戏 V-Sync / 帧率上限；断开连接或切回物理屏后自动恢复原主屏</div>
+                </div>
+                <input id="opt-virtual-display-as-primary" type="checkbox" class="switch" />
+              </label>
+            </div>
+          </details>
+
+          <div class="hairline"></div>
+          <div class="action-row">
+            <div>
+              <label for="opt-lang" class="row-title" data-zh="界面语言" data-en="Interface Language">界面语言</label>
+              <div class="row-desc" data-zh="切换控制面板、系统托盘与桌面窗口的显示语言" data-en="Display language for the control panel, system tray, and desktop viewer">切换控制面板、系统托盘与桌面窗口的显示语言</div>
+            </div>
+            <select id="opt-lang" class="text-input select-inline">
+              <option value="zh-Hans">简体中文</option>
+              <option value="en">English</option>
+            </select>
+          </div>
+        </article>
+
+        <!-- Clean, domain-neutral extension mount point for downstream editions (e.g., Vela-Pro Live credentials card) -->
+        <div id="settings-extension-slot" class="settings-extension-slot" data-extension-slot="settings" hidden></div>
+
+        <!-- Group 2: Network & Security (P2P, Custom Relay, QUIC Port, Device Authorization Danger Zone) -->
+        <article id="settings-network-security-card" class="card settings-card pair-section">
+          <div class="card-head settings-card-head">
+            <span class="card-title" data-zh="网络与安全" data-en="NETWORK &amp; SECURITY">网络与安全</span>
+            <span id="kv-peer-count" class="badge subtle">0 台</span>
+          </div>
+
+          <label class="toggle-row">
+            <div>
+              <div class="row-title" data-zh="启用跨网穿透与自定义中继" data-en="Enable P2P &amp; Custom Relay">启用跨网穿透与自定义中继</div>
+              <div class="row-desc" data-zh="不在同一局域网时自动穿透建立端到端加密直连，可选配置私有中继地址" data-en="Establishes encrypted direct connections across networks with an optional private relay">不在同一局域网时自动穿透建立端到端加密直连，可选配置私有中继地址</div>
             </div>
             <input id="opt-p2p" type="checkbox" class="switch" />
           </label>
 
-          <div class="field-row">
-            <label for="opt-relay" class="row-title" data-zh="自定义 Relay URL（可选，须 https://）" data-en="Custom Relay URL (Optional, https://)">自定义 Relay URL（可选，须 https://）</label>
-            <input id="opt-relay" type="url" class="text-input" placeholder="https://relay.example.com" aria-describedby="opt-relay-error" />
-            <div id="opt-relay-error" class="field-error" role="alert" hidden></div>
-          </div>
-
-          <div class="field-row split">
-            <div class="field-col">
-              <label for="opt-port" class="row-title" data-zh="QUIC 监听端口" data-en="QUIC Listen Port">QUIC 监听端口</label>
-              <input id="opt-port" type="number" min="1024" max="65535" class="text-input short" value="47890" aria-describedby="opt-port-error port-activation" />
-              <div id="port-activation" class="row-desc" hidden></div>
-              <div id="opt-port-error" class="field-error" role="alert" hidden></div>
+          <details id="network-advanced-disclosure" class="sub-disclosure">
+            <summary class="disclosure-summary compact">
+              <div class="disclosure-summary-left">
+                <span class="disclosure-chevron" aria-hidden="true"></span>
+                <span class="disclosure-title" data-zh="中继地址与监听端口" data-en="Custom Relay &amp; QUIC Listen Port">中继地址与监听端口</span>
+              </div>
+              <code id="network-advanced-meta" class="kv-val">UDP :47890</code>
+            </summary>
+            <div class="settings-sub-body">
+              <div class="field-row">
+                <label for="opt-relay" class="row-title" data-zh="自定义 Relay URL（可选，须 https://）" data-en="Custom Relay URL (Optional, https://)">自定义 Relay URL（可选，须 https://）</label>
+                <input id="opt-relay" type="url" class="text-input" placeholder="https://relay.example.com" aria-describedby="opt-relay-error" />
+                <div id="opt-relay-error" class="field-error" role="alert" hidden></div>
+              </div>
+              <div class="field-row">
+                <label for="opt-port" class="row-title" data-zh="QUIC 监听端口" data-en="QUIC Listen Port">QUIC 监听端口</label>
+                <input id="opt-port" type="number" min="1024" max="65535" class="text-input short" value="47890" aria-describedby="opt-port-error port-activation" />
+                <div id="port-activation" class="row-desc" hidden></div>
+                <div id="opt-port-error" class="field-error" role="alert" hidden></div>
+              </div>
             </div>
-            <div class="field-col">
-              <label for="opt-lang" class="row-title" data-zh="界面语言" data-en="Interface Language">界面语言</label>
-              <select id="opt-lang" class="text-input short">
-                <option value="zh-Hans">简体中文</option>
-                <option value="en">English</option>
-              </select>
+          </details>
+
+          <!-- Action Safety Separation: Device Authorization Revocation -->
+          <div id="danger-zone-card" class="danger-zone-inline" hidden>
+            <div class="card-head">
+              <span class="card-title danger-title" data-zh="高风险操作 · 设备授权管理" data-en="DANGER ZONE · DEVICE AUTHORIZATION">高风险操作 · 设备授权管理</span>
+            </div>
+            <div class="danger-zone-row">
+              <div class="danger-zone-copy">
+                <div class="row-title" data-zh="撤销全部已授权设备" data-en="Revoke All Authorized Devices">撤销全部已授权设备</div>
+                <p class="card-desc compact-desc" data-zh="立即断开当前连接、清空全部已配对设备并刷新一次性验证码，所有设备均需重新配对。" data-en="Immediately disconnects any active session, clears all paired devices, and rotates the one-time code. All devices must pair again.">立即断开当前连接、清空全部已配对设备并刷新一次性验证码，所有设备均需重新配对。</p>
+              </div>
+              <div class="inline-actions">
+                <button id="btn-revoke-cancel" class="btn ghost btn-xs" type="button" hidden data-zh="取消" data-en="Cancel">取消</button>
+                <button id="btn-revoke-all" class="btn danger" type="button" data-zh="撤销全部授权" data-en="Revoke All">撤销全部授权</button>
+              </div>
             </div>
           </div>
-
         </article>
 
-        <article class="card settings-card pair-section">
+        <!-- Group 3: Troubleshooting & Redacted Diagnostics -->
+        <article id="settings-diagnostics-card" class="card settings-card pair-section">
           <div class="action-row">
             <div>
               <div class="row-title" data-zh="问题排查与诊断日志" data-en="Troubleshooting &amp; Diagnostics">问题排查与诊断日志</div>
-              <div class="row-desc" data-zh="导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、配对码与密钥），方便反馈排查" data-en="Exports a redacted bundle with logs, display topology, and VDD status (IPs, tokens, and secrets are automatically stripped)">导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、配对码与密钥），方便反馈排查</div>
+              <div class="row-desc" data-zh="导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、验证码与密钥），方便反馈排查" data-en="Exports a redacted bundle with logs, display topology, and VDD status (IPs, one-time codes, and secrets are automatically stripped)">导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、验证码与密钥），方便反馈排查</div>
             </div>
             <button id="btn-export-diagnostics" class="btn secondary" type="button" data-zh="导出诊断日志" data-en="Export Diagnostics Log">导出诊断日志</button>
-          </div>
-        </article>
-
-        <!-- Action Safety Separation: Dedicated Device Authorization Card -->
-        <article id="danger-zone-card" class="card danger-zone pair-section" hidden>
-          <div class="card-head">
-            <span class="card-title danger-title" data-zh="高风险操作 · 设备授权管理" data-en="DANGER ZONE · DEVICE AUTHORIZATION">高风险操作 · 设备授权管理</span>
-            <span id="kv-peer-count" class="badge subtle">0 台</span>
-          </div>
-          <div class="danger-zone-row">
-            <div class="danger-zone-copy">
-              <div class="row-title" data-zh="撤销全部已授权设备" data-en="Revoke All Authorized Devices">撤销全部已授权设备</div>
-              <p class="card-desc compact-desc" data-zh="此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。" data-en="Immediately disconnects any active session, clears all paired devices, and rotates the pairing code. All devices must pair again.">此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。</p>
-            </div>
-            <div class="inline-actions">
-              <button id="btn-revoke-cancel" class="btn ghost btn-xs" type="button" hidden data-zh="取消" data-en="Cancel">取消</button>
-              <button id="btn-revoke-all" class="btn danger" type="button" data-zh="撤销全部授权" data-en="Revoke All">撤销全部授权</button>
-            </div>
           </div>
         </article>
       </section>
@@ -497,9 +608,9 @@
       <!-- Panel 3: Updates & About -->
       <section id="panel-about" class="panel" role="tabpanel" aria-labelledby="tab-about" hidden>
         <header class="section-header">
-          <div class="section-kicker" data-zh="版本与开源" data-en="RELEASES & ABOUT">版本与开源</div>
+          <div class="section-kicker" data-zh="此电脑 · 版本与开源" data-en="THIS COMPUTER · RELEASES &amp; ABOUT">此电脑 · 版本与开源</div>
           <h1 data-zh="更新与关于" data-en="Updates & About">更新与关于</h1>
-          <p data-zh="原生 Windows 宿主机，使用硬件视频编码与低延迟加密直连，轻巧无冗余后台。" data-en="Native Windows host powered by hardware video encoding and low-latency encrypted streaming.">原生 Windows 宿主机，使用硬件视频编码与低延迟加密直连，轻巧无冗余后台。</p>
+          <p data-zh="原生 Windows 端，使用硬件视频编解码与低延迟加密直连，轻巧无冗余后台。" data-en="Native Windows app powered by hardware video codecs and low-latency encrypted streaming.">原生 Windows 端，使用硬件视频编解码与低延迟加密直连，轻巧无冗余后台。</p>
         </header>
 
         <article class="card settings-card">

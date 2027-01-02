@@ -15,7 +15,7 @@ pub struct TrayMenuState {
     pub health_line: String,
     pub detail_line: Option<String>,
     pub update_available_version: Option<String>,
-    /// False when service identity is stale/stopped/invalid so Copy Pairing JSON is disabled.
+    /// False when service identity is stale/stopped/invalid so Copy Pairing Info is disabled.
     pub can_copy_pairing: bool,
 }
 
@@ -330,17 +330,17 @@ pub fn build_tray_menu_items(state: &TrayMenuState) -> Vec<TrayMenuEntry> {
         TrayMenuEntry::Separator,
         TrayMenuEntry::Item {
             id: CMD_TRAY_SHOW,
-            label: pick("打开 Vela Host", "Open Vela Host"),
+            label: pick("此电脑（打开 Vela）", "This Computer (Open Vela)"),
             enabled: true,
         },
         TrayMenuEntry::Item {
             id: CMD_TRAY_OPEN_VIEWER,
-            label: pick("连接其他电脑…", "Connect to Computer…"),
+            label: pick("其他电脑…", "Other Computers…"),
             enabled: true,
         },
         TrayMenuEntry::Item {
             id: CMD_TRAY_COPY_PAIRING,
-            label: pick("复制配对 JSON", "Copy Pairing JSON"),
+            label: pick("复制配对信息", "Copy Pairing Info"),
             enabled: state.can_copy_pairing,
         },
         TrayMenuEntry::Item {
@@ -381,17 +381,41 @@ mod tests {
             it,
             TrayMenuEntry::Item {
                 id: CMD_TRAY_COPY_PAIRING,
+                label,
                 enabled: false,
-                ..
-            }
+            } if label == "复制配对信息"
         )));
         assert!(items.iter().any(|it| matches!(
             it,
-            TrayMenuEntry::Item { id: CMD_TRAY_SHOW, label, enabled: true } if label == "打开 Vela Host"
+            TrayMenuEntry::Item { id: CMD_TRAY_SHOW, label, enabled: true } if label == "此电脑（打开 Vela）"
+        )));
+        assert!(items.iter().any(|it| matches!(
+            it,
+            TrayMenuEntry::Item { id: CMD_TRAY_OPEN_VIEWER, label, enabled: true } if label == "其他电脑…"
         )));
         assert!(items.iter().any(|it| matches!(
             it,
             TrayMenuEntry::Item { id: CMD_TRAY_CHECK_UPDATES, label, enabled: true } if label == "发现新版本 (v0.2.0)…"
+        )));
+
+        let en_state = TrayMenuState {
+            is_zh: false,
+            can_copy_pairing: true,
+            update_available_version: None,
+            ..state.clone()
+        };
+        let en_items = build_tray_menu_items(&en_state);
+        assert!(en_items.iter().any(|it| matches!(
+            it,
+            TrayMenuEntry::Item { id: CMD_TRAY_SHOW, label, enabled: true } if label == "This Computer (Open Vela)"
+        )));
+        assert!(en_items.iter().any(|it| matches!(
+            it,
+            TrayMenuEntry::Item { id: CMD_TRAY_OPEN_VIEWER, label, enabled: true } if label == "Other Computers…"
+        )));
+        assert!(en_items.iter().any(|it| matches!(
+            it,
+            TrayMenuEntry::Item { id: CMD_TRAY_COPY_PAIRING, label, enabled: true } if label == "Copy Pairing Info"
         )));
 
         let tip = encode_utf16_fixed::<16>("Vela Host");
