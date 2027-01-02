@@ -35,6 +35,11 @@ Vela is a tiered open-source (v0.8+ `AGPL-3.0-or-later` core with `MIT`-licensed
 
 Run all relevant checks before opening a PR (aligned with `.github/workflows/ci.yml`).
 
+### Local-First macOS CI & Real-Device Iteration
+
+- **macOS CI attestation**: Before pushing a non-`main` PR branch on macOS, run `scripts/local-verify-macos.sh` locally; when pushing as repo owner on a clean tree (with push authorized), prefer `scripts/local-verify-macos.sh --attest --push` (or `--attest` for an already-pushed HEAD) so tree-bound local verification skips cloud macOS CI queues. When cutting a `v*` release tag, wait for `main` CI to finish before pushing the tag so `release.yml` reuses verified CI results.
+- **Real-device iteration**: For app bug/UX iterations, converge locally via `scripts/dev-install.sh` (local macOS / USB Android `arm64-v8a` / remote Windows, 30–90s/round) and pass `scripts/local-verify-macos.sh` before opening a PR or cutting a `v*-rc.*` tag; avoid running full PR → `main` → dual-repo release pipelines per trial fix.
+
 ### Local Git Hooks (One-Time Setup)
 
 Enable the tracked `.githooks/pre-commit` hook once per clone so formatting, Clippy, FFI header parity, script syntax, version sync, design token, and privacy checks run automatically on staged changes:
