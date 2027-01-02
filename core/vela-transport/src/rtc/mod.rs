@@ -705,7 +705,6 @@ pub struct RtcSenderEngine {
     rtx_samples: VecDeque<(Instant, u64)>,
     rtx_window_bytes: u64,
     enc_gain_ewma: f64,
-    pacer_backlog_streak: u8,
     // Causal post-cut sender-side loss epoch (decouples GCC backoff from 1s sticky LossTracker).
     last_backoff_cut_seq: Option<u32>,
     last_backoff_cut_at: Option<Instant>,
@@ -777,7 +776,6 @@ impl RtcSenderEngine {
             rtx_samples: VecDeque::with_capacity(64),
             rtx_window_bytes: 0,
             enc_gain_ewma: 1.0,
-            pacer_backlog_streak: 0,
             last_backoff_cut_seq: None,
             last_backoff_cut_at: None,
             last_gcc_backoff_at: None,
@@ -959,38 +957,6 @@ impl RtcSenderEngine {
         if span < SERVO_MIN_SPAN {
             return self.enc_gain_ewma;
         }
-        let recent_idr = self
-            .active_idr_enqueued_at
-            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(450));
-        let recent_rate_cut = self
-            .last_backoff_cut_at
-            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(600))
-            || self
-                .cmd_history
-                .iter()
-                .rev()
-                .take(8)
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|w| {
-                    now.saturating_duration_since(w[0].0) < Duration::from_millis(450)
-                        && u64::from(w[0].1) * 100 < u64::from(w[1].1) * 90
-                });
-        let intervals = self.p_media_samples.len().saturating_sub(1).max(1) as f64;
-        let avg_frame_ms = (span.as_secs_f64() * 1000.0) / intervals;
-        let backlog_thresh_ms = (avg_frame_ms + 10.0).ceil().clamp(36.0, 65.0) as u32;
-        let pacer_delay_ms = self.pacer.queued_normal_delay_ms();
-        let in_drain = self.rate_ctrl.gcc().phase() == gcc::BbrPhase::Drain;
-        if pacer_delay_ms >= backlog_thresh_ms && !in_drain && !recent_idr && !recent_rate_cut {
-            self.pacer_backlog_streak = self.pacer_backlog_streak.saturating_add(1);
-            if self.pacer_backlog_streak >= 2 {
-                self.last_enc_gain_update_at = Some(now);
-                self.enc_gain_ewma = (self.enc_gain_ewma * 1.06).clamp(1.0, 2.25);
-                return self.enc_gain_ewma;
-            }
-        } else {
-            self.pacer_backlog_streak = 0;
-        }
         let Some((cmd_min, cmd_max)) = self.lag_bracketed_command_kbps(oldest_ts, newest_ts) else {
             return self.enc_gain_ewma;
         };
@@ -999,7 +965,14 @@ impl RtcSenderEngine {
         }
         let oldest_bytes = self.p_media_samples.front().map_or(0, |&(_, b)| b);
         let interval_bytes = self.p_media_window_bytes.saturating_sub(oldest_bytes);
-        let actual_kbps = (interval_bytes as f64 * 8.0) / (span.as_secs_f64() * 1000.0);
+        let wall_clock_kbps = (interval_bytes as f64 * 8.0) / (span.as_secs_f64() * 1000.0);
+        // De-bias capture-ingress frame skips strictly from real P-frame bytes & inter-frame
+        // timestamps (never from pacer backlog heuristics!): when capture skips frames due to
+        // encoder overshoot, wall-clock `interval_bytes / span` drops to `~1.0 * cmd`, hiding
+        // real overshoot. Computing `sum(bytes_i) / sum(dt_i)` over contiguous un-skipped
+        // intervals (`dt_i in [0.55..=1.65] * base_dt`) recovers true encoder bitrate while
+        // staying FPS-agnostic (60/35fps on 120Hz) and jitter-neutral when no skips occurred.
+        let actual_kbps = self.estimate_unskipped_p_media_kbps(wall_clock_kbps);
         let gain_lo = actual_kbps / cmd_max;
         let gain_hi = actual_kbps / cmd_min;
         self.last_enc_gain_update_at = Some(now);
@@ -1024,6 +997,65 @@ impl RtcSenderEngine {
             }
         }
         self.enc_gain_ewma
+    }
+
+    /// Estimates true active P-frame encoder bitrate (kbps) over `p_media_samples` without
+    /// capture-ingress skip dilution, using zero heap allocations.
+    fn estimate_unskipped_p_media_kbps(&self, wall_clock_kbps: f64) -> f64 {
+        const MAX_PAIRS: usize = 64;
+        let n = self.p_media_samples.len();
+        if n < 8 {
+            return wall_clock_kbps;
+        }
+        let start_idx = n.saturating_sub(MAX_PAIRS + 1);
+        let min_valid_dt = 0.5 / f64::from(self.rate_ctrl.max_fps().max(30));
+
+        let mut pairs = [(0.0f64, 0u64); MAX_PAIRS];
+        let mut pair_len = 0usize;
+        let mut valid_dts = [0.0f64; MAX_PAIRS];
+        let mut valid_len = 0usize;
+        let mut max_dt = 0.0f64;
+
+        for idx in (start_idx + 1)..n {
+            let (prev_ts, _) = self.p_media_samples[idx - 1];
+            let (cur_ts, cur_bytes) = self.p_media_samples[idx];
+            let dt = cur_ts.saturating_duration_since(prev_ts).as_secs_f64();
+            pairs[pair_len] = (dt, cur_bytes);
+            pair_len += 1;
+            if dt > max_dt {
+                max_dt = dt;
+            }
+            if dt >= min_valid_dt {
+                valid_dts[valid_len] = dt;
+                valid_len += 1;
+            }
+        }
+        if valid_len < 6 {
+            return wall_clock_kbps;
+        }
+        valid_dts[..valid_len].sort_unstable_by(f64::total_cmp);
+        let base_dt = valid_dts[valid_len / 4];
+        // No skip gaps in window: return exact wall-clock rate (zero jitter distortion).
+        if max_dt <= base_dt * 1.65 {
+            return wall_clock_kbps;
+        }
+        let lo_dt = base_dt * 0.55;
+        let hi_dt = base_dt * 1.65;
+        let mut kept_bytes = 0u64;
+        let mut kept_dt = 0.0f64;
+        let mut kept_count = 0usize;
+        for &(dt, bytes) in &pairs[..pair_len] {
+            if dt >= lo_dt && dt <= hi_dt {
+                kept_bytes = kept_bytes.saturating_add(bytes);
+                kept_dt += dt;
+                kept_count += 1;
+            }
+        }
+        if kept_count >= 4 && kept_dt >= 0.10 {
+            (kept_bytes as f64 * 8.0) / (kept_dt * 1000.0)
+        } else {
+            wall_clock_kbps
+        }
     }
 
     /// Computes causal sender-side packet loss strictly over packets transmitted *after* the most
@@ -1462,7 +1494,6 @@ impl RtcSenderEngine {
         self.rtx_samples.clear();
         self.rtx_window_bytes = 0;
         self.enc_gain_ewma = 1.0;
-        self.pacer_backlog_streak = 0;
         self.last_backoff_cut_seq = None;
         self.last_backoff_cut_at = None;
         self.last_gcc_backoff_at = None;
@@ -2220,7 +2251,6 @@ impl RtcSenderEngine {
         self.rtx_samples.clear();
         self.rtx_window_bytes = 0;
         self.enc_gain_ewma = 1.0;
-        self.pacer_backlog_streak = 0;
         self.last_backoff_cut_seq = None;
         self.last_backoff_cut_at = None;
         self.last_gcc_backoff_at = None;
@@ -4542,6 +4572,241 @@ mod tests {
         assert!(
             saw_clean_probe_exit_to_cruise,
             "expected zero-FEC ProbeUp -> Cruise transition"
+        );
+    }
+
+    #[test]
+    fn pacer_backlog_alone_never_inflates_enc_gain_ewma() {
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(32);
+        let mut sender = RtcSenderEngine::new(
+            10_000,
+            50_000,
+            60,
+            RtcRoutingPolicy::ForceRtcIfNegotiated,
+            t0,
+        );
+        sender.set_peer_capabilities(
+            vela_protocol::RTC_PROTOCOL_VERSION,
+            RTC_MAX_DATAGRAM_BYTES as u16,
+            vela_protocol::RTC_FEC_XOR | vela_protocol::RTC_FEC_RS_GF256,
+            true,
+        );
+        sender.set_audio_bitrate_kbps(128);
+        let _ = sender.evaluate_mode(t0, rtt, 0.0, Some(RTC_MAX_DATAGRAM_BYTES));
+        sender.seed_rate(10_000, 60, t0);
+
+        let mut now = t0;
+        let mut frame_id = 0u32;
+        let mut fb_seq = 1u32;
+
+        // 1) Enqueue a normal startup IDR, then wait >500ms while emitting 60fps P-frames at
+        //    EXACTLY 1.0x commanded bitrate WITHOUT draining the pacer fast enough so pacer
+        //    backlog climbs well above 45ms (>= old 36ms backlog_thresh_ms) across >=6 feedback
+        //    intervals. Pure integral servo must NEVER inflate `enc_gain_ewma` above 1.0!
+        let mut max_pacer_delay_ms = 0u32;
+        for step in 0..120u64 {
+            let act = sender.current_abr_action();
+            let frame_bytes =
+                ((f64::from(act.target_bitrate_kbps) * 125.0) / 60.0).round() as usize;
+            let hdr = VideoFrameHeader {
+                gop_id: 1,
+                frame_id,
+                pts_us: now.saturating_duration_since(t0).as_micros() as u64,
+                width: 3840,
+                height: 2160,
+                codec: VideoCodec::Hevc,
+                flags: if frame_id == 0 {
+                    VIDEO_FLAG_KEYFRAME
+                } else {
+                    0
+                },
+            };
+            frame_id += 1;
+            let _ = sender.enqueue_video_frame(&hdr, &vec![0x42u8; frame_bytes], now);
+
+            // Intentionally under-drain pacer (at most ~60% of frame shards) so pacer queue delay
+            // stays elevated (~60-120ms) despite zero encoder bitrate overshoot.
+            for _ in 0..8 {
+                if sender.poll_next_datagram(now).unwrap().is_none() {
+                    break;
+                }
+            }
+            max_pacer_delay_ms = max_pacer_delay_ms.max(sender.pacer.queued_normal_delay_ms());
+
+            now += Duration::from_micros(16_667);
+
+            // Trigger feedback every 250ms (15 frames) starting after 500ms (past recent_idr guard).
+            if step >= 30 && step % 15 == 0 {
+                let fb = VideoFeedbackDatagram {
+                    flags: 0,
+                    feedback_seq: fb_seq,
+                    echo_send_ts_us: now.saturating_duration_since(t0).as_micros() as u32,
+                    hold_time_us: 0,
+                    highest_decoded_gop_id: 1,
+                    highest_decoded_frame_id: frame_id.saturating_sub(1),
+                    pli_gop_id: 0,
+                    loss_rate_q16: 0,
+                    twcc_samples: Vec::new(),
+                    nack_entries: Vec::new(),
+                };
+                fb_seq += 1;
+                let _ = sender.on_feedback(&fb, now, rtt);
+                assert!(
+                    (sender.telemetry().enc_gain_ewma - 1.0).abs() < 1e-6,
+                    "pacer backlog alone (delay={}ms, step={step}) must never inflate enc_gain_ewma: got {:.4}",
+                    sender.pacer.queued_normal_delay_ms(),
+                    sender.telemetry().enc_gain_ewma
+                );
+            }
+        }
+        assert!(
+            max_pacer_delay_ms >= 50,
+            "test setup must actually build pacer backlog >= 50ms, got {max_pacer_delay_ms}ms"
+        );
+
+        // 1b) Even with transient capture-ingress frame skips (every 4th frame skipped) while
+        //     per-frame encoder output remains strictly 1.0x commanded bitrate, `enc_gain_ewma`
+        //     must remain strictly 1.0 (no false inflation from skips or pacer backlog).
+        for step in 0..60u64 {
+            let act = sender.current_abr_action();
+            let frame_bytes =
+                ((f64::from(act.target_bitrate_kbps) * 125.0) / 60.0).round() as usize;
+            if step % 4 != 3 {
+                let hdr = VideoFrameHeader {
+                    gop_id: 1,
+                    frame_id,
+                    pts_us: now.saturating_duration_since(t0).as_micros() as u64,
+                    width: 3840,
+                    height: 2160,
+                    codec: VideoCodec::Hevc,
+                    flags: 0,
+                };
+                frame_id += 1;
+                let _ = sender.enqueue_video_frame(&hdr, &vec![0x42u8; frame_bytes], now);
+            }
+            for _ in 0..8 {
+                if sender.poll_next_datagram(now).unwrap().is_none() {
+                    break;
+                }
+            }
+            now += Duration::from_micros(16_667);
+            if step >= 30 && step % 15 == 0 {
+                let fb = VideoFeedbackDatagram {
+                    flags: 0,
+                    feedback_seq: fb_seq,
+                    echo_send_ts_us: now.saturating_duration_since(t0).as_micros() as u32,
+                    hold_time_us: 0,
+                    highest_decoded_gop_id: 1,
+                    highest_decoded_frame_id: frame_id.saturating_sub(1),
+                    pli_gop_id: 0,
+                    loss_rate_q16: 0,
+                    twcc_samples: Vec::new(),
+                    nack_entries: Vec::new(),
+                };
+                fb_seq += 1;
+                let _ = sender.on_feedback(&fb, now, rtt);
+                assert!(
+                    (sender.telemetry().enc_gain_ewma - 1.0).abs() < 1e-6,
+                    "1.0x encoder with transient capture skips must keep enc_gain_ewma == 1.0, got {:.4}",
+                    sender.telemetry().enc_gain_ewma
+                );
+            }
+        }
+
+        // 2) Contrast: genuine 1.5x encoder P-frame overshoot (even with zero pacer backlog) MUST
+        //    still converge `enc_gain_ewma` upward via the pure 500ms integral servo.
+        while sender
+            .poll_next_datagram(now + Duration::from_secs(1))
+            .unwrap()
+            .is_some()
+        {}
+        now += Duration::from_secs(1);
+        for step in 0..90u64 {
+            let act = sender.current_abr_action();
+            let overshoot_bytes =
+                ((f64::from(act.target_bitrate_kbps) * 1.50 * 125.0) / 60.0).round() as usize;
+            let hdr = VideoFrameHeader {
+                gop_id: 1,
+                frame_id,
+                pts_us: now.saturating_duration_since(t0).as_micros() as u64,
+                width: 3840,
+                height: 2160,
+                codec: VideoCodec::Hevc,
+                flags: 0,
+            };
+            frame_id += 1;
+            let _ = sender.enqueue_video_frame(&hdr, &vec![0x42u8; overshoot_bytes], now);
+            let frame_end = now + Duration::from_micros(16_667);
+            let mut drain_t = now;
+            while drain_t <= frame_end {
+                while sender.poll_next_datagram(drain_t).unwrap().is_some() {}
+                drain_t = (drain_t + Duration::from_millis(2)).min(frame_end);
+                if drain_t == frame_end {
+                    while sender.poll_next_datagram(drain_t).unwrap().is_some() {}
+                    break;
+                }
+            }
+            now = frame_end;
+            if step >= 30 && step % 15 == 0 {
+                let fb = VideoFeedbackDatagram {
+                    flags: 0,
+                    feedback_seq: fb_seq,
+                    echo_send_ts_us: now.saturating_duration_since(t0).as_micros() as u32,
+                    hold_time_us: 0,
+                    highest_decoded_gop_id: 1,
+                    highest_decoded_frame_id: frame_id.saturating_sub(1),
+                    pli_gop_id: 0,
+                    loss_rate_q16: 0,
+                    twcc_samples: Vec::new(),
+                    nack_entries: Vec::new(),
+                };
+                fb_seq += 1;
+                let _ = sender.on_feedback(&fb, now, rtt);
+            }
+        }
+        let gain_after_overshoot = sender.telemetry().enc_gain_ewma;
+        assert!(
+            gain_after_overshoot >= 1.20,
+            "pure integral servo must still track genuine 1.5x encoder overshoot, got {gain_after_overshoot:.3}"
+        );
+
+        // 3) Static / app-limited P-frames (`gain_hi < 0.65`) must freeze calibrated `enc_gain_ewma`.
+        for step in 0..60u64 {
+            let hdr = VideoFrameHeader {
+                gop_id: 1,
+                frame_id,
+                pts_us: now.saturating_duration_since(t0).as_micros() as u64,
+                width: 3840,
+                height: 2160,
+                codec: VideoCodec::Hevc,
+                flags: 0,
+            };
+            frame_id += 1;
+            let _ = sender.enqueue_video_frame(&hdr, &vec![0x11u8; 400], now);
+            now += Duration::from_micros(16_667);
+            while sender.poll_next_datagram(now).unwrap().is_some() {}
+            if step >= 30 && step % 15 == 0 {
+                let fb = VideoFeedbackDatagram {
+                    flags: 0,
+                    feedback_seq: fb_seq,
+                    echo_send_ts_us: now.saturating_duration_since(t0).as_micros() as u32,
+                    hold_time_us: 0,
+                    highest_decoded_gop_id: 1,
+                    highest_decoded_frame_id: frame_id.saturating_sub(1),
+                    pli_gop_id: 0,
+                    loss_rate_q16: 0,
+                    twcc_samples: Vec::new(),
+                    nack_entries: Vec::new(),
+                };
+                fb_seq += 1;
+                let _ = sender.on_feedback(&fb, now, rtt);
+            }
+        }
+        assert!(
+            (sender.telemetry().enc_gain_ewma - gain_after_overshoot).abs() < 1e-6,
+            "app-limited static stream (gain_hi < 0.65) must freeze enc_gain_ewma: before={gain_after_overshoot:.3} after={:.3}",
+            sender.telemetry().enc_gain_ewma
         );
     }
 }

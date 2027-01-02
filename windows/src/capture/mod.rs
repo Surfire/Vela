@@ -431,6 +431,7 @@ pub struct CaptureControl {
     dropped_disposable: AtomicU64,
     dropped_reference: AtomicU64,
     queue_full_events: AtomicU64,
+    cadence_holds: AtomicU64,
     measured_fps_x100: AtomicU32,
     pacer_queue_delay_ms: AtomicU64,
     pacer_queue_delay_provider: std::sync::OnceLock<PacerDelayProvider>,
@@ -449,6 +450,7 @@ impl CaptureControl {
             dropped_disposable: AtomicU64::new(0),
             dropped_reference: AtomicU64::new(0),
             queue_full_events: AtomicU64::new(0),
+            cadence_holds: AtomicU64::new(0),
             measured_fps_x100: AtomicU32::new(0),
             pacer_queue_delay_ms: AtomicU64::new(0),
             pacer_queue_delay_provider: std::sync::OnceLock::new(),
@@ -528,6 +530,18 @@ impl CaptureControl {
             self.dropped_reference.swap(0, Ordering::Relaxed),
             self.queue_full_events.swap(0, Ordering::Relaxed),
         )
+    }
+
+    pub fn record_cadence_hold(&self) {
+        self.cadence_holds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn cadence_holds(&self) -> u64 {
+        self.cadence_holds.load(Ordering::Relaxed)
+    }
+
+    pub fn take_cadence_holds(&self) -> u64 {
+        self.cadence_holds.swap(0, Ordering::Relaxed)
     }
 
     pub fn set_measured_fps(&self, fps: f64) {
@@ -633,24 +647,25 @@ pub const RESOLUTION_UPSCALE_HOLD: std::time::Duration = std::time::Duration::fr
 /// upscale hysteresis and preventing 6 restarts in 63s on constrained WAN policers).
 pub const RESOLUTION_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(12);
 
-/// Minimum relative bitrate delta (`8%`) that triggers an in-place dynamic encoder bitrate update.
-pub const DYNAMIC_BITRATE_UPDATE_MIN_PCT: u32 = 8;
-/// Minimum absolute bitrate delta (`200 kbps`) floor for in-place dynamic encoder bitrate updates.
-pub const DYNAMIC_BITRATE_UPDATE_MIN_KBPS: u32 = 200;
+/// Minimum relative bitrate delta (`3%`) that triggers an in-place dynamic encoder bitrate update,
+/// debouncing `< 3%` jitter while letting `ProbeUp` (`~4%–6%`) and recovery steps apply promptly.
+/// (`CODECAPI_AVEncCommonBufferSize` VBV resets remain independently gated at `>= 25%` in `mf_encoder`.)
+pub const DYNAMIC_BITRATE_UPDATE_MIN_PCT: u32 = 3;
+/// Minimum absolute bitrate delta (`24 kbps`, matching `3%` of the `800 kbps` floor) for in-place
+/// dynamic encoder bitrate updates so low-bitrate WAN `ProbeUp` never deadlocks at the floor.
+pub const DYNAMIC_BITRATE_UPDATE_MIN_KBPS: u32 = 24;
 
-/// Minimum interval between consecutive *upward* `ICodecAPI` bitrate raises so NVENC is never
-/// hammered every 250ms during bandwidth ramps while downward congestion cuts remain immediate.
-pub const DYNAMIC_BITRATE_RAISE_MIN_INTERVAL: std::time::Duration =
-    std::time::Duration::from_millis(500);
+/// Upward dynamic bitrate update hold interval (`0ms` in BWE v4: the legacy `500ms` upward freeze
+/// choked `ProbeUp` and cellular recovery while `should_update_mf_vbv_buffer_size` already prevents
+/// VBV buffer reconfiguration churn).
+pub const DYNAMIC_BITRATE_RAISE_MIN_INTERVAL: std::time::Duration = std::time::Duration::ZERO;
 
 /// Returns `true` when `desired_kbps` differs enough from `last_kbps` to justify an in-place
-/// `ICodecAPI` bitrate/VBV update without spamming NVENC reconfiguration on tiny high-bitrate
-/// oscillations:
-/// - Requires `delta_kbps >= max(200 kbps, 8% of last_kbps)` (so 800–2000 kbps tracks 200 kbps
-///   changes promptly while 35–50 Mbps ignores sub-3 Mbps `+1250 kbps` / FEC wobble), OR
-/// - Reaching either ABR boundary (`<= 800` or `>= 50_000` kbps) with `delta_kbps >= 1_000` (or
-///   `>= 200` at the 800 kbps floor) so recovery cleanly converges to full 50 Mbps and low-bitrate
-///   WAN floors never deadlock with `UnifiedRateController`.
+/// `ICodecAPI` `MeanBitRate`/`MaxBitRate` update:
+/// - Debounces identical bitrates (`delta_kbps == 0`) and tiny `< 3%` oscillations,
+/// - Applies both downward congestion cuts AND `>= 3%` (`>= 24 kbps`) upward `ProbeUp` / recovery
+///   increases immediately, and
+/// - Converges cleanly onto the `800 kbps` floor and `50_000 kbps` ceiling boundaries.
 pub fn should_apply_dynamic_bitrate_update(last_kbps: u32, desired_kbps: u32) -> bool {
     let delta_kbps = desired_kbps.abs_diff(last_kbps);
     if delta_kbps == 0 {
@@ -662,12 +677,15 @@ pub fn should_apply_dynamic_bitrate_update(last_kbps: u32, desired_kbps: u32) ->
     if desired_kbps <= 800 && last_kbps > 800 && delta_kbps >= DYNAMIC_BITRATE_UPDATE_MIN_KBPS {
         return true;
     }
-    let rel_threshold = (last_kbps.saturating_mul(DYNAMIC_BITRATE_UPDATE_MIN_PCT)) / 100;
-    delta_kbps >= rel_threshold.max(DYNAMIC_BITRATE_UPDATE_MIN_KBPS)
+    if delta_kbps < DYNAMIC_BITRATE_UPDATE_MIN_KBPS {
+        return false;
+    }
+    u64::from(delta_kbps).saturating_mul(100)
+        >= u64::from(last_kbps).saturating_mul(u64::from(DYNAMIC_BITRATE_UPDATE_MIN_PCT))
 }
 
-/// Time-gated wrapper around [`should_apply_dynamic_bitrate_update`]: downward congestion cuts
-/// apply immediately (`0ms` delay), while upward raises are rate-limited to `>= 500ms`.
+/// Time-aware wrapper around [`should_apply_dynamic_bitrate_update`]: applies both downward cuts
+/// and meaningful (`>= 3%`) upward `ProbeUp` / recovery updates without the legacy 500ms freeze.
 pub fn should_apply_dynamic_bitrate_update_timed(
     last_kbps: u32,
     desired_kbps: u32,
@@ -1738,14 +1756,15 @@ impl CapturePipeline {
         }
     }
 
-    pub fn set_bitrate_kbps(&mut self, kbps: u32) {
+    pub fn set_bitrate_kbps(&mut self, kbps: u32) -> bool {
         #[cfg(windows)]
         {
-            self.inner.set_bitrate_kbps(kbps);
+            self.inner.set_bitrate_kbps(kbps)
         }
         #[cfg(not(windows))]
         {
             let _ = kbps;
+            false
         }
     }
 
@@ -2023,7 +2042,7 @@ trait CapturePipelineOps {
         (None, false)
     }
     fn set_hide_cursor(&mut self, hide: bool);
-    fn set_bitrate_kbps(&mut self, kbps: u32);
+    fn set_bitrate_kbps(&mut self, kbps: u32) -> bool;
     fn set_max_qp_override(&mut self, _max_qp_hint: u8) {}
     fn last_frame_motion(&self) -> CaptureFrameMotionStats {
         CaptureFrameMotionStats::FULL_REDRAW
@@ -2070,8 +2089,8 @@ impl CapturePipelineOps for CapturePipeline {
     fn set_hide_cursor(&mut self, hide: bool) {
         CapturePipeline::set_hide_cursor(self, hide);
     }
-    fn set_bitrate_kbps(&mut self, kbps: u32) {
-        CapturePipeline::set_bitrate_kbps(self, kbps);
+    fn set_bitrate_kbps(&mut self, kbps: u32) -> bool {
+        CapturePipeline::set_bitrate_kbps(self, kbps)
     }
     fn set_max_qp_override(&mut self, max_qp_hint: u8) {
         CapturePipeline::set_max_qp_override(self, max_qp_hint);
@@ -2278,6 +2297,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
         let mut info_max_frame_bytes: usize = 0;
         let mut info_dropped_disp: u64 = 0;
         let mut info_dropped_ref: u64 = 0;
+        let mut info_cadence_holds: u64 = 0;
         let mut vision =
             vela_transport::VisionEngine::new(ew, eh, control.target_fps().clamp(15, 120) as u8);
         let vision_epoch = std::time::Instant::now();
@@ -2303,8 +2323,10 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 if in_refinement_pass {
                     pipeline.set_max_qp_override(0);
                     let restore_kbps = control.target_bitrate_kbps();
-                    pipeline.set_bitrate_kbps(restore_kbps);
-                    last_bitrate_kbps = restore_kbps;
+                    if pipeline.set_bitrate_kbps(restore_kbps) {
+                        last_bitrate_kbps = restore_kbps;
+                        last_bitrate_update_at = Some(std::time::Instant::now());
+                    }
                     in_refinement_pass = false;
                 }
                 next_frame_deadline = std::time::Instant::now();
@@ -2321,6 +2343,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 info_max_frame_bytes = 0;
                 info_dropped_disp = 0;
                 info_dropped_ref = 0;
+                info_cadence_holds = 0;
             }
 
             let target_fps = control.target_fps();
@@ -2352,8 +2375,8 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                     desired_kbps,
                     since_last_br,
                 )
+                && pipeline.set_bitrate_kbps(desired_kbps)
             {
-                pipeline.set_bitrate_kbps(desired_kbps);
                 last_bitrate_kbps = desired_kbps;
                 last_bitrate_update_at = Some(tick_now);
             }
@@ -2428,8 +2451,8 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 if last_ingress_skip_counted_at
                     .is_none_or(|prev| tick_now.saturating_duration_since(prev) >= frame_budget)
                 {
-                    control.record_dropped_disposable();
-                    info_dropped_disp += 1;
+                    control.record_cadence_hold();
+                    info_cadence_holds += 1;
                     last_ingress_skip_counted_at = Some(tick_now);
                 }
                 let skip_slice = frame_budget.min(std::time::Duration::from_millis(8));
@@ -2458,18 +2481,23 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                         desired_kbps,
                         !control.is_wan(),
                     );
+                    let post_encode_since_last_br = last_bitrate_update_at
+                        .map_or(std::time::Duration::MAX, |prev| {
+                            encoded_now.saturating_duration_since(prev)
+                        });
                     if in_refinement_pass {
                         pipeline.set_max_qp_override(0);
-                        pipeline.set_bitrate_kbps(vision_dir.effective_bitrate_kbps);
-                        last_bitrate_kbps = vision_dir.effective_bitrate_kbps;
-                        last_bitrate_update_at = Some(encoded_now);
+                        if pipeline.set_bitrate_kbps(vision_dir.effective_bitrate_kbps) {
+                            last_bitrate_kbps = vision_dir.effective_bitrate_kbps;
+                            last_bitrate_update_at = Some(encoded_now);
+                        }
                         in_refinement_pass = false;
                     } else if should_apply_dynamic_bitrate_update_timed(
                         last_bitrate_kbps,
                         vision_dir.effective_bitrate_kbps,
-                        since_last_br,
-                    ) {
-                        pipeline.set_bitrate_kbps(vision_dir.effective_bitrate_kbps);
+                        post_encode_since_last_br,
+                    ) && pipeline.set_bitrate_kbps(vision_dir.effective_bitrate_kbps)
+                    {
                         last_bitrate_kbps = vision_dir.effective_bitrate_kbps;
                         last_bitrate_update_at = Some(encoded_now);
                     }
@@ -2671,12 +2699,18 @@ fn run_capture_loop_with_factory_and_events<P, F>(
             }
 
             if info_stats_window_start.elapsed() >= std::time::Duration::from_secs(10) {
-                if info_stats_frames > 0 {
+                if info_stats_frames > 0
+                    || info_dropped_disp > 0
+                    || info_dropped_ref > 0
+                    || info_cadence_holds > 0
+                {
                     let secs = info_stats_window_start.elapsed().as_secs_f64();
                     let measured_fps = info_stats_frames as f64 / secs;
-                    let enc_avg_us = info_encode_us_sum / info_stats_frames;
+                    let enc_avg_us = info_encode_us_sum
+                        .checked_div(info_stats_frames)
+                        .unwrap_or(0);
                     tracing::info!(
-                        "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps enc_avg={}us enc_max={}us kf={}(req={}) max_kb={} drops=disp:{}/ref:{} total={} refines={})",
+                        "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps enc_avg={}us enc_max={}us kf={}(req={}) max_kb={} drops=disp:{}/ref:{} total={} refines={}) cadence_holds={}",
                         measured_fps,
                         target_fps,
                         last_bitrate_kbps,
@@ -2688,7 +2722,8 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                         info_dropped_disp,
                         info_dropped_ref,
                         sent_frames,
-                        sent_refines
+                        sent_refines,
+                        info_cadence_holds
                     );
                 }
                 info_stats_window_start = std::time::Instant::now();
@@ -2700,6 +2735,7 @@ fn run_capture_loop_with_factory_and_events<P, F>(
                 info_max_frame_bytes = 0;
                 info_dropped_disp = 0;
                 info_dropped_ref = 0;
+                info_cadence_holds = 0;
             }
 
             if let Some((first_emit_done, first_encode_us, first_acquired_hint)) =
@@ -3205,9 +3241,11 @@ mod windows_pipeline {
             }
         }
 
-        pub fn set_bitrate_kbps(&mut self, kbps: u32) {
+        pub fn set_bitrate_kbps(&mut self, kbps: u32) -> bool {
             if let Some(res) = self.resources.as_ref() {
-                res.encoder.set_bitrate_kbps(kbps);
+                res.encoder.set_bitrate_kbps(kbps)
+            } else {
+                false
             }
         }
 
@@ -3454,7 +3492,7 @@ mod windows_pipeline {
                     .resources
                     .as_mut()
                     .ok_or_else(|| anyhow!("WgcMfPipeline resources already released"))?;
-                res.encoder.set_bitrate_kbps(refine_bitrate_kbps);
+                let _ = res.encoder.set_bitrate_kbps(refine_bitrate_kbps);
                 res.encoder.set_max_qp_override(max_qp_hint);
                 let sample = res.encoder.build_input_sample(pts_us, cpu_yuv)?;
                 res.encoder
@@ -4090,7 +4128,9 @@ mod tests {
                 false
             }
             fn set_hide_cursor(&mut self, _hide: bool) {}
-            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> bool {
+                true
+            }
             fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
                 Ok(None)
             }
@@ -4466,7 +4506,9 @@ mod tests {
                 false
             }
             fn set_hide_cursor(&mut self, _hide: bool) {}
-            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> bool {
+                true
+            }
             fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
                 Ok(None)
             }
@@ -4610,7 +4652,9 @@ mod tests {
                 true
             }
             fn set_hide_cursor(&mut self, _hide: bool) {}
-            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> bool {
+                true
+            }
             fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
                 Ok(None)
             }
@@ -4697,7 +4741,9 @@ mod tests {
                 true
             }
             fn set_hide_cursor(&mut self, _hide: bool) {}
-            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> bool {
+                true
+            }
             fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
                 Ok(None)
             }
@@ -4960,7 +5006,9 @@ mod tests {
                 true
             }
             fn set_hide_cursor(&mut self, _hide: bool) {}
-            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> bool {
+                true
+            }
             fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
                 Ok(None)
             }
@@ -5248,7 +5296,9 @@ mod tests {
                 (Some(self.dev_name.clone()), self.is_virtual)
             }
             fn set_hide_cursor(&mut self, _hide: bool) {}
-            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> bool {
+                true
+            }
             fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
                 Ok(None)
             }
@@ -5728,7 +5778,9 @@ mod tests {
                 true
             }
             fn set_hide_cursor(&mut self, _hide: bool) {}
-            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> bool {
+                true
+            }
             fn poll_encoded_frame(
                 &mut self,
                 force_keyframe: bool,
@@ -5814,6 +5866,17 @@ mod tests {
             drained_under_backlog <= 2,
             "pacer backlog > 38ms must throttle raw capture ingress (got {drained_under_backlog} frames in 75ms)"
         );
+        // Ingress cadence skips MUST increment `cadence_holds` separately without inflating
+        // `drops=disp` / `record_dropped_disposable()`.
+        assert!(
+            control.cadence_holds() >= 1,
+            "pacer ingress skips must be tracked as cadence_holds"
+        );
+        assert_eq!(
+            control.take_drop_counters(),
+            (0, 0, 0),
+            "pacer ingress cadence skips must never inflate drops=disp or queue_full_events"
+        );
 
         // Request forced IDR while pacer backlog is STILL 80ms -> must emit keyframe promptly (< 60ms).
         control.request_keyframe();
@@ -5838,39 +5901,42 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_bitrate_update_triggers_at_8pct_or_250kbps() {
+    fn dynamic_bitrate_update_debounces_sub_3pct_noise_and_eliminates_500ms_upward_freeze() {
         assert!(!should_apply_dynamic_bitrate_update(2_000, 2_000));
-        // Small noise (<200 kbps and <8%) is ignored.
-        assert!(!should_apply_dynamic_bitrate_update(2_000, 2_100));
-        // 2000 -> 2200 (+200 kbps, +10% >= 8%): applied immediately for low-bitrate WAN recovery.
-        assert!(should_apply_dynamic_bitrate_update(2_000, 2_200));
-        // 2100 -> 2400 (+300 kbps, +14.3%): applied immediately.
-        assert!(should_apply_dynamic_bitrate_update(2_100, 2_400));
-        // Higher bitrates: tiny 0.5%–3.5% jitter/step noise MUST NOT spam NVENC VBV reconfig.
+        // Tiny < 3% noise is debounced across all bitrate tiers.
+        assert!(!should_apply_dynamic_bitrate_update(800, 816));
+        assert!(!should_apply_dynamic_bitrate_update(2_000, 2_040));
         assert!(!should_apply_dynamic_bitrate_update(10_000, 10_250));
-        assert!(should_apply_dynamic_bitrate_update(10_000, 10_800));
-        assert!(!should_apply_dynamic_bitrate_update(35_000, 36_250));
+        assert!(!should_apply_dynamic_bitrate_update(35_000, 36_000));
         assert!(!should_apply_dynamic_bitrate_update(50_000, 49_044));
-        assert!(should_apply_dynamic_bitrate_update(35_000, 38_000));
+
+        // Meaningful >= 3% ProbeUp / recovery increases AND downward cuts apply immediately.
+        assert!(should_apply_dynamic_bitrate_update(800, 832));
+        assert!(should_apply_dynamic_bitrate_update(2_000, 2_080));
+        assert!(should_apply_dynamic_bitrate_update(2_100, 2_400));
+        assert!(should_apply_dynamic_bitrate_update(10_000, 10_400));
+        assert!(should_apply_dynamic_bitrate_update(35_000, 36_250));
         assert!(should_apply_dynamic_bitrate_update(50_000, 42_500));
-        // Reaching the 50 Mbps ceiling from 47.5 Mbps still converges cleanly.
-        assert!(should_apply_dynamic_bitrate_update(47_500, 50_000));
+
+        // Reaching the 50 Mbps ceiling or 800 kbps floor converges cleanly.
+        assert!(should_apply_dynamic_bitrate_update(49_000, 50_000));
         assert!(!should_apply_dynamic_bitrate_update(49_872, 50_000));
-        // Unified 800 kbps floor convergence & upward >= 500ms rate-limit vs immediate downward cut.
-        assert!(should_apply_dynamic_bitrate_update(1_050, 800));
+        assert!(should_apply_dynamic_bitrate_update(830, 800));
+
+        // Zero upward freeze: both downward cuts AND >= 3% upward ProbeUp raises apply at 0-50ms!
         assert!(should_apply_dynamic_bitrate_update_timed(
             6_000,
             4_500,
-            std::time::Duration::from_millis(50)
-        ));
-        assert!(!should_apply_dynamic_bitrate_update_timed(
-            4_500,
-            5_500,
-            std::time::Duration::from_millis(250)
+            std::time::Duration::from_millis(20)
         ));
         assert!(should_apply_dynamic_bitrate_update_timed(
             4_500,
-            5_500,
+            4_700,
+            std::time::Duration::from_millis(32)
+        ));
+        assert!(!should_apply_dynamic_bitrate_update_timed(
+            4_500,
+            4_590,
             std::time::Duration::from_millis(500)
         ));
     }
@@ -5921,8 +5987,9 @@ mod tests {
                 true
             }
             fn set_hide_cursor(&mut self, _hide: bool) {}
-            fn set_bitrate_kbps(&mut self, kbps: u32) {
+            fn set_bitrate_kbps(&mut self, kbps: u32) -> bool {
                 self.bitrate_updates.lock().unwrap().push(kbps);
+                true
             }
             fn set_max_qp_override(&mut self, max_qp_hint: u8) {
                 self.qp_overrides.lock().unwrap().push(max_qp_hint);
@@ -6238,7 +6305,9 @@ mod tests {
                 true
             }
             fn set_hide_cursor(&mut self, _hide: bool) {}
-            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> bool {
+                true
+            }
             fn last_frame_motion(&self) -> CaptureFrameMotionStats {
                 self.last_motion
             }
@@ -7005,7 +7074,9 @@ mod tests {
                 true
             }
             fn set_hide_cursor(&mut self, _hide: bool) {}
-            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> bool {
+                true
+            }
             fn poll_encoded_frame(
                 &mut self,
                 _force_keyframe: bool,
@@ -7133,7 +7204,9 @@ mod tests {
                 true
             }
             fn set_hide_cursor(&mut self, _hide: bool) {}
-            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> bool {
+                true
+            }
             fn poll_encoded_frame(
                 &mut self,
                 force_keyframe: bool,
@@ -7229,5 +7302,141 @@ mod tests {
         assert!(f_next.header.frame_id >= 2);
         ctrl2.stop();
         h2.join().unwrap();
+    }
+
+    #[test]
+    fn capture_loop_retries_unconfirmed_bitrate_update_until_encoder_confirms() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        struct FlakyBitratePipeline {
+            attempts: Arc<Mutex<Vec<u32>>>,
+            allow_apply: Arc<AtomicBool>,
+            gop_id: u32,
+            frame_id: u32,
+        }
+
+        impl CapturePipelineOps for FlakyBitratePipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                (1920, 1080)
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::Hevc
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                true
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                true
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, kbps: u32) -> bool {
+                self.attempts.lock().unwrap().push(kbps);
+                self.allow_apply.load(Ordering::Acquire)
+            }
+            fn poll_encoded_frame(
+                &mut self,
+                force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                let payload = Bytes::from_static(b"\x00\x00\x00\x01\x26frame");
+                let pts_us = u64::from(self.frame_id) * 16_666;
+                let mut header = make_video_header(
+                    &mut self.gop_id,
+                    &mut self.frame_id,
+                    pts_us,
+                    1920,
+                    1080,
+                    VideoCodec::Hevc,
+                    &payload,
+                );
+                if force_keyframe || self.frame_id == 1 {
+                    header.flags |= vela_protocol::VIDEO_FLAG_KEYFRAME;
+                }
+                Ok(Some(EncodedVideoFrame {
+                    header,
+                    payload,
+                    encode_us: 300,
+                    acquired_at: Some(Instant::now()),
+                }))
+            }
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+        }
+
+        let control = CaptureControl::new(60, 6_000, false);
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let allow_apply = Arc::new(AtomicBool::new(false));
+        let (v_tx, mut v_rx) = tokio::sync::mpsc::channel(32);
+
+        let ctrl_bg = Arc::clone(&control);
+        let att_bg = Arc::clone(&attempts);
+        let allow_bg = Arc::clone(&allow_apply);
+        let handle = std::thread::spawn(move || {
+            run_capture_loop_with_factory(
+                CaptureConfig {
+                    fps: 60,
+                    bitrate_kbps: 6_000,
+                    ..CaptureConfig::default()
+                },
+                CaptureExtras {
+                    is_wan: Some(true),
+                    ..CaptureExtras::default()
+                },
+                ctrl_bg,
+                v_tx,
+                Duration::from_millis(10),
+                move |_, _| {
+                    Ok(FlakyBitratePipeline {
+                        attempts: Arc::clone(&att_bg),
+                        allow_apply: Arc::clone(&allow_bg),
+                        gop_id: 0,
+                        frame_id: 0,
+                    })
+                },
+            );
+        });
+
+        let _ = v_rx.blocking_recv().expect("initial frame");
+        // Raise target 6_000 -> 6_500 (+8.3%) while encoder rejects SetValue (`false`).
+        control.set_target_bitrate_kbps(6_500);
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while attempts.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            let _ = v_rx.try_recv();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            attempts.lock().unwrap().len() >= 2,
+            "unconfirmed set_bitrate_kbps(false) must NOT cache last_bitrate_kbps and must retry"
+        );
+
+        // Once encoder confirms (`true`), capture loop caches 6_500 and stops spamming retries.
+        allow_apply.store(true, Ordering::Release);
+        let mut saw_post_confirm = 0usize;
+        let settle_deadline = Instant::now() + Duration::from_millis(300);
+        while saw_post_confirm < 3 && Instant::now() < settle_deadline {
+            if v_rx.try_recv().is_ok() {
+                saw_post_confirm += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+        let count_after_confirm = attempts.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(40));
+        while v_rx.try_recv().is_ok() {}
+        let count_later = attempts.lock().unwrap().len();
+        assert_eq!(
+            count_after_confirm, count_later,
+            "confirmed set_bitrate_kbps(true) must cache last_bitrate_kbps and stop duplicate calls"
+        );
+
+        control.stop();
+        let _ = handle.join();
     }
 }

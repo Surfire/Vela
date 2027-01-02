@@ -94,6 +94,7 @@ pub(crate) struct SessionTaskInputs {
     pub(crate) rtc_last_shard_elapsed_ms: Arc<AtomicU64>,
     pub(crate) rtc_estimated_jitter_us: Arc<AtomicU64>,
     pub(crate) path_epoch: Arc<AtomicU64>,
+    pub(crate) abr_action_watch: Arc<crate::AbrActionWatch>,
 }
 
 pub(crate) struct SessionTaskHandles {
@@ -137,6 +138,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
         rtc_last_shard_elapsed_ms,
         rtc_estimated_jitter_us,
         path_epoch,
+        abr_action_watch,
     } = inputs;
 
     let rtc_feedback_notify = Arc::new(Notify::new());
@@ -155,6 +157,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
     let demux_rtc_sender = rtc_sender.clone();
     let demux_rtc_peer_capable = rtc_peer_capable.clone();
     let demux_pending_stream_roam_idr = pending_stream_roam_idr.clone();
+    let demux_abr_watch = abr_action_watch.clone();
     let uni_fast_input_tx = fast_input_tx.clone();
     let uni_cursor_tx = cursor_tx.clone();
     let uni_dgram_cursor_pos = last_dgram_cursor_pos.clone();
@@ -190,6 +193,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
             let demux_rtc_active_mode = demux_rtc_active_mode.clone();
             let demux_rtc_peer_capable = demux_rtc_peer_capable.clone();
             let demux_pending_stream_roam_idr = demux_pending_stream_roam_idr.clone();
+            let demux_abr_watch = demux_abr_watch.clone();
             let latest_gop = demux_latest_gop.clone();
             let binary_asset_sem = binary_asset_sem.clone();
             let heavy_asset_sem = heavy_asset_sem.clone();
@@ -425,7 +429,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             uni.stop(0);
                             return;
                         };
-                        let (capable, active_rtc, exited_needs_idr) = {
+                        let (capable, active_rtc, exited_needs_idr, abr_seq, abr_action) = {
                             let mut sender =
                                 demux_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
                             sender.set_peer_capabilities(
@@ -434,10 +438,13 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                                 caps.fec_schemes,
                                 caps.adaptive_enabled,
                             );
+                            let abr_seq = demux_abr_watch.reserve_seq();
                             (
                                 sender.router().is_peer_rtc_capable(),
                                 sender.video_transport_mode() == rtc::VideoTransportMode::VelaRtc,
                                 sender.take_pending_stream_exit_idr(),
+                                abr_seq,
+                                sender.current_abr_action(),
                             )
                         };
                         demux_rtc_active_mode.store(active_rtc, Ordering::Relaxed);
@@ -445,6 +452,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             demux_pending_stream_roam_idr.store(true, Ordering::Release);
                         }
                         demux_rtc_peer_capable.store(capable, Ordering::Release);
+                        demux_abr_watch.publish(abr_seq, abr_action);
                         let _ = rtc_caps_tx.try_send(caps);
                     }
                 }
@@ -469,6 +477,7 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
     let dgram_srtt_tracker = rtc_cwnd_srtt_tracker.clone();
     let dgram_cursor_pos = last_dgram_cursor_pos.clone();
     let dgram_path_epoch = path_epoch.clone();
+    let dgram_abr_watch = abr_action_watch;
     let dgram_peer_media_flags = peer_media_flags.clone();
     let dgram_input_bundle_tx = input_bundle_tx.clone();
     let dgram_input_bundle_rx = input_bundle_rx.clone();
@@ -528,10 +537,11 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .observe(now, srtt);
-                        let (has_pending, active_rtc, pacing_bps, cwnd_floor) = {
+                        let (abr_seq, abr_action, has_pending, active_rtc, pacing_bps, cwnd_floor) = {
                             let mut sender =
                                 dgram_rtc_sender.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = sender.on_feedback_for_epoch(fb_epoch, &fb, now, srtt);
+                            let action = sender.on_feedback_for_epoch(fb_epoch, &fb, now, srtt);
+                            let abr_seq = dgram_abr_watch.reserve_seq();
                             let tel = sender.telemetry();
                             let active = tel.mode == rtc::VideoTransportMode::VelaRtc;
                             let bps = sender.pacer_rate_bps();
@@ -543,8 +553,16 @@ pub(crate) fn spawn_session_tasks(inputs: SessionTaskInputs) -> SessionTaskHandl
                                 tel.active_loss_rate(),
                                 srtt_jumped_2x,
                             );
-                            (sender.next_send_deadline().is_some(), active, bps, floor)
+                            (
+                                abr_seq,
+                                action,
+                                sender.next_send_deadline().is_some(),
+                                active,
+                                bps,
+                                floor,
+                            )
                         };
+                        dgram_abr_watch.publish(abr_seq, abr_action);
                         dgram_rtc_active_mode.store(active_rtc, Ordering::Relaxed);
                         dgram_rtc_pacer_rate_bps.store(pacing_bps, Ordering::Relaxed);
                         dgram_cwnd_floor.store(cwnd_floor, Ordering::Relaxed);

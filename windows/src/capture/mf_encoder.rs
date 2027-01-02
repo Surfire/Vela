@@ -3106,46 +3106,34 @@ pub(crate) mod win32 {
             }
         }
 
-        pub(crate) fn set_bitrate_kbps(&self, kbps: u32) {
+        pub(crate) fn set_bitrate_kbps(&self, kbps: u32) -> bool {
             self.set_is_wan(crate::capture::session_wan_hint());
-            if let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() {
-                let bps = kbps.saturating_mul(1000).clamp(500_000, 60_000_000);
-                let (mean_bps, max_bps, vbv_bytes) = super::compute_mf_vbv_caps(bps);
-                let prev_mean = self
-                    .last_mean_bps
-                    .swap(mean_bps, std::sync::atomic::Ordering::AcqRel);
-                let prev_vbv_mean = self
-                    .last_vbv_mean_bps
-                    .load(std::sync::atomic::Ordering::Acquire);
-                let update_vbv = super::should_update_mf_vbv_buffer_size(prev_vbv_mean, mean_bps);
-                let order = super::mf_bitrate_update_order(prev_mean, mean_bps);
-                for key in order {
-                    if key == super::BitrateParamKey::BufferSize && !update_vbv {
-                        continue;
-                    }
-                    let (guid, val) = match key {
-                        super::BitrateParamKey::MeanBitRate => {
-                            (&CODECAPI_AVEncCommonMeanBitRate, mean_bps)
-                        }
-                        super::BitrateParamKey::MaxBitRate => {
-                            (&CODECAPI_AVEncCommonMaxBitRate, max_bps)
-                        }
-                        super::BitrateParamKey::BufferSize => {
-                            (&CODECAPI_AVEncCommonBufferSize, vbv_bytes)
-                        }
+            let Ok(codec_api) = self.backend.mft.cast::<ICodecAPI>() else {
+                return false;
+            };
+            super::apply_mf_bitrate_update_with(
+                &self.last_mean_bps,
+                &self.last_vbv_mean_bps,
+                kbps,
+                |key, val| {
+                    let guid = match key {
+                        super::BitrateParamKey::MeanBitRate => &CODECAPI_AVEncCommonMeanBitRate,
+                        super::BitrateParamKey::MaxBitRate => &CODECAPI_AVEncCommonMaxBitRate,
+                        super::BitrateParamKey::BufferSize => &CODECAPI_AVEncCommonBufferSize,
                     };
                     let v = VARIANT::from(val);
-                    if let Err(err) = unsafe { codec_api.SetValue(guid, &v) } {
-                        tracing::warn!(
-                            "[vela-win-capture] MFT ICodecAPI::SetValue({key:?}={val}) failed (hr=0x{:08x}): {err}",
-                            err.code().0 as u32
-                        );
-                    } else if key == super::BitrateParamKey::BufferSize {
-                        self.last_vbv_mean_bps
-                            .store(mean_bps, std::sync::atomic::Ordering::Release);
+                    match unsafe { codec_api.SetValue(guid, &v) } {
+                        Ok(()) => true,
+                        Err(err) => {
+                            tracing::warn!(
+                                "[vela-win-capture] MFT ICodecAPI::SetValue({key:?}={val}) failed (hr=0x{:08x}): {err}",
+                                err.code().0 as u32
+                            );
+                            false
+                        }
                     }
-                }
-            }
+                },
+            )
         }
 
         /// Cleanly drains and shuts down the underlying Media Foundation Transform (including
@@ -3840,6 +3828,53 @@ pub fn compute_mf_vbv_caps(bitrate_bps: u32) -> (u32, u32, u32) {
     // max(0.25s VBV = mean_bps / 32, 1.5 * target_max_idr_bytes = 180 KiB), capped at 256 KiB.
     let vbv_bytes = (mean_bps / 32).clamp(MF_MIN_VBV_BUFFER_BYTES, MF_MAX_VBV_BUFFER_BYTES);
     (mean_bps, max_bps, vbv_bytes)
+}
+
+/// Applies `(MeanBitRate, MaxBitRate, BufferSize)` updates in [`mf_bitrate_update_order`] via
+/// `set_param`, committing `last_mean_bps` **only** when `MeanBitRate` `SetValue` succeeds and
+/// `last_vbv_mean_bps` **only** when `BufferSize` `SetValue` succeeds.
+///
+/// Returns `true` iff `MeanBitRate` was confirmed applied.
+pub fn apply_mf_bitrate_update_with<F>(
+    last_mean_bps: &std::sync::atomic::AtomicU32,
+    last_vbv_mean_bps: &std::sync::atomic::AtomicU32,
+    kbps: u32,
+    mut set_param: F,
+) -> bool
+where
+    F: FnMut(BitrateParamKey, u32) -> bool,
+{
+    let bps = kbps.saturating_mul(1000).clamp(500_000, 60_000_000);
+    let (mean_bps, max_bps, vbv_bytes) = compute_mf_vbv_caps(bps);
+    let prev_mean = last_mean_bps.load(std::sync::atomic::Ordering::Acquire);
+    let prev_vbv_mean = last_vbv_mean_bps.load(std::sync::atomic::Ordering::Acquire);
+    let update_vbv = should_update_mf_vbv_buffer_size(prev_vbv_mean, mean_bps);
+    let order = mf_bitrate_update_order(prev_mean, mean_bps);
+    let mut mean_applied = false;
+
+    for key in order {
+        if key == BitrateParamKey::BufferSize && !update_vbv {
+            continue;
+        }
+        let val = match key {
+            BitrateParamKey::MeanBitRate => mean_bps,
+            BitrateParamKey::MaxBitRate => max_bps,
+            BitrateParamKey::BufferSize => vbv_bytes,
+        };
+        if set_param(key, val) {
+            match key {
+                BitrateParamKey::MeanBitRate => {
+                    last_mean_bps.store(mean_bps, std::sync::atomic::Ordering::Release);
+                    mean_applied = true;
+                }
+                BitrateParamKey::BufferSize => {
+                    last_vbv_mean_bps.store(mean_bps, std::sync::atomic::Ordering::Release);
+                }
+                BitrateParamKey::MaxBitRate => {}
+            }
+        }
+    }
+    mean_applied
 }
 
 #[cfg(test)]
@@ -5309,5 +5344,45 @@ mod tests {
             &meta,
         );
         assert_eq!(second, injected);
+    }
+
+    #[test]
+    fn apply_mf_bitrate_update_with_only_commits_last_mean_bps_when_mean_set_value_succeeds() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let last_mean = AtomicU32::new(6_000_000);
+        let last_vbv = AtomicU32::new(6_000_000);
+
+        // 1. Rejected MeanBitRate when raising 6 Mbps -> 10 Mbps MUST NOT overwrite last_mean_bps.
+        let mut attempt1_order = Vec::new();
+        let applied1 = apply_mf_bitrate_update_with(&last_mean, &last_vbv, 10_000, |key, _val| {
+            attempt1_order.push(key);
+            key != BitrateParamKey::MeanBitRate
+        });
+        assert!(!applied1);
+        assert_eq!(
+            attempt1_order,
+            vec![
+                BitrateParamKey::MaxBitRate,
+                BitrateParamKey::BufferSize,
+                BitrateParamKey::MeanBitRate,
+            ]
+        );
+        assert_eq!(last_mean.load(Ordering::Acquire), 6_000_000);
+
+        // 2. Subsequent downward cut to 4 Mbps still sees true prev_mean = 6 Mbps (decreasing order)
+        //    and commits last_mean_bps once MeanBitRate succeeds.
+        let mut attempt2_order = Vec::new();
+        let applied2 = apply_mf_bitrate_update_with(&last_mean, &last_vbv, 4_000, |key, _val| {
+            attempt2_order.push(key);
+            true
+        });
+        assert!(applied2);
+        assert_eq!(
+            attempt2_order[0],
+            BitrateParamKey::MeanBitRate,
+            "prev_mean remained 6 Mbps so 4 Mbps cut must lower MeanBitRate before MaxBitRate"
+        );
+        assert_eq!(last_mean.load(Ordering::Acquire), 4_000_000);
     }
 }
