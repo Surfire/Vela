@@ -1136,6 +1136,14 @@ check("Expired pairing token clears stale QR SVG and token text while keeping Re
   assert.equal(kvTokenRow.hidden, false);
   assert.equal(kvToken.textContent, "a1b2 c3d4 e5f6 0718 293a 4b5c 6d7e 8f90");
   assert.equal(ui.byId.get("kv-fp-tail").textContent, "ABAB ABAB");
+  assert.equal(ui.byId.get("tv-fp-tail-badge").textContent, "安全指纹末 8 位：ABAB ABAB");
+  assert.match(ui.byId.get("tv-pair-code-value").textContent, /已隐藏/);
+  assert.equal(ui.byId.get("btn-toggle-tv-code").disabled, false);
+  ui.byId.get("btn-toggle-tv-code").click();
+  assert.equal(ui.byId.get("tv-pair-code-value").textContent, "a1b2 c3d4 e5f6 0718 293a 4b5c 6d7e 8f90");
+  assert.equal(ui.byId.get("btn-toggle-tv-code").textContent, "隐藏验证码");
+  ui.byId.get("btn-toggle-tv-code").click();
+  assert.match(ui.byId.get("tv-pair-code-value").textContent, /已隐藏/);
   assert.equal(btnCopyQr.disabled, false);
 
   // Token expires after 120s TTL -> snapshot arrives with null token and empty qr_svg.

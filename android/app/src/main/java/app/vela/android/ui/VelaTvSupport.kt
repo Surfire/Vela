@@ -144,15 +144,17 @@ object CameraFreePairingBuilder {
         raw.filter { !it.isWhitespace() && it != '-' }.lowercase()
 
     /**
-     * Formats the last 8 hexadecimal characters of a TLS certificate fingerprint as `XXXX XXXX`
-     * for out-of-band visual verification between TV and Host screens (defending against LAN
-     * mDNS spoofing). Returns `null` when fewer than 8 hex characters are available.
+     * Formats the last 8 hexadecimal characters of a full 64-hex SHA-256 TLS certificate
+     * fingerprint as `XXXX XXXX` for out-of-band visual verification between TV and Host screens
+     * (defending against LAN mDNS spoofing). Returns `null` when fewer than 64 hex characters
+     * are available (e.g. older hosts advertising only a 16-hex prefix) so a prefix tail is never
+     * mispresented as the full fingerprint's tail.
      */
-    fun formatFingerprintTail8(fingerprint: String): String? {
-        val hexOnly = fingerprint.trim().filter {
+    fun formatFingerprintTail8(fullFingerprint: String): String? {
+        val hexOnly = fullFingerprint.trim().filter {
             it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F'
         }
-        if (hexOnly.length < 8) return null
+        if (hexOnly.length < 64) return null
         val tail = hexOnly.takeLast(8).uppercase()
         return "${tail.substring(0, 4)} ${tail.substring(4, 8)}"
     }
@@ -571,8 +573,8 @@ fun CameraFreePairingDialog(
     var codeInput by remember(host) { mutableStateOf("") }
     var errorMessage by remember(host) { mutableStateOf<String?>(null) }
     val fieldFocusRequester = remember { FocusRequester() }
-    val fingerprintTail8 = remember(host.fullFingerprint, host.fingerprintPrefix) {
-        CameraFreePairingBuilder.formatFingerprintTail8(host.bestFingerprint)
+    val fingerprintTail8 = remember(host.fullFingerprint) {
+        CameraFreePairingBuilder.formatFingerprintTail8(host.fullFingerprint)
     }
 
     LaunchedEffect(host) {
@@ -651,7 +653,7 @@ fun CameraFreePairingDialog(
                                 text = if (fingerprintTail8 != null) {
                                     "核对电脑端安全指纹末 8 位：$fingerprintTail8"
                                 } else {
-                                    "局域网广播未携带完整指纹，建议直接粘贴电脑端完整配对信息"
+                                    "该电脑版本较旧，无法核对安全指纹，建议使用扫码或粘贴配对信息"
                                 },
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -659,7 +661,11 @@ fun CameraFreePairingDialog(
                                 color = if (fingerprintTail8 != null) palette.accentPrimary else palette.warning
                             )
                             Text(
-                                text = "请与电脑端 Vela 验证码旁显示的安全指纹末 8 位核对一致后再配对，防止局域网伪造。",
+                                text = if (fingerprintTail8 != null) {
+                                    "请与电脑端 Vela 验证码旁显示的安全指纹末 8 位核对一致后再配对，防止局域网伪造。"
+                                } else {
+                                    "建议先更新电脑端 Vela，或复制完整配对信息后粘贴配对。"
+                                },
                                 fontSize = 14.sp,
                                 lineHeight = 20.sp,
                                 color = palette.inkSecondary

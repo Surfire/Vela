@@ -6,6 +6,9 @@
   let hydrated = false;
   let qrRevealed = false;
   let qrAutoShieldTimer = null;
+  let tvCodeRevealed = false;
+  let tvCodeAutoMaskTimer = null;
+  let lastSeenPairingToken = "";
   let lastAuthorizedPeerCount = 0;
   let revokeArmTimer = null;
   let revokeArmed = false;
@@ -1386,17 +1389,50 @@
     };
     const kvFp = document.getElementById("kv-fp");
     if (kvFp) kvFp.textContent = s.fingerprint ? `${s.fingerprint.slice(0, 16)}…` : "--";
+    const fpTail8 = formatFingerprintTail8(s.fingerprint);
     const kvFpTail = document.getElementById("kv-fp-tail");
-    if (kvFpTail) kvFpTail.textContent = formatFingerprintTail8(s.fingerprint);
+    if (kvFpTail) kvFpTail.textContent = fpTail8;
+    const groupedToken = hasValidPairing && s.pairing_token ? formatGroupedPairingToken(s.pairing_token) : "";
+    if (!groupedToken || s.pairing_token !== lastSeenPairingToken) {
+      tvCodeRevealed = false;
+      clearTimeout(tvCodeAutoMaskTimer);
+      lastSeenPairingToken = s.pairing_token || "";
+    }
     const kvTokenRow = document.getElementById("kv-token-row");
     const kvToken = document.getElementById("kv-token");
     if (kvTokenRow && kvToken) {
-      if (hasValidPairing && s.pairing_token) {
+      if (groupedToken) {
         kvTokenRow.hidden = false;
-        kvToken.textContent = isShielded ? "•••• •••• •••• ••••" : formatGroupedPairingToken(s.pairing_token);
+        kvToken.textContent = isShielded ? "•••• •••• •••• ••••" : groupedToken;
       } else {
         kvToken.textContent = "";
         kvTokenRow.hidden = true;
+      }
+    }
+    const tvFpTailBadge = document.getElementById("tv-fp-tail-badge");
+    if (tvFpTailBadge) {
+      tvFpTailBadge.textContent = zh
+        ? `安全指纹末 8 位：${fpTail8}`
+        : `Fingerprint Tail 8: ${fpTail8}`;
+    }
+    const tvCodeVal = document.getElementById("tv-pair-code-value");
+    const btnToggleTvCode = document.getElementById("btn-toggle-tv-code");
+    if (tvCodeVal && btnToggleTvCode) {
+      if (!groupedToken) {
+        tvCodeVal.textContent = zh ? "一次性验证码已过期，请点击刷新" : "One-time code expired; click refresh";
+        tvCodeVal.classList.add("is-masked");
+        btnToggleTvCode.disabled = true;
+        btnToggleTvCode.textContent = zh ? "显示一次性验证码" : "Reveal One-Time Code";
+      } else if (tvCodeRevealed) {
+        tvCodeVal.textContent = groupedToken;
+        tvCodeVal.classList.remove("is-masked");
+        btnToggleTvCode.disabled = false;
+        btnToggleTvCode.textContent = zh ? "隐藏验证码" : "Hide Code";
+      } else {
+        tvCodeVal.textContent = zh ? "已隐藏（3 分钟后自动保护）" : "Hidden (auto-masks after 3 min)";
+        tvCodeVal.classList.add("is-masked");
+        btnToggleTvCode.disabled = false;
+        btnToggleTvCode.textContent = zh ? "显示一次性验证码" : "Reveal One-Time Code";
       }
     }
     const btnRotateToken = document.getElementById("btn-rotate-token");
@@ -2397,6 +2433,21 @@
     btnHideQr.addEventListener("click", () => {
       qrRevealed = false;
       clearTimeout(qrAutoShieldTimer);
+      if (currentState) renderState(currentState);
+    });
+  }
+  const btnToggleTvCode = document.getElementById("btn-toggle-tv-code");
+  if (btnToggleTvCode) {
+    btnToggleTvCode.addEventListener("click", () => {
+      if (btnToggleTvCode.disabled) return;
+      tvCodeRevealed = !tvCodeRevealed;
+      clearTimeout(tvCodeAutoMaskTimer);
+      if (tvCodeRevealed) {
+        tvCodeAutoMaskTimer = setTimeout(() => {
+          tvCodeRevealed = false;
+          if (currentState) renderState(currentState);
+        }, 180000);
+      }
       if (currentState) renderState(currentState);
     });
   }

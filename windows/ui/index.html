@@ -164,7 +164,7 @@
                 <div class="qr-security-hint" data-zh="一次性验证码仅单次有效，配对成功后自动刷新；请勿截屏分享" data-en="One-time code auto-rotates after pairing; do not share screenshots.">一次性验证码仅单次有效，配对成功后自动刷新；请勿截屏分享</div>
                 <div class="qr-actions">
                   <button id="btn-copy-qr" class="btn primary" type="button" data-zh="复制配对信息" data-en="Copy Pairing Info">复制配对信息</button>
-                  <button id="btn-rotate-token" class="btn secondary" type="button" data-zh="刷新验证码" data-en="Refresh Code">刷新验证码</button>
+                  <button id="btn-rotate-token" class="btn secondary" type="button" data-zh="刷新一次性验证码" data-en="Refresh One-Time Code">刷新一次性验证码</button>
                   <button id="btn-hide-qr" class="btn ghost" type="button" hidden data-zh="隐藏二维码" data-en="Hide QR">隐藏二维码</button>
                 </div>
               </div>
@@ -172,7 +172,19 @@
               <div class="pair-stack">
                 <div class="pair-guide-well">
                   <div class="row-title" data-zh="如何连接此电脑" data-en="How to connect to this computer">如何连接此电脑</div>
-                  <p class="card-desc compact-desc" data-zh="在手机或另一台电脑打开 Vela，扫描左侧二维码，或点击「复制配对信息」后在对端选择「粘贴并连接」，即可建立 mTLS 1.3 加密直连。" data-en="Open Vela on Android or another computer, scan the QR code, or click Copy Pairing Info and choose Paste &amp; Connect on the other device.">在手机或另一台电脑打开 Vela，扫描左侧二维码，或点击「复制配对信息」后在对端选择「粘贴并连接」，即可建立 mTLS 1.3 加密直连。</p>
+                  <p class="card-desc compact-desc" data-zh="在手机或另一台电脑打开 Vela，扫描左侧二维码，或点击「复制配对信息」后在对端选择「粘贴并连接」。电视或无摄像头设备：在对端选择这台电脑，输入一次性验证码并核对安全指纹末 8 位。" data-en="Open Vela on Android or another computer, scan the QR code, or click Copy Pairing Info and choose Paste &amp; Connect. For TV or camera-free devices: pick this computer on the peer, enter the one-time code, and match the last 8 fingerprint characters.">在手机或另一台电脑打开 Vela，扫描左侧二维码，或点击「复制配对信息」后在对端选择「粘贴并连接」。电视或无摄像头设备：在对端选择这台电脑，输入一次性验证码并核对安全指纹末 8 位。</p>
+                </div>
+
+                <!-- Always-visible Camera-Free / TV One-Time Code & Fingerprint Tail-8 Card -->
+                <div id="tv-pair-code-well" class="pair-guide-well tv-code-well">
+                  <div class="tv-code-head">
+                    <span class="row-title" data-zh="电视 / 无摄像头设备配对" data-en="TV / Camera-Free Pairing">电视 / 无摄像头设备配对</span>
+                    <code id="tv-fp-tail-badge" class="tv-fp-tail">安全指纹末 8 位：--</code>
+                  </div>
+                  <div class="tv-code-body">
+                    <code id="tv-pair-code-value" class="tv-code-value">已隐藏</code>
+                    <button id="btn-toggle-tv-code" class="btn secondary tv-code-toggle" type="button" data-zh="显示一次性验证码" data-en="Reveal One-Time Code">显示一次性验证码</button>
+                  </div>
                 </div>
 
                 <!-- Collapsible Technical Connection Details (collapsed by default) -->

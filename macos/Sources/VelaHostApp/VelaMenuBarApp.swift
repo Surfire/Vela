@@ -2037,6 +2037,41 @@ enum VelaUIPreviewRenderer {
             outputURL: outputDir.appendingPathComponent("settings_network_dark.png")
         )
 
+        // 5b. Settings Network & Pairing tab with 32-hex one-time code revealed (Light & Dark)
+        let revealedNetworkModel = VelaMenuBarViewModel.makePreview(
+            connectedClient: nil,
+            hasScreenRecording: true,
+            hasAccessibility: true,
+            hasScreenSharing: true,
+            hasActiveVirtualDisplay: false,
+            pulledWindowCount: 0,
+            isQRExpanded: true
+        )
+        revealedNetworkModel.pairingToken = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        revealedNetworkModel.isPairingTokenRevealed = true
+        try renderSnapshot(
+            view: VelaSettingsRootView(
+                model: revealedNetworkModel,
+                navigation: VelaSettingsNavigationState(selectedTab: .network),
+                embedInScrollView: false,
+                previewWidth: 660,
+                previewMinHeight: 540
+            )
+            .environment(\.colorScheme, .light),
+            outputURL: outputDir.appendingPathComponent("settings_network_revealed_light.png")
+        )
+        try renderSnapshot(
+            view: VelaSettingsRootView(
+                model: revealedNetworkModel,
+                navigation: VelaSettingsNavigationState(selectedTab: .network),
+                embedInScrollView: false,
+                previewWidth: 660,
+                previewMinHeight: 540
+            )
+            .environment(\.colorScheme, .dark),
+            outputURL: outputDir.appendingPathComponent("settings_network_revealed_dark.png")
+        )
+
         // 6. Settings About & Updates tab (Light & Dark — Sole canonical Software Update owner)
         try renderSnapshot(
             view: VelaSettingsRootView(

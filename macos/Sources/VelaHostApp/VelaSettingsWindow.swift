@@ -637,11 +637,15 @@ private struct VelaNetworkSettingsTab: View {
                 )
             }
         ) {
-            HStack(alignment: .top, spacing: 14) {
-                if let qr = model.qrImage {
-                    qrShieldPreview(qr: qr, isShielded: isShielded)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 14) {
+                    if let qr = model.qrImage {
+                        qrShieldPreview(qr: qr, isShielded: isShielded)
+                    }
+                    pairingSecurityDetails
                 }
-                pairingSecurityDetails
+                VelaHairline()
+                pairingOneTimeCodeRow
             }
         }
     }
@@ -716,93 +720,6 @@ private struct VelaNetworkSettingsTab: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
-            // Camera-free / Android TV Pairing: grouped 32-hex one-time code + fingerprint tail-8 check
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text("一次性验证码（电视 / 无摄像头配对）")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.inkTertiary)
-                    Spacer(minLength: 4)
-                    if let tail8 = VelaMenuBarViewModel.formatFingerprintTail8(model.fingerprint) {
-                        Text("安全指纹末 8 位：\(tail8)")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(palette.accent)
-                    }
-                }
-
-                if model.pairingToken.isEmpty {
-                    Text("一次性验证码已过期，请点击下方「刷新一次性验证码」重新生成。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.inkSecondary)
-                } else if model.isPairingTokenRevealed {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(VelaMenuBarViewModel.formatGroupedPairingToken(model.pairingToken))
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(palette.inkPrimary)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-
-                        HStack(spacing: 8) {
-                            Button {
-                                model.copyPairingToken()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.system(size: 10))
-                                    Text("复制一次性验证码")
-                                        .font(.system(size: 11, weight: .semibold))
-                                }
-                                .foregroundStyle(palette.accent)
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                model.hidePairingToken()
-                            } label: {
-                                Text("隐藏验证码")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(palette.inkSecondary)
-                            }
-                            .buttonStyle(.plain)
-
-                            Spacer(minLength: 0)
-                            Text("3 分钟后自动隐藏")
-                                .font(.system(size: 10))
-                                .foregroundStyle(palette.inkTertiary)
-                        }
-                    }
-                } else {
-                    HStack(spacing: 8) {
-                        Text("•••• •••• •••• ••••")
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(palette.inkTertiary)
-                        Spacer(minLength: 4)
-                        Button {
-                            model.revealPairingTokenTemporarily()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "eye")
-                                    .font(.system(size: 10))
-                                Text("显示一次性验证码")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .foregroundStyle(palette.inkPrimary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(palette.wellBorder, lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
             Text("一次性验证码在配对成功后自动刷新；若误将配对信息二维码截屏发群，可立即刷新一次性验证码或撤销全部已授权设备。")
                 .font(.system(size: 10.5))
                 .foregroundStyle(palette.amber)
@@ -864,6 +781,101 @@ private struct VelaNetworkSettingsTab: View {
                 Text(fb)
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(palette.green)
+            }
+        }
+    }
+
+    private var pairingOneTimeCodeRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("电视 / 无摄像头配对")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.inkPrimary)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 8)
+                if let tail8 = VelaMenuBarViewModel.formatFingerprintTail8(model.fingerprint) {
+                    Text("安全指纹末 8 位：\(tail8)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.accent)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+
+            if model.pairingToken.isEmpty {
+                Text("一次性验证码已过期，请点击上方「刷新一次性验证码」重新生成。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.inkSecondary)
+            } else if model.isPairingTokenRevealed {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(VelaMenuBarViewModel.formatGroupedPairingToken(model.pairingToken))
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.inkPrimary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                    HStack(spacing: 10) {
+                        Button {
+                            model.copyPairingToken()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 10))
+                                Text("复制一次性验证码")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(palette.accent)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            model.hidePairingToken()
+                        } label: {
+                            Text("隐藏验证码")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(palette.inkSecondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer(minLength: 0)
+                        Text("3 分钟后自动隐藏")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkTertiary)
+                    }
+                }
+            } else {
+                HStack(spacing: 10) {
+                    Text("已隐藏")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.inkSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    Spacer(minLength: 8)
+                    Button {
+                        model.revealPairingTokenTemporarily()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "eye")
+                                .font(.system(size: 10.5))
+                            Text("显示一次性验证码")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(palette.inkPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(palette.wellBorder, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
     }

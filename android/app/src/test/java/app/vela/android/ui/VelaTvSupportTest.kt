@@ -321,11 +321,12 @@ class VelaTvSupportTest {
         assertEquals("windows", tokenPayload.hostOs)
         assertEquals("a1b2c3d4e5f60718", tokenPayload.pairingToken)
 
-        // Fingerprint tail-8 helper formats last 8 hex chars as "XXXX XXXX" for visual verification.
+        // Fingerprint tail-8 helper requires full 64-hex SHA-256 (rejecting 16-hex legacy prefixes).
         assertEquals(
             "89AB CDEF",
             CameraFreePairingBuilder.formatFingerprintTail8(discovered.fullFingerprint)
         )
+        assertNull(CameraFreePairingBuilder.formatFingerprintTail8(discovered.fingerprintPrefix))
         assertNull(CameraFreePairingBuilder.formatFingerprintTail8("abc123"))
 
         // Full pasted JSON pairing info parses directly.
