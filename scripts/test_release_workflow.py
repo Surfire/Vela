@@ -195,6 +195,28 @@ class ReleaseWorkflowRegressionTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_release_yml_supports_optional_macos_cloud_skip_fasttrack(self) -> None:
+        rel_text = RELEASE_YML.read_text(encoding="utf-8")
+        self.assertIn("include_macos:", rel_text)
+        self.assertIn("if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_macos != false }}", rel_text)
+        self.assertIn("tag: ${{ steps.android_meta.outputs.tag }}", rel_text)
+        self.assertIn("version: ${{ steps.android_meta.outputs.version }}", rel_text)
+        self.assertIn("build_number: ${{ steps.android_meta.outputs.build_number }}", rel_text)
+        self.assertIn("is_prerelease: ${{ steps.android_meta.outputs.is_prerelease }}", rel_text)
+        self.assertIn("ref: ${{ needs.build-macos.outputs.tag || needs.build-android.outputs.tag }}", rel_text)
+        self.assertIn("MACOS_INCLUDED: ${{ needs.build-macos.result == 'success' }}", rel_text)
+        self.assertIn('[ "$MACOS_INCLUDED" != "true" ] && RENDER_ARGS+=(--skip-macos)', rel_text)
+
+        for script_name in ("publish-local-macos.sh", "release-orchestrate.sh"):
+            script_path = REPO_ROOT / "scripts" / script_name
+            self.assertTrue(script_path.is_file(), f"Missing {script_path}")
+            proc = subprocess.run(
+                ["bash", "-n", str(script_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_package_macos_script_syntax_and_hdiutil_retry(self) -> None:
         proc = subprocess.run(
             ["sh", "-n", str(PACKAGE_MACOS_SH)],
